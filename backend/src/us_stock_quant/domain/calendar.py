@@ -1,0 +1,40 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from functools import cached_property
+
+import exchange_calendars as xcals
+import pandas as pd
+
+
+class TradingCalendar:
+    """Small date-only boundary around the XNYS exchange calendar."""
+
+    @cached_property
+    def _calendar(self):  # type: ignore[no-untyped-def]
+        return xcals.get_calendar("XNYS")
+
+    @staticmethod
+    def _timestamp(value: date) -> pd.Timestamp:
+        return pd.Timestamp(value.isoformat())
+
+    def previous_session(self, session: date) -> date:
+        return self._calendar.previous_session(self._timestamp(session)).date()
+
+    def next_session(self, session: date) -> date:
+        return self._calendar.next_session(self._timestamp(session)).date()
+
+    def session_distance(self, older: date, newer: date) -> int:
+        if older > newer:
+            raise ValueError("older session must not be after newer session")
+        sessions = self._calendar.sessions_in_range(self._timestamp(older), self._timestamp(newer))
+        return max(0, len(sessions) - 1)
+
+    def latest_completed_session(self, now_utc: datetime) -> date:
+        if now_utc.tzinfo is None:
+            raise ValueError("now_utc must be timezone-aware")
+        now = pd.Timestamp(now_utc.astimezone(UTC))
+        candidate = self._calendar.date_to_session(now.date(), direction="previous")
+        if self._calendar.session_close(candidate) <= now:
+            return candidate.date()
+        return self._calendar.previous_session(candidate).date()
