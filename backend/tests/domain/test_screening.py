@@ -1,0 +1,73 @@
+import pandas as pd
+
+from us_stock_quant.domain.models import ScreeningStatus
+from us_stock_quant.domain.screening import run_screening
+
+
+def make_row(index: int) -> dict[str, object]:
+    value = float(index + 1)
+    return {
+        "ticker": f"T{index:03d}",
+        "sector": f"Sector {index % 9}",
+        "price": 20 + value,
+        "median_dollar_volume_20d": 30_000_000 + value,
+        "valid_sessions": 300,
+        "price_coverage": 1.0,
+        "price_state": "fresh",
+        "momentum_12_1": value,
+        "momentum_6_1": value,
+        "roe": value,
+        "net_margin": value,
+        "fcf_margin": value,
+        "debt_to_equity": 100 - value,
+        "earnings_yield": value,
+        "fcf_yield": value,
+        "volatility_63d": 100 - value,
+        "max_drawdown_252d": 100 - value,
+        "beta_252d": 2 - value / 100,
+    }
+
+
+def test_screening_enforces_eligibility_and_assigns_rank_statuses() -> None:
+    rows = [make_row(index) for index in range(45)]
+    rows.append({**make_row(45), "ticker": "PENNY", "price": 5.0})
+    rows.append({**make_row(46), "ticker": "ILLIQ", "median_dollar_volume_20d": 1_000_000})
+    rows.append({**make_row(47), "ticker": "SHORT", "valid_sessions": 200})
+    rows.append({**make_row(48), "ticker": "GAPS", "price_coverage": 0.5})
+    rows.append({**make_row(49), "ticker": "BLOCK", "price_state": "blocked"})
+
+    result = run_screening(pd.DataFrame(rows))
+    eligible = [row for row in result.rows if row.eligible]
+    excluded = {row.ticker: row for row in result.rows if not row.eligible}
+
+    # Winsorization clips the two upper extremes to the same value; ticker is the stable tiebreak.
+    assert [row.ticker for row in eligible[:3]] == ["T043", "T044", "T042"]
+    assert all(row.status is ScreeningStatus.CANDIDATE for row in eligible[:20])
+    assert all(row.status is ScreeningStatus.WATCH for row in eligible[20:40])
+    assert all(row.status is ScreeningStatus.OUTSIDE for row in eligible[40:])
+    assert {reason.code for reason in excluded["PENNY"].exclusion_reasons} == {
+        "price_below_minimum"
+    }
+    assert {reason.code for reason in excluded["ILLIQ"].exclusion_reasons} == {
+        "liquidity_below_minimum"
+    }
+    assert {reason.code for reason in excluded["SHORT"].exclusion_reasons} == {
+        "insufficient_history"
+    }
+    assert {reason.code for reason in excluded["GAPS"].exclusion_reasons} == {"low_coverage"}
+    assert {reason.code for reason in excluded["BLOCK"].exclusion_reasons} == {"blocked_price_data"}
+
+
+def test_screening_is_stable_across_input_order_and_explains_drivers() -> None:
+    frame = pd.DataFrame([make_row(index) for index in range(12)])
+
+    forward = run_screening(frame)
+    reversed_result = run_screening(frame.iloc[::-1].reset_index(drop=True))
+
+    assert [row.to_dict() for row in forward.rows] == [
+        row.to_dict() for row in reversed_result.rows
+    ]
+    first = forward.rows[0]
+    assert len(first.positive_drivers) == 2
+    assert first.risk_driver
+    assert 0 <= first.total_score <= 100

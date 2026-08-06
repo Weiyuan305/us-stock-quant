@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import pandas as pd
+
+from us_stock_quant.domain.factors import normalize_factor_groups
+from us_stock_quant.domain.models import ExclusionReason, ScreeningStatus
+
+
+@dataclass(frozen=True, slots=True)
+class ScreeningRow:
+    ticker: str
+    sector: str
+    eligible: bool
+    rank: int | None
+    status: ScreeningStatus
+    total_score: float
+    momentum_score: float
+    quality_score: float
+    value_score: float
+    risk_score: float
+    factor_coverage: float
+    positive_drivers: tuple[str, ...]
+    risk_driver: str
+    exclusion_reasons: tuple[ExclusionReason, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["status"] = self.status.value
+        return payload
+
+
+@dataclass(frozen=True, slots=True)
+class ScreeningRun:
+    rows: tuple[ScreeningRow, ...]
+    eligible_count: int
+    excluded_count: int
+
+
+def _eligibility_reasons(row: pd.Series) -> tuple[ExclusionReason, ...]:
+    reasons: list[ExclusionReason] = []
+    if float(row["price"]) < 10.0:
+        reasons.append(
+            ExclusionReason("price_below_minimum", "Price is below $10", row["price"], 10.0)
+        )
+    if float(row["median_dollar_volume_20d"]) < 20_000_000:
+        reasons.append(
+            ExclusionReason(
+                "liquidity_below_minimum",
+                "20-day median dollar volume is below $20M",
+                row["median_dollar_volume_20d"],
+                20_000_000,
+            )
+        )
+    if int(row["valid_sessions"]) < 252:
+        reasons.append(
+            ExclusionReason(
+                "insufficient_history",
+                "Fewer than 252 valid sessions",
+                row["valid_sessions"],
+                252,
+            )
+        )
+    if float(row["price_coverage"]) < 0.70:
+        reasons.append(
+            ExclusionReason(
+                "low_coverage", "Price coverage is below 70%", row["price_coverage"], 0.70
+            )
+        )
+    if str(row["price_state"]) == "blocked":
+        reasons.append(
+            ExclusionReason("blocked_price_data", "Price data is blocked by quality checks")
+        )
+    return tuple(reasons)
+
+
+def _driver_labels(scores: dict[str, float]) -> tuple[tuple[str, ...], str]:
+    names = {"momentum": "动量", "quality": "质量", "value": "估值", "risk": "风险"}
+    ordered = sorted(scores, key=lambda key: (-scores[key], key))
+    positive = tuple(f"{names[key]} {scores[key]:.0f}" for key in ordered[:2])
+    weakest = min(scores, key=lambda key: (scores[key], key))
+    return positive, f"{names[weakest]} {scores[weakest]:.0f}"
+
+
+def run_screening(frame: pd.DataFrame) -> ScreeningRun:
+    working = frame.copy()
+    working["_reasons"] = working.apply(_eligibility_reasons, axis=1)
+    eligible = working[working["_reasons"].map(len) == 0].copy()
+    excluded = working[working["_reasons"].map(len) > 0].copy()
+
+    if not eligible.empty:
+        eligible = normalize_factor_groups(eligible)
+        missing_factor_coverage = eligible["total_score"].isna()
+        for index in eligible[missing_factor_coverage].index:
+            existing = list(eligible.at[index, "_reasons"])
+            existing.append(
+                ExclusionReason(
+                    "low_factor_coverage",
+                    "Available factor weight is below 70%",
+                    float(eligible.at[index, "factor_coverage"]),
+                    0.70,
+                )
+            )
+            eligible.at[index, "_reasons"] = tuple(existing)
+        newly_excluded = eligible[missing_factor_coverage]
+        excluded = pd.concat([excluded, newly_excluded], ignore_index=False)
+        eligible = eligible[~missing_factor_coverage]
+        eligible = eligible.sort_values(["total_score", "ticker"], ascending=[False, True])
+
+    rows: list[ScreeningRow] = []
+    for rank, (_, row) in enumerate(eligible.iterrows(), start=1):
+        status = (
+            ScreeningStatus.CANDIDATE
+            if rank <= 20
+            else ScreeningStatus.WATCH
+            if rank <= 40
+            else ScreeningStatus.OUTSIDE
+        )
+        group_scores = {
+            group: float(row[f"{group}_score"])
+            for group in ("momentum", "quality", "value", "risk")
+        }
+        positive, risk_driver = _driver_labels(group_scores)
+        rows.append(
+            ScreeningRow(
+                ticker=str(row["ticker"]),
+                sector=str(row["sector"]),
+                eligible=True,
+                rank=rank,
+                status=status,
+                total_score=round(float(row["total_score"]), 8),
+                momentum_score=round(group_scores["momentum"], 8),
+                quality_score=round(group_scores["quality"], 8),
+                value_score=round(group_scores["value"], 8),
+                risk_score=round(group_scores["risk"], 8),
+                factor_coverage=round(float(row["factor_coverage"]), 8),
+                positive_drivers=positive,
+                risk_driver=risk_driver,
+                exclusion_reasons=(),
+            )
+        )
+
+    for _, row in excluded.sort_values("ticker").iterrows():
+        rows.append(
+            ScreeningRow(
+                ticker=str(row["ticker"]),
+                sector=str(row["sector"]),
+                eligible=False,
+                rank=None,
+                status=ScreeningStatus.EXCLUDED,
+                total_score=0.0,
+                momentum_score=0.0,
+                quality_score=0.0,
+                value_score=0.0,
+                risk_score=0.0,
+                factor_coverage=float(row.get("factor_coverage", 0.0)),
+                positive_drivers=(),
+                risk_driver="",
+                exclusion_reasons=tuple(row["_reasons"]),
+            )
+        )
+
+    return ScreeningRun(
+        rows=tuple(rows),
+        eligible_count=len(eligible),
+        excluded_count=len(excluded),
+    )
