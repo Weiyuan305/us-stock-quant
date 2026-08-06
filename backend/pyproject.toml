@@ -31,6 +31,7 @@ qlib = ["pyqlib>=0.9.7"]
 
 [project.scripts]
 us-stock-quant-api = "us_stock_quant.api.app:run"
+us-stock-quant = "us_stock_quant.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/us_stock_quant"]

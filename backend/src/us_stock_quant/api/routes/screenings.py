@@ -4,13 +4,17 @@ from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import RunAccepted, ScreeningCreateRequest
 from us_stock_quant.application.container import Container
+from us_stock_quant.domain.models import DataMode
 
 router = APIRouter(prefix="/api/v1/screenings", tags=["screenings"])
 
 
 @router.get("/latest")
-def latest(container: Container = Depends(get_container)) -> dict[str, object]:
-    return container.screenings.latest()
+def latest(
+    mode: DataMode | None = None,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return container.screenings.latest(mode)
 
 
 @router.post("", status_code=202, response_model=RunAccepted)

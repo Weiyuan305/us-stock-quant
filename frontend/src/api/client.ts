@@ -41,11 +41,20 @@ function requiredObject(value: unknown, label: string): asserts value is Record<
 }
 
 export class ApiClient {
+  private dataMode: DataMode = "demo";
+
   constructor(
     private readonly baseUrl = "",
-    private readonly fetcher: Fetcher = fetch,
+    private readonly fetcher: Fetcher = globalThis.fetch.bind(globalThis),
     private readonly pollIntervalMs = 500,
   ) {}
+
+  setMode(mode: DataMode) { this.dataMode = mode; }
+  getMode() { return this.dataMode; }
+
+  private modePath(path: string) {
+    return `${path}${path.includes("?") ? "&" : "?"}mode=${this.dataMode}`;
+  }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const response = await this.fetcher(`${this.baseUrl}${path}`, {
@@ -85,19 +94,20 @@ export class ApiClient {
   }
 
   health(signal?: AbortSignal) { return this.request<HealthResponse>("/api/v1/health", { signal }); }
-  dataStatus(signal?: AbortSignal) { return this.request<DataStatus>("/api/v1/data/status", { signal }); }
-  marketOverview(signal?: AbortSignal) { return this.request<MarketOverview>("/api/v1/market/overview", { signal }); }
-  latestScreening(signal?: AbortSignal) { return this.request<Screening>("/api/v1/screenings/latest", { signal }); }
+  dataStatus(signal?: AbortSignal) { return this.request<DataStatus>(this.modePath("/api/v1/data/status"), { signal }); }
+  refreshData(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/data/refresh", { mode }); }
+  marketOverview(signal?: AbortSignal) { return this.request<MarketOverview>(this.modePath("/api/v1/market/overview"), { signal }); }
+  latestScreening(signal?: AbortSignal) { return this.request<Screening>(this.modePath("/api/v1/screenings/latest"), { signal }); }
   screening(id: string, signal?: AbortSignal) { return this.request<Screening>(`/api/v1/screenings/${id}`, { signal }); }
-  createScreening(mode: DataMode) { return this.accepted("/api/v1/screenings", { mode }); }
-  stock(ticker: string, signal?: AbortSignal) { return this.request<StockDetail>(`/api/v1/stocks/${ticker}`, { signal }); }
+  createScreening(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/screenings", { mode }); }
+  stock(ticker: string, signal?: AbortSignal) { return this.request<StockDetail>(this.modePath(`/api/v1/stocks/${ticker}`), { signal }); }
   stockBars(ticker: string, range = "1y", signal?: AbortSignal) {
     return this.request<{ ticker: string; range: string; bars: PriceBar[] }>(
-      `/api/v1/stocks/${ticker}/bars?range=${encodeURIComponent(range)}`,
+      this.modePath(`/api/v1/stocks/${ticker}/bars?range=${encodeURIComponent(range)}`),
       { signal },
     );
   }
-  stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(`/api/v1/stocks/${ticker}/factors`, { signal }); }
+  stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(this.modePath(`/api/v1/stocks/${ticker}/factors`), { signal }); }
   defaultPortfolio(signal?: AbortSignal) { return this.request<{ portfolio: PortfolioInput | null }>("/api/v1/portfolio/default", { signal }); }
   importPortfolio(input: PortfolioInput) {
     return this.post<{ id: string; name: string; mode: DataMode; invalid_tickers: string[] }>("/api/v1/portfolio/import", input);

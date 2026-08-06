@@ -4,6 +4,7 @@ from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import RefreshRequest, RunAccepted
 from us_stock_quant.application.container import Container
+from us_stock_quant.domain.models import DataMode
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
@@ -14,8 +15,11 @@ def health() -> dict[str, str]:
 
 
 @router.get("/data/status")
-def data_status(container: Container = Depends(get_container)) -> dict[str, object]:
-    return container.data.status()
+def data_status(
+    mode: DataMode | None = None,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return container.data.status(mode)
 
 
 @router.post("/data/refresh", status_code=202, response_model=RunAccepted)
@@ -23,14 +27,16 @@ def refresh_data(
     request: RefreshRequest,
     container: Container = Depends(get_container),
 ) -> RunAccepted:
-    if request.mode.value == "live":
-        raise ApiError(
-            503,
-            "live_refresh_unavailable",
-            "Live refresh requires network access and is not available in this offline run.",
-            retryable=True,
+    def operation() -> str:
+        snapshot = (
+            container.data.refresh_live()
+            if request.mode is DataMode.LIVE
+            else container.data.ensure_demo()
         )
-    run_id = container.runs.submit("data_refresh", lambda: container.data.ensure_demo().id)
+        container.screenings.create(request.mode)
+        return snapshot.id
+
+    run_id = container.runs.submit("data_refresh", operation)
     return RunAccepted(run_id=run_id)
 
 

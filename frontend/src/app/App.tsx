@@ -1,4 +1,6 @@
-import { type MouseEvent, useSyncExternalStore } from "react";
+import { type MouseEvent, useState, useSyncExternalStore } from "react";
+import type { DataMode } from "../api/contracts";
+import { useApi } from "./ApiProvider";
 import { ScreeningPage } from "../features/screening/ScreeningPage";
 import { PortfolioPage } from "../features/portfolio/PortfolioPage";
 import { ResearchPage } from "../features/research/ResearchPage";
@@ -19,6 +21,16 @@ const destinations = [
 function subscribeToLocation(callback: () => void) {
   window.addEventListener("popstate", callback);
   return () => window.removeEventListener("popstate", callback);
+}
+
+function storedMode(): DataMode {
+  try {
+    return typeof window.localStorage?.getItem === "function" && window.localStorage.getItem("northstar-mode") === "live" ? "live" : "demo";
+  } catch { return "demo"; }
+}
+
+function storeMode(mode: DataMode) {
+  try { window.localStorage?.setItem?.("northstar-mode", mode); } catch { /* storage can be unavailable in private contexts */ }
 }
 
 export function usePathname() {
@@ -66,9 +78,29 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
 }
 
 export function App() {
+  const api = useApi();
   const pathname = usePathname();
+  const [mode, setMode] = useState<DataMode>(storedMode);
+  const [modeState, setModeState] = useState<"idle" | "refreshing" | "failed">("idle");
+  api.setMode(mode);
   const page = destinations.some(({ to }) => to === pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
   const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
+  const changeMode = async (next: DataMode) => {
+    if (next === mode) return;
+    if (next === "live") {
+      setModeState("refreshing");
+      try {
+        await api.refreshData("live");
+      } catch {
+        setModeState("failed");
+        return;
+      }
+    }
+    api.setMode(next);
+    storeMode(next);
+    setMode(next);
+    setModeState("idle");
+  };
 
   return (
     <div className="app-frame">
@@ -79,14 +111,22 @@ export function App() {
           <span>Northstar</span>
         </AppLink>
         <Navigation />
-        <span className="mode-pill">演示模式</span>
+        <label className={`mode-control mode-${modeState}`}>
+          <span className="sr-only">数据模式</span>
+          <select aria-label="数据模式" value={mode} disabled={modeState === "refreshing"} onChange={(event) => changeMode(event.target.value as DataMode)}>
+            <option value="demo">演示数据</option>
+            <option value="live">免费行情</option>
+          </select>
+          {modeState === "refreshing" && <small>首次刷新可能需要数分钟</small>}
+          {modeState === "failed" && <small role="alert">免费源暂时不可用，仍保留演示模式</small>}
+        </label>
       </header>
 
-      {page === "/today" && <TodayPage />}
-      {page === "/screening" && <ScreeningPage />}
-      {page === "/portfolio" && <PortfolioPage />}
-      {page === "/research" && <ResearchPage />}
-      {stockTicker && <StockDetailPage ticker={stockTicker} />}
+      {page === "/today" && <TodayPage key={mode} />}
+      {page === "/screening" && <ScreeningPage key={mode} />}
+      {page === "/portfolio" && <PortfolioPage key={mode} />}
+      {page === "/research" && <ResearchPage key={mode} />}
+      {stockTicker && <StockDetailPage key={`${mode}-${stockTicker}`} ticker={stockTicker} />}
 
       <Navigation mobile />
     </div>

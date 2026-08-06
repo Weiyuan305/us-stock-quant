@@ -1,11 +1,14 @@
 PYTHON := backend/.venv/bin/python
 PIP := backend/.venv/bin/pip
 
-.PHONY: install test lint api web demo verify
+.PHONY: install db-upgrade test lint api web demo live e2e smoke verify verify-all
 
 install:
 	$(PIP) install -e 'backend[dev]'
 	cd frontend && npm install
+
+db-upgrade:
+	$(PYTHON) -m us_stock_quant.cli db-upgrade
 
 test:
 	$(PYTHON) -m pytest backend/tests -q
@@ -16,7 +19,7 @@ lint:
 	cd frontend && npm run typecheck
 
 api:
-	cd backend && .venv/bin/uvicorn us_stock_quant.api.app:app --host 127.0.0.1 --port 8000 --reload
+	$(PYTHON) -m us_stock_quant.cli serve
 
 web:
 	cd frontend && npm run dev
@@ -24,6 +27,16 @@ web:
 demo:
 	$(PYTHON) -m us_stock_quant.cli seed-demo
 
+live:
+	$(PYTHON) -m us_stock_quant.cli refresh-live --years 10
+
+e2e:
+	cd frontend && npm run e2e
+
+smoke:
+	./scripts/smoke.sh
+
 verify: test lint
 	cd frontend && npm run build
 
+verify-all: verify e2e

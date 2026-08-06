@@ -9,7 +9,7 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 - 动量、质量、估值、风险四组因子和 Top 20 目标组合；
 - 市场环境、持仓集中度、相关性、风险贡献和调仓建议；
 - 月频价格基线回测、因子实验、不可变实验账本和模拟信号日记；
-- 确定性的离线演示数据，以及可选的免费网络数据刷新。
+- 确定性的离线演示数据，以及网页内可切换的 Yahoo Finance 免费网络数据刷新。
 
 系统不连接券商，不自动下单，也不承诺收益。免费 Yahoo 数据只适合个人研究；当前基本面不能用于历史回测。历史成分股参考仍可能缺少已退市证券的完整价格历史，报告会明确显示覆盖率。
 
@@ -22,6 +22,8 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 cd /Users/weiyuan/jinrong/us-stock-quant
 /Users/weiyuan/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3 -m venv backend/.venv
 make install
+make db-upgrade
+make demo
 make verify
 ```
 
@@ -34,6 +36,8 @@ make web
 
 然后打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。完整离线演示模式不依赖购买 API。
 
+右上角可从“演示数据”切换到“免费行情”。首次刷新会下载多年价格与当前基本面，可能需要数分钟并受到 Yahoo 免费源限流；失败时系统仍停留在演示模式。命令行也可执行 `make live`。
+
 ## 数据原则
 
 - `demo` 和 `live` 快照物理与逻辑隔离，不能混合生成排名或信号；
@@ -44,3 +48,8 @@ make web
 
 产品与技术设计见 [`docs/superpowers/specs/2026-08-06-us-stock-quant-mvp-design.md`](docs/superpowers/specs/2026-08-06-us-stock-quant-mvp-design.md)，逐项实现计划见 [`docs/superpowers/plans/2026-08-06-us-stock-quant-mvp.md`](docs/superpowers/plans/2026-08-06-us-stock-quant-mvp.md)。
 
+进一步说明：
+
+- [系统架构](docs/architecture.md)
+- [数据与量化方法](docs/data-methodology.md)
+- [安装、运行与维护](docs/operations.md)
