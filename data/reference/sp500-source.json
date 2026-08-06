@@ -1,0 +1,10 @@
+{
+  "repository": "https://github.com/fja05680/sp500",
+  "git_commit": "c31ac3cc56f28cf9a02b4e694eff7ceab596a0ff",
+  "file": "sp500.csv",
+  "raw_url": "https://raw.githubusercontent.com/fja05680/sp500/c31ac3cc56f28cf9a02b4e694eff7ceab596a0ff/sp500.csv",
+  "sha256": "e1c9bf1929fc3425b0b84875848283372c49caf68b9663d1d5134ea6c8e9cecd",
+  "license": "MIT",
+  "caveat": "Historical membership reduces survivor bias, but Yahoo does not provide complete histories for many delisted securities."
+}
+
