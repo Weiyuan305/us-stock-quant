@@ -1,6 +1,10 @@
 import { type MouseEvent, useSyncExternalStore } from "react";
+import { ScreeningPage } from "../features/screening/ScreeningPage";
+import { StockDetailPage } from "../features/stocks/StockDetailPage";
+import { TodayPage } from "../features/today/TodayPage";
 import "../styles/tokens.css";
 import "../styles/global.css";
+import "../styles/market.css";
 
 const destinations = [
   { to: "/today", label: "今日决策", short: "决策" },
@@ -24,18 +28,18 @@ function subscribeToLocation(callback: () => void) {
   return () => window.removeEventListener("popstate", callback);
 }
 
-function usePathname() {
+export function usePathname() {
   return useSyncExternalStore(subscribeToLocation, () => window.location.pathname, () => "/today");
 }
 
-function AppLink({ to, className, children, label }: {
+export function AppLink({ to, className, children, label }: {
   to: string;
   className?: string;
   children: React.ReactNode;
   label?: string;
 }) {
   const pathname = usePathname();
-  const active = pathname === to;
+  const active = pathname === to || (to === "/screening" && pathname.startsWith("/stocks/"));
   const navigate = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -70,7 +74,8 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
 
 export function App() {
   const pathname = usePathname();
-  const page = destinations.some(({ to }) => to === pathname) ? pathname : "/today";
+  const page = destinations.some(({ to }) => to === pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
+  const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
 
   return (
     <div className="app-frame">
@@ -84,10 +89,11 @@ export function App() {
         <span className="mode-pill">演示模式</span>
       </header>
 
-      {page === "/today" && <PlaceholderPage eyebrow="TODAY" title="今日决策" />}
-      {page === "/screening" && <PlaceholderPage eyebrow="SCREEN" title="筛选股票" />}
+      {page === "/today" && <TodayPage />}
+      {page === "/screening" && <ScreeningPage />}
       {page === "/portfolio" && <PlaceholderPage eyebrow="PORTFOLIO" title="我的持仓" />}
       {page === "/research" && <PlaceholderPage eyebrow="RESEARCH" title="策略研究" />}
+      {stockTicker && <StockDetailPage ticker={stockTicker} />}
 
       <Navigation mobile />
     </div>
