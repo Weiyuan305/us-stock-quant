@@ -62,11 +62,14 @@ class SnapshotStore:
                     "rows": len(frame),
                     "sha256": _file_checksum(path),
                 }
+            serializable_metadata = json.loads(
+                json.dumps(metadata, ensure_ascii=False, sort_keys=True, default=str)
+            )
             base_manifest = {
                 "snapshot_id": snapshot_id,
                 "mode": mode.value,
                 "created_at": datetime.now(UTC).isoformat(),
-                "metadata": metadata,
+                "metadata": serializable_metadata,
                 "files": files,
             }
             manifest = {**base_manifest, "checksum": canonical_checksum(base_manifest)}

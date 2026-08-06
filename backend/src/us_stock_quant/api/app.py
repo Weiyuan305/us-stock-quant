@@ -1,28 +1,60 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
 import uvicorn
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from us_stock_quant.api.errors import install_error_handlers
+from us_stock_quant.api.routes import ROUTERS
+from us_stock_quant.application.container import Container
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    runtime_path: Path | None = None,
+    auto_seed: bool = False,
+    inline_runs: bool = False,
+) -> FastAPI:
+    project_root = Path(__file__).resolve().parents[4]
+    container = Container.for_demo(
+        runtime_path or project_root / "runtime",
+        project_root=project_root,
+        inline_runs=inline_runs,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if auto_seed:
+            container.data.ensure_demo()
+        yield
+        container.close()
+
     app = FastAPI(
         title="US Stock Quant API",
         version="1.0.0",
         description="Local-first stock screening and portfolio research API.",
+        lifespan=lifespan,
     )
-
-    @app.get("/api/v1/health", tags=["system"])
-    def health() -> dict[str, str]:
-        return {
-            "status": "ok",
-            "service": "us-stock-quant",
-            "api_version": "v1",
-        }
+    app.state.container = container
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_credentials=False,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
+    for router in ROUTERS:
+        app.include_router(router)
+    install_error_handlers(app)
 
     return app
 
 
-app = create_app()
+app = create_app(auto_seed=True)
 
 
 def run() -> None:

@@ -60,15 +60,21 @@ def _universe_on(
 
 
 def _rank_at_close(
-    history: pd.DataFrame,
+    histories: dict[str, pd.DataFrame],
     session: date,
     universe: set[str],
 ) -> list[PortfolioCandidate]:
     raw: list[dict[str, object]] = []
     for ticker in sorted(universe):
-        ticker_history = history[
-            (history["ticker"] == ticker) & (history["session"] <= session)
-        ].sort_values("session")
+        full_history = histories.get(ticker)
+        if full_history is None:
+            continue
+        end = int(
+            np.searchsorted(
+                full_history["_session_ordinal"].to_numpy(), session.toordinal(), side="right"
+            )
+        )
+        ticker_history = full_history.iloc[:end]
         closes = pd.to_numeric(ticker_history["adjusted_close"], errors="coerce").dropna()
         if len(closes) < 253:
             continue
@@ -122,6 +128,11 @@ def run_price_baseline_backtest(
     history = history.sort_values(["session", "ticker"]).drop_duplicates(["session", "ticker"])
     sessions = sorted(history["session"].unique())
     all_tickers = set(map(str, history["ticker"].unique()))
+    histories = {}
+    for ticker, group in history.groupby("ticker", sort=False):
+        ticker_history = group.sort_values("session").reset_index(drop=True)
+        ticker_history["_session_ordinal"] = ticker_history["session"].map(date.toordinal)
+        histories[str(ticker)] = ticker_history
     close_lookup = history.pivot(index="session", columns="ticker", values="adjusted_close")
     open_lookup = history.pivot(index="session", columns="ticker", values="adjusted_open")
 
@@ -204,7 +215,7 @@ def run_price_baseline_backtest(
         )
         if is_month_end:
             universe = _universe_on(session, all_tickers, universe_by_session)
-            candidates = _rank_at_close(history, session, universe)
+            candidates = _rank_at_close(histories, session, universe)
             if candidates:
                 plan = build_target_portfolio(
                     candidates,

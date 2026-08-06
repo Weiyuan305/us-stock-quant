@@ -1,0 +1,98 @@
+from fastapi.testclient import TestClient
+
+
+def test_demo_system_market_screening_and_stock_endpoints(client: TestClient) -> None:
+    status = client.get("/api/v1/data/status")
+    assert status.status_code == 200
+    assert status.json()["mode"] == "demo"
+    assert status.json()["state"] == "fresh"
+
+    market = client.get("/api/v1/market/overview")
+    assert market.status_code == 200
+    assert 0 <= market.json()["regime"]["score"] <= 100
+
+    screening = client.get("/api/v1/screenings/latest")
+    assert screening.status_code == 200
+    payload = screening.json()
+    assert payload["eligible_count"] >= 40
+    assert sum(row["status"] == "candidate" for row in payload["rows"]) == 20
+
+    ticker = next(row["ticker"] for row in payload["rows"] if row["eligible"])
+    detail = client.get(f"/api/v1/stocks/{ticker}")
+    bars = client.get(f"/api/v1/stocks/{ticker}/bars?range=1y")
+    factors = client.get(f"/api/v1/stocks/{ticker}/factors")
+    assert detail.status_code == bars.status_code == factors.status_code == 200
+    assert detail.json()["ticker"] == ticker
+    assert len(bars.json()["bars"]) >= 200
+    assert factors.json()["total_score"] >= 0
+
+
+def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
+    imported = client.post(
+        "/api/v1/portfolio/import",
+        json={
+            "name": "My Research Portfolio",
+            "positions": [
+                {"ticker": "AAPL", "shares": 10, "cost_basis": 150},
+                {"ticker": "MSFT", "shares": 8, "cost_basis": 300},
+                {"ticker": "INVALID", "shares": 5, "cost_basis": 10},
+            ],
+        },
+    )
+    assert imported.status_code == 201
+    portfolio_id = imported.json()["id"]
+    assert imported.json()["invalid_tickers"] == ["INVALID"]
+
+    analysis = client.get(f"/api/v1/portfolio/{portfolio_id}/analysis")
+    assert analysis.status_code == 200
+    assert analysis.json()["volatility"] >= 0
+    assert analysis.json()["actions"]
+
+    backtest_run = client.post("/api/v1/backtests", json={"mode": "demo"})
+    assert backtest_run.status_code == 202
+    run = client.get(f"/api/v1/runs/{backtest_run.json()['run_id']}").json()
+    assert run["state"] == "succeeded"
+    backtest_id = run["result_id"]
+    assert client.get(f"/api/v1/backtests/{backtest_id}").status_code == 200
+    assert client.get(f"/api/v1/backtests/{backtest_id}/equity").json()["points"]
+    assert client.get(f"/api/v1/backtests/{backtest_id}/trades").json()["trades"]
+
+    factor_run = client.post("/api/v1/research/factors", json={"factor": "momentum"})
+    experiment_run = client.post("/api/v1/research/experiments", json={"name": "Baseline Review"})
+    signal_run = client.post("/api/v1/research/signals", json={"mode": "demo"})
+    for response in (factor_run, experiment_run, signal_run):
+        assert response.status_code == 202
+        assert (
+            client.get(f"/api/v1/runs/{response.json()['run_id']}").json()["state"] == "succeeded"
+        )
+
+    assert client.get("/api/v1/research/factors").json()["items"]
+    assert client.get("/api/v1/research/experiments").json()["items"]
+    assert client.get("/api/v1/research/signals").json()["batches"]
+
+
+def test_openapi_exposes_every_required_route(client: TestClient) -> None:
+    paths = set(client.get("/openapi.json").json()["paths"])
+    assert paths >= {
+        "/api/v1/health",
+        "/api/v1/data/status",
+        "/api/v1/data/refresh",
+        "/api/v1/runs/{run_id}",
+        "/api/v1/market/overview",
+        "/api/v1/screenings/latest",
+        "/api/v1/screenings",
+        "/api/v1/screenings/{screening_id}",
+        "/api/v1/stocks/{ticker}",
+        "/api/v1/stocks/{ticker}/bars",
+        "/api/v1/stocks/{ticker}/factors",
+        "/api/v1/portfolio/default",
+        "/api/v1/portfolio/import",
+        "/api/v1/portfolio/{portfolio_id}/analysis",
+        "/api/v1/backtests",
+        "/api/v1/backtests/{backtest_id}",
+        "/api/v1/backtests/{backtest_id}/equity",
+        "/api/v1/backtests/{backtest_id}/trades",
+        "/api/v1/research/factors",
+        "/api/v1/research/experiments",
+        "/api/v1/research/signals",
+    }

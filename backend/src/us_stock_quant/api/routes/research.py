@@ -1,0 +1,63 @@
+from fastapi import APIRouter, Depends
+
+from us_stock_quant.api.routes.dependencies import get_container
+from us_stock_quant.api.schemas import (
+    ExperimentCreateRequest,
+    FactorStudyCreateRequest,
+    RunAccepted,
+    SignalCreateRequest,
+)
+from us_stock_quant.application.container import Container
+
+router = APIRouter(prefix="/api/v1/research", tags=["research"])
+
+
+@router.get("/factors")
+def factors(container: Container = Depends(get_container)) -> dict[str, object]:
+    return {"items": container.research.factor_studies()}
+
+
+@router.post("/factors", status_code=202, response_model=RunAccepted)
+def create_factor(
+    request: FactorStudyCreateRequest,
+    container: Container = Depends(get_container),
+) -> RunAccepted:
+    return RunAccepted(
+        run_id=container.runs.submit(
+            "factor_study", lambda: container.research.create_factor_study(request.factor)
+        )
+    )
+
+
+@router.get("/experiments")
+def experiments(container: Container = Depends(get_container)) -> dict[str, object]:
+    return {"items": container.research.experiments()}
+
+
+@router.post("/experiments", status_code=202, response_model=RunAccepted)
+def create_experiment(
+    request: ExperimentCreateRequest,
+    container: Container = Depends(get_container),
+) -> RunAccepted:
+    return RunAccepted(
+        run_id=container.runs.submit(
+            "experiment", lambda: container.research.create_experiment(request.name)
+        )
+    )
+
+
+@router.get("/signals")
+def signals(container: Container = Depends(get_container)) -> dict[str, object]:
+    return {"batches": container.research.signals()}
+
+
+@router.post("/signals", status_code=202, response_model=RunAccepted)
+def create_signals(
+    request: SignalCreateRequest,
+    container: Container = Depends(get_container),
+) -> RunAccepted:
+    return RunAccepted(
+        run_id=container.runs.submit(
+            "signals", lambda: container.research.create_signals(request.mode)
+        )
+    )

@@ -143,6 +143,7 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
         )
 
     for _, row in excluded.sort_values("ticker").iterrows():
+        coverage_value = row.get("factor_coverage", 0.0)
         rows.append(
             ScreeningRow(
                 ticker=str(row["ticker"]),
@@ -155,7 +156,7 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
                 quality_score=0.0,
                 value_score=0.0,
                 risk_score=0.0,
-                factor_coverage=float(row.get("factor_coverage", 0.0)),
+                factor_coverage=0.0 if pd.isna(coverage_value) else float(coverage_value),
                 positive_drivers=(),
                 risk_driver="",
                 exclusion_reasons=tuple(row["_reasons"]),

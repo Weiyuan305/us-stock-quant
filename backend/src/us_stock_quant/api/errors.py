@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+from us_stock_quant.domain.errors import DomainError, ModeMismatchError, StaleDataError
+
+
+class ApiError(Exception):
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        retryable: bool = False,
+    ) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.details = details or {}
+        self.retryable = retryable
+
+
+def envelope(code: str, message: str, details: dict[str, Any], retryable: bool) -> dict[str, Any]:
+    return {
+        "error": {
+            "code": code,
+            "message": message,
+            "details": details,
+            "retryable": retryable,
+        }
+    }
+
+
+def install_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ApiError)
+    async def api_error_handler(_request: Request, error: ApiError) -> JSONResponse:
+        return JSONResponse(
+            status_code=error.status_code,
+            content=envelope(error.code, error.message, error.details, error.retryable),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_handler(_request: Request, error: RequestValidationError) -> JSONResponse:
+        errors = []
+        for item in error.errors():
+            errors.append(
+                {
+                    "location": [str(value) for value in item["loc"]],
+                    "message": item["msg"],
+                    "type": item["type"],
+                }
+            )
+        return JSONResponse(
+            status_code=422,
+            content=envelope(
+                "validation_error",
+                "The request could not be validated.",
+                {"errors": errors},
+                False,
+            ),
+        )
+
+    @app.exception_handler(DomainError)
+    async def domain_error_handler(_request: Request, error: DomainError) -> JSONResponse:
+        status = 409 if isinstance(error, (StaleDataError, ModeMismatchError)) else 422
+        return JSONResponse(
+            status_code=status,
+            content=envelope(error.code, error.message, error.details, False),
+        )
+
+    @app.exception_handler(Exception)
+    async def unexpected_handler(_request: Request, _error: Exception) -> JSONResponse:
+        return JSONResponse(
+            status_code=500,
+            content=envelope(
+                "internal_error",
+                "The local service could not complete the request.",
+                {},
+                False,
+            ),
+        )

@@ -1,0 +1,52 @@
+from fastapi import APIRouter, Depends
+
+from us_stock_quant.api.errors import ApiError
+from us_stock_quant.api.routes.dependencies import get_container
+from us_stock_quant.api.schemas import BacktestCreateRequest, RunAccepted
+from us_stock_quant.application.container import Container
+
+router = APIRouter(prefix="/api/v1/backtests", tags=["backtests"])
+
+
+@router.post("", status_code=202, response_model=RunAccepted)
+def create(
+    request: BacktestCreateRequest,
+    container: Container = Depends(get_container),
+) -> RunAccepted:
+    run_id = container.runs.submit(
+        "backtest",
+        lambda: container.backtests.create(
+            request.mode,
+            {"cost_bps": request.cost_bps, "target_size": request.target_size},
+        ),
+    )
+    return RunAccepted(run_id=run_id)
+
+
+@router.get("")
+def list_backtests(container: Container = Depends(get_container)) -> dict[str, object]:
+    return {"items": container.backtests.list()}
+
+
+@router.get("/{backtest_id}")
+def get(backtest_id: str, container: Container = Depends(get_container)) -> dict[str, object]:
+    result = container.backtests.get(backtest_id)
+    if result is None:
+        raise ApiError(404, "not_found", f"Backtest {backtest_id} was not found.")
+    return result
+
+
+@router.get("/{backtest_id}/equity")
+def equity(backtest_id: str, container: Container = Depends(get_container)) -> dict[str, object]:
+    points = container.backtests.equity(backtest_id)
+    if points is None:
+        raise ApiError(404, "not_found", f"Backtest {backtest_id} was not found.")
+    return {"backtest_id": backtest_id, "points": points}
+
+
+@router.get("/{backtest_id}/trades")
+def trades(backtest_id: str, container: Container = Depends(get_container)) -> dict[str, object]:
+    items = container.backtests.trades(backtest_id)
+    if items is None:
+        raise ApiError(404, "not_found", f"Backtest {backtest_id} was not found.")
+    return {"backtest_id": backtest_id, "trades": items}
