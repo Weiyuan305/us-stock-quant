@@ -169,6 +169,13 @@ export interface Experiment {
   created_at: string;
 }
 
+export interface ResearchNote {
+  id: string;
+  experiment_id: string;
+  content: string;
+  created_at: string;
+}
+
 export interface SignalBatch {
   id: string;
   key: string;
@@ -188,4 +195,3 @@ export interface SignalBatch {
     outcomes: Array<{ horizon: number; outcome_session: string; return_value: number }>;
   }>;
 }
-

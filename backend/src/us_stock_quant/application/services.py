@@ -36,6 +36,7 @@ from us_stock_quant.infrastructure.orm import (
     FactorStudyORM,
     PortfolioORM,
     PositionORM,
+    ResearchNoteORM,
     ScreeningORM,
     SignalBatchORM,
     SignalORM,
@@ -790,6 +791,43 @@ class ResearchService:
                     "parameters": row.parameters_json,
                     "metrics": row.metrics_json,
                     "checksum": row.checksum,
+                    "created_at": row.created_at,
+                }
+                for row in rows
+            ]
+
+    def add_note(self, experiment_id: str, content: str) -> dict[str, Any] | None:
+        with self.database.session_factory.begin() as session:
+            if session.get(ExperimentORM, experiment_id) is None:
+                return None
+            row = ResearchNoteORM(
+                id=f"note-{uuid4().hex[:16]}",
+                experiment_id=experiment_id,
+                content=content.strip(),
+                created_at=datetime.now(UTC),
+            )
+            session.add(row)
+        return {
+            "id": row.id,
+            "experiment_id": row.experiment_id,
+            "content": row.content,
+            "created_at": row.created_at,
+        }
+
+    def notes(self, experiment_id: str) -> list[dict[str, Any]] | None:
+        with self.database.session_factory() as session:
+            if session.get(ExperimentORM, experiment_id) is None:
+                return None
+            rows = session.scalars(
+                select(ResearchNoteORM)
+                .where(ResearchNoteORM.experiment_id == experiment_id)
+                .order_by(ResearchNoteORM.created_at)
+            ).all()
+            return [
+                {
+                    "id": row.id,
+                    "experiment_id": row.experiment_id,
+                    "content": row.content,
                     "created_at": row.created_at,
                 }
                 for row in rows

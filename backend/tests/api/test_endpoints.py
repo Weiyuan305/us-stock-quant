@@ -67,7 +67,16 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
         )
 
     assert client.get("/api/v1/research/factors").json()["items"]
-    assert client.get("/api/v1/research/experiments").json()["items"]
+    experiments = client.get("/api/v1/research/experiments").json()["items"]
+    assert experiments
+    experiment_id = experiments[0]["id"]
+    note = client.post(
+        f"/api/v1/research/experiments/{experiment_id}/notes",
+        json={"content": "Review holdout drawdown before changing the strategy."},
+    )
+    assert note.status_code == 201
+    notes = client.get(f"/api/v1/research/experiments/{experiment_id}/notes")
+    assert notes.json()["items"][0]["content"].startswith("Review holdout")
     assert client.get("/api/v1/research/signals").json()["batches"]
 
 
@@ -94,5 +103,6 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/backtests/{backtest_id}/trades",
         "/api/v1/research/factors",
         "/api/v1/research/experiments",
+        "/api/v1/research/experiments/{experiment_id}/notes",
         "/api/v1/research/signals",
     }

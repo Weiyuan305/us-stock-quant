@@ -45,6 +45,18 @@ class ExperimentCreateRequest(BaseModel):
     name: str = Field(default="Price Baseline", min_length=1, max_length=120)
 
 
+class ResearchNoteCreateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("content")
+    @classmethod
+    def trim_content(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("note content cannot be blank")
+        return trimmed
+
+
 class SignalCreateRequest(BaseModel):
     mode: DataMode = DataMode.DEMO
 

@@ -11,6 +11,7 @@ import type {
   PortfolioAnalysis,
   PortfolioInput,
   PriceBar,
+  ResearchNote,
   Run,
   Screening,
   ScreeningRow,
@@ -110,9 +111,10 @@ export class ApiClient {
   createFactorStudy(factor = "momentum") { return this.accepted("/api/v1/research/factors", { factor }); }
   experiments(signal?: AbortSignal) { return this.request<{ items: Experiment[] }>("/api/v1/research/experiments", { signal }); }
   createExperiment(name: string) { return this.accepted("/api/v1/research/experiments", { name }); }
+  experimentNotes(id: string, signal?: AbortSignal) { return this.request<{ items: ResearchNote[] }>(`/api/v1/research/experiments/${id}/notes`, { signal }); }
+  addExperimentNote(id: string, content: string) { return this.post<ResearchNote>(`/api/v1/research/experiments/${id}/notes`, { content }); }
   signals(signal?: AbortSignal) { return this.request<{ batches: SignalBatch[] }>("/api/v1/research/signals", { signal }); }
   createSignals(mode: DataMode = "demo") { return this.accepted("/api/v1/research/signals", { mode }); }
 }
 
 export const apiClient = new ApiClient();
-

@@ -1,9 +1,11 @@
 from fastapi import APIRouter, Depends
 
+from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import (
     ExperimentCreateRequest,
     FactorStudyCreateRequest,
+    ResearchNoteCreateRequest,
     RunAccepted,
     SignalCreateRequest,
 )
@@ -44,6 +46,29 @@ def create_experiment(
             "experiment", lambda: container.research.create_experiment(request.name)
         )
     )
+
+
+@router.get("/experiments/{experiment_id}/notes")
+def experiment_notes(
+    experiment_id: str,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    items = container.research.notes(experiment_id)
+    if items is None:
+        raise ApiError(404, "not_found", f"Experiment {experiment_id} was not found.")
+    return {"items": items}
+
+
+@router.post("/experiments/{experiment_id}/notes", status_code=201)
+def add_experiment_note(
+    experiment_id: str,
+    request: ResearchNoteCreateRequest,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    note = container.research.add_note(experiment_id, request.content)
+    if note is None:
+        raise ApiError(404, "not_found", f"Experiment {experiment_id} was not found.")
+    return note
 
 
 @router.get("/signals")

@@ -1,10 +1,13 @@
 import { type MouseEvent, useSyncExternalStore } from "react";
 import { ScreeningPage } from "../features/screening/ScreeningPage";
+import { PortfolioPage } from "../features/portfolio/PortfolioPage";
+import { ResearchPage } from "../features/research/ResearchPage";
 import { StockDetailPage } from "../features/stocks/StockDetailPage";
 import { TodayPage } from "../features/today/TodayPage";
 import "../styles/tokens.css";
 import "../styles/global.css";
 import "../styles/market.css";
+import "../styles/research.css";
 
 const destinations = [
   { to: "/today", label: "今日决策", short: "决策" },
@@ -12,16 +15,6 @@ const destinations = [
   { to: "/portfolio", label: "我的持仓", short: "持仓" },
   { to: "/research", label: "策略研究", short: "研究" },
 ] as const;
-
-function PlaceholderPage({ title, eyebrow }: { title: string; eyebrow: string }) {
-  return (
-    <main className="page-shell" id="main-content">
-      <p className="eyebrow">{eyebrow}</p>
-      <h1>{title}</h1>
-      <p className="lede">本地优先的美股研究工作台正在准备数据。</p>
-    </main>
-  );
-}
 
 function subscribeToLocation(callback: () => void) {
   window.addEventListener("popstate", callback);
@@ -91,8 +84,8 @@ export function App() {
 
       {page === "/today" && <TodayPage />}
       {page === "/screening" && <ScreeningPage />}
-      {page === "/portfolio" && <PlaceholderPage eyebrow="PORTFOLIO" title="我的持仓" />}
-      {page === "/research" && <PlaceholderPage eyebrow="RESEARCH" title="策略研究" />}
+      {page === "/portfolio" && <PortfolioPage />}
+      {page === "/research" && <ResearchPage />}
       {stockTicker && <StockDetailPage ticker={stockTicker} />}
 
       <Navigation mobile />
