@@ -1,6 +1,6 @@
 # US Stock Quant MVP Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Deliver a local-first, Apple-style US-stock screening and portfolio research web application that works end-to-end with deterministic offline demo data and can refresh free live data without ever mixing demo and live snapshots.
 
@@ -48,7 +48,7 @@
 - Create: `frontend/src/styles/tokens.css`
 - Create: `frontend/src/styles/global.css`
 
-- [ ] **Step 1: Create the Python 3.12 environment and dependency manifest**
+- [x] **Step 1: Create the Python 3.12 environment and dependency manifest**
 
 Run:
 
@@ -61,7 +61,7 @@ cd /Users/weiyuan/jinrong/us-stock-quant/backend
 
 `pyproject.toml` must expose `us-stock-quant-api = "us_stock_quant.api.app:run"`, use a `src` layout, require Python `>=3.12,<3.13`, and define an optional `qlib` extra so the default install never imports or installs Qlib.
 
-- [ ] **Step 2: Write the failing API health test**
+- [x] **Step 2: Write the failing API health test**
 
 ```python
 from fastapi.testclient import TestClient
@@ -82,13 +82,13 @@ def test_health_returns_versioned_service_identity() -> None:
 
 Run `backend/.venv/bin/pytest backend/tests/api/test_health.py -q` from the project root. Expected: FAIL because `us_stock_quant.api.app` does not exist.
 
-- [ ] **Step 3: Implement the minimal FastAPI application**
+- [x] **Step 3: Implement the minimal FastAPI application**
 
 `create_app()` returns a configured FastAPI instance with `/api/v1/health`; `run()` starts uvicorn on `127.0.0.1:8000`. Keep construction separate from process startup for tests.
 
 Run the focused test. Expected: `1 passed`.
 
-- [ ] **Step 4: Write the failing frontend shell test**
+- [x] **Step 4: Write the failing frontend shell test**
 
 ```tsx
 import { render, screen } from "@testing-library/react";
@@ -105,13 +105,13 @@ it("shows the four primary destinations", () => {
 
 Run `npm test -- --run src/app/App.test.tsx` in `frontend`. Expected: FAIL because the shell is missing.
 
-- [ ] **Step 5: Implement the minimal responsive shell and tokens**
+- [x] **Step 5: Implement the minimal responsive shell and tokens**
 
 Create the four routes with temporary semantic `<main>` headings, a desktop top navigation, and a mobile bottom navigation. Define color, typography, spacing, radius, motion, focus, reduced-motion, contrast, and reduced-transparency tokens. Avoid card drop shadows and decorative gradients.
 
 Run the frontend focused test. Expected: PASS.
 
-- [ ] **Step 6: Add root developer commands and verify boot**
+- [x] **Step 6: Add root developer commands and verify boot**
 
 `Makefile` targets: `install`, `test`, `lint`, `api`, `web`, `demo`, and `verify`. `demo` must seed the database before starting API/web. Update the README with exact setup commands, free-data boundaries, and local-only status.
 
@@ -124,7 +124,7 @@ git diff --check
 
 Expected: backend and frontend tests pass.
 
-- [ ] **Step 7: Commit the skeleton**
+- [x] **Step 7: Commit the skeleton**
 
 ```bash
 git add us-stock-quant/.gitignore us-stock-quant/README.md us-stock-quant/Makefile us-stock-quant/backend us-stock-quant/frontend
@@ -144,7 +144,7 @@ git commit -m "chore: bootstrap US stock quant app"
 - Create: `backend/tests/domain/test_calendar.py`
 - Create: `backend/tests/domain/test_data_quality.py`
 
-- [ ] **Step 1: Test the domain data contracts and freshness transitions**
+- [x] **Step 1: Test the domain data contracts and freshness transitions**
 
 Create frozen dataclasses/enums for `DataMode`, `DataState`, `PriceBar`, `Fundamentals`, `UniverseMember`, `SnapshotRef`, `EligibilityResult`, and `ExclusionReason`. Tests must prove:
 
@@ -158,19 +158,19 @@ Also assert that constructing a price bar with high below low or negative volume
 
 Run both files. Expected: FAIL because the modules are absent.
 
-- [ ] **Step 2: Implement immutable models and the NYSE session calendar**
+- [x] **Step 2: Implement immutable models and the NYSE session calendar**
 
 Wrap `exchange_calendars.get_calendar("XNYS")` behind `TradingCalendar`. Required methods: `latest_completed_session(now_utc)`, `previous_session(date)`, `next_session(date)`, and `session_distance(older, newer)`. The domain policy accepts a calendar protocol, not the concrete library.
 
-- [ ] **Step 3: Implement quality classification and per-symbol validation**
+- [x] **Step 3: Implement quality classification and per-symbol validation**
 
 `classify_freshness` uses session distance: 0 = fresh, 1-3 = stale, >3 = blocked. `assess_price_series` detects insufficient rows, duplicate sessions, non-monotonic dates, impossible OHLC, nonpositive adjusted close, and coverage below 70%. Return typed issues rather than booleans.
 
-- [ ] **Step 4: Add mode-isolation tests**
+- [x] **Step 4: Add mode-isolation tests**
 
 Test `require_same_mode(*refs)` succeeds for all-demo or all-live refs and raises `ModeMismatchError` for any mixture. Error details must list the conflicting IDs and modes.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 Run:
 
@@ -198,15 +198,15 @@ Expected: all focused tests pass and Ruff reports no errors.
 - Create: `backend/tests/domain/test_screening.py`
 - Create: `backend/tests/fixtures/factor_frame.csv`
 
-- [ ] **Step 1: Test winsorization and percentile scoring**
+- [x] **Step 1: Test winsorization and percentile scoring**
 
 Use a fixture containing outliers, ties, missing values, and negative earnings. Assert 2.5/97.5 percentile clipping, deterministic mid-ranks for ties, values in `[0, 100]`, and preservation of missing values.
 
-- [ ] **Step 2: Implement statistical primitives**
+- [x] **Step 2: Implement statistical primitives**
 
 Implement `winsorize_series`, `percentile_score`, `weighted_available_score`, annualized volatility, maximum drawdown, and beta. All functions reject an empty usable sample with `InsufficientDataError`.
 
-- [ ] **Step 3: Test exact raw-factor formulas**
+- [x] **Step 3: Test exact raw-factor formulas**
 
 Build deterministic price and fundamentals fixtures. Assert:
 
@@ -215,23 +215,23 @@ Build deterministic price and fundamentals fixtures. Assert:
 - value subweights are 50/50 and negative earnings/FCF are mapped to the lowest valid cross-sectional raw rank;
 - risk subweights are 40/35/25 using inverse volatility, inverse drawdown, and `1 / (1 + abs(beta))`.
 
-- [ ] **Step 4: Implement raw factors and normalized group scores**
+- [x] **Step 4: Implement raw factors and normalized group scores**
 
 Expose pure functions accepting pandas Series/DataFrames and frozen config dataclasses. Do not fetch data inside factor code. Attach `observed_at`, `source_session`, and coverage metadata to each factor result.
 
-- [ ] **Step 5: Test eligibility and composite screening**
+- [x] **Step 5: Test eligibility and composite screening**
 
 Assert the engine excludes symbols with price below `$10`, 20-day median dollar volume below `$20M`, fewer than 252 sessions, coverage below 70%, or blocked data. For eligible symbols, assert group weights 35/25/15/25, reweighting only within the rules in the design spec, stable rank tiebreak by ticker, and statuses top 20 candidate / 21-40 watch / outside.
 
-- [ ] **Step 6: Implement screening results and explanations**
+- [x] **Step 6: Implement screening results and explanations**
 
 Each result includes total score, rank, group scores, raw and normalized factors, data coverage, status, top positive drivers, top risk driver, and typed exclusion reasons. Make screening deterministic for identical inputs.
 
-- [ ] **Step 7: Add a golden-result regression test**
+- [x] **Step 7: Add a golden-result regression test**
 
 Run the fixture twice in different input row orders and assert identical ticker ordering and serialized values. Store only concise expected output in the test, not a generated opaque snapshot.
 
-- [ ] **Step 8: Verify and commit**
+- [x] **Step 8: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/domain/test_statistics.py backend/tests/domain/test_factors.py backend/tests/domain/test_screening.py -q
@@ -252,23 +252,23 @@ git commit -m "feat: add deterministic stock screening engine"
 - Create: `backend/tests/domain/test_portfolio.py`
 - Create: `backend/tests/domain/test_risk.py`
 
-- [ ] **Step 1: Test target construction rules**
+- [x] **Step 1: Test target construction rules**
 
 Cover retained holdings, rank-31 removal, sector saturation, new additions, and insufficient candidates. Assert retained qualified holdings with rank <=30 are processed by score first, no sector exceeds five names, the target has at most 20 names at 5% each, and any unused weight becomes cash.
 
-- [ ] **Step 2: Implement `build_target_portfolio`**
+- [x] **Step 2: Implement `build_target_portfolio`**
 
 Return `PortfolioPlan` with target positions and `ADD`, `RETAIN`, `REVIEW`, or `CASH` actions. Enforce total weight `1.0 ± 1e-12`, per-name max 5%, sector max 25%, and stable ordering.
 
-- [ ] **Step 3: Test portfolio diagnostics**
+- [x] **Step 3: Test portfolio diagnostics**
 
 Use a small return matrix with a known covariance. Assert position/sector concentration, volatility, beta, drawdown, correlation matrix, marginal risk contribution, and contribution sum equals portfolio volatility within tolerance.
 
-- [ ] **Step 4: Implement risk and rebalance analysis**
+- [x] **Step 4: Implement risk and rebalance analysis**
 
 `analyze_portfolio` accepts positions, prices, benchmark, sectors, and screening results. It returns current weights, risk metrics, factor exposures, concentration warnings, target actions, and turnover. Invalid tickers are reported separately rather than silently dropped.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/domain/test_portfolio.py backend/tests/domain/test_risk.py -q
@@ -287,7 +287,7 @@ git commit -m "feat: add portfolio construction and risk analysis"
 - Create: `backend/src/us_stock_quant/domain/market_regime.py`
 - Create: `backend/tests/domain/test_market_regime.py`
 
-- [ ] **Step 1: Write boundary and monotonicity tests**
+- [x] **Step 1: Write boundary and monotonicity tests**
 
 Assert exact component points and labels:
 
@@ -300,11 +300,11 @@ assert score_regime(risk_on_inputs).score >= 70
 
 Test breadth maps 30%-70% to 0-30, VIX maps 35-15 to 0-25, and NDX/SPY 60-day relative return maps -10%-10% to 0-10 with clipping. The 10-year yield must be displayed but must not change the score.
 
-- [ ] **Step 2: Implement pure component and aggregate scorers**
+- [x] **Step 2: Implement pure component and aggregate scorers**
 
 Score SPY above MA200 (20), MA50 above MA200 (15), breadth (30), VIX (25), and relative strength (10). Return the value and explanation for every component.
 
-- [ ] **Step 3: Verify and commit**
+- [x] **Step 3: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/domain/test_market_regime.py -q
@@ -326,15 +326,15 @@ git commit -m "feat: add market regime model"
 - Create: `backend/tests/domain/test_performance.py`
 - Create: `backend/tests/domain/test_lookahead.py`
 
-- [ ] **Step 1: Test signal/fill timing and cost accounting**
+- [x] **Step 1: Test signal/fill timing and cost accounting**
 
 Use hand-calculated daily bars around two month ends. Assert the signal uses the last session close, fills only at the next session adjusted open, applies 15 bps to one-way traded notional, carries cash at zero yield, and never shorts or leverages.
 
-- [ ] **Step 2: Implement the event loop and accounting ledger**
+- [x] **Step 2: Implement the event loop and accounting ledger**
 
 At each monthly rebalance, compute price-baseline momentum 65% and risk 35%, call the same target constructor, generate trades, then mark positions daily. Persist an in-memory immutable ledger of signals, orders, fills, costs, positions, cash, and NAV.
 
-- [ ] **Step 3: Test accounting invariants**
+- [x] **Step 3: Test accounting invariants**
 
 For every date assert:
 
@@ -344,19 +344,19 @@ assert abs(sum(weights.values()) + cash_weight - 1.0) <= 1e-8
 assert all(weight >= 0 for weight in weights.values())
 ```
 
-- [ ] **Step 4: Add explicit lookahead mutation tests**
+- [x] **Step 4: Add explicit lookahead mutation tests**
 
 Run through cutoff `T`, mutate every price strictly after `T`, rerun, and assert all signals, rankings, and fills through `T` are byte-for-byte identical. Add a membership test proving future S&P 500 constituents cannot enter earlier rebalance universes.
 
-- [ ] **Step 5: Implement performance reporting**
+- [x] **Step 5: Implement performance reporting**
 
 Compute CAGR, annualized volatility, Sharpe, Sortino, maximum drawdown and recovery, beta, information ratio, excess return, turnover, monthly win rate, concentration, costs, and data coverage. Split metrics into development 2014-2021 and holdout 2022-present using shared formulas.
 
-- [ ] **Step 6: Test metric edge cases**
+- [x] **Step 6: Test metric edge cases**
 
 Zero volatility, no recovery, all-positive returns, a one-day history, and missing benchmark dates must return typed unavailable metrics or explicit aligned samples, never infinity or silent fill-forward.
 
-- [ ] **Step 7: Verify and commit**
+- [x] **Step 7: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/domain/test_backtest.py backend/tests/domain/test_performance.py backend/tests/domain/test_lookahead.py -q
@@ -377,23 +377,23 @@ git commit -m "feat: add anti-lookahead price baseline backtest"
 - Create: `backend/tests/domain/test_research.py`
 - Create: `backend/tests/domain/test_signals.py`
 
-- [ ] **Step 1: Test factor-lab analytics**
+- [x] **Step 1: Test factor-lab analytics**
 
 Use a two-date cross-section with known future returns. Assert IC, RankIC, ICIR, 1/5/20-day quintile returns, top-minus-bottom spread, coverage, turnover, time stability, and factor-correlation values. Insufficient cross-sections return typed unavailable results.
 
-- [ ] **Step 2: Implement pure research calculations**
+- [x] **Step 2: Implement pure research calculations**
 
 All inputs carry as-of and future horizon dates. Reject any row whose feature timestamp is later than its as-of date. Do not import persistence code.
 
-- [ ] **Step 3: Test signal idempotency keys and checksums**
+- [x] **Step 3: Test signal idempotency keys and checksums**
 
 Define canonical JSON serialization and SHA-256 functions. Identical strategy/date/snapshot/parameters must produce the same batch key and checksum; any input change must produce a different checksum.
 
-- [ ] **Step 4: Define immutable experiment and signal models**
+- [x] **Step 4: Define immutable experiment and signal models**
 
 Create `ExperimentManifest`, `SignalBatch`, `SignalRecord`, `SignalOutcome`, and `ResearchNote`. Records expose no mutating methods. Outcomes reference signal + horizon and validate the outcome session is after the signal session.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/domain/test_research.py backend/tests/domain/test_signals.py -q
@@ -419,27 +419,27 @@ git commit -m "feat: add factor research and signal contracts"
 - Create: `backend/tests/infrastructure/test_repositories.py`
 - Create: `backend/tests/infrastructure/test_immutability.py`
 
-- [ ] **Step 1: Test database initialization**
+- [x] **Step 1: Test database initialization**
 
 Create a temporary SQLite database and assert WAL mode, foreign keys, schema version, and all required tables: data snapshots/files, runs, screenings/results, portfolios/positions, backtests/equity/trades, factor studies, experiments/notes, signal batches/signals/outcomes.
 
-- [ ] **Step 2: Implement SQLAlchemy models and Alembic migration**
+- [x] **Step 2: Implement SQLAlchemy models and Alembic migration**
 
 Use explicit constraints for modes, states, unique idempotency keys, weights, horizons, and foreign keys. Store structured metrics as canonical JSON plus a checksum, not Python pickles.
 
-- [ ] **Step 3: Test repository round trips and mode isolation**
+- [x] **Step 3: Test repository round trips and mode isolation**
 
 Insert and retrieve each aggregate. Attempt to create a live screening from a demo snapshot and assert `ModeMismatchError`. Test pagination is stable by `(created_at, id)`.
 
-- [ ] **Step 4: Add and test immutable SQLite triggers**
+- [x] **Step 4: Add and test immutable SQLite triggers**
 
 `BEFORE UPDATE` and `BEFORE DELETE` triggers must abort for experiments, signal batches, signals, and signal outcomes. Notes may be inserted but existing notes also cannot be rewritten. Attempt SQLAlchemy and raw-SQL mutations and assert `sqlite3.IntegrityError`.
 
-- [ ] **Step 5: Implement repositories and transaction boundaries**
+- [x] **Step 5: Implement repositories and transaction boundaries**
 
 Repositories map ORM rows to domain objects. A unit of work owns commit/rollback; domain services never receive SQLAlchemy sessions. Enable connection-level pragmas on every connection.
 
-- [ ] **Step 6: Verify and commit**
+- [x] **Step 6: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/infrastructure -q
@@ -469,35 +469,35 @@ git commit -m "feat: add immutable research persistence"
 - Create: `backend/tests/infrastructure/test_provider_mapping.py`
 - Create: `backend/tests/infrastructure/test_qlib_adapter.py`
 
-- [ ] **Step 1: Test deterministic demo generation**
+- [x] **Step 1: Test deterministic demo generation**
 
 The JSON seed contains at least 60 symbols across all 11 GICS sectors with base price, drift, volatility, liquidity, and current fundamentals. Generate sessions from 2013-01-02 through the current fixture cutoff. Assert repeated generation produces identical SHA-256, bars, universe membership, benchmark/index series, VIX, 10-year yield, and fundamentals.
 
-- [ ] **Step 2: Implement the offline demo provider**
+- [x] **Step 2: Implement the offline demo provider**
 
 Use `numpy.random.Generator(PCG64(seed))` with per-symbol derived seeds so adding a symbol does not alter existing histories. Generate valid OHLCV and deterministic missing-data cases used to demonstrate exclusions.
 
-- [ ] **Step 3: Test staged snapshot promotion**
+- [x] **Step 3: Test staged snapshot promotion**
 
 Write normalized Parquet files and a manifest into a unique staging directory. Assert readers cannot see it before validation. On success, atomically promote the manifest and record; on injected failure, the previous active snapshot remains unchanged and staging is recoverable.
 
-- [ ] **Step 4: Implement manifest and snapshot storage**
+- [x] **Step 4: Implement manifest and snapshot storage**
 
 Manifest fields: snapshot ID, mode, provider versions, source URLs, pinned S&P 500 Git commit, reference-file SHA-256, requested/actual sessions, symbols, row counts, file checksums, exclusions, created_at, and aggregate checksum. Never mix demo/live files within a manifest.
 
-- [ ] **Step 5: Implement live free-data adapters**
+- [x] **Step 5: Implement live free-data adapters**
 
 `YahooProvider` uses yfinance only inside infrastructure and normalizes adjusted daily bars, SPY/QQQ/NDX proxies, VIX, 10-year yield, and current fundamentals. `Sp500Provider` fetches the current Wikipedia table and the pinned MIT historical reference. Map provider errors to retryable rate-limit/network errors or nonretryable schema/license errors.
 
-- [ ] **Step 6: Add fixture-based provider mapping tests**
+- [x] **Step 6: Add fixture-based provider mapping tests**
 
 Mock provider responses; do not hit the internet in tests. Assert column normalization, splits/adjustments, timezone handling, duplicate removal, missing fundamentals, current-universe parsing, historical membership lookup, and preservation of source metadata.
 
-- [ ] **Step 7: Implement the optional Qlib boundary**
+- [x] **Step 7: Implement the optional Qlib boundary**
 
 `QlibAdapter.available()` returns false without Qlib. Import Qlib only inside methods after the availability check. Test that the entire core and API import and run in a default environment without Qlib.
 
-- [ ] **Step 8: Verify and commit**
+- [x] **Step 8: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/infrastructure/test_demo_provider.py backend/tests/infrastructure/test_snapshot_store.py backend/tests/infrastructure/test_provider_mapping.py backend/tests/infrastructure/test_qlib_adapter.py -q
@@ -531,15 +531,15 @@ git commit -m "feat: add free and deterministic market data providers"
 - Create: `backend/tests/api/test_endpoints.py`
 - Create: `backend/tests/api/test_async_runs.py`
 
-- [ ] **Step 1: Test service refusal and idempotency rules**
+- [x] **Step 1: Test service refusal and idempotency rules**
 
 Assert demo seed creates a fresh demo snapshot; stale/blocked snapshots cannot create screening or signal batches; same snapshot + strategy + session returns the existing screening/signal batch; demo/live cross-use fails; and live refresh failure preserves the previous active snapshot.
 
-- [ ] **Step 2: Implement the composition root and services**
+- [x] **Step 2: Implement the composition root and services**
 
 Create explicit services for data refresh/status, market overview, screening, stock detail, portfolio import/analysis, backtest, factor study, experiments, and signal journal. Dependencies enter through protocols. `Container.for_demo(path)` and `Container.for_local(path, mode)` wire concrete adapters.
 
-- [ ] **Step 3: Test the typed error envelope**
+- [x] **Step 3: Test the typed error envelope**
 
 All errors serialize as:
 
@@ -556,7 +556,7 @@ All errors serialize as:
 
 Cover validation 422, not found 404, conflict 409, stale/blocked 409, provider rate limit 503, and unexpected error 500 without stack traces.
 
-- [ ] **Step 4: Implement all versioned endpoints**
+- [x] **Step 4: Implement all versioned endpoints**
 
 Required routes:
 
@@ -588,15 +588,15 @@ GET    /api/v1/research/signals
 POST   /api/v1/research/signals
 ```
 
-- [ ] **Step 5: Implement local background runs**
+- [x] **Step 5: Implement local background runs**
 
 Long writes return HTTP 202 with `run_id`. A bounded in-process executor records queued/running/succeeded/failed states and progress. Work is idempotent and restart-safe through repository state; no external queue. Tests poll deterministically using a synchronous executor fixture.
 
-- [ ] **Step 6: Add complete demo API integration tests**
+- [x] **Step 6: Add complete demo API integration tests**
 
 Seed a temporary demo workspace, then exercise refresh/status, market overview, screening list/detail, stock bars/factors, portfolio import/analysis, backtest and equity/trades, factor studies, experiment ledger, and signal journal. Assert OpenAPI contains every route and no response leaks ORM or pandas types.
 
-- [ ] **Step 7: Verify and commit**
+- [x] **Step 7: Verify and commit**
 
 ```bash
 backend/.venv/bin/pytest backend/tests/application backend/tests/api -q
@@ -622,23 +622,23 @@ git commit -m "feat: expose complete quant research API"
 - Create: `frontend/src/components/RunProgress.tsx`
 - Create: `frontend/src/components/components.test.tsx`
 
-- [ ] **Step 1: Test API success, typed errors, and polling**
+- [x] **Step 1: Test API success, typed errors, and polling**
 
 Mock fetch and assert snake_case JSON maps to explicit TypeScript contracts, non-2xx throws `ApiError`, abort signals cancel requests, 202 responses poll `/runs/{id}` until success, and failed runs surface the server error unchanged.
 
-- [ ] **Step 2: Implement the small fetch client**
+- [x] **Step 2: Implement the small fetch client**
 
 No generated runtime dependency is required. Keep route methods grouped by system, screening, stocks, portfolio, backtests, and research. Validate required fields at response boundaries with narrow assertion functions.
 
-- [ ] **Step 3: Test fresh/stale/blocked/partial UI states**
+- [x] **Step 3: Test fresh/stale/blocked/partial UI states**
 
 `DataStatusBanner` must render session date, mode, and action. Fresh enables generation; stale explains cache-only mode and disables generation; blocked requires refresh; partial identifies excluded symbol count without blocking healthy data.
 
-- [ ] **Step 4: Implement accessible state components**
+- [x] **Step 4: Implement accessible state components**
 
 Add loading skeletons, empty states, retry actions, error summaries, progress, and offline/demo labels. Use `aria-live` for run progress and errors; never communicate status by color alone.
 
-- [ ] **Step 5: Verify and commit**
+- [x] **Step 5: Verify and commit**
 
 ```bash
 cd frontend
@@ -670,31 +670,31 @@ git commit -m "feat: add resilient frontend data layer"
 - Create: `frontend/src/styles/market.css`
 - Modify: `frontend/src/app/App.tsx`
 
-- [ ] **Step 1: Test Today hierarchy and decisions**
+- [x] **Step 1: Test Today hierarchy and decisions**
 
 Mock the API and assert the page prioritizes data status, market regime, target actions, Top candidates, portfolio warnings, and latest research run—in that order. Verify mobile uses a single reading column and no horizontal page overflow at 390 px.
 
-- [ ] **Step 2: Implement Today page**
+- [x] **Step 2: Implement Today page**
 
 Use progressive disclosure: concise decision-first cards link into the detailed destination. Show `ADD`, `RETAIN`, and `REVIEW` with text labels, confidence/coverage, and plain-language reasons. Do not show factor lab, experiment forms, or journal tables on Today.
 
-- [ ] **Step 3: Test screening controls and table semantics**
+- [x] **Step 3: Test screening controls and table semantics**
 
 Assert status/sector filters, deterministic sort, search, exclusion explanations, coverage, group-score columns, responsive row-to-card behavior, and deep links to stock detail. Generate buttons must honor data state.
 
-- [ ] **Step 4: Implement Screening page**
+- [x] **Step 4: Implement Screening page**
 
 Desktop uses a dense but calm semantic table with sticky header; mobile uses accessible summary rows. Maintain filter state in URL search parameters so the view is shareable and browser navigation works.
 
-- [ ] **Step 5: Test the candlestick chart numerically**
+- [x] **Step 5: Test the candlestick chart numerically**
 
 Given fixed bars, assert x-order, bullish/bearish bodies, wick bounds, volume scaling, MA20/MA60 paths, day/week/month aggregation, keyboard-focusable range controls, and a readable data-table fallback. Do not test SVG screenshots alone.
 
-- [ ] **Step 6: Implement the chart and stock detail**
+- [x] **Step 6: Implement the chart and stock detail**
 
 Use responsive SVG and pure helpers; avoid a large chart framework. Stock detail displays price summary, K-line with MA20/MA60 and volume, composite/group/factor scores, driver explanations, risk metrics, data quality, and current screening status. Respect reduced motion.
 
-- [ ] **Step 7: Verify and commit**
+- [x] **Step 7: Verify and commit**
 
 ```bash
 cd frontend
@@ -725,27 +725,27 @@ git commit -m "feat: build decision screening and stock views"
 - Create: `frontend/src/styles/research.css`
 - Modify: `frontend/src/app/App.tsx`
 
-- [ ] **Step 1: Test portfolio import and diagnostics**
+- [x] **Step 1: Test portfolio import and diagnostics**
 
 Assert CSV/manual import validation, invalid-symbol reporting, position and sector weights, volatility/beta/drawdown, concentration warnings, correlation matrix, risk contributions, target actions, and proposed turnover. A malformed row must not discard valid rows.
 
-- [ ] **Step 2: Implement Portfolio page**
+- [x] **Step 2: Implement Portfolio page**
 
 Provide an import sheet, editable positions before submission, risk overview, exposures, concentration, correlation, and an action list. No trade button or broker language. Use disclosure sections on mobile.
 
-- [ ] **Step 3: Test Research information priority**
+- [x] **Step 3: Test Research information priority**
 
 Assert default research view order is Signal Journal, Experiment Ledger, Factor Lab. Journal rows show immutable signal time, snapshot, rank/action, reasons, and separately loaded 1/5/20-session outcomes. Experiment manifests show checksum, Git commit, data snapshot, parameters, development/holdout metrics, and separate notes.
 
-- [ ] **Step 4: Implement Signal Journal and Experiment Ledger**
+- [x] **Step 4: Implement Signal Journal and Experiment Ledger**
 
 Generation uses run progress and idempotent result navigation. Never expose edit/delete controls for immutable records. Notes are appended in a separate form. Show a visible integrity checksum with copy action.
 
-- [ ] **Step 5: Implement Factor Lab and backtest credibility views**
+- [x] **Step 5: Implement Factor Lab and backtest credibility views**
 
 Show IC/RankIC/ICIR, quintile returns, spread, coverage, turnover, stability, correlation, equity curve, drawdown, costs, benchmark, universe coverage, missing delisted histories, and development vs holdout. Explicitly label current-fundamental screening as unavailable for historical backtests.
 
-- [ ] **Step 6: Verify and commit**
+- [x] **Step 6: Verify and commit**
 
 ```bash
 cd frontend
@@ -778,15 +778,15 @@ git commit -m "feat: add portfolio and research workspaces"
 - Modify: `backend/pyproject.toml`
 - Modify: `frontend/package.json`
 
-- [ ] **Step 1: Write a failing deterministic workflow integration test**
+- [x] **Step 1: Write a failing deterministic workflow integration test**
 
 From an empty temporary workspace: migrate DB, seed demo snapshot, create screening, import a portfolio, run analysis, run the baseline backtest, create factor study, record an experiment, generate signals, and record forward outcomes. Run twice and assert idempotent aggregate IDs/checksums where required.
 
-- [ ] **Step 2: Implement CLI commands**
+- [x] **Step 2: Implement CLI commands**
 
 Commands: `db-upgrade`, `seed-demo`, `refresh-live`, `screen`, `backtest`, and `serve`. `seed-demo` is safe to repeat. Every command prints a concise structured summary and exits nonzero on typed failures.
 
-- [ ] **Step 3: Add Playwright end-to-end tests**
+- [x] **Step 3: Add Playwright end-to-end tests**
 
 Test desktop and 390x844 mobile flows:
 
@@ -797,19 +797,19 @@ Test desktop and 390x844 mobile flows:
 5. Open Research, inspect journal, experiment, factor metrics, and backtest.
 6. Reload deep links and preserve navigation/filter state.
 
-- [ ] **Step 4: Add responsive and accessibility checks**
+- [x] **Step 4: Add responsive and accessibility checks**
 
 Assert no page-level horizontal overflow at 390, 768, 1280, and 1512 px; all interactive targets are at least 44 px; keyboard navigation reaches tabs, tables/cards, chart range controls, and dialogs; focus is visible; status is not color-only; reduced motion removes nonessential animation.
 
-- [ ] **Step 5: Write operational and methodology docs**
+- [x] **Step 5: Write operational and methodology docs**
 
 Document architecture boundaries, all formulas, data licenses and personal/research-use caveat, pinned constituent source/checksum, delisted-price limitation, demo/live isolation, freshness states, atomic promotion/recovery, database backup, live refresh/rate-limit behavior, optional Qlib/libomp installation, and exact local commands.
 
-- [ ] **Step 6: Add one-command smoke verification**
+- [x] **Step 6: Add one-command smoke verification**
 
 `scripts/smoke.sh` uses explicit project paths, creates a temporary workspace with `mktemp -d`, seeds demo data, starts the API and web servers, waits on health, requests core API routes, runs Playwright, then stops only the recorded child PIDs. It must not delete or reset user data.
 
-- [ ] **Step 7: Verify and commit**
+- [x] **Step 7: Verify and commit**
 
 ```bash
 make verify
@@ -826,11 +826,11 @@ git commit -m "test: complete local quant workflow verification"
 
 - Modify only files required by failures found in this task.
 
-- [ ] **Step 1: Start from a clean deterministic application state**
+- [x] **Step 1: Start from a clean deterministic application state**
 
 Create a fresh temporary data directory. Do not reuse developer databases, Parquet files, cached API responses, or a previously seeded demo snapshot.
 
-- [ ] **Step 2: Run the complete backend gate**
+- [x] **Step 2: Run the complete backend gate**
 
 ```bash
 backend/.venv/bin/pytest backend/tests -q
@@ -840,7 +840,7 @@ backend/.venv/bin/alembic -c backend/alembic.ini upgrade head
 
 Expected: all tests pass, Ruff is clean, and migration reaches head.
 
-- [ ] **Step 3: Run the complete frontend gate**
+- [x] **Step 3: Run the complete frontend gate**
 
 ```bash
 cd frontend
@@ -852,7 +852,7 @@ npx playwright test
 
 Expected: unit/component tests, typecheck, production build, and all E2E projects pass.
 
-- [ ] **Step 4: Run the smoke workflow and inspect real output**
+- [x] **Step 4: Run the smoke workflow and inspect real output**
 
 ```bash
 ./scripts/smoke.sh
@@ -860,7 +860,7 @@ Expected: unit/component tests, typecheck, production build, and all E2E project
 
 Manually inspect at desktop and mobile widths: Today hierarchy, screening density, stock chart readability, portfolio risk explanations, Research ordering, stale/blocked banners, focus visibility, and absence of clipping/overflow.
 
-- [ ] **Step 5: Verify repository scope**
+- [x] **Step 5: Verify repository scope**
 
 ```bash
 git status --short
@@ -870,7 +870,7 @@ git log --oneline -- us-stock-quant
 
 Confirm no A-share project files were staged or committed, `.venv`, node_modules, databases, Parquet output, caches, and visual scratch artifacts are ignored, and documentation matches actual commands.
 
-- [ ] **Step 6: Record delivery report**
+- [x] **Step 6: Record delivery report**
 
 Report the product flows delivered, architecture, free-data limitations, exact test/build/E2E counts, smoke result, commit range, how to run demo mode, how to attempt live refresh, and the intentionally deferred V2 items. Do not claim any check that was not run successfully in this final gate.
 
