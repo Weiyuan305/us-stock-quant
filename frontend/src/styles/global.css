@@ -138,6 +138,73 @@ h1 {
 .lede { max-width: 600px; color: var(--color-secondary); font-size: 20px; }
 .mobile-navigation { display: none; }
 
+.data-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 16px 18px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-medium);
+  background: var(--color-surface);
+}
+
+.status-glyph {
+  display: grid;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  place-items: center;
+  border-radius: 50%;
+  color: white;
+  background: var(--color-positive);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.status-stale .status-glyph, .status-partial .status-glyph { background: var(--color-warning); }
+.status-blocked .status-glyph { background: var(--color-negative); }
+.status-heading { display: flex; align-items: center; gap: 10px; }
+.status-heading strong { font-size: 14px; font-weight: 600; }
+.status-heading span { color: var(--color-secondary); font-size: 12px; }
+.data-status p { margin: 2px 0 0; color: var(--color-secondary); font-size: 13px; }
+.data-status .status-detail { color: var(--color-warning); }
+
+.state-panel {
+  display: grid;
+  min-height: 240px;
+  padding: 36px;
+  place-items: center;
+  align-content: center;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-large);
+  background: var(--color-surface);
+  text-align: center;
+}
+
+.state-panel h2 { margin: 12px 0 4px; font-size: 24px; font-weight: 600; letter-spacing: -0.03em; }
+.state-panel p { max-width: 480px; margin: 0; color: var(--color-secondary); }
+.state-symbol { color: var(--color-secondary); font-size: 32px; }
+.loading-orbit { width: 28px; height: 28px; border: 2px solid var(--color-line); border-top-color: var(--color-accent); border-radius: 50%; animation: orbit 800ms linear infinite; }
+@keyframes orbit { to { transform: rotate(360deg); } }
+
+.secondary-button {
+  min-height: 44px;
+  margin-top: 18px;
+  padding: 0 18px;
+  border: 1px solid var(--color-line);
+  border-radius: 999px;
+  color: var(--color-ink);
+  background: transparent;
+  cursor: pointer;
+}
+
+.run-progress { padding: 14px 16px; border: 1px solid var(--color-line); border-radius: var(--radius-medium); background: var(--color-surface); }
+.run-progress-copy { display: flex; justify-content: space-between; color: var(--color-secondary); font-size: 13px; }
+.run-progress-copy strong { color: var(--color-ink); font-weight: 600; }
+.progress-track { height: 4px; margin-top: 10px; overflow: hidden; border-radius: 999px; background: var(--color-line); }
+.progress-track span { display: block; height: 100%; border-radius: inherit; background: var(--color-accent); transition: width var(--duration-normal); }
+.run-failed { color: var(--color-negative); }
+
 @media (max-width: 760px) {
   .app-header {
     grid-template-columns: 1fr auto;
