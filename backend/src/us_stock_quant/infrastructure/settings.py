@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,6 +15,19 @@ class ProviderSettings(BaseSettings):
     alpaca_secret_key: SecretStr | None = None
     twelve_data_api_key: SecretStr | None = None
     sec_user_agent: SecretStr | None = None
+
+    @field_validator(
+        "alpaca_api_key",
+        "alpaca_secret_key",
+        "twelve_data_api_key",
+        "sec_user_agent",
+        mode="before",
+    )
+    @classmethod
+    def blank_secret_is_unconfigured(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @classmethod
     def load(cls, project_root: Path) -> ProviderSettings:
