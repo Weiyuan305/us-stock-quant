@@ -30,8 +30,14 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if auto_seed:
             container.data.ensure_demo()
-        yield
-        container.close()
+        container.monitoring.refresh()
+        if container.settings.configuration_status()["alpaca"]:
+            await container.quote_hub.start()
+        try:
+            yield
+        finally:
+            await container.quote_hub.stop()
+            container.close()
 
     app = FastAPI(
         title="US Stock Quant API",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
@@ -75,3 +76,56 @@ class ErrorBody(BaseModel):
 
 class ErrorEnvelope(BaseModel):
     error: ErrorBody
+
+
+class ProviderStatusRead(BaseModel):
+    provider: str
+    role: str
+    configured: bool
+    state: str
+    last_success_at: datetime | None = None
+    message: str | None = None
+    usage: dict[str, int] = Field(default_factory=dict)
+
+
+class ProviderStatusResponse(BaseModel):
+    usage_tier: str
+    providers: list[ProviderStatusRead]
+    generated_at: datetime
+
+
+class QuoteRead(BaseModel):
+    ticker: str
+    price: float
+    bid: float | None
+    ask: float | None
+    last_size: float | None
+    market_timestamp: datetime
+    received_at: datetime
+    provider: str
+    feed: str
+    latency_state: str
+    market_session: str
+
+
+class QuotesResponse(BaseModel):
+    quotes: list[QuoteRead]
+    generated_at: datetime
+
+
+class MarketAlertRead(BaseModel):
+    id: str
+    ticker: str
+    kind: str
+    severity: str
+    message: str
+    threshold: dict[str, Any]
+    quote: dict[str, Any]
+    provider: str
+    market_timestamp: datetime
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class MarketAlertsResponse(BaseModel):
+    alerts: list[MarketAlertRead]

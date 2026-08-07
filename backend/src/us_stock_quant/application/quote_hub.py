@@ -58,6 +58,7 @@ class QuoteHub:
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._task: asyncio.Task[None] | None = None
         self._started = False
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     def set_monitoring_plan(self, plan: MonitoringPlan) -> None:
         normalized = MonitoringPlan(
@@ -117,6 +118,7 @@ class QuoteHub:
                 await queue.put(event)
 
     async def subscribe(self) -> AsyncIterator[dict[str, Any]]:
+        self._loop = asyncio.get_running_loop()
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=self.queue_size)
         self._subscribers.add(queue)
         await queue.put(
@@ -130,6 +132,20 @@ class QuoteHub:
                 yield await queue.get()
         finally:
             self._subscribers.discard(queue)
+
+    def publish_for_test(self, quote: NormalizedQuote) -> None:
+        """Inject a quote through the normal persistence/broadcast path in API tests."""
+        if self._loop is None or not self._loop.is_running():
+            raise RuntimeError("QuoteHub has no active subscriber loop")
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            self._loop.create_task(self._accept(quote))
+            return
+        future = asyncio.run_coroutine_threadsafe(self._accept(quote), self._loop)
+        future.result(timeout=5)
 
     async def _accept(self, quote: NormalizedQuote) -> None:
         self.quote_repository.upsert(quote)

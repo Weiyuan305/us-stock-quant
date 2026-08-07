@@ -528,6 +528,17 @@ class PortfolioService:
         return {
             "portfolio_id": portfolio_id,
             "session": screening["session"],
+            "positions": [
+                {
+                    "ticker": position.ticker,
+                    "shares": position.shares,
+                    "cost_basis": position.cost_basis,
+                    "reference_price": float(
+                        histories[position.ticker].iloc[-1]["adjusted_close"]
+                    ),
+                }
+                for position in positions
+            ],
             "weights": risk.weights,
             "volatility": risk.volatility,
             "beta": risk.beta,

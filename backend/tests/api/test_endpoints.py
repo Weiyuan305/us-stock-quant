@@ -47,6 +47,10 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     assert analysis.status_code == 200
     assert analysis.json()["volatility"] >= 0
     assert analysis.json()["actions"]
+    positions = {item["ticker"]: item for item in analysis.json()["positions"]}
+    assert positions["AAPL"]["shares"] == 10
+    assert positions["AAPL"]["cost_basis"] == 150
+    assert positions["AAPL"]["reference_price"] > 0
 
     backtest_run = client.post("/api/v1/backtests", json={"mode": "demo"})
     assert backtest_run.status_code == 202
@@ -88,6 +92,9 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/data/refresh",
         "/api/v1/runs/{run_id}",
         "/api/v1/market/overview",
+        "/api/v1/providers/status",
+        "/api/v1/quotes",
+        "/api/v1/alerts",
         "/api/v1/screenings/latest",
         "/api/v1/screenings",
         "/api/v1/screenings/{screening_id}",
