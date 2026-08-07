@@ -15,7 +15,7 @@ export function DataStatusBanner({ status }: { status: DataStatus }) {
       <div>
         <div className="status-heading">
           <strong>{copy.title}</strong>
-          <span>{status.mode === "demo" ? "演示数据" : "实时数据"}</span>
+          <span>{status.mode === "demo" ? "演示数据" : "免费多源数据"}</span>
         </div>
         <p>{copy.action} · 最近交易日 {status.latest_session}</p>
         {status.partial_count > 0 && <p className="status-detail">{status.partial_count} 只股票已单独排除，并保留原因。</p>}
@@ -23,4 +23,3 @@ export function DataStatusBanner({ status }: { status: DataStatus }) {
     </aside>
   );
 }
-

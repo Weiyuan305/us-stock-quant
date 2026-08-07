@@ -2,10 +2,12 @@ import { useCallback } from "react";
 import { useApi } from "../../app/ApiProvider";
 import { AppLink } from "../../app/App";
 import { useRemote } from "../../api/useRemote";
+import { useQuotes } from "../../api/useQuotes";
 import { DataStatusBanner } from "../../components/DataStatusBanner";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
 import { MetricTile } from "../../components/MetricTile";
 import { RegimeGauge } from "../../components/RegimeGauge";
+import { RealtimeMonitor } from "./RealtimeMonitor";
 
 export function TodayPage() {
   const api = useApi();
@@ -18,6 +20,10 @@ export function TodayPage() {
     return { status, market, screening };
   }, [api]);
   const remote = useRemote(load, [load]);
+  const monitoringRows = remote.data?.screening.rows.filter(
+    (row) => row.status === "candidate",
+  ) ?? [];
+  const realtime = useQuotes(monitoringRows.map((row) => row.ticker));
 
   if (remote.loading) return <main className="page-shell"><LoadingState label="正在准备今日决策" /></main>;
   if (remote.error || !remote.data) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
@@ -71,9 +77,17 @@ export function TodayPage() {
         </div>
       </section>
 
+      <RealtimeMonitor
+        rows={monitoringRows}
+        quotes={realtime.quotes}
+        alerts={realtime.alerts}
+        connectionState={realtime.connectionState}
+        session={screening.session}
+      />
+
       <section className="priority-section compact-decision-grid">
-        <article className="editorial-card"><p className="section-kicker">04 · PORTFOLIO</p><h2>组合风险</h2><p>导入真实持仓后，系统会计算集中度、相关性、Beta、最大回撤和每只股票的风险贡献。</p><AppLink className="text-link" to="/portfolio">分析我的持仓 →</AppLink></article>
-        <article className="editorial-card"><p className="section-kicker">05 · RESEARCH</p><h2>最近研究</h2><p>价格基线回测采用月末信号、下一交易日开盘成交和单边 15 bps 成本，研究记录不可篡改。</p><AppLink className="text-link" to="/research">打开研究工作台 →</AppLink></article>
+        <article className="editorial-card"><p className="section-kicker">05 · PORTFOLIO</p><h2>组合风险</h2><p>导入真实持仓后，系统会计算集中度、相关性、Beta、最大回撤和每只股票的风险贡献。</p><AppLink className="text-link" to="/portfolio">分析我的持仓 →</AppLink></article>
+        <article className="editorial-card"><p className="section-kicker">06 · RESEARCH</p><h2>最近研究</h2><p>价格基线回测采用月末信号、下一交易日开盘成交和单边 15 bps 成本，研究记录不可篡改。</p><AppLink className="text-link" to="/research">打开研究工作台 →</AppLink></article>
       </section>
     </main>
   );

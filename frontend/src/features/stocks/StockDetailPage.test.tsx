@@ -9,6 +9,9 @@ const client = {
   stock: async () => ({ ticker: "AAPL", name: "Apple", sector: "Technology", session: "2026-08-05", price: 220, change: 0.012, screening: factor }),
   stockBars: async () => ({ ticker: "AAPL", range: "1y", bars }),
   stockFactors: async () => factor,
+  providerStatus: async () => ({ usage_tier: "personal_research", generated_at: "now", providers: [{ provider: "alpaca", role: "realtime_quotes", configured: false, state: "unconfigured", last_success_at: null, message: null, usage: {} }] }),
+  quotes: async () => ({ quotes: [], generated_at: "now" }),
+  alerts: async () => ({ alerts: [] }),
 } as unknown as ApiClient;
 
 it("shows professional price factor driver and data-quality detail", async () => {
@@ -20,4 +23,5 @@ it("shows professional price factor driver and data-quality detail", async () =>
   expect(screen.getByText("MA60")).toBeInTheDocument();
   expect(screen.getByText("因子画像")).toBeInTheDocument();
   expect(screen.getByText("数据质量")).toBeInTheDocument();
+  expect(screen.getByText("排名截至 2026-08-05 收盘 · 数据覆盖 100%")).toBeInTheDocument();
 });

@@ -2,9 +2,11 @@ import { useCallback, useState } from "react";
 import { useApi } from "../../app/ApiProvider";
 import { AppLink } from "../../app/App";
 import { useRemote } from "../../api/useRemote";
+import { useQuotes } from "../../api/useQuotes";
 import { CandlestickChart } from "../../components/CandlestickChart";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
 import { ScoreBar } from "../../components/ScoreBar";
+import { LiveQuote } from "../../components/LiveQuote";
 
 export function StockDetailPage({ ticker }: { ticker: string }) {
   const api = useApi();
@@ -18,6 +20,7 @@ export function StockDetailPage({ ticker }: { ticker: string }) {
     return { detail, bars: bars.bars, factors };
   }, [api, range, ticker]);
   const remote = useRemote(load, [load]);
+  const realtime = useQuotes([ticker]);
 
   if (remote.loading) return <main className="page-shell"><LoadingState label={`正在读取 ${ticker}`} /></main>;
   if (remote.error || !remote.data) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
@@ -27,8 +30,8 @@ export function StockDetailPage({ ticker }: { ticker: string }) {
     <main className="page-shell stock-detail-page" id="main-content">
       <AppLink className="back-link" to="/screening">← 返回筛选股票</AppLink>
       <header className="stock-hero">
-        <div><p className="eyebrow">{detail.sector}</p><h1>{detail.name}<span>{detail.ticker}</span></h1><p className="stock-meta">最近交易日 {detail.session} · 数据覆盖 {Math.round(factors.factor_coverage * 100)}%</p></div>
-        <div className="stock-quote"><strong>${detail.price.toFixed(2)}</strong><span className={detail.change >= 0 ? "positive" : "negative"}>{detail.change >= 0 ? "+" : ""}{(detail.change * 100).toFixed(2)}%</span><small>调整后收盘价</small></div>
+        <div><p className="eyebrow">{detail.sector}</p><h1>{detail.name}<span>{detail.ticker}</span></h1><p className="stock-meta">排名截至 {detail.session} 收盘 · 数据覆盖 {Math.round(factors.factor_coverage * 100)}%</p></div>
+        <div className="stock-quote-stack"><div className="stock-quote"><strong>${detail.price.toFixed(2)}</strong><span className={detail.change >= 0 ? "positive" : "negative"}>{detail.change >= 0 ? "+" : ""}{(detail.change * 100).toFixed(2)}%</span><small>日线调整后收盘价</small></div><LiveQuote quote={realtime.quotes[ticker] ?? null} referencePrice={detail.price} /></div>
       </header>
 
       <section className="chart-panel" aria-labelledby="chart-heading">

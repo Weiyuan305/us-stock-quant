@@ -7,6 +7,10 @@ import { PortfolioPage } from "./PortfolioPage";
 const analysis = {
   portfolio_id: "portfolio-1",
   session: "2026-08-05",
+  positions: [
+    { ticker: "AAPL", shares: 12, cost_basis: 188.5, reference_price: 220 },
+    { ticker: "MSFT", shares: 5, cost_basis: 300, reference_price: 410 },
+  ],
   weights: { AAPL: 0.62, MSFT: 0.38 },
   volatility: 0.21,
   beta: 1.08,
@@ -34,6 +38,9 @@ it("imports editable positions and explains portfolio risk without trading contr
       return { id: "portfolio-1", name: "我的组合", mode: "demo", invalid_tickers: [] };
     },
     portfolioAnalysis: async () => analysis,
+    providerStatus: async () => ({ usage_tier: "personal_research", generated_at: "now", providers: [{ provider: "alpaca", role: "realtime_quotes", configured: false, state: "unconfigured", last_success_at: null, message: null, usage: {} }] }),
+    quotes: async () => ({ quotes: [], generated_at: "now" }),
+    alerts: async () => ({ alerts: [] }),
   } as unknown as ApiClient;
   render(<ApiProvider client={client}><PortfolioPage /></ApiProvider>);
 
@@ -47,7 +54,7 @@ it("imports editable positions and explains portfolio risk without trading contr
     name: "我的组合",
     positions: [{ ticker: "AAPL", shares: 12, cost_basis: 188.5 }],
   });
-  for (const label of ["风险总览", "持仓与行业暴露", "相关性矩阵", "风险贡献", "建议动作", "预计换手"]) {
+  for (const label of ["风险总览", "盘中估值", "持仓与行业暴露", "相关性矩阵", "风险贡献", "建议动作", "预计换手"]) {
     expect(screen.getByText(label)).toBeInTheDocument();
   }
   expect(screen.getByText(/集中度偏高/)).toBeInTheDocument();

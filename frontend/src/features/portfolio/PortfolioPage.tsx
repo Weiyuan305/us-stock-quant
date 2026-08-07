@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
-import type { PortfolioAnalysis, PortfolioInput } from "../../api/contracts";
+import type {
+  PortfolioAnalysis,
+  PortfolioInput,
+  PositionDetail,
+  RealtimeQuote,
+} from "../../api/contracts";
+import { useQuotes } from "../../api/useQuotes";
 import { useApi } from "../../app/ApiProvider";
 import { CorrelationMatrix } from "../../components/CorrelationMatrix";
 import { MetricTile } from "../../components/MetricTile";
@@ -8,6 +14,38 @@ import { useRemote } from "../../api/useRemote";
 import { PortfolioImportPanel } from "./PortfolioImportPanel";
 
 function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
+
+export function deriveRealtimePortfolio(
+  positions: PositionDetail[],
+  quotes: Record<string, RealtimeQuote>,
+  referenceWeights: Record<string, number>,
+) {
+  const rows = positions.map((position) => {
+    const quote = quotes[position.ticker];
+    const usable = quote && quote.latency_state !== "stale" && quote.latency_state !== "unavailable";
+    const price = usable ? quote.price : position.reference_price;
+    const marketValue = position.shares * price;
+    return {
+      ...position,
+      price,
+      marketValue,
+      referencePnl: position.shares * (price - position.reference_price),
+      costPnl: position.cost_basis === null ? null : position.shares * (price - position.cost_basis),
+      source: usable ? quote.provider : "daily-reference",
+    };
+  });
+  const total = rows.reduce((sum, row) => sum + row.marketValue, 0);
+  const weighted = rows.map((row) => ({
+    ...row,
+    liveWeight: total > 0 ? row.marketValue / total : 0,
+    weightDrift: total > 0 ? row.marketValue / total - (referenceWeights[row.ticker] ?? 0) : 0,
+  }));
+  return {
+    rows: weighted,
+    total,
+    concentration: Math.max(0, ...weighted.map((row) => row.liveWeight)),
+  };
+}
 
 function ExposureBars({ values }: { values: Record<string, number> }) {
   return <div className="exposure-list">{Object.entries(values).sort((a, b) => b[1] - a[1]).map(([label, value]) => <div className="exposure-row" key={label}><span><strong>{label}</strong><small>{percentage(value)}</small></span><div><i style={{ width: `${Math.min(100, value * 100)}%` }} /></div></div>)}</div>;
@@ -30,6 +68,7 @@ export function PortfolioPage() {
     if (!remote.data) return;
     setAnalysis(remote.data.analysis);
   }, [remote.data]);
+  const realtime = useQuotes(analysis?.positions.map((position) => position.ticker) ?? []);
 
   const submit = async (input: PortfolioInput) => {
     setSubmitting(true);
@@ -63,13 +102,22 @@ export function PortfolioPage() {
         onSubmit={submit}
       />
 
-      {analysis ? <PortfolioDiagnostics analysis={analysis} /> : <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>}
+      {analysis ? <PortfolioDiagnostics analysis={analysis} quotes={realtime.quotes} connectionState={realtime.connectionState} /> : <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>}
     </main>
   );
 }
 
-function PortfolioDiagnostics({ analysis }: { analysis: PortfolioAnalysis }) {
+function PortfolioDiagnostics({
+  analysis,
+  quotes,
+  connectionState,
+}: {
+  analysis: PortfolioAnalysis;
+  quotes: Record<string, RealtimeQuote>;
+  connectionState: string;
+}) {
   const concentrationHigh = analysis.position_concentration > 0.25 || Object.values(analysis.sector_weights).some((value) => value > 0.4);
+  const live = deriveRealtimePortfolio(analysis.positions, quotes, analysis.weights);
   return <>
     <section className="priority-section" aria-labelledby="risk-heading">
       <div className="section-heading"><div><p className="section-kicker">02 · DIAGNOSE</p><h2 id="risk-heading">风险总览</h2></div><p>截至 {analysis.session}</p></div>
@@ -80,6 +128,13 @@ function PortfolioDiagnostics({ analysis }: { analysis: PortfolioAnalysis }) {
         <MetricTile label="单股集中度" value={percentage(analysis.position_concentration)} detail="最大持仓权重" tone={concentrationHigh ? "negative" : "positive"} />
       </div>
       {concentrationHigh && <div className="risk-warning"><strong>集中度偏高</strong><p>单股或行业权重超过审慎观察线。先理解风险来源，再决定是否调整。</p></div>}
+    </section>
+
+    <section className="priority-section live-portfolio-section" aria-labelledby="live-portfolio-heading">
+      <div className="section-heading"><div><p className="section-kicker">INTRADAY · OBSERVE</p><h2 id="live-portfolio-heading">盘中估值</h2></div><p>连接状态：{connectionState === "connected" ? "已连接" : "使用日线参考"} · 集中度 {percentage(live.concentration)}（较收盘 {percentage(live.concentration - analysis.position_concentration)}）</p></div>
+      <div className="live-portfolio-list">
+        {live.rows.map((row) => <article key={row.ticker}><div><strong>{row.ticker}</strong><small>{row.source === "daily-reference" ? "日线参考（报价缺失或已过期）" : "盘中观察价"}</small></div><span><small>观察价格</small><strong>${row.price.toFixed(2)}</strong></span><span><small>当前市值</small><strong>${row.marketValue.toLocaleString("en-US", { maximumFractionDigits: 0 })}</strong></span><span><small>较收盘</small><strong className={row.referencePnl < 0 ? "negative" : "positive"}>{row.referencePnl >= 0 ? "+" : ""}${row.referencePnl.toFixed(0)}</strong></span><span><small>实时权重 / 漂移</small><strong>{percentage(row.liveWeight)} · {row.weightDrift >= 0 ? "+" : ""}{percentage(row.weightDrift)}</strong></span></article>)}
+      </div>
     </section>
 
     <section className="priority-section portfolio-panels" aria-label="持仓风险明细">

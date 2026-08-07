@@ -2,13 +2,16 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useApi } from "../../app/ApiProvider";
 import { AppLink } from "../../app/App";
 import { useRemote } from "../../api/useRemote";
+import { useQuotes } from "../../api/useQuotes";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
+import { LiveQuote } from "../../components/LiveQuote";
 import { ScoreBar } from "../../components/ScoreBar";
 
 export function ScreeningPage() {
   const api = useApi();
   const load = useCallback((signal: AbortSignal) => api.latestScreening(signal), [api]);
   const remote = useRemote(load, [load]);
+  const realtime = useQuotes(remote.data?.rows.map((row) => row.ticker) ?? []);
   const initial = new URLSearchParams(window.location.search);
   const [search, setSearch] = useState(initial.get("q") ?? "");
   const [status, setStatus] = useState(initial.get("status") ?? "all");
@@ -42,7 +45,7 @@ export function ScreeningPage() {
 
   return (
     <main className="page-shell screening-page" id="main-content">
-      <header className="page-heading split-heading"><div><p className="eyebrow">SCREEN · {remote.data.session}</p><h1>把 60 只股票，<br />缩成能解释的名单。</h1></div><div className="screen-summary"><strong>{remote.data.eligible_count}</strong><span>只通过资格过滤</span><small>{remote.data.excluded_count} 只因数据或流动性被排除</small></div></header>
+      <header className="page-heading split-heading"><div><p className="eyebrow">SCREEN · {remote.data.session}</p><h1>把 60 只股票，<br />缩成能解释的名单。</h1><p className="rank-cutoff">排名截至 {remote.data.session} 收盘 · 盘中报价不会改变顺序</p></div><div className="screen-summary"><strong>{remote.data.eligible_count}</strong><span>只通过资格过滤</span><small>{remote.data.excluded_count} 只因数据或流动性被排除</small></div></header>
       <div className="filter-bar">
         <label className="search-field"><span className="sr-only">搜索股票</span><input type="search" role="searchbox" placeholder="搜索代码" value={search} onChange={(event) => setSearch(event.target.value)} /></label>
         <label><span>状态</span><select value={status} onChange={(event) => setStatus(event.target.value)}><option value="all">全部状态</option><option value="candidate">候选</option><option value="watch">观察</option><option value="outside">名单外</option><option value="excluded">已排除</option></select></label>
@@ -53,8 +56,8 @@ export function ScreeningPage() {
 
       <div className="screening-table-wrap">
         <table className="screening-table">
-          <thead><tr><th>排名</th><th>股票</th><th>状态</th><th>综合</th><th>动量</th><th>质量</th><th>估值</th><th>风险</th><th>主要解释</th></tr></thead>
-          <tbody>{rows.map((row) => <tr key={row.ticker} className={!row.eligible ? "excluded-row" : ""}><td data-label="排名">{row.rank ? String(row.rank).padStart(2, "0") : "—"}</td><td data-label="股票"><AppLink to={`/stocks/${row.ticker}`} label={`${row.ticker} 股票详情`}><strong>{row.ticker}</strong><small>{row.sector}</small></AppLink></td><td data-label="状态"><span className={`status-chip chip-${row.status}`}>{row.status === "candidate" ? "候选" : row.status === "watch" ? "观察" : row.status === "outside" ? "名单外" : "已排除"}</span></td><td data-label="综合"><strong className="table-score">{row.eligible ? Math.round(row.total_score) : "—"}</strong></td><td data-label="动量">{row.eligible ? Math.round(row.momentum_score) : "—"}</td><td data-label="质量">{row.eligible ? Math.round(row.quality_score) : "—"}</td><td data-label="估值">{row.eligible ? Math.round(row.value_score) : "—"}</td><td data-label="风险">{row.eligible ? Math.round(row.risk_score) : "—"}</td><td data-label="解释"><span className="explanation-cell">{row.eligible ? row.positive_drivers.join(" · ") : row.exclusion_reasons.map((reason) => reason.message).join(" · ")}</span></td></tr>)}</tbody>
+          <thead><tr><th>排名</th><th>股票</th><th>状态</th><th>综合</th><th>动量</th><th>质量</th><th>估值</th><th>风险</th><th>盘中观察</th><th>主要解释</th></tr></thead>
+          <tbody>{rows.map((row) => <tr key={row.ticker} className={!row.eligible ? "excluded-row" : ""}><td data-label="排名">{row.rank ? String(row.rank).padStart(2, "0") : "—"}</td><td data-label="股票"><AppLink to={`/stocks/${row.ticker}`} label={`${row.ticker} 股票详情`}><strong>{row.ticker}</strong><small>{row.sector}</small></AppLink></td><td data-label="状态"><span className={`status-chip chip-${row.status}`}>{row.status === "candidate" ? "候选" : row.status === "watch" ? "观察" : row.status === "outside" ? "名单外" : "已排除"}</span></td><td data-label="综合"><strong className="table-score">{row.eligible ? Math.round(row.total_score) : "—"}</strong></td><td data-label="动量">{row.eligible ? Math.round(row.momentum_score) : "—"}</td><td data-label="质量">{row.eligible ? Math.round(row.quality_score) : "—"}</td><td data-label="估值">{row.eligible ? Math.round(row.value_score) : "—"}</td><td data-label="风险">{row.eligible ? Math.round(row.risk_score) : "—"}</td><td data-label="盘中观察" className="intraday-cell"><LiveQuote quote={realtime.quotes[row.ticker] ?? null} compact /></td><td data-label="解释"><span className="explanation-cell">{row.eligible ? row.positive_drivers.join(" · ") : row.exclusion_reasons.map((reason) => reason.message).join(" · ")}</span></td></tr>)}</tbody>
         </table>
       </div>
       {rows.length === 0 && <div className="inline-empty">没有符合当前筛选条件的股票。</div>}
@@ -62,4 +65,3 @@ export function ScreeningPage() {
     </main>
   );
 }
-

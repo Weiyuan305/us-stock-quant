@@ -1,5 +1,6 @@
-import { type MouseEvent, useState, useSyncExternalStore } from "react";
-import type { DataMode } from "../api/contracts";
+import { type MouseEvent, useEffect, useState, useSyncExternalStore } from "react";
+import type { DataMode, ProviderHealth } from "../api/contracts";
+import { ProviderHealthPanel } from "../components/ProviderHealthPanel";
 import { useApi } from "./ApiProvider";
 import { ScreeningPage } from "../features/screening/ScreeningPage";
 import { PortfolioPage } from "../features/portfolio/PortfolioPage";
@@ -82,6 +83,8 @@ export function App() {
   const pathname = usePathname();
   const [mode, setMode] = useState<DataMode>(storedMode);
   const [modeState, setModeState] = useState<"idle" | "refreshing" | "failed">("idle");
+  const [providers, setProviders] = useState<ProviderHealth[]>([]);
+  const [providerPanelOpen, setProviderPanelOpen] = useState(false);
   api.setMode(mode);
   const page = destinations.some(({ to }) => to === pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
   const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
@@ -102,6 +105,15 @@ export function App() {
     setModeState("idle");
   };
 
+  useEffect(() => {
+    const controller = new AbortController();
+    api.providerStatus(controller.signal).then(
+      (status) => setProviders(status.providers),
+      () => undefined,
+    );
+    return () => controller.abort();
+  }, [api]);
+
   return (
     <div className="app-frame">
       <a className="skip-link" href="#main-content">跳到主要内容</a>
@@ -111,16 +123,31 @@ export function App() {
           <span>Northstar</span>
         </AppLink>
         <Navigation />
-        <label className={`mode-control mode-${modeState}`}>
-          <span className="sr-only">数据模式</span>
-          <select aria-label="数据模式" value={mode} disabled={modeState === "refreshing"} onChange={(event) => changeMode(event.target.value as DataMode)}>
-            <option value="demo">演示数据</option>
-            <option value="live">免费行情</option>
-          </select>
-          {modeState === "refreshing" && <small>首次刷新可能需要数分钟</small>}
-          {modeState === "failed" && <small role="alert">免费源暂时不可用，仍保留演示模式</small>}
-        </label>
+        <div className="header-data-controls">
+          <button
+            type="button"
+            className="provider-status-button"
+            onClick={() => setProviderPanelOpen(true)}
+          >
+            <span aria-hidden="true" /> 数据源
+          </button>
+          <label className={`mode-control mode-${modeState}`}>
+            <span className="sr-only">数据模式</span>
+            <select aria-label="数据模式" value={mode} disabled={modeState === "refreshing"} onChange={(event) => changeMode(event.target.value as DataMode)}>
+              <option value="demo">演示数据</option>
+              <option value="live">免费行情</option>
+            </select>
+            {modeState === "refreshing" && <small>首次刷新可能需要数分钟</small>}
+            {modeState === "failed" && <small role="alert">免费源暂时不可用，仍保留演示模式</small>}
+          </label>
+        </div>
       </header>
+
+      <ProviderHealthPanel
+        open={providerPanelOpen}
+        providers={providers}
+        onClose={() => setProviderPanelOpen(false)}
+      />
 
       {page === "/today" && <TodayPage key={mode} />}
       {page === "/screening" && <ScreeningPage key={mode} />}
