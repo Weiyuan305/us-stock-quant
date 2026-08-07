@@ -191,7 +191,7 @@ button, input, select, textarea { font: inherit; }
 .provider-identity strong { font-size: 14px; font-weight: 650; }
 .provider-identity small, .provider-usage small { color: var(--color-secondary); font-size: 10px; }
 .provider-state-dot { flex: 0 0 auto; width: 9px; height: 9px; border-radius: 50%; background: var(--color-positive); }
-.provider-degraded .provider-state-dot, .provider-unconfigured .provider-state-dot { background: var(--color-warning); }
+.provider-pending .provider-state-dot, .provider-degraded .provider-state-dot, .provider-unconfigured .provider-state-dot { background: var(--color-warning); }
 .provider-unavailable .provider-state-dot { background: var(--color-negative); }
 .provider-boundary span, .provider-usage span { font-size: 12px; font-weight: 600; }
 .provider-boundary p { margin: 3px 0 0; color: var(--color-secondary); font-size: 11px; }

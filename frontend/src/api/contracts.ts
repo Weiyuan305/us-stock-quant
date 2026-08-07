@@ -1,7 +1,12 @@
 export type DataMode = "demo" | "live";
 export type DataState = "fresh" | "stale" | "blocked" | "partial";
 export type RunState = "queued" | "running" | "succeeded" | "failed";
-export type ProviderState = "healthy" | "degraded" | "unavailable" | "unconfigured";
+export type ProviderState =
+  | "healthy"
+  | "pending"
+  | "degraded"
+  | "unavailable"
+  | "unconfigured";
 export type QuoteLatency = "realtime" | "delayed" | "stale" | "unavailable";
 export type MarketSession = "pre" | "regular" | "post" | "closed";
 

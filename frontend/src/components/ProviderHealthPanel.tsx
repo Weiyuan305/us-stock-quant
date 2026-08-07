@@ -29,9 +29,10 @@ const roleLabels: Record<string, string> = {
 };
 
 const stateLabels = {
-  healthy: "正常",
-  degraded: "部分可用",
-  unavailable: "暂不可用",
+  healthy: "已有成功数据",
+  pending: "尚无成功数据",
+  degraded: "部分数据可用",
+  unavailable: "当前无可用数据",
   unconfigured: "未配置",
 } as const;
 
@@ -41,11 +42,22 @@ const messageLabels: Record<string, string> = {
   "Add a declared SEC user agent": "填写 SEC User-Agent 后启用公司基本面",
   "Add a declared SEC user agent to enable company facts":
     "填写 SEC User-Agent 后启用公司基本面",
-  "IEX realtime feed": "IEX 实时行情已连接",
+  "IEX realtime feed": "IEX 实时行情",
   "Set Alpaca credentials to enable realtime quotes":
     "配置 Alpaca 后启用 IEX 实时行情",
   "Add a Twelve Data credential to enable quote fallback":
     "配置 Twelve Data 后启用备用报价",
+  "SEC company facts available in active snapshot":
+    "当前快照已包含 SEC 公司基本面数据",
+  "SEC user agent configured; no company facts recorded yet":
+    "SEC User-Agent 已配置，尚未记录公司基本面数据",
+  "Live IEX quote received": "已收到 Alpaca IEX 行情",
+  "Credentials configured; no IEX quote recorded yet":
+    "Alpaca 凭证已配置，尚未记录 IEX 行情",
+  "Fallback quote received within REST budget":
+    "已在免费额度内收到 Twelve Data 备用报价",
+  "Credential configured; no fallback quote recorded yet":
+    "Twelve Data 密钥已配置，尚未记录备用报价",
 };
 
 function messageText(message: string | null): string {
@@ -91,7 +103,7 @@ export function ProviderHealthPanel({
         <header>
           <div>
             <h2>数据源状态</h2>
-            <p>这里只显示连接边界和可用性，不读取或展示凭据。</p>
+            <p>分别显示配置状态与成功数据记录，不读取或展示凭据。</p>
           </div>
           <button type="button" className="sheet-close" onClick={onClose} aria-label="关闭">
             <span aria-hidden="true">×</span>
@@ -116,7 +128,7 @@ export function ProviderHealthPanel({
                 <small>
                   {provider.last_success_at
                     ? `最近成功 ${new Date(provider.last_success_at).toLocaleString("zh-CN")}`
-                    : "尚无成功记录"}
+                    : "系统尚未记录成功数据"}
                 </small>
               </div>
               <a

@@ -79,15 +79,17 @@ class ProviderHealthService:
                     if live_providers.get("fundamentals") == "sec-edgar"
                     else "unconfigured"
                     if not sec_configured
-                    else "degraded"
+                    else "pending"
                 ),
                 "last_success_at": (
                     live_at if live_providers.get("fundamentals") == "sec-edgar" else None
                 ),
                 "message": (
-                    "Point-in-time company facts"
-                    if sec_configured
+                    "SEC company facts available in active snapshot"
+                    if live_providers.get("fundamentals") == "sec-edgar"
                     else "Add a declared SEC user agent to enable company facts"
+                    if not sec_configured
+                    else "SEC user agent configured; no company facts recorded yet"
                 ),
                 "usage": {},
             },
@@ -101,13 +103,15 @@ class ProviderHealthService:
                     if "alpaca" in quote_times
                     else "unconfigured"
                     if not alpaca_configured
-                    else "unavailable"
+                    else "pending"
                 ),
                 "last_success_at": quote_times.get("alpaca"),
                 "message": (
-                    "IEX realtime feed"
-                    if alpaca_configured
+                    "Live IEX quote received"
+                    if "alpaca" in quote_times
                     else "Set Alpaca credentials to enable realtime quotes"
+                    if not alpaca_configured
+                    else "Credentials configured; no IEX quote recorded yet"
                 ),
                 "usage": {
                     "streaming_symbols": len(self.quote_hub.plan.streaming),
@@ -123,13 +127,15 @@ class ProviderHealthService:
                     if "twelve-data" in quote_times
                     else "unconfigured"
                     if not twelve_configured
-                    else "unavailable"
+                    else "pending"
                 ),
                 "last_success_at": quote_times.get("twelve-data"),
                 "message": (
-                    "Budgeted REST quote fallback"
-                    if twelve_configured
+                    "Fallback quote received within REST budget"
+                    if "twelve-data" in quote_times
                     else "Add a Twelve Data credential to enable quote fallback"
+                    if not twelve_configured
+                    else "Credential configured; no fallback quote recorded yet"
                 ),
                 "usage": {"polling_symbols": len(self.quote_hub.plan.polling)},
             },
