@@ -34,7 +34,7 @@
 - Produces `ParseTableResult { rows, errors }`.
 - Produces `emptyPositionDraft(id)`, `normalizeTicker(value)`, `validatePositionDraft(row)`, `parsePositionTable(text, nextId)`, and `toPortfolioPositions(rows)`.
 
-- [ ] **Step 1: Write failing normalization and validation tests**
+- [x] **Step 1: Write failing normalization and validation tests**
 
 ```typescript
 it.each([
@@ -51,13 +51,13 @@ it("requires a positive quantity and validates an optional positive cost", () =>
 });
 ```
 
-- [ ] **Step 2: Run the focused test and verify RED**
+- [x] **Step 2: Run the focused test and verify RED**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/portfolioImport.test.ts`
 
 Expected: FAIL because `portfolioImport.ts` does not exist.
 
-- [ ] **Step 3: Implement exact draft types and validation**
+- [x] **Step 3: Implement exact draft types and validation**
 
 ```typescript
 export interface PositionDraft {
@@ -80,7 +80,7 @@ export function normalizeTicker(value: string): string {
 
 `validatePositionDraft()` returns `股票代码格式无效` unless the normalized code matches `/^[A-Z][A-Z0-9-]{0,15}$/`; it returns `数量必须大于 0` or `平均成本必须大于 0` for non-finite/non-positive numbers. A completely blank row returns required errors for ticker and shares.
 
-- [ ] **Step 4: Write failing table parsing tests**
+- [x] **Step 4: Write failing table parsing tests**
 
 ```typescript
 it("parses Numbers tabs with Chinese headers", () => {
@@ -103,13 +103,13 @@ it("parses headerless CSV and reports the original invalid row", () => {
 });
 ```
 
-- [ ] **Step 5: Run parsing tests and verify RED**
+- [x] **Step 5: Run parsing tests and verify RED**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/portfolioImport.test.ts`
 
 Expected: FAIL because `parsePositionTable` is not implemented.
 
-- [ ] **Step 6: Implement delimiter/header detection and conversion**
+- [x] **Step 6: Implement delimiter/header detection and conversion**
 
 Use delimiter priority tab, comma, semicolon based on the first non-empty line. Match normalized lowercase headers against these exact aliases:
 
@@ -123,7 +123,7 @@ const HEADER_ALIASES = {
 
 Without a recognized header, use columns 0, 1, and 2. Trim cells, normalize tickers, retain valid rows, and report each invalid non-empty source row with its 1-based line number. `toPortfolioPositions()` returns numeric `shares`, omits blank `cost_basis`, and throws if any non-empty row is invalid.
 
-- [ ] **Step 7: Run tests and typecheck**
+- [x] **Step 7: Run tests and typecheck**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/portfolioImport.test.ts`
 
@@ -131,7 +131,7 @@ Run: `cd frontend && npm run typecheck`
 
 Expected: all focused tests pass and TypeScript reports zero errors.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add us-stock-quant/frontend/src/features/portfolio/portfolioImport.ts us-stock-quant/frontend/src/features/portfolio/portfolioImport.test.ts
@@ -149,7 +149,7 @@ git commit -m "feat: parse portfolio position tables"
 - Produces `PositionEditor({ rows, errors, onChange, onAdd, onRemove, firstErrorRef })`.
 - Emits complete replacement rows through `onChange(nextRows)`; it does not call APIs.
 
-- [ ] **Step 1: Write failing editor interaction tests**
+- [x] **Step 1: Write failing editor interaction tests**
 
 ```typescript
 it("adds, edits, normalizes, and removes manual positions", async () => {
@@ -167,13 +167,13 @@ it("adds, edits, normalizes, and removes manual positions", async () => {
 });
 ```
 
-- [ ] **Step 2: Run test and verify RED**
+- [x] **Step 2: Run test and verify RED**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/PositionEditor.test.tsx`
 
 Expected: FAIL because `PositionEditor.tsx` does not exist.
 
-- [ ] **Step 3: Implement semantic editable rows**
+- [x] **Step 3: Implement semantic editable rows**
 
 Render a `div` with `role="table"`; each position uses `role="row"` and three labeled inputs plus a delete button. Inputs have `inputMode="decimal"` for numeric fields, use 44px minimum height through CSS classes, normalize ticker on blur, and connect field errors through stable `aria-describedby` IDs. Keep one empty row when the final row is removed.
 
@@ -190,13 +190,13 @@ interface PositionEditorProps {
 }
 ```
 
-- [ ] **Step 4: Run focused tests and accessibility assertions**
+- [x] **Step 4: Run focused tests and accessibility assertions**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/PositionEditor.test.tsx`
 
 Expected: tests pass; every error message is linked to its input and every icon-only delete button has an accessible name.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add us-stock-quant/frontend/src/features/portfolio/PositionEditor.tsx us-stock-quant/frontend/src/features/portfolio/PositionEditor.test.tsx
@@ -216,7 +216,7 @@ git commit -m "feat: add manual position editor"
 - Produces `PortfolioImportPanel({ initialName, initialPositions, submitting, messages, onSubmit })`.
 - Calls `onSubmit({ name, positions })` only after all non-empty drafts validate.
 
-- [ ] **Step 1: Write failing tab-state and table-import tests**
+- [x] **Step 1: Write failing tab-state and table-import tests**
 
 ```typescript
 it("keeps the confirmation table while switching import methods", async () => {
@@ -245,25 +245,25 @@ it("previews a pasted table and submits only after confirmation", async () => {
 });
 ```
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/PortfolioImportPanel.test.tsx`
 
 Expected: FAIL because the panel components do not exist.
 
-- [ ] **Step 3: Implement TableImport**
+- [x] **Step 3: Implement TableImport**
 
 Render a paste textarea, “生成确认表” button, hidden file input accepting `.csv,.tsv,text/csv,text/tab-separated-values`, and a visible “选择 CSV/TSV 文件” label. On selection call `await file.text()`, parse it, and emit `onParsed(rows, errors)`. Show the selected filename but never upload it. A new parse replaces draft rows only when at least one valid row exists.
 
-- [ ] **Step 4: Implement explicit OCR placeholder**
+- [x] **Step 4: Implement explicit OCR placeholder**
 
 Render the copy `截图识别将在确定本机 OCR 方案后接入` and `图片不会上传，也不会在本轮被读取或保存`. Show a disabled button named `选择持仓截图（即将支持）`; do not render an `<input type="file" accept="image/*">`.
 
-- [ ] **Step 5: Implement PortfolioImportPanel state and submit gate**
+- [x] **Step 5: Implement PortfolioImportPanel state and submit gate**
 
 Use `role="tablist"` with tabs `手动填写`, `粘贴或上传表格`, and `截图识别`. Keep draft rows outside individual tab panels. Always render `PositionEditor` below the active method as `持仓确认表`. On submit, validate every non-empty row; if any field fails, store keyed errors, focus the first invalid input, and do not call `onSubmit`. Otherwise normalize and emit the existing `PortfolioInput` shape.
 
-- [ ] **Step 6: Add file and placeholder tests**
+- [x] **Step 6: Add file and placeholder tests**
 
 ```typescript
 it("reads a local TSV file into preview without uploading", async () => {
@@ -280,7 +280,7 @@ it("shows honest local OCR placeholder without an image picker", async () => {
 });
 ```
 
-- [ ] **Step 7: Run focused tests and typecheck**
+- [x] **Step 7: Run focused tests and typecheck**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/PortfolioImportPanel.test.tsx src/features/portfolio/PositionEditor.test.tsx src/features/portfolio/portfolioImport.test.ts`
 
@@ -288,7 +288,7 @@ Run: `cd frontend && npm run typecheck`
 
 Expected: all tests pass and TypeScript reports zero errors.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add us-stock-quant/frontend/src/features/portfolio/TableImport.tsx us-stock-quant/frontend/src/features/portfolio/ScreenshotImportPlaceholder.tsx us-stock-quant/frontend/src/features/portfolio/PortfolioImportPanel.tsx us-stock-quant/frontend/src/features/portfolio/PortfolioImportPanel.test.tsx
@@ -308,7 +308,7 @@ git commit -m "feat: unify portfolio import methods"
 - Preserves existing portfolio analysis rendering and API payload.
 - Removes the raw `parsePortfolioCsv()` export after its regression cases move to `portfolioImport.test.ts`.
 
-- [ ] **Step 1: Rewrite the page test first and verify RED**
+- [x] **Step 1: Rewrite the page test first and verify RED**
 
 Replace CSV textarea interaction with manual editor interaction:
 
@@ -327,11 +327,11 @@ Run: `cd frontend && npm test -- --run src/features/portfolio/PortfolioPage.test
 
 Expected: FAIL because the old page still renders `CSV 持仓` and `检查并分析`.
 
-- [ ] **Step 2: Integrate the panel without changing diagnostics**
+- [x] **Step 2: Integrate the panel without changing diagnostics**
 
 Move import state, parsing, and validation out of `PortfolioPage`. Convert an existing default portfolio into `initialPositions`, pass API messages through the panel, and keep the existing `importPortfolio()` then `portfolioAnalysis()` sequence. Keep `PortfolioDiagnostics` unchanged except formatting imposed by the TypeScript formatter.
 
-- [ ] **Step 3: Implement responsive Apple-style CSS**
+- [x] **Step 3: Implement responsive Apple-style CSS**
 
 Add scoped classes for:
 
@@ -343,7 +343,7 @@ Add scoped classes for:
 
 At `max-width: 680px`, position rows become cards with one full-width ticker field, two equal numeric fields, and a 44px delete control. Set `min-width: 0` on grid children and never use a fixed table width.
 
-- [ ] **Step 4: Update E2E workflow**
+- [x] **Step 4: Update E2E workflow**
 
 Change the portfolio step to fill one manual row and click `保存并分析`. Add a 390x844 assertion:
 
@@ -351,7 +351,7 @@ Change the portfolio step to fill one manual row and click `保存并分析`. Ad
 expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 ```
 
-- [ ] **Step 5: Run the full frontend quality gate**
+- [x] **Step 5: Run the full frontend quality gate**
 
 Run: `cd frontend && npm test -- --run`
 
@@ -361,13 +361,13 @@ Run: `cd frontend && npm run build`
 
 Expected: all tests pass, TypeScript reports zero errors, and Vite production build succeeds.
 
-- [ ] **Step 6: Run browser E2E if the configured Playwright server is available**
+- [x] **Step 6: Run browser E2E if the configured Playwright server is available**
 
 Run: `cd frontend && npm run e2e`
 
 Expected: existing desktop workflow and the updated manual-import workflow pass. If browser binaries are unavailable, report the exact skipped command rather than claiming a pass.
 
-- [ ] **Step 7: Verify scope and commit**
+- [x] **Step 7: Verify scope and commit**
 
 Run: `git diff --check`
 
@@ -389,13 +389,13 @@ git commit -m "feat: add elegant portfolio import flow"
 - Consumes all four implementation tasks.
 - Produces checked plan evidence and a clean feature commit range.
 
-- [ ] **Step 1: Re-run focused acceptance tests**
+- [x] **Step 1: Re-run focused acceptance tests**
 
 Run: `cd frontend && npm test -- --run src/features/portfolio/portfolioImport.test.ts src/features/portfolio/PositionEditor.test.tsx src/features/portfolio/PortfolioImportPanel.test.tsx src/features/portfolio/PortfolioPage.test.tsx`
 
 Expected: all import and portfolio tests pass.
 
-- [ ] **Step 2: Re-run static verification**
+- [x] **Step 2: Re-run static verification**
 
 Run: `cd frontend && npm run typecheck`
 
@@ -405,7 +405,7 @@ Run: `git diff --check`
 
 Expected: all commands exit zero.
 
-- [ ] **Step 3: Mark completed checkboxes and commit only the plan**
+- [x] **Step 3: Mark completed checkboxes and commit only the plan**
 
 Change each completed `- [ ]` in this plan to `- [x]`, then run:
 
@@ -414,6 +414,6 @@ git add us-stock-quant/docs/superpowers/plans/2026-08-07-portfolio-import.md
 git commit -m "docs: mark portfolio import plan complete"
 ```
 
-- [ ] **Step 4: Report delivery**
+- [x] **Step 4: Report delivery**
 
 Report the three visible import methods, which two are functional, the OCR privacy boundary, frontend test/build results, E2E result, and commit range. State explicitly that no screenshot was read by the product and no brokerage connection was added.
