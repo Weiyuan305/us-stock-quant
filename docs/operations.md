@@ -55,6 +55,33 @@ make api
 make web
 ```
 
+## TradingAgents 独立环境
+
+“AI 投研”调用固定在 `third_party/tradingagents` 的 TradingAgents 0.3.1。它的 LangChain、LangGraph 和各模型 SDK 不会安装到 Northstar 主后端环境；首次使用时在项目根目录创建独立环境：
+
+```bash
+python3.12 -m venv third_party/tradingagents/.venv
+third_party/tradingagents/.venv/bin/python -m pip install -e third_party/tradingagents
+```
+
+如果使用其他解释器，在本地 `.env` 或启动 API 的 shell 中设置其绝对路径：
+
+```bash
+TRADINGAGENTS_PYTHON=/absolute/path/to/python
+```
+
+模型供应商、模型、API 地址和 API key 使用 TradingAgents 原生变量，例如 `TRADINGAGENTS_LLM_PROVIDER`、`TRADINGAGENTS_DEEP_THINK_LLM`、`TRADINGAGENTS_QUICK_THINK_LLM` 和供应商自己的 `OPENAI_API_KEY` 等。只把真实值写入已被 Git 忽略的 `.env`，不要使用前端 `VITE_*` 变量。Northstar 不校验模型余额或 key；它只检查固定源码、独立解释器和 `import tradingagents` 是否真实可用。
+
+启动 API 后检查状态：
+
+```bash
+curl -s http://127.0.0.1:8000/api/v1/ai-research/status
+```
+
+`source_installed=true` 表示固定源码完整；`environment_ready=true` 只表示引擎可以导入，不表示模型 key、模型余额、网络和所有外部数据源必然可用。网页顶部“AI 投研”会显示相同状态。一次完整分析会调用多名智能体和外部数据工具，耗时和模型费用明显高于普通问答，建议先使用 1 轮深度。
+
+运行结果写入 `runtime/tradingagents/runs/`，不会进入量化信号、目标权重或真实订单。若任务失败，先在启动 API 的终端检查 TradingAgents 原生错误，再核对本机 `.env`；不要把包含凭据的错误日志上传到仓库。
+
 ## CLI
 
 ```bash

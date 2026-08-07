@@ -2,6 +2,7 @@ import { type MouseEvent, useEffect, useState, useSyncExternalStore } from "reac
 import type { DataMode, ProviderHealth } from "../api/contracts";
 import { ProviderHealthPanel } from "../components/ProviderHealthPanel";
 import { useApi } from "./ApiProvider";
+import { AiResearchPage } from "../features/ai-research/AiResearchPage";
 import { ScreeningPage } from "../features/screening/ScreeningPage";
 import { PortfolioPage } from "../features/portfolio/PortfolioPage";
 import { ResearchPage } from "../features/research/ResearchPage";
@@ -11,12 +12,14 @@ import "../styles/tokens.css";
 import "../styles/global.css";
 import "../styles/market.css";
 import "../styles/research.css";
+import "../styles/ai-research.css";
 
 const destinations = [
   { to: "/today", label: "今日决策", short: "决策" },
   { to: "/screening", label: "筛选股票", short: "筛选" },
   { to: "/portfolio", label: "我的持仓", short: "持仓" },
   { to: "/research", label: "策略研究", short: "研究" },
+  { to: "/ai-research", label: "AI 投研", short: "AI" },
 ] as const;
 
 function subscribeToLocation(callback: () => void) {
@@ -153,6 +156,7 @@ export function App() {
       {page === "/screening" && <ScreeningPage key={mode} />}
       {page === "/portfolio" && <PortfolioPage key={mode} />}
       {page === "/research" && <ResearchPage key={mode} />}
+      {page === "/ai-research" && <AiResearchPage />}
       {stockTicker && <StockDetailPage key={`${mode}-${stockTicker}`} ticker={stockTicker} />}
 
       <Navigation mobile />

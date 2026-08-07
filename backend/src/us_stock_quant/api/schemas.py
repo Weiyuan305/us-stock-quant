@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime
-from typing import Any
+from datetime import date, datetime
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -60,6 +60,34 @@ class ResearchNoteCreateRequest(BaseModel):
 
 class SignalCreateRequest(BaseModel):
     mode: DataMode = DataMode.DEMO
+
+
+class AiResearchRunRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=16, pattern=r"^[A-Z0-9][A-Z0-9.-]*$")
+    analysis_date: date
+    depth: int = Field(default=1, ge=1, le=3)
+    analysts: list[Literal["market", "social", "news", "fundamentals"]] = Field(
+        min_length=1, max_length=4
+    )
+
+    @field_validator("ticker", mode="before")
+    @classmethod
+    def normalize_ai_ticker(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("analysis_date")
+    @classmethod
+    def reject_future_analysis_date(cls, value: date) -> date:
+        if value > date.today():
+            raise ValueError("analysis date cannot be in the future")
+        return value
+
+    @field_validator("analysts")
+    @classmethod
+    def require_unique_analysts(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("analysts must be unique")
+        return value
 
 
 class RunAccepted(BaseModel):

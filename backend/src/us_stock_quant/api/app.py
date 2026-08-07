@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from us_stock_quant.api.errors import install_error_handlers
 from us_stock_quant.api.routes import ROUTERS
+from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
 
 
@@ -18,12 +19,14 @@ def create_app(
     runtime_path: Path | None = None,
     auto_seed: bool = False,
     inline_runs: bool = False,
+    ai_research_service: TradingAgentsService | None = None,
 ) -> FastAPI:
     project_root = Path(__file__).resolve().parents[4]
     container = Container.for_demo(
         runtime_path or project_root / "runtime",
         project_root=project_root,
         inline_runs=inline_runs,
+        ai_research_service=ai_research_service,
     )
 
     @asynccontextmanager

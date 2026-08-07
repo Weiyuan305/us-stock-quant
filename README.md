@@ -9,6 +9,7 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 - 动量、质量、估值、风险四组因子和 Top 20 目标组合；
 - 市场环境、持仓集中度、相关性、风险贡献和调仓建议；
 - 月频价格基线回测、因子实验、不可变实验账本和模拟信号日记；
+- 独立接入 TradingAgents 0.3.1 的“AI 投研”单股多智能体分析，原生报告不会改写量化评分或持仓决策；
 - 确定性的离线演示数据，以及 Yahoo Finance、Nasdaq Trader、SEC EDGAR、美国财政部、Alpaca IEX 与 Twelve Data 组成的可审计免费数据链路；
 - 最多 30 只股票的免费实时监控、来源健康状态、降级行情和风险提醒，榜单分数仍只由已确认的日线快照决定。
 
@@ -41,6 +42,8 @@ make web
 右上角可从“演示数据”切换到“免费行情”，并打开“数据源”查看每个来源的配置、时间和降级状态。首次刷新会下载多年日线、上市名单、利率和可选 SEC 基本面，可能需要数分钟；失败时不会删除上一份有效快照。命令行也可执行 `make live`。
 
 完全零密钥时仍可使用演示数据以及 Yahoo、Nasdaq Trader、美国财政部日线链路。注册免费的 [Alpaca Basic](https://alpaca.markets/) 和 [Twelve Data Basic](https://twelvedata.com/) 后，把密钥只写入本地 `.env`，即可启用 IEX 实时行情和备用报价；SEC 只要求在 `SEC_USER_AGENT` 中填写“应用名 联系邮箱”。详细配置和限流恢复见 [运行与维护](docs/operations.md)。
+
+“AI 投研”使用 `third_party/tradingagents` 中固定版本的原生 TradingAgents 引擎和独立 Python 环境。模型供应商、模型名称与 API key 继续按 TradingAgents 原生环境变量配置，Northstar 页面不接收或保存密钥。安装与状态检查见 [TradingAgents 独立环境](docs/operations.md#tradingagents-独立环境)。
 
 ## 数据原则
 

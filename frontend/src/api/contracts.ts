@@ -9,6 +9,7 @@ export type ProviderState =
   | "unconfigured";
 export type QuoteLatency = "realtime" | "delayed" | "stale" | "unavailable";
 export type MarketSession = "pre" | "regular" | "post" | "closed";
+export type AiResearchAnalyst = "market" | "social" | "news" | "fundamentals";
 
 export interface ProviderHealth {
   provider: string;
@@ -99,6 +100,33 @@ export interface Run {
   progress: number;
   result_id?: string | null;
   error?: ErrorBody | null;
+}
+
+export interface AiResearchStatus {
+  source_installed: boolean;
+  environment_ready: boolean;
+  upstream_version: string;
+  upstream_commit: string;
+  message: string;
+}
+
+export interface AiResearchRequest {
+  ticker: string;
+  analysis_date: string;
+  depth: number;
+  analysts: AiResearchAnalyst[];
+}
+
+export interface AiResearchResult {
+  result_id: string;
+  ticker: string;
+  analysis_date: string;
+  depth: number;
+  analysts: AiResearchAnalyst[];
+  signal: string;
+  final_decision: string;
+  sections: Record<string, string>;
+  complete_report: string;
 }
 
 export interface MarketOverview {

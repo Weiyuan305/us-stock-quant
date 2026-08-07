@@ -1,4 +1,8 @@
 import type {
+  AiResearchAnalyst,
+  AiResearchRequest,
+  AiResearchResult,
+  AiResearchStatus,
   BacktestSummary,
   DataMode,
   DataStatus,
@@ -62,6 +66,13 @@ function requiredString(value: unknown, label: string): string {
 function requiredNumber(value: unknown, label: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new ApiError(500, "invalid_response", `${label} is not a finite number.`);
+  }
+  return value;
+}
+
+function requiredBoolean(value: unknown, label: string): boolean {
+  if (typeof value !== "boolean") {
+    throw new ApiError(500, "invalid_response", `${label} is not a boolean.`);
   }
   return value;
 }
@@ -131,6 +142,60 @@ function decodeAlert(value: unknown): MarketAlert {
   };
 }
 
+const AI_ANALYSTS = new Set<AiResearchAnalyst>(["market", "social", "news", "fundamentals"]);
+const AI_SECTION_KEYS = new Set([
+  "market_report",
+  "sentiment_report",
+  "news_report",
+  "fundamentals_report",
+  "investment_plan",
+  "trader_investment_plan",
+  "final_trade_decision",
+  "risk_aggressive_history",
+  "risk_neutral_history",
+  "risk_conservative_history",
+  "risk_judge_decision",
+]);
+
+function decodeAiResearchStatus(value: unknown): AiResearchStatus {
+  requiredObject(value, "AI research status");
+  return {
+    source_installed: requiredBoolean(value.source_installed, "AI research status.source_installed"),
+    environment_ready: requiredBoolean(value.environment_ready, "AI research status.environment_ready"),
+    upstream_version: requiredString(value.upstream_version, "AI research status.upstream_version"),
+    upstream_commit: requiredString(value.upstream_commit, "AI research status.upstream_commit"),
+    message: requiredString(value.message, "AI research status.message"),
+  };
+}
+
+function decodeAiResearchResult(value: unknown): AiResearchResult {
+  requiredObject(value, "AI research result");
+  requiredObject(value.sections, "AI research result.sections");
+  const analysts = requiredArray(value.analysts, "AI research result.analysts").map((item) => {
+    const analyst = requiredString(item, "AI research result.analyst") as AiResearchAnalyst;
+    if (!AI_ANALYSTS.has(analyst)) {
+      throw new ApiError(500, "invalid_response", "AI research result contains an unknown analyst.");
+    }
+    return analyst;
+  });
+  const sections = Object.fromEntries(
+    Object.entries(value.sections)
+      .filter(([key]) => AI_SECTION_KEYS.has(key))
+      .map(([key, content]) => [key, requiredString(content, `AI research result.sections.${key}`)]),
+  );
+  return {
+    result_id: requiredString(value.result_id, "AI research result.result_id"),
+    ticker: requiredString(value.ticker, "AI research result.ticker"),
+    analysis_date: requiredString(value.analysis_date, "AI research result.analysis_date"),
+    depth: requiredNumber(value.depth, "AI research result.depth"),
+    analysts,
+    signal: requiredString(value.signal, "AI research result.signal"),
+    final_decision: requiredString(value.final_decision, "AI research result.final_decision"),
+    sections,
+    complete_report: requiredString(value.complete_report, "AI research result.complete_report"),
+  };
+}
+
 export class ApiClient {
   private dataMode: DataMode = "demo";
 
@@ -185,6 +250,21 @@ export class ApiClient {
   }
 
   health(signal?: AbortSignal) { return this.request<HealthResponse>("/api/v1/health", { signal }); }
+  async aiResearchStatus(signal?: AbortSignal): Promise<AiResearchStatus> {
+    return decodeAiResearchStatus(await this.request<unknown>("/api/v1/ai-research/status", { signal }));
+  }
+  async startAiResearch(input: AiResearchRequest): Promise<{ run_id: string; state: "queued" }> {
+    const payload = await this.post<unknown>("/api/v1/ai-research/runs", input);
+    requiredObject(payload, "AI research run");
+    return { run_id: requiredString(payload.run_id, "AI research run.run_id"), state: "queued" };
+  }
+  async aiResearchResult(resultId: string, signal?: AbortSignal): Promise<AiResearchResult> {
+    const payload = await this.request<unknown>(
+      `/api/v1/ai-research/results/${encodeURIComponent(resultId)}`,
+      { signal },
+    );
+    return decodeAiResearchResult(payload);
+  }
   async providerStatus(signal?: AbortSignal): Promise<ProviderStatusResponse> {
     const payload = await this.request<Record<string, unknown>>("/api/v1/providers/status", { signal });
     return {

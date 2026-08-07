@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.monitoring import MonitoringUniverseService
@@ -49,6 +50,7 @@ class Container:
         portfolios: PortfolioService,
         backtests: BacktestService,
         research: ResearchService,
+        ai_research: TradingAgentsService,
         runs: RunManager,
         settings: ProviderSettings,
         quote_hub: QuoteHub,
@@ -65,6 +67,7 @@ class Container:
         self.portfolios = portfolios
         self.backtests = backtests
         self.research = research
+        self.ai_research = ai_research
         self.runs = runs
         self.settings = settings
         self.quote_hub = quote_hub
@@ -81,6 +84,7 @@ class Container:
         project_root: Path | None = None,
         inline_runs: bool = True,
         provider_settings: ProviderSettings | None = None,
+        ai_research_service: TradingAgentsService | None = None,
     ) -> Container:
         root = project_root or Path(__file__).resolve().parents[4]
         runtime_path.mkdir(parents=True, exist_ok=True)
@@ -155,6 +159,7 @@ class Container:
             portfolios=portfolios,
             backtests=backtests,
             research=ResearchService(database, data, screenings, backtests),
+            ai_research=ai_research_service or TradingAgentsService(root),
             runs=RunManager(database, inline=inline_runs),
             settings=settings,
             quote_hub=quote_hub,

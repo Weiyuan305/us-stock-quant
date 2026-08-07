@@ -1,0 +1,85 @@
+.ai-research-page { display: grid; gap: 28px; }
+.ai-research-heading { padding-bottom: 14px; }
+.ai-research-heading .lede { max-width: 720px; }
+
+.ai-engine-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 22px 24px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-large);
+  background: var(--color-surface);
+}
+.engine-status-dot { flex: 0 0 auto; width: 11px; height: 11px; margin-top: 7px; border-radius: 50%; background: var(--color-warning); box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-warning) 12%, transparent); }
+.engine-ready .engine-status-dot { background: var(--color-positive); box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-positive) 12%, transparent); }
+.ai-engine-status h2 { margin: 0; font-size: 20px; letter-spacing: -.025em; }
+.ai-engine-status p:not(.section-kicker) { margin: 5px 0; color: var(--color-secondary); font-size: 14px; }
+.ai-engine-status small { color: var(--color-tertiary); font-size: 11px; }
+
+.ai-workspace { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(300px, .65fr); gap: 20px; align-items: start; }
+.ai-analysis-form, .ai-run-column, .ai-report { border: 1px solid var(--color-line); border-radius: var(--radius-large); background: var(--color-surface); }
+.ai-analysis-form { display: grid; gap: 24px; padding: 28px; }
+.ai-analysis-form .section-heading { align-items: flex-start; }
+.ai-analysis-form .section-heading h2 { margin: 0; font-size: 28px; letter-spacing: -.04em; }
+.ai-analysis-form .section-heading > p { max-width: 320px; margin: 0; color: var(--color-secondary); font-size: 12px; text-align: right; }
+.ai-primary-fields { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+.ai-primary-fields label { display: grid; gap: 7px; color: var(--color-secondary); font-size: 12px; font-weight: 600; }
+.ai-primary-fields input, .ai-primary-fields select { width: 100%; min-height: 46px; padding: 0 13px; border: 1px solid var(--color-line); border-radius: var(--radius-small); color: var(--color-ink); background: var(--color-page); }
+.ai-analyst-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0; padding: 0; border: 0; }
+.ai-analyst-grid legend { margin-bottom: 9px; color: var(--color-secondary); font-size: 12px; font-weight: 600; }
+.ai-analyst-grid label { display: flex; min-height: 66px; align-items: center; gap: 11px; padding: 11px 13px; border: 1px solid var(--color-line); border-radius: var(--radius-medium); cursor: pointer; }
+.ai-analyst-grid input { width: 18px; height: 18px; accent-color: var(--color-accent); }
+.ai-analyst-grid span { display: grid; }
+.ai-analyst-grid strong { font-size: 13px; }
+.ai-analyst-grid small { color: var(--color-secondary); font-size: 10px; }
+.ai-submit { min-height: 48px; border: 0; border-radius: 999px; color: white; background: var(--color-accent); font-weight: 600; cursor: pointer; }
+.ai-submit:hover { background: var(--color-accent-pressed); }
+.ai-submit:disabled { cursor: not-allowed; opacity: .45; }
+.ai-disclaimer, .ai-inline-error { margin: -10px 0 0; color: var(--color-secondary); font-size: 11px; text-align: center; }
+.ai-inline-error { color: var(--color-negative); }
+
+.ai-run-column { min-height: 360px; padding: 18px; }
+.ai-run-column .run-progress { border: 0; background: var(--color-page); }
+.ai-empty-result { display: grid; min-height: 320px; align-content: center; justify-items: center; padding: 24px; text-align: center; }
+.ai-empty-result span { color: var(--color-tertiary); font-size: 34px; }
+.ai-empty-result h2 { margin: 12px 0 5px; font-size: 20px; }
+.ai-empty-result p { max-width: 300px; margin: 0; color: var(--color-secondary); font-size: 12px; }
+.ai-run-error { padding: 18px; border-radius: var(--radius-medium); color: var(--color-negative); background: color-mix(in srgb, var(--color-negative) 8%, transparent); }
+.ai-run-error p { margin: 5px 0 0; font-size: 13px; }
+
+.ai-report { overflow: hidden; }
+.ai-report > header { display: flex; justify-content: space-between; gap: 20px; align-items: center; padding: 28px; border-bottom: 1px solid var(--color-line); }
+.ai-report h2 { margin: 0; font-size: 30px; letter-spacing: -.04em; }
+.ai-report header p:not(.section-kicker) { margin: 5px 0 0; color: var(--color-secondary); font-size: 12px; }
+.ai-signal { padding: 8px 13px; border-radius: 999px; color: var(--color-positive); background: color-mix(in srgb, var(--color-positive) 10%, transparent); font-size: 14px; font-weight: 700; }
+.ai-final-decision, .ai-native-sections pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--font-system); }
+.ai-final-decision { padding: 28px; color: var(--color-ink); font-size: 15px; line-height: 1.65; }
+.ai-native-sections { border-top: 1px solid var(--color-line); }
+.ai-native-sections details { border-bottom: 1px solid var(--color-line); }
+.ai-native-sections summary { min-height: 54px; padding: 16px 28px; color: var(--color-ink); font-size: 14px; font-weight: 600; cursor: pointer; }
+.ai-native-sections pre { max-height: 520px; overflow: auto; padding: 0 28px 28px; color: var(--color-secondary); font-size: 13px; line-height: 1.7; }
+.ai-report footer { padding: 18px 28px; color: var(--color-secondary); background: var(--color-page); font-size: 11px; }
+
+@media (max-width: 980px) {
+  .ai-workspace { grid-template-columns: 1fr; }
+  .ai-run-column { min-height: auto; }
+  .ai-empty-result { min-height: 220px; }
+}
+
+@media (max-width: 640px) {
+  .ai-research-page { gap: 18px; }
+  .ai-engine-status { padding: 18px; border-radius: var(--radius-medium); }
+  .ai-analysis-form { padding: 20px 16px; border-radius: var(--radius-medium); }
+  .ai-analysis-form .section-heading { display: grid; gap: 8px; }
+  .ai-analysis-form .section-heading > p { text-align: left; }
+  .ai-primary-fields, .ai-analyst-grid { grid-template-columns: 1fr; }
+  .ai-analyst-grid label { min-height: 60px; }
+  .ai-report { border-radius: var(--radius-medium); }
+  .ai-report > header { align-items: flex-start; padding: 22px 18px; }
+  .ai-report h2 { font-size: 25px; }
+  .ai-final-decision { padding: 22px 18px; font-size: 14px; }
+  .ai-native-sections summary { padding: 15px 18px; }
+  .ai-native-sections pre { padding: 0 18px 22px; }
+  .ai-report footer { padding: 16px 18px; }
+}
