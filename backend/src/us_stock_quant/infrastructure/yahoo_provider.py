@@ -33,7 +33,10 @@ class YahooProvider:
                     "volume",
                 ]
             )
-        frame = raw.copy().reset_index()
+        frame = raw.copy()
+        if isinstance(frame.columns, pd.MultiIndex):
+            frame.columns = frame.columns.get_level_values(0)
+        frame = frame.reset_index()
         date_column = frame.columns[0]
         adjusted = "Adj Close" if "Adj Close" in frame else "Close"
         mapped = pd.DataFrame(

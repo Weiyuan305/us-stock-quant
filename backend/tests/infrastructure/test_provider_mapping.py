@@ -35,6 +35,29 @@ def test_yahoo_history_mapping_normalizes_columns_dates_and_duplicates() -> None
     assert mapped["ticker"].unique().tolist() == ["AAPL"]
 
 
+def test_yahoo_history_mapping_accepts_single_ticker_multiindex_columns() -> None:
+    raw = pd.DataFrame(
+        [[100.5, 101.0, 102.0, 98.0, 99.0, 1_000]],
+        index=pd.to_datetime(["2026-08-05"]),
+        columns=pd.MultiIndex.from_tuples(
+            [
+                ("Adj Close", "AAPL"),
+                ("Close", "AAPL"),
+                ("High", "AAPL"),
+                ("Low", "AAPL"),
+                ("Open", "AAPL"),
+                ("Volume", "AAPL"),
+            ]
+        ),
+    )
+
+    mapped = YahooProvider.map_history("AAPL", raw)
+
+    assert mapped.loc[0, "open"] == 99.0
+    assert mapped.loc[0, "adjusted_close"] == 100.5
+    assert mapped.loc[0, "ticker"] == "AAPL"
+
+
 def test_sp500_mapping_handles_wikipedia_and_historical_shapes() -> None:
     current = pd.DataFrame(
         {"Symbol": ["BRK.B", "AAPL"], "GICS Sector": ["Financials", "Information Technology"]}
