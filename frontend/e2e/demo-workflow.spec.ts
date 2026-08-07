@@ -15,8 +15,10 @@ test("@desktop demo supports decisions screening stock portfolio and research", 
   await page.getByRole("button", { name: "周线" }).click();
 
   await page.getByRole("link", { name: "我的持仓" }).first().click();
-  await page.getByLabel("CSV 持仓").fill("ticker,shares,cost_basis\nAAPL,10,180\nMSFT,8,400\nNVDA,6,120");
-  await page.getByRole("button", { name: "检查并分析" }).click();
+  await page.getByLabel("第 1 行股票代码").fill("AAPL");
+  await page.getByLabel("第 1 行持有数量").fill("10");
+  await page.getByLabel("第 1 行平均成本").fill("180");
+  await page.getByRole("button", { name: "保存并分析" }).click();
   await expect(page.getByRole("heading", { name: "风险总览" })).toBeVisible();
   await expect(page.getByRole("region", { name: "持仓相关性矩阵" })).toBeVisible();
 
@@ -39,4 +41,12 @@ test("@iphone layout keeps primary navigation usable without horizontal page ove
   await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
   const overflows = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
   expect(overflows).toBe(false);
+
+  await page.getByRole("link", { name: "我的持仓" }).last().click();
+  await expect(page.getByRole("tab", { name: "手动填写" })).toBeVisible();
+  await expect(page.getByLabel("第 1 行股票代码")).toBeVisible();
+  const portfolioOverflows = await page.evaluate(
+    () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
+  );
+  expect(portfolioOverflows).toBe(false);
 });

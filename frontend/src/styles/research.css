@@ -28,6 +28,153 @@
   scroll-margin-top: 88px;
 }
 
+.portfolio-name-field {
+  display: grid;
+  max-width: 360px;
+  gap: 7px;
+  margin-bottom: 18px;
+  color: var(--ink-secondary);
+  font-size: .74rem;
+  font-weight: 650;
+}
+
+.portfolio-name-field input,
+.position-field input,
+.table-paste-field textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  outline: none;
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
+  color: var(--ink);
+  font: inherit;
+  transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+}
+
+.portfolio-name-field input,
+.position-field input { padding: 0 13px; }
+
+.portfolio-name-field input:focus,
+.position-field input:focus,
+.table-paste-field textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+.import-method-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border-radius: 15px;
+  background: var(--surface-muted);
+}
+
+.import-method-tabs button {
+  min-width: 0;
+  min-height: 44px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--ink-secondary);
+  font: inherit;
+  font-size: .78rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.import-method-tabs button[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 1px 8px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.import-method-tabs small {
+  display: inline-block;
+  margin-left: 7px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: .58rem;
+  vertical-align: 1px;
+}
+
+.import-method-panel {
+  margin-top: 12px;
+  padding: 18px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--surface-muted) 56%, transparent);
+}
+
+.manual-import-copy p,
+.table-import-method p,
+.screenshot-import-placeholder p,
+.confirmation-heading p {
+  margin: 4px 0 0;
+  color: var(--ink-secondary);
+  font-size: .78rem;
+  line-height: 1.55;
+}
+
+.table-import-method { display: grid; gap: 14px; }
+.table-paste-field { display: grid; gap: 7px; color: var(--ink-secondary); font-size: .72rem; font-weight: 650; }
+.table-paste-field textarea { min-height: 116px; padding: 12px 13px; resize: vertical; font-family: var(--font-mono); font-size: .78rem; line-height: 1.55; }
+.table-import-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.file-picker-button {
+  display: inline-grid;
+  min-height: 44px;
+  place-items: center;
+  padding: 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: .78rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+.file-picker-button input { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.selected-filename { color: var(--ink-secondary); font-size: .72rem; }
+
+.screenshot-import-placeholder {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+}
+.screenshot-placeholder-icon { display: grid; width: 48px; height: 48px; place-items: center; border-radius: 14px; background: var(--accent-soft); color: var(--accent); font-size: 1.25rem; }
+.screenshot-import-placeholder button { min-height: 44px; border: 1px solid var(--border); border-radius: 999px; padding: 0 16px; background: var(--surface-muted); color: var(--ink-tertiary); font: inherit; font-size: .72rem; }
+
+.confirmation-heading { display: flex; justify-content: space-between; gap: 20px; align-items: end; margin: 26px 0 10px; }
+.confirmation-heading > div { display: flex; gap: 8px; align-items: center; }
+.confirmation-heading span { padding: 3px 7px; border-radius: 999px; background: var(--surface-muted); color: var(--ink-secondary); font-size: .66rem; }
+
+.position-editor-head,
+.position-editor-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(100px, .72fr) minmax(130px, .82fr) 44px;
+  gap: 10px;
+  min-width: 0;
+}
+.position-editor-head { padding: 0 8px 7px; color: var(--ink-tertiary); font-size: .66rem; }
+.position-editor-body { display: grid; gap: 8px; }
+.position-editor-row { padding: 10px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); }
+.position-field { display: grid; min-width: 0; gap: 5px; }
+.position-field > span { display: none; color: var(--ink-tertiary); font-size: .64rem; }
+.position-field input { font-size: .86rem; font-weight: 580; }
+.position-field.has-error input { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.position-field small { color: var(--danger); font-size: .65rem; line-height: 1.3; }
+.position-remove-button { width: 44px; height: 44px; border: 0; border-radius: 12px; background: transparent; color: var(--ink-tertiary); font-size: 1.35rem; cursor: pointer; }
+.position-remove-button:hover { background: var(--danger-soft); color: var(--danger); }
+.position-add-button { display: inline-flex; min-height: 44px; gap: 7px; align-items: center; margin-top: 8px; border: 0; background: transparent; color: var(--accent); font: inherit; font-size: .78rem; font-weight: 680; cursor: pointer; }
+.position-editor + .validation-stack { margin-bottom: 14px; }
+.import-card > .primary-button { margin-top: 18px; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+
 .import-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(220px, .42fr);
@@ -311,9 +458,21 @@
   .method-warning { display: block; }
   .risk-warning p,
   .method-warning p { margin-top: 5px; }
+  .screenshot-import-placeholder { grid-template-columns: 48px minmax(0, 1fr); }
+  .screenshot-import-placeholder button { grid-column: 1 / -1; width: 100%; }
 }
 
 @media (max-width: 430px) {
+  .import-method-tabs { grid-template-columns: 1fr; }
+  .import-method-tabs small { float: right; }
+  .import-method-panel { padding: 14px; }
+  .confirmation-heading { display: block; }
+  .position-editor-head { display: none; }
+  .position-editor-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 44px; }
+  .position-field:first-child { grid-column: 1 / 3; }
+  .position-field > span { display: block; }
+  .position-remove-button { grid-column: 3; grid-row: 1; align-self: end; }
+  .table-import-actions > * { width: 100%; }
   .portfolio-actions article { grid-template-columns: auto 1fr; }
   .portfolio-actions p { grid-column: 1 / -1; }
   .integrity-strip,

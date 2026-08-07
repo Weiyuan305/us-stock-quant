@@ -2,7 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiProvider } from "../../app/ApiProvider";
 import type { ApiClient } from "../../api/client";
-import { parsePortfolioCsv, PortfolioPage } from "./PortfolioPage";
+import { PortfolioPage } from "./PortfolioPage";
 
 const analysis = {
   portfolio_id: "portfolio-1",
@@ -24,15 +24,6 @@ const analysis = {
   cash_weight: 0.1,
 };
 
-it("keeps valid CSV positions when another row is malformed", () => {
-  const parsed = parsePortfolioCsv("ticker,shares,cost_basis\nAAPL,12,188.5\nbad row\nMSFT,5,");
-  expect(parsed.positions).toEqual([
-    { ticker: "AAPL", shares: 12, cost_basis: 188.5 },
-    { ticker: "MSFT", shares: 5 },
-  ]);
-  expect(parsed.errors).toHaveLength(1);
-});
-
 it("imports editable positions and explains portfolio risk without trading controls", async () => {
   const user = userEvent.setup();
   let imported: unknown;
@@ -40,24 +31,21 @@ it("imports editable positions and explains portfolio risk without trading contr
     defaultPortfolio: async () => ({ portfolio: null }),
     importPortfolio: async (input: unknown) => {
       imported = input;
-      return { id: "portfolio-1", name: "我的组合", mode: "demo", invalid_tickers: ["FAKE"] };
+      return { id: "portfolio-1", name: "我的组合", mode: "demo", invalid_tickers: [] };
     },
     portfolioAnalysis: async () => analysis,
   } as unknown as ApiClient;
   render(<ApiProvider client={client}><PortfolioPage /></ApiProvider>);
 
-  const input = await screen.findByLabelText("CSV 持仓");
-  await user.clear(input);
-  await user.type(input, "ticker,shares,cost_basis\nAAPL,12,188.5\nFAKE,3,10\ninvalid");
-  await user.click(screen.getByRole("button", { name: "检查并分析" }));
+  await user.type(await screen.findByLabelText("第 1 行股票代码"), "AAPL");
+  await user.type(screen.getByLabelText("第 1 行持有数量"), "12");
+  await user.type(screen.getByLabelText("第 1 行平均成本"), "188.5");
+  await user.click(screen.getByRole("button", { name: "保存并分析" }));
 
-  expect(await screen.findByText(/未识别代码：FAKE/)).toBeInTheDocument();
+  expect(await screen.findByText("风险总览")).toBeInTheDocument();
   expect(imported).toEqual({
     name: "我的组合",
-    positions: [
-      { ticker: "AAPL", shares: 12, cost_basis: 188.5 },
-      { ticker: "FAKE", shares: 3, cost_basis: 10 },
-    ],
+    positions: [{ ticker: "AAPL", shares: 12, cost_basis: 188.5 }],
   });
   for (const label of ["风险总览", "持仓与行业暴露", "相关性矩阵", "风险贡献", "建议动作", "预计换手"]) {
     expect(screen.getByText(label)).toBeInTheDocument();

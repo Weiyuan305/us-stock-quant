@@ -5,27 +5,7 @@ import { CorrelationMatrix } from "../../components/CorrelationMatrix";
 import { MetricTile } from "../../components/MetricTile";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
 import { useRemote } from "../../api/useRemote";
-
-const STARTER_CSV = "ticker,shares,cost_basis\nAAPL,10,\nMSFT,8,";
-
-export function parsePortfolioCsv(value: string): { positions: PortfolioInput["positions"]; errors: string[] } {
-  const positions: PortfolioInput["positions"] = [];
-  const errors: string[] = [];
-  value.split(/\r?\n/).forEach((line, index) => {
-    const trimmed = line.trim();
-    if (!trimmed || (index === 0 && /^ticker\s*,/i.test(trimmed))) return;
-    const [rawTicker = "", rawShares = "", rawCost = ""] = trimmed.split(",").map((item) => item.trim());
-    const ticker = rawTicker.toUpperCase().replace(".", "-");
-    const shares = Number(rawShares);
-    const cost = rawCost === "" ? undefined : Number(rawCost);
-    if (!/^[A-Z][A-Z0-9-]{0,15}$/.test(ticker) || !Number.isFinite(shares) || shares <= 0 || (cost !== undefined && (!Number.isFinite(cost) || cost <= 0))) {
-      errors.push(`第 ${index + 1} 行格式无效：${trimmed}`);
-      return;
-    }
-    positions.push({ ticker, shares, ...(cost === undefined ? {} : { cost_basis: cost }) });
-  });
-  return { positions, errors };
-}
+import { PortfolioImportPanel } from "./PortfolioImportPanel";
 
 function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
 
@@ -42,58 +22,46 @@ export function PortfolioPage() {
     return { portfolio, analysis };
   }, [api]);
   const remote = useRemote(initial, [initial]);
-  const [name, setName] = useState("我的组合");
-  const [csv, setCsv] = useState(STARTER_CSV);
   const [analysis, setAnalysis] = useState<PortfolioAnalysis | null>(null);
   const [messages, setMessages] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!remote.data) return;
-    if (remote.data.portfolio) {
-      setName(remote.data.portfolio.name);
-      setCsv(["ticker,shares,cost_basis", ...remote.data.portfolio.positions.map((position) => `${position.ticker},${position.shares},${position.cost_basis ?? ""}`)].join("\n"));
-    }
     setAnalysis(remote.data.analysis);
   }, [remote.data]);
 
-  const submit = async () => {
-    const parsed = parsePortfolioCsv(csv);
-    if (parsed.positions.length === 0) {
-      setMessages(parsed.errors.length ? parsed.errors : ["请至少填写一笔有效持仓。"]);
-      return;
-    }
+  const submit = async (input: PortfolioInput) => {
     setSubmitting(true);
-    setMessages(parsed.errors);
+    setMessages([]);
     try {
-      const imported = await api.importPortfolio({ name: name.trim() || "我的组合", positions: parsed.positions });
+      const imported = await api.importPortfolio(input);
       const next = await api.portfolioAnalysis(imported.id);
       setAnalysis(next);
-      setMessages([...parsed.errors, ...(imported.invalid_tickers.length ? [`未识别代码：${imported.invalid_tickers.join("、")}。这些行未进入分析。`] : [])]);
+      setMessages(imported.invalid_tickers.length
+        ? [`未识别代码：${imported.invalid_tickers.join("、")}。这些行未进入分析。`]
+        : []);
     } catch (error) {
-      setMessages([...parsed.errors, error instanceof Error ? error.message : "组合分析失败。"]);
+      setMessages([error instanceof Error ? error.message : "组合分析失败。"]);
     } finally {
       setSubmitting(false);
     }
   };
 
   if (remote.loading) return <main className="page-shell"><LoadingState label="正在读取持仓" /></main>;
-  if (remote.error) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
+  if (remote.error || !remote.data) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
 
   return (
     <main className="page-shell portfolio-page" id="main-content">
       <header className="page-heading portfolio-heading"><div><p className="eyebrow">PORTFOLIO · LOCAL ONLY</p><h1>先看风险，<br />再谈收益。</h1><p className="lede">持仓只保存在本机，用于暴露、相关性与调仓研究；系统不会连接券商或执行真实交易。</p></div></header>
 
-      <section className="priority-section import-card" aria-labelledby="import-heading">
-        <div className="section-heading"><div><p className="section-kicker">01 · IMPORT</p><h2 id="import-heading">导入并检查持仓</h2></div><p>支持从表格复制 CSV；错误行不会丢掉其余有效持仓。</p></div>
-        <div className="import-grid">
-          <label>组合名称<input value={name} onChange={(event) => setName(event.target.value)} /></label>
-          <label className="csv-field">CSV 持仓<textarea value={csv} onChange={(event) => setCsv(event.target.value)} rows={7} spellCheck={false} /></label>
-          <div className="import-help"><strong>格式</strong><code>ticker,shares,cost_basis</code><p>成本价可留空。美股代码会自动转成大写，BRK.B 会标准化为 BRK-B。</p></div>
-        </div>
-        {messages.length > 0 && <div className="validation-stack" role="status">{messages.map((message) => <p key={message}>{message}</p>)}</div>}
-        <button className="primary-button" type="button" disabled={submitting} onClick={submit}>{submitting ? "正在分析…" : "检查并分析"}</button>
-      </section>
+      <PortfolioImportPanel
+        initialName={remote.data.portfolio?.name ?? "我的组合"}
+        initialPositions={remote.data.portfolio?.positions ?? []}
+        submitting={submitting}
+        messages={messages}
+        onSubmit={submit}
+      />
 
       {analysis ? <PortfolioDiagnostics analysis={analysis} /> : <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>}
     </main>
