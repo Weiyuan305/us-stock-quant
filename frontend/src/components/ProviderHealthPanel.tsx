@@ -36,11 +36,14 @@ const stateLabels = {
 } as const;
 
 const messageLabels: Record<string, string> = {
+  "Active live snapshot": "当前多来源快照正常",
   "No successful live snapshot is active yet": "尚无已完成的免费行情快照",
   "Add a declared SEC user agent": "填写 SEC User-Agent 后启用公司基本面",
   "Add a declared SEC user agent to enable company facts":
     "填写 SEC User-Agent 后启用公司基本面",
   "IEX realtime feed": "IEX 实时行情已连接",
+  "Set Alpaca credentials to enable realtime quotes":
+    "配置 Alpaca 后启用 IEX 实时行情",
   "Add a Twelve Data credential to enable quote fallback":
     "配置 Twelve Data 后启用备用报价",
 };
