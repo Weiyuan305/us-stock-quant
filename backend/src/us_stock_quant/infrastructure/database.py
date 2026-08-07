@@ -41,6 +41,48 @@ def install_immutable_triggers(bind: Engine | Connection) -> None:
         _create_immutable_triggers(bind)
 
 
+def install_market_alert_triggers(bind: Engine | Connection) -> None:
+    def install(connection: Connection) -> None:
+        connection.execute(
+            text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_market_alerts_semantic_immutable
+                BEFORE UPDATE ON market_alerts
+                WHEN NEW.id IS NOT OLD.id
+                  OR NEW.ticker IS NOT OLD.ticker
+                  OR NEW.kind IS NOT OLD.kind
+                  OR NEW.severity IS NOT OLD.severity
+                  OR NEW.message IS NOT OLD.message
+                  OR NEW.threshold_json IS NOT OLD.threshold_json
+                  OR NEW.quote_json IS NOT OLD.quote_json
+                  OR NEW.provider IS NOT OLD.provider
+                  OR NEW.market_timestamp IS NOT OLD.market_timestamp
+                  OR NEW.created_at IS NOT OLD.created_at
+                BEGIN
+                    SELECT RAISE(ABORT, 'market_alerts payload is immutable');
+                END
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_market_alerts_delete_immutable
+                BEFORE DELETE ON market_alerts
+                BEGIN
+                    SELECT RAISE(ABORT, 'market_alerts is immutable');
+                END
+                """
+            )
+        )
+
+    if isinstance(bind, Engine):
+        with bind.begin() as connection:
+            install(connection)
+    else:
+        install(bind)
+
+
 class Database:
     def __init__(self, url: str) -> None:
         self.engine = create_engine(url, future=True, connect_args={"check_same_thread": False})
@@ -64,3 +106,4 @@ class Database:
             connection.execute(text("PRAGMA journal_mode=WAL"))
         Base.metadata.create_all(self.engine)
         install_immutable_triggers(self.engine)
+        install_market_alert_triggers(self.engine)

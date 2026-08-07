@@ -98,6 +98,38 @@ class PositionORM(Base):
     cost_basis: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
+class LatestQuoteORM(Base):
+    __tablename__ = "latest_quotes"
+    ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
+    price: Mapped[float] = mapped_column(Float)
+    bid: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ask: Mapped[float | None] = mapped_column(Float, nullable=True)
+    last_size: Mapped[float | None] = mapped_column(Float, nullable=True)
+    market_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    provider: Mapped[str] = mapped_column(String(40), index=True)
+    feed: Mapped[str] = mapped_column(String(40))
+    latency_state: Mapped[str] = mapped_column(String(16))
+    market_session: Mapped[str] = mapped_column(String(16))
+
+
+class MarketAlertORM(Base):
+    __tablename__ = "market_alerts"
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    kind: Mapped[str] = mapped_column(String(40), index=True)
+    severity: Mapped[str] = mapped_column(String(16))
+    message: Mapped[str] = mapped_column(Text)
+    threshold_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    quote_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    provider: Mapped[str] = mapped_column(String(40))
+    market_timestamp: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+
+
 class BacktestORM(Base):
     __tablename__ = "backtests"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

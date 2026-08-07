@@ -8,7 +8,11 @@ from sqlalchemy.exc import IntegrityError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import ExperimentManifest
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.repositories import UnitOfWork
+from us_stock_quant.infrastructure.repositories import (
+    MarketAlertRecord,
+    MarketAlertRepository,
+    UnitOfWork,
+)
 
 
 def test_experiment_and_signal_tables_reject_update_and_delete(tmp_path: Path) -> None:
@@ -93,3 +97,35 @@ def test_signal_outcome_is_unique_per_signal_and_horizon(tmp_path: Path) -> None
                 ),
                 {"now": now},
             )
+
+
+def test_market_alert_payload_is_append_only_but_may_be_resolved(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    created_at = datetime(2026, 8, 7, 14, 30, tzinfo=UTC)
+    repository = MarketAlertRepository(database)
+    repository.add(
+        MarketAlertRecord(
+            id="alert-1",
+            ticker="AAPL",
+            kind="daily_drop",
+            severity="warning",
+            message="AAPL crossed the configured daily-drop threshold.",
+            threshold={"daily_return_lte": -0.05},
+            quote={"price": 190.0},
+            provider="alpaca",
+            market_timestamp=created_at,
+            created_at=created_at,
+        )
+    )
+    repository.resolve("alert-1", created_at)
+
+    with pytest.raises(IntegrityError, match="immutable"):
+        with database.engine.begin() as connection:
+            connection.execute(
+                text("UPDATE market_alerts SET message='changed' WHERE id='alert-1'")
+            )
+
+    with pytest.raises(IntegrityError, match="immutable"):
+        with database.engine.begin() as connection:
+            connection.execute(text("DELETE FROM market_alerts WHERE id='alert-1'"))

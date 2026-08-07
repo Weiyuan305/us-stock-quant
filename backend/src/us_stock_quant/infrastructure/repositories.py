@@ -6,13 +6,25 @@ from types import TracebackType
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from us_stock_quant.domain.errors import ModeMismatchError
+from us_stock_quant.domain.market_data import (
+    MarketSession,
+    NormalizedQuote,
+    QuoteLatency,
+)
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import ExperimentManifest
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.orm import DataSnapshotORM, ExperimentORM, ScreeningORM
+from us_stock_quant.infrastructure.orm import (
+    DataSnapshotORM,
+    ExperimentORM,
+    LatestQuoteORM,
+    MarketAlertORM,
+    ScreeningORM,
+)
 
 
 def _aware(value: datetime) -> datetime:
@@ -29,6 +41,141 @@ class ScreeningRecord:
     payload: dict[str, Any]
     idempotency_key: str
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MarketAlertRecord:
+    id: str
+    ticker: str
+    kind: str
+    severity: str
+    message: str
+    threshold: dict[str, Any]
+    quote: dict[str, Any]
+    provider: str
+    market_timestamp: datetime
+    created_at: datetime
+    resolved_at: datetime | None = None
+
+
+class LatestQuoteRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def upsert(self, quote: NormalizedQuote) -> None:
+        values = {
+            "ticker": quote.ticker.upper().replace(".", "-"),
+            "price": quote.price,
+            "bid": quote.bid,
+            "ask": quote.ask,
+            "last_size": quote.last_size,
+            "market_timestamp": quote.market_timestamp,
+            "received_at": quote.received_at,
+            "provider": quote.provider,
+            "feed": quote.feed,
+            "latency_state": quote.latency_state.value,
+            "market_session": quote.market_session.value,
+        }
+        statement = sqlite_insert(LatestQuoteORM).values(**values)
+        statement = statement.on_conflict_do_update(
+            index_elements=[LatestQuoteORM.ticker],
+            set_={key: getattr(statement.excluded, key) for key in values if key != "ticker"},
+            where=statement.excluded.market_timestamp > LatestQuoteORM.market_timestamp,
+        )
+        with self.database.session_factory() as session:
+            session.execute(statement)
+            session.commit()
+
+    def get(self, ticker: str) -> NormalizedQuote | None:
+        with self.database.session_factory() as session:
+            row = session.get(LatestQuoteORM, ticker.upper().replace(".", "-"))
+            return self._to_domain(row) if row is not None else None
+
+    def list(self, tickers: list[str] | None = None) -> list[NormalizedQuote]:
+        statement = select(LatestQuoteORM).order_by(LatestQuoteORM.ticker)
+        if tickers is not None:
+            normalized = [ticker.upper().replace(".", "-") for ticker in tickers]
+            if not normalized:
+                return []
+            statement = statement.where(LatestQuoteORM.ticker.in_(normalized))
+        with self.database.session_factory() as session:
+            rows = session.scalars(statement).all()
+            return [self._to_domain(row) for row in rows]
+
+    @staticmethod
+    def _to_domain(row: LatestQuoteORM) -> NormalizedQuote:
+        return NormalizedQuote(
+            ticker=row.ticker,
+            price=row.price,
+            bid=row.bid,
+            ask=row.ask,
+            last_size=row.last_size,
+            market_timestamp=_aware(row.market_timestamp),
+            received_at=_aware(row.received_at),
+            provider=row.provider,
+            feed=row.feed,
+            latency_state=QuoteLatency(row.latency_state),
+            market_session=MarketSession(row.market_session),
+        )
+
+
+class MarketAlertRepository:
+    def __init__(self, database: Database) -> None:
+        self.database = database
+
+    def add(self, record: MarketAlertRecord) -> None:
+        with self.database.session_factory() as session:
+            session.add(
+                MarketAlertORM(
+                    id=record.id,
+                    ticker=record.ticker.upper().replace(".", "-"),
+                    kind=record.kind,
+                    severity=record.severity,
+                    message=record.message,
+                    threshold_json=record.threshold,
+                    quote_json=record.quote,
+                    provider=record.provider,
+                    market_timestamp=record.market_timestamp,
+                    created_at=record.created_at,
+                    resolved_at=record.resolved_at,
+                )
+            )
+            session.commit()
+
+    def list(self, *, active_only: bool = False) -> list[MarketAlertRecord]:
+        statement = select(MarketAlertORM).order_by(
+            MarketAlertORM.created_at.desc(), MarketAlertORM.id.desc()
+        )
+        if active_only:
+            statement = statement.where(MarketAlertORM.resolved_at.is_(None))
+        with self.database.session_factory() as session:
+            rows = session.scalars(statement).all()
+            return [self._to_domain(row) for row in rows]
+
+    def resolve(self, alert_id: str, resolved_at: datetime) -> None:
+        with self.database.session_factory() as session:
+            session.execute(
+                update(MarketAlertORM)
+                .where(MarketAlertORM.id == alert_id, MarketAlertORM.resolved_at.is_(None))
+                .values(resolved_at=resolved_at)
+            )
+            session.commit()
+
+    @staticmethod
+    def _to_domain(row: MarketAlertORM) -> MarketAlertRecord:
+        return MarketAlertRecord(
+            id=row.id,
+            ticker=row.ticker,
+            kind=row.kind,
+            severity=row.severity,
+            message=row.message,
+            threshold=dict(row.threshold_json),
+            quote=dict(row.quote_json),
+            provider=row.provider,
+            market_timestamp=_aware(row.market_timestamp),
+            created_at=_aware(row.created_at),
+            resolved_at=_aware(row.resolved_at) if row.resolved_at is not None else None,
+        )
 
 
 class SnapshotRepository:
