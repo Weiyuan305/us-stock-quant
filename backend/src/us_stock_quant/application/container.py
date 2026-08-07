@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from us_stock_quant.application.alerts import RiskAlertService
@@ -17,9 +18,11 @@ from us_stock_quant.application.services import (
     ScreeningService,
     StockService,
 )
+from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
+from us_stock_quant.infrastructure.e2e_quote_provider import E2EQuoteProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.repositories import (
     LatestQuoteRepository,
@@ -52,6 +55,7 @@ class Container:
         provider_health: ProviderHealthService,
         monitoring: MonitoringUniverseService,
         alert_repository: MarketAlertRepository,
+        realtime_enabled: bool,
     ) -> None:
         self.database = database
         self.data = data
@@ -67,6 +71,7 @@ class Container:
         self.provider_health = provider_health
         self.monitoring = monitoring
         self.alert_repository = alert_repository
+        self.realtime_enabled = realtime_enabled
 
     @classmethod
     def for_demo(
@@ -115,20 +120,32 @@ class Container:
         portfolios = PortfolioService(database, data, screenings)
         latest_quotes = LatestQuoteRepository(database)
         alert_repository = MarketAlertRepository(database)
-        alpaca = (
-            AlpacaQuoteProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
-            if settings.alpaca_api_key is not None
-            and settings.alpaca_secret_key is not None
-            else None
-        )
+        e2e_quotes = os.environ.get("NORTHSTAR_E2E_QUOTES") == "1"
+        if e2e_quotes:
+            alpaca = E2EQuoteProvider()
+        elif settings.alpaca_api_key is not None and settings.alpaca_secret_key is not None:
+            alpaca = AlpacaQuoteProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
+        else:
+            alpaca = None
         quote_hub = QuoteHub(
             alpaca,
             close_validator,
             latest_quotes,
             RiskAlertService(alert_repository),
         )
-        monitoring = MonitoringUniverseService(portfolios, screenings, quote_hub)
-        provider_health = ProviderHealthService(settings, data, latest_quotes, quote_hub)
+        monitoring = MonitoringUniverseService(
+            portfolios,
+            screenings,
+            quote_hub,
+            fixed_plan=MonitoringPlan(("AAPL", "MSFT", "COST"), ()) if e2e_quotes else None,
+        )
+        provider_health = ProviderHealthService(
+            settings,
+            data,
+            latest_quotes,
+            quote_hub,
+            realtime_configured=True if e2e_quotes else None,
+        )
         return cls(
             database=database,
             data=data,
@@ -144,6 +161,7 @@ class Container:
             provider_health=provider_health,
             monitoring=monitoring,
             alert_repository=alert_repository,
+            realtime_enabled=alpaca is not None,
         )
 
     def unit_of_work(self) -> UnitOfWork:

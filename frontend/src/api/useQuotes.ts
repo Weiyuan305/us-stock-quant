@@ -60,6 +60,16 @@ export function useQuotes(
     let unsubscribe: (() => void) | null = null;
     setConnectionState("connecting");
     setError(null);
+    const markOffline = () =>
+      setConnectionState((current) =>
+        current === "unconfigured" ? current : "reconnecting",
+      );
+    const markOnline = () =>
+      setConnectionState((current) =>
+        current === "unconfigured" ? current : "connecting",
+      );
+    window.addEventListener("offline", markOffline);
+    window.addEventListener("online", markOnline);
 
     Promise.all([
       client.providerStatus(controller.signal),
@@ -111,6 +121,8 @@ export function useQuotes(
     );
 
     return () => {
+      window.removeEventListener("offline", markOffline);
+      window.removeEventListener("online", markOnline);
       controller.abort();
       unsubscribe?.();
       stream?.close();

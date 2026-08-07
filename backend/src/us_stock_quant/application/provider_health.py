@@ -17,12 +17,14 @@ class ProviderHealthService:
         quotes: LatestQuoteRepository,
         quote_hub: Any,
         *,
+        realtime_configured: bool | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.settings = settings
         self.data = data
         self.quotes = quotes
         self.quote_hub = quote_hub
+        self.realtime_configured = realtime_configured
         self.clock = clock
 
     def status(self) -> dict[str, Any]:
@@ -41,8 +43,10 @@ class ProviderHealthService:
 
         sec_configured = self.settings.sec_user_agent is not None
         twelve_configured = self.settings.twelve_data_api_key is not None
-        alpaca_configured = bool(
-            self.settings.alpaca_api_key and self.settings.alpaca_secret_key
+        alpaca_configured = (
+            self.realtime_configured
+            if self.realtime_configured is not None
+            else bool(self.settings.alpaca_api_key and self.settings.alpaca_secret_key)
         )
 
         def daily(

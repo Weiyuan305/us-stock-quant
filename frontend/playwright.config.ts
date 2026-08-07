@@ -7,7 +7,7 @@ export default defineConfig({
   fullyParallel: false,
   reporter: "list",
   use: {
-    baseURL: "http://127.0.0.1:5173",
+    baseURL: "http://127.0.0.1:5183",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },
@@ -17,17 +17,17 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: ".venv/bin/uvicorn us_stock_quant.api.app:app --host 127.0.0.1 --port 8000",
+      command: "NORTHSTAR_E2E_QUOTES=1 .venv/bin/python -m us_stock_quant.cli --runtime ../runtime/e2e serve --host 127.0.0.1 --port 8011",
       cwd: "../backend",
-      url: "http://127.0.0.1:8000/api/v1/health",
-      reuseExistingServer: true,
+      url: "http://127.0.0.1:8011/api/v1/health",
+      reuseExistingServer: false,
       timeout: 120_000,
     },
     {
-      command: "npm run dev -- --port 5173",
+      command: "NORTHSTAR_API_TARGET=http://127.0.0.1:8011 npm run dev -- --port 5183",
       cwd: ".",
-      url: "http://127.0.0.1:5173",
-      reuseExistingServer: true,
+      url: "http://127.0.0.1:5183",
+      reuseExistingServer: false,
       timeout: 120_000,
     },
   ],

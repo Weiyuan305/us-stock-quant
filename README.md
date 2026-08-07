@@ -9,9 +9,10 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 - 动量、质量、估值、风险四组因子和 Top 20 目标组合；
 - 市场环境、持仓集中度、相关性、风险贡献和调仓建议；
 - 月频价格基线回测、因子实验、不可变实验账本和模拟信号日记；
-- 确定性的离线演示数据，以及网页内可切换的 Yahoo Finance 免费网络数据刷新。
+- 确定性的离线演示数据，以及 Yahoo Finance、Nasdaq Trader、SEC EDGAR、美国财政部、Alpaca IEX 与 Twelve Data 组成的可审计免费数据链路；
+- 最多 30 只股票的免费实时监控、来源健康状态、降级行情和风险提醒，榜单分数仍只由已确认的日线快照决定。
 
-系统不连接券商，不自动下单，也不承诺收益。免费 Yahoo 数据只适合个人研究；当前基本面不能用于历史回测。历史成分股参考仍可能缺少已退市证券的完整价格历史，报告会明确显示覆盖率。
+系统不连接券商，不自动下单，也不承诺收益。当前免费数据配置仅面向个人研究，不能等同于全市场 SIP 行情；当前基本面不能用于历史回测。历史成分股参考仍可能缺少已退市证券的完整价格历史，报告会明确显示覆盖率。用于客户展示、私募或其他商业用途前，必须重新确认并采购相应的数据展示、再分发和专业使用授权。
 
 ## 本地环境
 
@@ -22,6 +23,7 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 cd /Users/weiyuan/jinrong/us-stock-quant
 /Users/weiyuan/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3 -m venv backend/.venv
 make install
+cp .env.example .env
 make db-upgrade
 make demo
 make verify
@@ -36,7 +38,9 @@ make web
 
 然后打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。完整离线演示模式不依赖购买 API。
 
-右上角可从“演示数据”切换到“免费行情”。首次刷新会下载多年价格与当前基本面，可能需要数分钟并受到 Yahoo 免费源限流；失败时系统仍停留在演示模式。命令行也可执行 `make live`。
+右上角可从“演示数据”切换到“免费行情”，并打开“数据源”查看每个来源的配置、时间和降级状态。首次刷新会下载多年日线、上市名单、利率和可选 SEC 基本面，可能需要数分钟；失败时不会删除上一份有效快照。命令行也可执行 `make live`。
+
+完全零密钥时仍可使用演示数据以及 Yahoo、Nasdaq Trader、美国财政部日线链路。注册免费的 [Alpaca Basic](https://alpaca.markets/) 和 [Twelve Data Basic](https://twelvedata.com/) 后，把密钥只写入本地 `.env`，即可启用 IEX 实时行情和备用报价；SEC 只要求在 `SEC_USER_AGENT` 中填写“应用名 联系邮箱”。详细配置和限流恢复见 [运行与维护](docs/operations.md)。
 
 ## 数据原则
 
@@ -44,6 +48,7 @@ make web
 - 数据缺少 1–3 个交易日时只允许查看缓存，超过 3 个交易日则阻止研究运行；
 - 单只股票异常只排除该股票并显示原因，不掩盖为有效数据；
 - 新快照先写入暂存区，校验通过后原子提升，失败时保留上一份有效快照；
+- 实时价格只更新观察与风险提示，不会在盘中悄悄重排已发布的选股结果；
 - 实验、信号及其事后结果不可修改或删除，研究备注单独追加。
 
 产品与技术设计见 [`docs/superpowers/specs/2026-08-06-us-stock-quant-mvp-design.md`](docs/superpowers/specs/2026-08-06-us-stock-quant-mvp-design.md)，逐项实现计划见 [`docs/superpowers/plans/2026-08-06-us-stock-quant-mvp.md`](docs/superpowers/plans/2026-08-06-us-stock-quant-mvp.md)。

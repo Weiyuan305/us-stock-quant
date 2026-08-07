@@ -31,7 +31,7 @@ def create_app(
         if auto_seed:
             container.data.ensure_demo()
         container.monitoring.refresh()
-        if container.settings.configuration_status()["alpaca"]:
+        if container.realtime_enabled:
             await container.quote_hub.start()
         try:
             yield

@@ -93,4 +93,23 @@ describe("useQuotes", () => {
     await waitFor(() => expect(result.current.connectionState).toBe("unconfigured"));
     expect(stream.connect).not.toHaveBeenCalled();
   });
+
+  it("marks browser disconnects as reconnecting without dropping the latest quote", async () => {
+    const stream = new FakeStream();
+    const client = fakeClient();
+    const streamFactory = () => stream;
+    const { result } = renderHook(() =>
+      useQuotes(["AAPL"], { client, streamFactory }),
+    );
+
+    await waitFor(() => expect(result.current.connectionState).toBe("connected"));
+    act(() => window.dispatchEvent(new Event("offline")));
+    expect(result.current.connectionState).toBe("reconnecting");
+    expect(result.current.quotes.AAPL.price).toBe(200);
+
+    act(() => window.dispatchEvent(new Event("online")));
+    expect(result.current.connectionState).toBe("connecting");
+    act(() => stream.emit({ type: "quote", quote: { ...AAPL, price: 201 } }));
+    expect(result.current.connectionState).toBe("connected");
+  });
 });

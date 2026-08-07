@@ -53,10 +53,15 @@ describe("QuoteStream", () => {
     });
     sockets[0].closeUnexpectedly();
 
+    expect(events.at(-1)).toMatchObject({
+      type: "provider_status",
+      provider: "alpaca",
+      state: "disconnected",
+    });
+
     await vi.advanceTimersByTimeAsync(1000);
 
     expect(sockets).toHaveLength(2);
-    expect(events.at(-1)?.type).toBe("quote");
     stream.close();
   });
 

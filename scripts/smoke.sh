@@ -8,7 +8,11 @@ curl -fsS -o /dev/null "${api_base}/health"
 curl -fsS -o /dev/null "${api_base}/data/status?mode=demo"
 curl -fsS -o /dev/null "${api_base}/market/overview?mode=demo"
 curl -fsS -o /dev/null "${api_base}/screenings/latest?mode=demo"
+curl -fsS -o /dev/null "${api_base}/providers/status"
+curl -fsS -o /dev/null "${api_base}/quotes?symbols=AAPL,MSFT"
+curl -fsS -o /dev/null "${api_base}/alerts?active_only=true"
 curl -fsS -o /dev/null "${web_base}/today"
+node scripts/verify-no-secret.mjs
 
 echo
-echo "Northstar smoke check passed: API, demo snapshot, screening, and web are reachable."
+echo "Northstar smoke check passed: API, providers, quotes, alerts, demo, and web are reachable."

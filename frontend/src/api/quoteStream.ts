@@ -81,6 +81,9 @@ export class QuoteStream implements QuoteStreamLike {
     socket.onclose = (event) => {
       if (this.socket === socket) this.socket = null;
       if (this.explicitlyClosed || event.code === 1000) return;
+      this.listeners.forEach((listener) =>
+        listener({ type: "provider_status", provider: "alpaca", state: "disconnected" }),
+      );
       const delay = reconnectDelays[
         Math.min(this.reconnectAttempt, reconnectDelays.length - 1)
       ];

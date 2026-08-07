@@ -6,13 +6,23 @@ from us_stock_quant.domain.market_data import MonitoringPlan, select_monitoring_
 
 
 class MonitoringUniverseService:
-    def __init__(self, portfolios: Any, screenings: Any, quote_hub: Any) -> None:
+    def __init__(
+        self,
+        portfolios: Any,
+        screenings: Any,
+        quote_hub: Any,
+        *,
+        fixed_plan: MonitoringPlan | None = None,
+    ) -> None:
         self.portfolios = portfolios
         self.screenings = screenings
         self.quote_hub = quote_hub
+        self.fixed_plan = fixed_plan
         self._current: MonitoringPlan | None = None
 
     def current_plan(self) -> MonitoringPlan:
+        if self.fixed_plan is not None:
+            return self.fixed_plan
         portfolio = self.portfolios.default() or {}
         position_weights: dict[str, float] = {}
         for position in portfolio.get("positions", []):
