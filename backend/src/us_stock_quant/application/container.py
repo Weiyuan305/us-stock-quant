@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.run_manager import RunManager
 from us_stock_quant.application.services import (
     BacktestService,
@@ -14,8 +15,14 @@ from us_stock_quant.application.services import (
 )
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
+from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.repositories import UnitOfWork
+from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
+from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
+from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
+from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
+from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
 
 
 class Container:
@@ -54,10 +61,34 @@ class Container:
         runtime_path.mkdir(parents=True, exist_ok=True)
         database = Database.from_path(runtime_path / "quant.sqlite3")
         database.initialize()
+        store = SnapshotStore(runtime_path / "snapshots")
+        demo_provider = DemoProvider(root / "data" / "demo" / "universe.json")
+        settings = ProviderSettings.load(root)
+        sec_provider = (
+            SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
+            if settings.sec_user_agent is not None
+            else None
+        )
+        close_validator = (
+            TwelveDataProvider(settings.twelve_data_api_key)
+            if settings.twelve_data_api_key is not None
+            else None
+        )
+        live_coordinator = DailySnapshotCoordinator(
+            database,
+            store,
+            demo_provider,
+            YahooProvider(),
+            NasdaqUniverseProvider(),
+            sec_provider,
+            TreasuryRateProvider(),
+            close_validator,
+        )
         data = DataService(
             database,
-            SnapshotStore(runtime_path / "snapshots"),
-            DemoProvider(root / "data" / "demo" / "universe.json"),
+            store,
+            demo_provider,
+            live_coordinator,
         )
         screenings = ScreeningService(database, data)
         backtests = BacktestService(database, data)

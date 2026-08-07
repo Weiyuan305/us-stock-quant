@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import asdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -13,8 +12,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.backtest import run_price_baseline_backtest
-from us_stock_quant.domain.calendar import TradingCalendar
-from us_stock_quant.domain.data_quality import classify_freshness
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.factors import compute_price_factors
 from us_stock_quant.domain.market_regime import MarketRegimeInputs, score_regime
@@ -48,7 +45,8 @@ from us_stock_quant.infrastructure.orm import (
 )
 from us_stock_quant.infrastructure.repositories import ScreeningRecord, UnitOfWork
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
-from us_stock_quant.infrastructure.yahoo_provider import ProviderError, YahooProvider
+
+from .data_coordinator import DailySnapshotCoordinator
 
 
 def jsonable(value: Any) -> Any:
@@ -61,12 +59,12 @@ class DataService:
         database: Database,
         store: SnapshotStore,
         demo_provider: DemoProvider,
-        yahoo_provider: YahooProvider | None = None,
+        live_coordinator: DailySnapshotCoordinator,
     ) -> None:
         self.database = database
         self.store = store
         self.demo_provider = demo_provider
-        self.yahoo_provider = yahoo_provider or YahooProvider()
+        self.live_coordinator = live_coordinator
 
     def ensure_demo(self) -> SnapshotRef:
         with UnitOfWork(self.database) as unit:
@@ -108,135 +106,7 @@ class DataService:
         return snapshot
 
     def refresh_live(self, *, years: int = 10) -> SnapshotRef:
-        if not 2 <= years <= 20:
-            raise ValueError("live history must be between 2 and 20 years")
-        symbols = sorted(
-            self.demo_provider.seed_payload["symbols"], key=lambda item: item["ticker"]
-        )
-        tickers = [str(item["ticker"]) for item in symbols]
-        today = datetime.now(UTC).date()
-        end = today + timedelta(days=1)
-        start = today - timedelta(days=round(365.25 * years))
-        bars = self.yahoo_provider.prices(tickers, start, end)
-        if bars.empty:
-            raise ProviderError("Yahoo returned no price history", retryable=True)
-
-        sectors = {str(item["ticker"]): str(item["sector"]) for item in symbols}
-        names = {str(item["ticker"]): str(item["name"]) for item in symbols}
-        bars = bars[bars["ticker"].isin(tickers)].copy()
-        bars["sector"] = bars["ticker"].map(sectors)
-        bars["adjusted_open"] = bars["open"]
-        bars = bars.sort_values(["session", "ticker"]).reset_index(drop=True)
-        exclusions: list[dict[str, str]] = []
-        usable: list[str] = []
-        for ticker in tickers:
-            count = int((bars["ticker"] == ticker).sum())
-            if count < 252:
-                exclusions.append(
-                    {
-                        "ticker": ticker,
-                        "code": "insufficient_live_history",
-                        "message": (
-                            f"Yahoo returned only {count} sessions; at least 252 are required."
-                        ),
-                    }
-                )
-            else:
-                usable.append(ticker)
-        if not usable:
-            raise ProviderError("Yahoo returned no stocks with sufficient history", retryable=True)
-        bars = bars[bars["ticker"].isin(usable)].reset_index(drop=True)
-        latest_session = pd.to_datetime(bars["session"]).max().date()
-
-        raw_fundamentals = (
-            self.yahoo_provider.fundamentals(usable).set_index("ticker").reindex(usable)
-        )
-        numeric = raw_fundamentals.apply(pd.to_numeric, errors="coerce")
-        safe_market_cap = numeric["market_cap"].replace(0, np.nan)
-        safe_revenue = numeric["revenue"].replace(0, np.nan)
-        fundamentals = pd.DataFrame(
-            {
-                "ticker": usable,
-                "observed_at": latest_session.isoformat(),
-                "return_on_equity": numeric["return_on_equity"].to_numpy(),
-                "net_margin": numeric["net_margin"].to_numpy(),
-                "free_cash_flow_margin": (numeric["free_cash_flow"] / safe_revenue).to_numpy(),
-                "debt_to_equity": numeric["debt_to_equity"].to_numpy(),
-                "earnings_yield": (numeric["earnings"] / safe_market_cap).to_numpy(),
-                "free_cash_flow_yield": (numeric["free_cash_flow"] / safe_market_cap).to_numpy(),
-            }
-        )
-        universe = pd.DataFrame(
-            [
-                {
-                    "ticker": ticker,
-                    "name": names[ticker],
-                    "sector": sectors[ticker],
-                    "start_date": start,
-                    "end_date": None,
-                }
-                for ticker in usable
-            ]
-        )
-
-        market_tickers = ["SPY", "QQQ", "^VIX", "^TNX"]
-        market_prices = self.yahoo_provider.prices(market_tickers, start, end)
-        series_names = {"SPY": "SPY", "QQQ": "QQQ", "^VIX": "VIX", "^TNX": "TNX"}
-        market_prices["series"] = market_prices["ticker"].map(series_names)
-        market = (
-            market_prices.dropna(subset=["series"])
-            .rename(columns={"adjusted_close": "value"})[["session", "series", "value"]]
-            .sort_values(["session", "series"])
-            .reset_index(drop=True)
-        )
-        missing_market = sorted(set(series_names.values()).difference(market["series"].unique()))
-        if missing_market:
-            raise ProviderError(
-                f"Yahoo market series are missing: {', '.join(missing_market)}", retryable=True
-            )
-
-        frames = {
-            "bars": bars,
-            "fundamentals": fundamentals,
-            "universe": universe,
-            "market": market,
-        }
-        frame_hashes = {}
-        for name, frame in frames.items():
-            digest = hashlib.sha256(pd.util.hash_pandas_object(frame, index=True).values.tobytes())
-            frame_hashes[name] = digest.hexdigest()
-        checksum = canonical_checksum(frame_hashes)
-        snapshot_id = f"live-{latest_session.isoformat()}-{checksum[:10]}"
-        with UnitOfWork(self.database) as unit:
-            existing = unit.snapshots.get(snapshot_id)
-        if existing is not None:
-            return existing
-
-        expected = TradingCalendar().latest_completed_session(datetime.now(UTC))
-        state = classify_freshness(expected, latest_session)
-        if state is DataState.FRESH and exclusions:
-            state = DataState.PARTIAL
-        staged = self.store.stage(
-            snapshot_id,
-            DataMode.LIVE,
-            frames,
-            {
-                "provider": "yahoo-finance-free",
-                "provider_version": "yfinance",
-                "dataset_checksum": checksum,
-                "latest_session": latest_session,
-                "symbol_count": len(usable),
-                "requested_symbol_count": len(tickers),
-                "exclusions": exclusions,
-                "history_start": start,
-            },
-        )
-        manifest = self.store.promote(staged)
-        snapshot = SnapshotRef(snapshot_id, DataMode.LIVE, latest_session, state)
-        with UnitOfWork(self.database) as unit:
-            unit.snapshots.add(snapshot, manifest, checksum, active=True)
-            unit.commit()
-        return snapshot
+        return self.live_coordinator.refresh(years=years)
 
     def active_snapshot(self, mode: DataMode | None = None) -> SnapshotRef:
         modes = [mode] if mode else [DataMode.DEMO, DataMode.LIVE]
@@ -282,6 +152,10 @@ class DataService:
             "latest_session": snapshot.latest_session,
             "created_at": manifest["created_at"],
             "provider": manifest["metadata"].get("provider"),
+            "providers": manifest["metadata"].get("providers", {}),
+            "crosscheck_status": manifest["metadata"].get("crosscheck_status"),
+            "fundamental_coverage": manifest["metadata"].get("fundamental_coverage"),
+            "macro_latest_date": manifest["metadata"].get("macro_latest_date"),
             "symbol_count": manifest["metadata"].get("symbol_count"),
             "partial_count": len(exclusions),
             "exclusions": exclusions,

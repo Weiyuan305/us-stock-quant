@@ -4,6 +4,7 @@ from pathlib import Path
 import pandas as pd
 
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.models import DataMode
 
@@ -31,26 +32,69 @@ class FakeYahooProvider:
         return pd.DataFrame(rows)
 
     def fundamentals(self, tickers):  # type: ignore[no-untyped-def]
+        raise AssertionError("Yahoo fundamentals must not be called")
+
+
+class FakeUniverseProvider:
+    def __init__(self, symbols):  # type: ignore[no-untyped-def]
+        self.symbols = symbols
+
+    def current(self):  # type: ignore[no-untyped-def]
+        return pd.DataFrame(
+            [{"ticker": item["ticker"], "active": True} for item in self.symbols]
+        )
+
+
+class FakeFundamentalProvider:
+    def fundamentals(self, tickers, decision_time, latest_prices):  # type: ignore[no-untyped-def]
         return pd.DataFrame(
             [
                 {
                     "ticker": ticker,
+                    "observed_at": decision_time,
+                    "available_at": decision_time,
                     "return_on_equity": 0.24,
                     "net_margin": 0.18,
-                    "free_cash_flow": 12,
+                    "free_cash_flow_margin": 0.12,
                     "debt_to_equity": 0.7,
-                    "market_cap": 200,
-                    "earnings": 15,
-                    "revenue": 100,
+                    "earnings_yield": 0.075,
+                    "free_cash_flow_yield": 0.06,
+                    "factor_coverage": 1.0,
+                    "provider": "sec-edgar",
                 }
                 for ticker in tickers
             ]
         )
 
 
+class FakeTreasuryProvider:
+    def rates(self, year):  # type: ignore[no-untyped-def]
+        return pd.DataFrame(
+            [
+                {"observation_date": f"{year}-08-06", "term": "3M", "value": 4.1},
+                {"observation_date": f"{year}-08-06", "term": "10Y", "value": 3.9},
+            ]
+        )
+
+
+class FakeCloseValidator:
+    def latest_closes(self, tickers):  # type: ignore[no-untyped-def]
+        return {}
+
+
 def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) -> None:
     container = Container.for_demo(tmp_path)
-    container.data.yahoo_provider = FakeYahooProvider()  # type: ignore[assignment]
+    seed = container.data.demo_provider
+    container.data.live_coordinator = DailySnapshotCoordinator(
+        container.database,
+        container.data.store,
+        seed,
+        FakeYahooProvider(),
+        FakeUniverseProvider(seed.seed_payload["symbols"]),
+        FakeFundamentalProvider(),
+        FakeTreasuryProvider(),
+        FakeCloseValidator(),
+    )
     try:
         snapshot = container.data.refresh_live(years=2)
         status = container.data.status(DataMode.LIVE)
@@ -58,7 +102,8 @@ def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) 
         fundamentals = container.data.read_frame("fundamentals", DataMode.LIVE)
 
         assert snapshot.mode is DataMode.LIVE
-        assert status["provider"] == "yahoo-finance-free"
+        assert status["provider"] == "multi-source-free"
+        assert status["providers"]["fundamentals"] == "sec-edgar"
         assert len(bars["ticker"].unique()) == 60
         assert fundamentals["free_cash_flow_margin"].notna().all()
         assert container.screenings.create(DataMode.LIVE)["eligible_count"] >= 40
