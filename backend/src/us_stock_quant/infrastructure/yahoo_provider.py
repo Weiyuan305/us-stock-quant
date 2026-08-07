@@ -7,12 +7,7 @@ import pandas as pd
 import yfinance as yf
 
 from us_stock_quant.domain.models import DataMode
-
-
-class ProviderError(RuntimeError):
-    def __init__(self, message: str, *, retryable: bool) -> None:
-        super().__init__(message)
-        self.retryable = retryable
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 
 class YahooProvider:

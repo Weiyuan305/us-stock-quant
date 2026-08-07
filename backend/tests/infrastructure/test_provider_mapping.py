@@ -2,8 +2,20 @@ from datetime import date
 
 import pandas as pd
 
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
 from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
+
+
+def test_shared_provider_error_has_safe_structured_fields() -> None:
+    error = ProviderError(
+        "request unavailable", category="network", retryable=True, status_code=503
+    )
+
+    assert str(error) == "request unavailable"
+    assert error.category == "network"
+    assert error.retryable is True
+    assert error.status_code == 503
 
 
 def test_yahoo_history_mapping_normalizes_columns_dates_and_duplicates() -> None:

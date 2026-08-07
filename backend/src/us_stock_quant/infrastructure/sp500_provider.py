@@ -9,7 +9,7 @@ from pathlib import Path
 import httpx
 import pandas as pd
 
-from us_stock_quant.infrastructure.yahoo_provider import ProviderError
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 
 def _ticker(value: object) -> str:
