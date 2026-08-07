@@ -9,7 +9,7 @@ const providers: ProviderHealth[] = [
     configured: true,
     state: "healthy",
     last_success_at: "2026-08-07T14:30:00Z",
-    message: "Alpaca IEX",
+    message: "IEX realtime feed",
     usage: { streaming_symbols: 18, streaming_limit: 30 },
   },
   {
@@ -18,7 +18,7 @@ const providers: ProviderHealth[] = [
     configured: false,
     state: "unconfigured",
     last_success_at: null,
-    message: "Add a declared SEC user agent",
+    message: "Add a declared SEC user agent to enable company facts",
     usage: {},
   },
 ];
@@ -29,7 +29,8 @@ it("shows source boundaries without rendering credential values", () => {
   );
 
   expect(screen.getByRole("dialog", { name: "数据源状态" })).toBeInTheDocument();
-  expect(screen.getByText("Alpaca IEX")).toBeInTheDocument();
+  expect(screen.getByText("IEX 实时行情已连接")).toBeInTheDocument();
+  expect(screen.getByText("配置说明：docs/operations.md")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: /Alpaca/ })).toHaveAttribute(
     "href",
     "https://alpaca.markets/",

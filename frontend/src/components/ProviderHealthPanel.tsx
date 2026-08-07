@@ -35,6 +35,21 @@ const stateLabels = {
   unconfigured: "未配置",
 } as const;
 
+const messageLabels: Record<string, string> = {
+  "No successful live snapshot is active yet": "尚无已完成的免费行情快照",
+  "Add a declared SEC user agent": "填写 SEC User-Agent 后启用公司基本面",
+  "Add a declared SEC user agent to enable company facts":
+    "填写 SEC User-Agent 后启用公司基本面",
+  "IEX realtime feed": "IEX 实时行情已连接",
+  "Add a Twelve Data credential to enable quote fallback":
+    "配置 Twelve Data 后启用备用报价",
+};
+
+function messageText(message: string | null): string {
+  if (message === null) return "暂无状态说明";
+  return messageLabels[message] ?? message;
+}
+
 function usageText(usage: Record<string, number>): string {
   if (usage.streaming_limit !== undefined) {
     return `${usage.streaming_symbols ?? 0} / ${usage.streaming_limit} 只实时订阅`;
@@ -91,7 +106,7 @@ export function ProviderHealthPanel({
               </div>
               <div className="provider-boundary">
                 <span>{stateLabels[provider.state]}</span>
-                <p>{provider.message ?? "暂无状态说明"}</p>
+                <p>{messageText(provider.message)}</p>
               </div>
               <div className="provider-usage">
                 <span>{usageText(provider.usage)}</span>
@@ -114,9 +129,7 @@ export function ProviderHealthPanel({
         </div>
         <footer>
           <p>实时行情只用于盘中观察；筛选、排名和回测仍固定在每日快照。</p>
-          <a href="https://github.com/" target="_blank" rel="noreferrer">
-            本地配置文档
-          </a>
+          <span>配置说明：docs/operations.md</span>
         </footer>
       </section>
     </div>
