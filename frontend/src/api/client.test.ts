@@ -2,6 +2,61 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "./client";
 
 describe("ApiClient", () => {
+  it("decodes provider status and quotes without retaining secret-like fields", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            usage_tier: "personal_research",
+            generated_at: "2026-08-07T14:30:00Z",
+            providers: [
+              {
+                provider: "alpaca",
+                role: "realtime_quotes",
+                configured: true,
+                state: "healthy",
+                api_key: "must-not-survive",
+                usage: { streaming_symbols: 1, streaming_limit: 30 },
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            generated_at: "2026-08-07T14:30:00Z",
+            quotes: [
+              {
+                ticker: "AAPL",
+                price: 220.5,
+                bid: 220.49,
+                ask: 220.51,
+                last_size: 10,
+                market_timestamp: "2026-08-07T14:30:00Z",
+                received_at: "2026-08-07T14:30:00Z",
+                provider: "alpaca",
+                feed: "iex",
+                latency_state: "realtime",
+                market_session: "regular",
+              },
+            ],
+          }),
+          { status: 200 },
+        ),
+      );
+    const client = new ApiClient("", fetcher);
+
+    const status = await client.providerStatus();
+    const quotes = await client.quotes(["AAPL"]);
+
+    expect(status.providers[0]).toMatchObject({ provider: "alpaca", configured: true });
+    expect(status.providers[0]).not.toHaveProperty("api_key");
+    expect(quotes.quotes[0]).toMatchObject({ ticker: "AAPL", provider: "alpaca" });
+  });
+
   it("returns typed JSON and forwards abort signals", async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ status: "ok", service: "us-stock-quant", api_version: "v1" }), {
@@ -55,4 +110,3 @@ describe("ApiClient", () => {
     vi.useRealTimers();
   });
 });
-

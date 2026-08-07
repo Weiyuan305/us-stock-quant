@@ -1,0 +1,121 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useApi } from "../app/ApiProvider";
+import type { ApiClient } from "./client";
+import type { MarketAlert, QuoteEvent, RealtimeQuote } from "./contracts";
+import { QuoteStream, type QuoteStreamLike } from "./quoteStream";
+
+export type QuoteConnectionState =
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "unconfigured"
+  | "error";
+
+interface UseQuotesOptions {
+  client?: ApiClient;
+  streamFactory?: () => QuoteStreamLike;
+}
+
+export interface UseQuotesResult {
+  quotes: Record<string, RealtimeQuote>;
+  connectionState: QuoteConnectionState;
+  alerts: MarketAlert[];
+  error: unknown;
+  retry: () => void;
+}
+
+const defaultStreamFactory = () => new QuoteStream();
+
+function quoteMap(items: RealtimeQuote[]): Record<string, RealtimeQuote> {
+  return Object.fromEntries(items.map((item) => [item.ticker, item]));
+}
+
+export function useQuotes(
+  symbols: string[],
+  options: UseQuotesOptions = {},
+): UseQuotesResult {
+  const contextClient = useApi();
+  const client = options.client ?? contextClient;
+  const streamFactory = options.streamFactory ?? defaultStreamFactory;
+  const symbolKey = symbols
+    .map((item) => item.trim().toUpperCase().replace(".", "-"))
+    .filter(Boolean)
+    .join(",");
+  const normalizedSymbols = useMemo(
+    () => Array.from(new Set(symbolKey.split(",").filter(Boolean))),
+    [symbolKey],
+  );
+  const [quotes, setQuotes] = useState<Record<string, RealtimeQuote>>({});
+  const [alerts, setAlerts] = useState<MarketAlert[]>([]);
+  const [connectionState, setConnectionState] =
+    useState<QuoteConnectionState>("connecting");
+  const [error, setError] = useState<unknown>(null);
+  const [version, setVersion] = useState(0);
+  const retry = useCallback(() => setVersion((value) => value + 1), []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let stream: QuoteStreamLike | null = null;
+    let unsubscribe: (() => void) | null = null;
+    setConnectionState("connecting");
+    setError(null);
+
+    Promise.all([
+      client.providerStatus(controller.signal),
+      client.quotes(normalizedSymbols, controller.signal),
+      client.alerts(true, controller.signal),
+    ]).then(
+      ([status, snapshot, alertResponse]) => {
+        if (controller.signal.aborted) return;
+        setQuotes(quoteMap(snapshot.quotes));
+        setAlerts(alertResponse.alerts);
+        const alpaca = status.providers.find((item) => item.provider === "alpaca");
+        if (!alpaca?.configured) {
+          setConnectionState("unconfigured");
+          return;
+        }
+        stream = streamFactory();
+        unsubscribe = stream.subscribe((event: QuoteEvent) => {
+          if (event.type === "snapshot") {
+            setQuotes((current) => ({ ...current, ...quoteMap(event.quotes) }));
+            setConnectionState("connected");
+          } else if (event.type === "quote") {
+            setQuotes((current) => ({ ...current, [event.quote.ticker]: event.quote }));
+            setConnectionState("connected");
+          } else if (event.type === "alert") {
+            setAlerts((current) => [
+              event.alert,
+              ...current.filter((item) => item.id !== event.alert.id),
+            ]);
+          } else if (event.type === "provider_status") {
+            setConnectionState(
+              event.state === "connecting"
+                ? "connecting"
+                : event.state === "disconnected" || event.state === "network"
+                  ? "reconnecting"
+                  : event.state === "authentication" || event.state === "license"
+                    ? "error"
+                    : "connected",
+            );
+          }
+        });
+        stream.connect();
+      },
+      (reason) => {
+        if (!controller.signal.aborted) {
+          setError(reason);
+          setConnectionState("error");
+        }
+      },
+    );
+
+    return () => {
+      controller.abort();
+      unsubscribe?.();
+      stream?.close();
+    };
+  }, [client, normalizedSymbols, streamFactory, version]);
+
+  return { quotes, connectionState, alerts, error, retry };
+}

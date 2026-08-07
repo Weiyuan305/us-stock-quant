@@ -11,6 +11,11 @@ import type {
   PortfolioAnalysis,
   PortfolioInput,
   PriceBar,
+  ProviderHealth,
+  ProviderStatusResponse,
+  QuotesResponse,
+  RealtimeQuote,
+  MarketAlert,
   ResearchNote,
   Run,
   Screening,
@@ -38,6 +43,92 @@ function requiredObject(value: unknown, label: string): asserts value is Record<
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ApiError(500, "invalid_response", `${label} response is not an object.`);
   }
+}
+
+function requiredArray(value: unknown, label: string): unknown[] {
+  if (!Array.isArray(value)) {
+    throw new ApiError(500, "invalid_response", `${label} is not an array.`);
+  }
+  return value;
+}
+
+function requiredString(value: unknown, label: string): string {
+  if (typeof value !== "string") {
+    throw new ApiError(500, "invalid_response", `${label} is not a string.`);
+  }
+  return value;
+}
+
+function requiredNumber(value: unknown, label: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ApiError(500, "invalid_response", `${label} is not a finite number.`);
+  }
+  return value;
+}
+
+function nullableNumber(value: unknown, label: string): number | null {
+  return value === null ? null : requiredNumber(value, label);
+}
+
+function decodeQuote(value: unknown): RealtimeQuote {
+  requiredObject(value, "quote");
+  return {
+    ticker: requiredString(value.ticker, "quote.ticker"),
+    price: requiredNumber(value.price, "quote.price"),
+    bid: nullableNumber(value.bid, "quote.bid"),
+    ask: nullableNumber(value.ask, "quote.ask"),
+    last_size: nullableNumber(value.last_size, "quote.last_size"),
+    market_timestamp: requiredString(value.market_timestamp, "quote.market_timestamp"),
+    received_at: requiredString(value.received_at, "quote.received_at"),
+    provider: requiredString(value.provider, "quote.provider"),
+    feed: requiredString(value.feed, "quote.feed"),
+    latency_state: requiredString(value.latency_state, "quote.latency_state") as RealtimeQuote["latency_state"],
+    market_session: requiredString(value.market_session, "quote.market_session") as RealtimeQuote["market_session"],
+  };
+}
+
+function decodeProvider(value: unknown): ProviderHealth {
+  requiredObject(value, "provider");
+  requiredObject(value.usage, "provider.usage");
+  const usage = Object.fromEntries(
+    Object.entries(value.usage).filter(
+      ([key, item]) => !/(key|secret|token)/i.test(key) && typeof item === "number",
+    ),
+  ) as Record<string, number>;
+  return {
+    provider: requiredString(value.provider, "provider.provider"),
+    role: requiredString(value.role, "provider.role"),
+    configured: Boolean(value.configured),
+    state: requiredString(value.state, "provider.state") as ProviderHealth["state"],
+    last_success_at:
+      value.last_success_at == null
+        ? null
+        : requiredString(value.last_success_at, "provider.last_success_at"),
+    message: value.message == null ? null : requiredString(value.message, "provider.message"),
+    usage,
+  };
+}
+
+function decodeAlert(value: unknown): MarketAlert {
+  requiredObject(value, "alert");
+  requiredObject(value.threshold, "alert.threshold");
+  requiredObject(value.quote, "alert.quote");
+  return {
+    id: requiredString(value.id, "alert.id"),
+    ticker: requiredString(value.ticker, "alert.ticker"),
+    kind: requiredString(value.kind, "alert.kind"),
+    severity: requiredString(value.severity, "alert.severity"),
+    message: requiredString(value.message, "alert.message"),
+    threshold: value.threshold,
+    quote: value.quote,
+    provider: requiredString(value.provider, "alert.provider"),
+    market_timestamp: requiredString(value.market_timestamp, "alert.market_timestamp"),
+    created_at: requiredString(value.created_at, "alert.created_at"),
+    resolved_at:
+      value.resolved_at === null
+        ? null
+        : requiredString(value.resolved_at, "alert.resolved_at"),
+  };
 }
 
 export class ApiClient {
@@ -94,6 +185,32 @@ export class ApiClient {
   }
 
   health(signal?: AbortSignal) { return this.request<HealthResponse>("/api/v1/health", { signal }); }
+  async providerStatus(signal?: AbortSignal): Promise<ProviderStatusResponse> {
+    const payload = await this.request<Record<string, unknown>>("/api/v1/providers/status", { signal });
+    return {
+      usage_tier: requiredString(payload.usage_tier, "provider status.usage_tier"),
+      providers: requiredArray(payload.providers, "provider status.providers").map(decodeProvider),
+      generated_at: requiredString(payload.generated_at, "provider status.generated_at"),
+    };
+  }
+  async quotes(symbols: string[], signal?: AbortSignal): Promise<QuotesResponse> {
+    const query = symbols.map((item) => item.trim().toUpperCase()).filter(Boolean).join(",");
+    const payload = await this.request<Record<string, unknown>>(
+      `/api/v1/quotes?symbols=${encodeURIComponent(query)}`,
+      { signal },
+    );
+    return {
+      quotes: requiredArray(payload.quotes, "quotes.quotes").map(decodeQuote),
+      generated_at: requiredString(payload.generated_at, "quotes.generated_at"),
+    };
+  }
+  async alerts(activeOnly = true, signal?: AbortSignal): Promise<{ alerts: MarketAlert[] }> {
+    const payload = await this.request<Record<string, unknown>>(
+      `/api/v1/alerts?active_only=${activeOnly}`,
+      { signal },
+    );
+    return { alerts: requiredArray(payload.alerts, "alerts.alerts").map(decodeAlert) };
+  }
   dataStatus(signal?: AbortSignal) { return this.request<DataStatus>(this.modePath("/api/v1/data/status"), { signal }); }
   refreshData(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/data/refresh", { mode }); }
   marketOverview(signal?: AbortSignal) { return this.request<MarketOverview>(this.modePath("/api/v1/market/overview"), { signal }); }

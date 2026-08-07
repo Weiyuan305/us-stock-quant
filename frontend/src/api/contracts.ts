@@ -1,6 +1,65 @@
 export type DataMode = "demo" | "live";
 export type DataState = "fresh" | "stale" | "blocked" | "partial";
 export type RunState = "queued" | "running" | "succeeded" | "failed";
+export type ProviderState = "healthy" | "degraded" | "unavailable" | "unconfigured";
+export type QuoteLatency = "realtime" | "delayed" | "stale" | "unavailable";
+export type MarketSession = "pre" | "regular" | "post" | "closed";
+
+export interface ProviderHealth {
+  provider: string;
+  role: string;
+  configured: boolean;
+  state: ProviderState;
+  last_success_at: string | null;
+  message: string | null;
+  usage: Record<string, number>;
+}
+
+export interface ProviderStatusResponse {
+  usage_tier: string;
+  providers: ProviderHealth[];
+  generated_at: string;
+}
+
+export interface RealtimeQuote {
+  ticker: string;
+  price: number;
+  bid: number | null;
+  ask: number | null;
+  last_size: number | null;
+  market_timestamp: string;
+  received_at: string;
+  provider: string;
+  feed: string;
+  latency_state: QuoteLatency;
+  market_session: MarketSession;
+}
+
+export interface QuotesResponse {
+  quotes: RealtimeQuote[];
+  generated_at: string;
+}
+
+export interface MarketAlert {
+  id: string;
+  ticker: string;
+  kind: string;
+  severity: string;
+  message: string;
+  threshold: Record<string, unknown>;
+  quote: Record<string, unknown>;
+  provider: string;
+  market_timestamp: string;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export type QuoteEvent =
+  | { type: "snapshot"; quotes: RealtimeQuote[] }
+  | { type: "quote"; quote: RealtimeQuote }
+  | { type: "provider_status"; provider: string; state: string; message?: string }
+  | { type: "alert"; alert: MarketAlert }
+  | { type: "heartbeat"; generated_at: string };
 
 export interface ErrorBody {
   code: string;
@@ -115,6 +174,7 @@ export interface PortfolioInput {
 export interface PortfolioAnalysis {
   portfolio_id: string;
   session: string;
+  positions: PositionDetail[];
   weights: Record<string, number>;
   volatility: number;
   beta: number;
@@ -127,6 +187,13 @@ export interface PortfolioAnalysis {
   actions: Array<{ ticker: string; action: "add" | "retain" | "review" | "cash"; reason: string }>;
   target_positions: Array<{ ticker: string; sector: string; weight: number; action: string; rank: number; score: number }>;
   cash_weight: number;
+}
+
+export interface PositionDetail {
+  ticker: string;
+  shares: number;
+  cost_basis: number | null;
+  reference_price: number;
 }
 
 export interface BacktestSummary {
