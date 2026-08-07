@@ -48,7 +48,7 @@
 - Produces: `ProviderSettings.load(project_root: Path) -> ProviderSettings` and `ProviderSettings.configuration_status() -> dict[str, bool | str]`.
 - Produces protocols consumed by later tasks: `DailyBarProvider`, `FundamentalProvider`, `MacroRateProvider`, `RealtimeQuoteProvider`, `QuoteFallbackProvider`, and `UniverseProvider`.
 
-- [ ] **Step 1: Write failing domain tests**
+- [x] **Step 1: Write failing domain tests**
 
 ```python
 from datetime import UTC, datetime, timedelta
@@ -86,13 +86,13 @@ def test_quote_latency_is_realtime_only_inside_regular_session_and_fifteen_secon
     assert reconcile_close(100.0, 100.60).accepted is False
 ```
 
-- [ ] **Step 2: Run domain tests and verify RED**
+- [x] **Step 2: Run domain tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/domain/test_market_data.py -q`
 
 Expected: collection fails because `us_stock_quant.domain.market_data` does not exist.
 
-- [ ] **Step 3: Implement immutable domain values and pure functions**
+- [x] **Step 3: Implement immutable domain values and pure functions**
 
 Implement exact public signatures:
 
@@ -159,7 +159,7 @@ def reconcile_close(primary: float, secondary: float) -> PriceCheck:
 
 `select_monitoring_symbols()` must uppercase/deduplicate symbols, sort positions by descending weight then ticker, fill remaining streaming capacity from ranking order, and put all overflow in `polling`. `classify_quote_latency()` returns realtime only for regular-session quotes at most 15 seconds old, delayed through 15 minutes, stale afterward, and never treats `CLOSED` as a failure.
 
-- [ ] **Step 4: Write failing settings and provider-error tests**
+- [x] **Step 4: Write failing settings and provider-error tests**
 
 ```python
 from pathlib import Path
@@ -184,13 +184,13 @@ def test_settings_report_configuration_without_exposing_secret_values(tmp_path: 
     assert "secret-value" not in repr(settings)
 ```
 
-- [ ] **Step 5: Run settings tests and verify RED**
+- [x] **Step 5: Run settings tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_settings.py -q`
 
 Expected: collection fails because `us_stock_quant.infrastructure.settings` does not exist.
 
-- [ ] **Step 6: Implement settings, common provider errors, and protocols**
+- [x] **Step 6: Implement settings, common provider errors, and protocols**
 
 Use `pydantic_settings.BaseSettings` with `SettingsConfigDict(env_file=None, extra="ignore")`. `load()` passes `_env_file=project_root / ".env"`. Secret fields use `SecretStr | None`, and `configuration_status()` returns booleans only. Add `websockets>=15,<18` as an explicit project dependency.
 
@@ -227,13 +227,13 @@ class QuoteFallbackProvider(Protocol):
 
 Add `.env`, `backend/.env`, and `frontend/.env` to `.gitignore`. `.env.example` contains only the four documented names plus comments.
 
-- [ ] **Step 7: Run focused and regression tests**
+- [x] **Step 7: Run focused and regression tests**
 
 Run: `backend/.venv/bin/pytest backend/tests/domain/test_market_data.py backend/tests/infrastructure/test_settings.py backend/tests/infrastructure/test_provider_mapping.py -q`
 
 Expected: all tests pass.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add us-stock-quant/.env.example us-stock-quant/.gitignore us-stock-quant/backend/pyproject.toml us-stock-quant/backend/src/us_stock_quant/domain/market_data.py us-stock-quant/backend/src/us_stock_quant/application/ports.py us-stock-quant/backend/src/us_stock_quant/infrastructure/provider_errors.py us-stock-quant/backend/src/us_stock_quant/infrastructure/settings.py us-stock-quant/backend/src/us_stock_quant/infrastructure/yahoo_provider.py us-stock-quant/backend/src/us_stock_quant/infrastructure/sp500_provider.py us-stock-quant/backend/tests/domain/test_market_data.py us-stock-quant/backend/tests/infrastructure/test_settings.py us-stock-quant/backend/tests/infrastructure/test_provider_mapping.py
@@ -253,7 +253,7 @@ git commit -m "feat: define multi-source market data contracts"
 - Produces: `NasdaqUniverseProvider.current() -> pd.DataFrame` with columns `ticker,name,exchange,test_issue,financial_status,active`.
 - Produces: `TreasuryRateProvider.rates(year: int) -> pd.DataFrame` with columns `observation_date,term,value,provider,fetched_at`.
 
-- [ ] **Step 1: Write failing mapping tests with official response shapes**
+- [x] **Step 1: Write failing mapping tests with official response shapes**
 
 ```python
 def test_nasdaq_mapping_combines_nasdaq_and_other_listings() -> None:
@@ -270,13 +270,13 @@ def test_treasury_mapping_extracts_bill_and_ten_year_rates() -> None:
     assert frame["value"].between(0, 25).all()
 ```
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_nasdaq_provider.py backend/tests/infrastructure/test_treasury_provider.py -q`
 
 Expected: collection fails because both providers are missing.
 
-- [ ] **Step 3: Implement Nasdaq adapter**
+- [x] **Step 3: Implement Nasdaq adapter**
 
 Use `httpx.Client(timeout=30, follow_redirects=True)` and these official HTTPS files:
 
@@ -287,17 +287,17 @@ OTHER_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
 
 Parse pipe-delimited content, discard `File Creation Time` rows, normalize dots to hyphens, map exchange codes (`N=NYSE`, `A=NYSE American`, `P=NYSE Arca`, `Z=Cboe BZX`, `V=IEX`), set `active=False` for test issues or non-normal financial status, and preserve file timestamps in `DataFrame.attrs["source_timestamps"]`.
 
-- [ ] **Step 4: Implement Treasury adapter**
+- [x] **Step 4: Implement Treasury adapter**
 
 Request both `daily_treasury_bill_rates` and `daily_treasury_yield_curve` for the requested year. Parse Atom XML namespaces with `xml.etree.ElementTree`; map 13-week or 3-month bill to `3M`, and `BC_10YEAR` to `10Y`. Keep every observation, UTC `fetched_at`, and official URL in `DataFrame.attrs`.
 
-- [ ] **Step 5: Verify mappings and provider error categories**
+- [x] **Step 5: Verify mappings and provider error categories**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_nasdaq_provider.py backend/tests/infrastructure/test_treasury_provider.py -q`
 
 Expected: all tests pass, including 429 -> `rate_limited`, timeout -> `network`, and missing columns -> `schema_changed`.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add us-stock-quant/backend/src/us_stock_quant/infrastructure/nasdaq_provider.py us-stock-quant/backend/src/us_stock_quant/infrastructure/treasury_provider.py us-stock-quant/backend/tests/infrastructure/test_nasdaq_provider.py us-stock-quant/backend/tests/infrastructure/test_treasury_provider.py
@@ -317,7 +317,7 @@ git commit -m "feat: add official universe and treasury providers"
 - Produces: `FinancialFact`, `CompanyFundamentals`, `quarterly_values()`, and `compute_company_fundamentals()`.
 - Produces: `SecFundamentalProvider.fundamentals(tickers, decision_time, latest_prices) -> pd.DataFrame` using only facts filed by decision time.
 
-- [ ] **Step 1: Write failing point-in-time domain tests**
+- [x] **Step 1: Write failing point-in-time domain tests**
 
 ```python
 def test_quarterly_resolver_derives_q4_and_excludes_late_filing() -> None:
@@ -339,13 +339,13 @@ def test_company_fundamentals_leave_unsupported_debt_missing() -> None:
     assert result.available_at <= DECISION
 ```
 
-- [ ] **Step 2: Run domain tests and verify RED**
+- [x] **Step 2: Run domain tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/domain/test_fundamentals.py -q`
 
 Expected: collection fails because `domain.fundamentals` does not exist.
 
-- [ ] **Step 3: Implement SEC fact resolution**
+- [x] **Step 3: Implement SEC fact resolution**
 
 Define immutable `FinancialFact` with ticker, CIK, taxonomy, tag, value, unit, start/end, fiscal year/period, form, filed time, accession, frame, and `available_at=filed_at`.
 
@@ -360,7 +360,7 @@ Define immutable `FinancialFact` with ticker, CIK, taxonomy, tag, value, unit, s
 
 `compute_company_fundamentals()` maps revenue, net income, operating cash flow, capex, equity, debt, and shares outstanding. It calculates the seven approved metrics and returns `None` per unsupported metric rather than zero.
 
-- [ ] **Step 4: Write failing SEC adapter tests**
+- [x] **Step 4: Write failing SEC adapter tests**
 
 ```python
 def test_sec_provider_declares_user_agent_and_maps_companyfacts() -> None:
@@ -378,13 +378,13 @@ def test_sec_provider_refuses_to_request_without_declared_user_agent() -> None:
         SecFundamentalProvider("")
 ```
 
-- [ ] **Step 5: Run SEC adapter tests and verify RED**
+- [x] **Step 5: Run SEC adapter tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_sec_provider.py -q`
 
 Expected: collection fails because `sec_provider` does not exist.
 
-- [ ] **Step 6: Implement SEC adapter and request pacing**
+- [x] **Step 6: Implement SEC adapter and request pacing**
 
 Fetch ticker-to-CIK mapping once from `https://www.sec.gov/files/company_tickers.json`, then company facts from `https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json`. Use an injected transport and clock for tests. Enforce at least 120 ms between requests, gzip acceptance, a 30-second timeout, and no request when the user agent is blank.
 
@@ -396,13 +396,13 @@ free_cash_flow_margin, debt_to_equity, earnings_yield,
 free_cash_flow_yield, factor_coverage, provider
 ```
 
-- [ ] **Step 7: Run focused tests**
+- [x] **Step 7: Run focused tests**
 
 Run: `backend/.venv/bin/pytest backend/tests/domain/test_fundamentals.py backend/tests/infrastructure/test_sec_provider.py -q`
 
 Expected: all tests pass.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add us-stock-quant/backend/src/us_stock_quant/domain/fundamentals.py us-stock-quant/backend/src/us_stock_quant/infrastructure/sec_provider.py us-stock-quant/backend/tests/domain/test_fundamentals.py us-stock-quant/backend/tests/infrastructure/test_sec_provider.py
@@ -420,7 +420,7 @@ git commit -m "feat: add point-in-time SEC fundamentals"
 - Produces: `CreditBudget.reserve(symbol_count: int, now: datetime) -> bool`.
 - Produces: `TwelveDataProvider.latest_closes(tickers) -> dict[str, float]` and `latest_quotes(tickers) -> list[NormalizedQuote]`.
 
-- [ ] **Step 1: Write failing budget and mapping tests**
+- [x] **Step 1: Write failing budget and mapping tests**
 
 ```python
 def test_credit_budget_allows_eight_per_minute_and_eight_hundred_per_day() -> None:
@@ -438,25 +438,25 @@ def test_latest_quotes_preserve_twelve_data_source_and_market_time() -> None:
     assert all(item.latency_state in {QuoteLatency.REALTIME, QuoteLatency.DELAYED} for item in quotes)
 ```
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_twelve_data_provider.py -q`
 
 Expected: collection fails because the provider does not exist.
 
-- [ ] **Step 3: Implement paced REST provider**
+- [x] **Step 3: Implement paced REST provider**
 
 Use the official `/quote` endpoint with comma-separated symbols where supported, but charge one credit per symbol. Send the API key in the `Authorization: apikey ...` header. Split calls so no batch exceeds available minute credits. Normalize `close`, `previous_close`, `timestamp`, `is_market_open`, bid, and ask.
 
 Map HTTP 401 to `authentication`, 403 to `license`, 429 to `rate_limited`, timeout/DNS to `network`, and unexpected JSON to `schema_changed`. Never include the request header or API key in exception text.
 
-- [ ] **Step 4: Verify focused tests**
+- [x] **Step 4: Verify focused tests**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_twelve_data_provider.py -q`
 
 Expected: all tests pass, including daily reset at 00:00 UTC and no HTTP request when the local budget rejects a reservation.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add us-stock-quant/backend/src/us_stock_quant/infrastructure/twelve_data_provider.py us-stock-quant/backend/tests/infrastructure/test_twelve_data_provider.py
@@ -480,7 +480,7 @@ git commit -m "feat: add twelve data validation provider"
 - Keeps: `DataService.refresh_live(years=10)` as a compatibility delegate to the coordinator.
 - Produces manifest metadata keys `providers`, `crosscheck_status`, `fundamental_coverage`, `macro_latest_date`, `universe_source_timestamp`, and `exclusions`.
 
-- [ ] **Step 1: Write failing coordinator tests**
+- [x] **Step 1: Write failing coordinator tests**
 
 ```python
 def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> None:
@@ -507,13 +507,13 @@ def test_missing_optional_credentials_create_partial_snapshot_without_using_yaho
     assert fundamentals.filter(like="yield").isna().all().all()
 ```
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/application/test_data_coordinator.py -q`
 
 Expected: collection fails because `DailySnapshotCoordinator` does not exist.
 
-- [ ] **Step 3: Implement coordinator orchestration**
+- [x] **Step 3: Implement coordinator orchestration**
 
 Move network orchestration out of `DataService.refresh_live()` into `DailySnapshotCoordinator`. Preserve the current atomic stage/promote behavior. Exact sequence:
 
@@ -529,17 +529,17 @@ Move network orchestration out of `DataService.refresh_live()` into `DailySnapsh
 
 Do not call Yahoo `.info` or `YahooProvider.fundamentals()` in the new live path.
 
-- [ ] **Step 4: Preserve idempotency and compatibility**
+- [x] **Step 4: Preserve idempotency and compatibility**
 
 `DataService.refresh_live()` delegates to `self.live_coordinator.refresh()`. Existing injected `yahoo_provider` tests must be updated to construct a coordinator with fakes. Repeating the same sources and session returns the existing snapshot ID and does not duplicate screenings.
 
-- [ ] **Step 5: Verify coordinator, API refresh, and live screening**
+- [x] **Step 5: Verify coordinator, API refresh, and live screening**
 
 Run: `backend/.venv/bin/pytest backend/tests/application/test_data_coordinator.py backend/tests/application/test_live_refresh.py backend/tests/api/test_async_runs.py -q`
 
 Expected: all tests pass; live refresh creates a screening from the promoted snapshot and a failed staged refresh leaves the previous active snapshot unchanged.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add us-stock-quant/backend/src/us_stock_quant/application/data_coordinator.py us-stock-quant/backend/src/us_stock_quant/application/services.py us-stock-quant/backend/src/us_stock_quant/application/container.py us-stock-quant/backend/src/us_stock_quant/cli.py us-stock-quant/backend/tests/application/test_data_coordinator.py us-stock-quant/backend/tests/application/test_live_refresh.py us-stock-quant/backend/tests/api/test_async_runs.py
@@ -561,7 +561,7 @@ git commit -m "feat: coordinate auditable daily data sources"
 - Produces: `LatestQuoteRepository.upsert(quote)`, `get(ticker)`, and `list(tickers=None)`.
 - Produces: `MarketAlertRecord` and `MarketAlertRepository.add(record)`, `list(active_only=False)`, and `resolve(alert_id, resolved_at)`.
 
-- [ ] **Step 1: Write failing repository and immutability tests**
+- [x] **Step 1: Write failing repository and immutability tests**
 
 ```python
 def test_latest_quote_upsert_replaces_only_when_market_time_is_newer(database: Database) -> None:
@@ -579,23 +579,23 @@ def test_market_alert_payload_is_append_only_but_may_be_resolved(database: Datab
         database.session_factory().execute(text("UPDATE market_alerts SET message='changed'"))
 ```
 
-- [ ] **Step 2: Run tests and verify RED**
+- [x] **Step 2: Run tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_quote_repositories.py backend/tests/infrastructure/test_immutability.py -q`
 
 Expected: tests fail because tables and repositories are missing.
 
-- [ ] **Step 3: Add ORM models and migration**
+- [x] **Step 3: Add ORM models and migration**
 
 `latest_quotes` has primary key ticker and every normalized quote field. It is mutable cache state.
 
 `market_alerts` has ID, ticker, kind, severity, message, threshold JSON, quote JSON, provider, market timestamp, created timestamp, and nullable resolved timestamp. Add triggers that reject UPDATE/DELETE of semantic fields while allowing only `resolved_at` to change. The Alembic migration must create tables, indexes, and triggers and provide a complete downgrade.
 
-- [ ] **Step 4: Implement repositories**
+- [x] **Step 4: Implement repositories**
 
 Use SQLite `INSERT ... ON CONFLICT DO UPDATE` with a `WHERE excluded.market_timestamp > latest_quotes.market_timestamp` condition. Alert resolution updates only `resolved_at`; payload and thresholds remain immutable.
 
-- [ ] **Step 5: Verify fresh database and upgrade path**
+- [x] **Step 5: Verify fresh database and upgrade path**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_quote_repositories.py backend/tests/infrastructure/test_immutability.py backend/tests/infrastructure/test_database.py -q`
 
@@ -603,7 +603,7 @@ Run: `backend/.venv/bin/python -m us_stock_quant.cli --runtime /private/tmp/nort
 
 Expected: tests pass and Alembic reaches revision `20260807_0002` on a new database.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add us-stock-quant/backend/alembic/versions/20260807_0002_market_monitoring.py us-stock-quant/backend/src/us_stock_quant/infrastructure/orm.py us-stock-quant/backend/src/us_stock_quant/infrastructure/database.py us-stock-quant/backend/src/us_stock_quant/infrastructure/repositories.py us-stock-quant/backend/tests/infrastructure/test_quote_repositories.py us-stock-quant/backend/tests/infrastructure/test_immutability.py
@@ -626,7 +626,7 @@ git commit -m "feat: persist latest quotes and market alerts"
 - Produces: `QuoteHub.start()`, `stop()`, `set_monitoring_plan(plan)`, `latest(tickers=None)`, and `subscribe() -> AsyncIterator[dict]`.
 - Produces: `RiskAlertService.evaluate(quote, previous_close, daily_volatility, target_weight, live_weight) -> list[MarketAlertRecord]`.
 
-- [ ] **Step 1: Write failing Alpaca authentication and mapping tests**
+- [x] **Step 1: Write failing Alpaca authentication and mapping tests**
 
 ```python
 @pytest.mark.asyncio
@@ -645,19 +645,19 @@ async def test_alpaca_stream_authenticates_subscribes_and_maps_iex_trade() -> No
     assert quote.provider == "alpaca" and quote.feed == "iex"
 ```
 
-- [ ] **Step 2: Run Alpaca tests and verify RED**
+- [x] **Step 2: Run Alpaca tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_alpaca_provider.py -q`
 
 Expected: collection fails because `alpaca_provider` does not exist.
 
-- [ ] **Step 3: Implement Alpaca provider**
+- [x] **Step 3: Implement Alpaca provider**
 
 Connect to `wss://stream.data.alpaca.markets/v2/iex` with the `websockets` async client. Authenticate before subscribing. Map trade and quote messages into one `NormalizedQuote` per update; keep the last bid/ask per ticker and attach them to later trades. Convert all timestamps to UTC. Reject more than 30 unique symbols before connecting. Map authentication failures to nonretryable `authentication`, subscription-limit errors to `license`, and disconnects/timeouts to retryable `network`.
 
 The provider exposes only secret-safe status; `repr(provider)` must not contain either credential.
 
-- [ ] **Step 4: Write failing QuoteHub and alert tests**
+- [x] **Step 4: Write failing QuoteHub and alert tests**
 
 ```python
 @pytest.mark.asyncio
@@ -685,13 +685,13 @@ def test_alerts_use_named_thresholds_and_ignore_non_regular_sessions() -> None:
     ) == []
 ```
 
-- [ ] **Step 5: Run QuoteHub and alert tests and verify RED**
+- [x] **Step 5: Run QuoteHub and alert tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/application/test_quote_hub.py backend/tests/application/test_alerts.py -q`
 
 Expected: collection fails because QuoteHub and RiskAlertService do not exist.
 
-- [ ] **Step 6: Implement QuoteHub and alert service**
+- [x] **Step 6: Implement QuoteHub and alert service**
 
 QuoteHub owns exactly one primary stream task. `set_monitoring_plan()` restarts the subscription only when the symbol tuple changes. A subscriber receives an initial snapshot event and later quote/status/alert events through a bounded `asyncio.Queue`; when full, discard the oldest quote update but never discard status or alert events.
 
@@ -707,13 +707,13 @@ WEIGHT_DRIFT = 0.02
 
 Deduplicate active alerts by `(ticker, kind, threshold config)` and resolve them when the condition clears. Alerts are observation-only and contain no buy/sell action.
 
-- [ ] **Step 7: Verify focused async behavior**
+- [x] **Step 7: Verify focused async behavior**
 
 Run: `backend/.venv/bin/pytest backend/tests/infrastructure/test_alpaca_provider.py backend/tests/application/test_quote_hub.py backend/tests/application/test_alerts.py -q`
 
 Expected: all tests pass without open task warnings.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add us-stock-quant/backend/src/us_stock_quant/infrastructure/alpaca_provider.py us-stock-quant/backend/src/us_stock_quant/application/quote_hub.py us-stock-quant/backend/src/us_stock_quant/application/alerts.py us-stock-quant/backend/tests/infrastructure/test_alpaca_provider.py us-stock-quant/backend/tests/application/test_quote_hub.py us-stock-quant/backend/tests/application/test_alerts.py
@@ -742,7 +742,7 @@ git commit -m "feat: stream monitored quotes with safe fallback"
 - Produces WebSocket route `/api/v1/quotes/stream`.
 - Extends portfolio analysis with `positions: [{ticker, shares, cost_basis, reference_price}]`.
 
-- [ ] **Step 1: Write failing monitoring-universe service test**
+- [x] **Step 1: Write failing monitoring-universe service test**
 
 ```python
 def test_monitoring_service_uses_default_portfolio_then_top_twenty() -> None:
@@ -752,13 +752,13 @@ def test_monitoring_service_uses_default_portfolio_then_top_twenty() -> None:
     assert len(set(plan.streaming + plan.polling)) == len(plan.streaming + plan.polling)
 ```
 
-- [ ] **Step 2: Run service test and verify RED**
+- [x] **Step 2: Run service test and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/application/test_monitoring.py -q`
 
 Expected: collection fails because `MonitoringUniverseService` does not exist.
 
-- [ ] **Step 3: Implement provider health and monitoring services**
+- [x] **Step 3: Implement provider health and monitoring services**
 
 `ProviderHealthService.status()` returns this stable shape for each provider:
 
@@ -776,7 +776,7 @@ Expected: collection fails because `MonitoringUniverseService` does not exist.
 
 Never expose credentials, request headers, or exception reprs. `MonitoringUniverseService` reads positions and latest live screening, calls the Task 1 pure selection function, and updates QuoteHub only when the plan changes.
 
-- [ ] **Step 4: Write failing REST and WebSocket tests**
+- [x] **Step 4: Write failing REST and WebSocket tests**
 
 ```python
 def test_provider_status_and_quotes_never_expose_credentials(client: TestClient) -> None:
@@ -797,13 +797,13 @@ def test_quote_websocket_sends_snapshot_then_updates(client: TestClient) -> None
         assert event["type"] == "quote" and event["quote"]["ticker"] == "AAPL"
 ```
 
-- [ ] **Step 5: Run API tests and verify RED**
+- [x] **Step 5: Run API tests and verify RED**
 
 Run: `backend/.venv/bin/pytest backend/tests/api/test_market_monitoring_endpoints.py -q`
 
 Expected: routes return 404 or WebSocket cannot connect.
 
-- [ ] **Step 6: Implement API routes and application lifespan**
+- [x] **Step 6: Implement API routes and application lifespan**
 
 REST contracts:
 
@@ -817,17 +817,17 @@ WebSocket emits `snapshot`, `quote`, `provider_status`, `alert`, and heartbeat e
 
 Container construction must inject provider settings and fakes cleanly in tests. Add all four routes to the OpenAPI required-route assertion; WebSocket is asserted separately because it is not an HTTP path operation.
 
-- [ ] **Step 7: Add position details to portfolio analysis**
+- [x] **Step 7: Add position details to portfolio analysis**
 
 Extend the existing analysis payload with normalized stored positions and the daily reference price. The service must not calculate live P&L; the frontend combines these immutable inputs with the latest quote. Add an API assertion that shares and cost basis round-trip unchanged.
 
-- [ ] **Step 8: Verify API and service tests**
+- [x] **Step 8: Verify API and service tests**
 
 Run: `backend/.venv/bin/pytest backend/tests/application/test_monitoring.py backend/tests/api/test_market_monitoring_endpoints.py backend/tests/api/test_endpoints.py -q`
 
 Expected: all tests pass and app shutdown leaves no pending QuoteHub task.
 
-- [ ] **Step 9: Commit**
+- [x] **Step 9: Commit**
 
 ```bash
 git add us-stock-quant/backend/src/us_stock_quant/application/provider_health.py us-stock-quant/backend/src/us_stock_quant/application/monitoring.py us-stock-quant/backend/src/us_stock_quant/api/routes/providers.py us-stock-quant/backend/src/us_stock_quant/api/routes/quotes.py us-stock-quant/backend/src/us_stock_quant/api/routes/__init__.py us-stock-quant/backend/src/us_stock_quant/api/app.py us-stock-quant/backend/src/us_stock_quant/api/schemas.py us-stock-quant/backend/src/us_stock_quant/application/container.py us-stock-quant/backend/src/us_stock_quant/application/services.py us-stock-quant/backend/tests/application/test_monitoring.py us-stock-quant/backend/tests/api/test_market_monitoring_endpoints.py us-stock-quant/backend/tests/api/test_endpoints.py
@@ -851,7 +851,7 @@ git commit -m "feat: expose provider and realtime monitoring APIs"
 - Produces `QuoteStream.connect()`, `close()`, and `subscribe(listener)`.
 - Produces `useQuotes(symbols) -> {quotes, connectionState, alerts, retry}`.
 
-- [ ] **Step 1: Write failing client-contract tests**
+- [x] **Step 1: Write failing client-contract tests**
 
 ```typescript
 it("maps provider status and quote payloads without accepting secret-like fields", async () => {
@@ -874,13 +874,13 @@ it("reconnects the quote stream and preserves the latest quote", async () => {
 });
 ```
 
-- [ ] **Step 2: Run frontend data tests and verify RED**
+- [x] **Step 2: Run frontend data tests and verify RED**
 
 Run: `cd frontend && npm test -- --run src/api/client.test.ts src/api/quoteStream.test.ts src/api/useQuotes.test.tsx`
 
 Expected: TypeScript/Vitest fails because the new contracts and classes do not exist.
 
-- [ ] **Step 3: Implement REST contracts and explicit decoders**
+- [x] **Step 3: Implement REST contracts and explicit decoders**
 
 Add client methods:
 
@@ -892,13 +892,13 @@ alerts(activeOnly?: boolean, signal?: AbortSignal): Promise<{ alerts: MarketAler
 
 Validate required arrays and strings before casting. Ignore unknown fields, and never retain a field whose key contains `key`, `secret`, or `token` in provider status objects.
 
-- [ ] **Step 4: Implement QuoteStream and hook**
+- [x] **Step 4: Implement QuoteStream and hook**
 
 QuoteStream uses the page origin to create `ws://` or `wss://` URL, injects a socket factory for tests, sends no credentials, reconnects at 1, 2, 4, 8, 16, then 30 seconds, and stops reconnecting after explicit `close()`.
 
 `useQuotes()` loads the REST snapshot first, then overlays WebSocket updates by ticker. It returns `unconfigured` when provider health says Alpaca is missing, and removes all listeners on unmount.
 
-- [ ] **Step 5: Run tests and typecheck**
+- [x] **Step 5: Run tests and typecheck**
 
 Run: `cd frontend && npm test -- --run src/api/client.test.ts src/api/quoteStream.test.ts src/api/useQuotes.test.tsx`
 
@@ -906,7 +906,7 @@ Run: `cd frontend && npm run typecheck`
 
 Expected: all focused tests pass and TypeScript reports no errors.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add us-stock-quant/frontend/src/api/contracts.ts us-stock-quant/frontend/src/api/client.ts us-stock-quant/frontend/src/api/client.test.ts us-stock-quant/frontend/src/api/quoteStream.ts us-stock-quant/frontend/src/api/quoteStream.test.ts us-stock-quant/frontend/src/api/useQuotes.ts us-stock-quant/frontend/src/api/useQuotes.test.tsx
@@ -941,7 +941,7 @@ git commit -m "feat: add realtime quote client state"
 - Consumes: provider health, quotes, alerts, position details, daily screening, and existing Apple-style tokens.
 - Produces: compact monitoring section, provider-health sheet, reusable live quote display, and realtime portfolio calculations.
 
-- [ ] **Step 1: Write failing component tests for state language and accessibility**
+- [x] **Step 1: Write failing component tests for state language and accessibility**
 
 ```typescript
 it.each([
@@ -961,19 +961,19 @@ it("does not render credential values in provider health", () => {
 });
 ```
 
-- [ ] **Step 2: Run component tests and verify RED**
+- [x] **Step 2: Run component tests and verify RED**
 
 Run: `cd frontend && npm test -- --run src/components/ProviderHealthPanel.test.tsx src/components/LiveQuote.test.tsx src/features/today/RealtimeMonitor.test.tsx`
 
 Expected: tests fail because the components are missing.
 
-- [ ] **Step 3: Implement provider-health sheet and LiveQuote**
+- [x] **Step 3: Implement provider-health sheet and LiveQuote**
 
 The header data-state control gains a separate button that opens an accessible dialog/sheet. The sheet shows source role, configured state, latest success, feed boundary, quota usage, and error summary. Missing keys link to official registration pages and local configuration documentation; no secret input exists.
 
 `LiveQuote` always renders price, signed change, source, market time, and textual state. Use `aria-live="polite"`; transition opacity/transform only, with no flashing background.
 
-- [ ] **Step 4: Implement Today realtime monitor in approved hierarchy**
+- [x] **Step 4: Implement Today realtime monitor in approved hierarchy**
 
 Load daily status, overview, screening, provider health, quotes, and alerts. Preserve order:
 
@@ -983,15 +983,15 @@ Load daily status, overview, screening, provider health, quotes, and alerts. Pre
 
 The monitor shows at most five priority rows by default and an expand button. Unconfigured state shows one compact setup card. Realtime events may update only quote/alert elements; screening scores and ranks remain the daily payload.
 
-- [ ] **Step 5: Add observation-only quotes to screening and stock pages**
+- [x] **Step 5: Add observation-only quotes to screening and stock pages**
 
 Screening adds a “盘中观察” column without changing default rank order. Stock detail adds `LiveQuote` beside the daily close and keeps the K-line daily-only. Both pages label the ranking session as `排名截至 {session} 收盘`.
 
-- [ ] **Step 6: Add realtime portfolio valuation**
+- [x] **Step 6: Add realtime portfolio valuation**
 
 Use stored shares and cost basis plus latest quote to derive current market value, daily/reference P&L, and live weights in a pure frontend helper. Show weight drift and concentration change, but keep existing target actions unchanged. Missing or stale quotes fall back to daily reference price with an explicit label.
 
-- [ ] **Step 7: Run all affected frontend tests**
+- [x] **Step 7: Run all affected frontend tests**
 
 Run: `cd frontend && npm test -- --run src/app/App.test.tsx src/components/ProviderHealthPanel.test.tsx src/components/LiveQuote.test.tsx src/features/today/RealtimeMonitor.test.tsx src/features/today/TodayPage.test.tsx src/features/screening/ScreeningPage.test.tsx src/features/stocks/StockDetailPage.test.tsx src/features/portfolio/PortfolioPage.test.tsx`
 
@@ -999,7 +999,7 @@ Run: `cd frontend && npm run typecheck`
 
 Expected: all tests pass; Today ordering assertion includes realtime monitor between candidates and portfolio risk.
 
-- [ ] **Step 8: Commit**
+- [x] **Step 8: Commit**
 
 ```bash
 git add us-stock-quant/frontend/src/components/ProviderHealthPanel.tsx us-stock-quant/frontend/src/components/ProviderHealthPanel.test.tsx us-stock-quant/frontend/src/components/LiveQuote.tsx us-stock-quant/frontend/src/components/LiveQuote.test.tsx us-stock-quant/frontend/src/features/today/RealtimeMonitor.tsx us-stock-quant/frontend/src/features/today/RealtimeMonitor.test.tsx us-stock-quant/frontend/src/app/App.tsx us-stock-quant/frontend/src/app/App.test.tsx us-stock-quant/frontend/src/components/DataStatusBanner.tsx us-stock-quant/frontend/src/features/today/TodayPage.tsx us-stock-quant/frontend/src/features/today/TodayPage.test.tsx us-stock-quant/frontend/src/features/screening/ScreeningPage.tsx us-stock-quant/frontend/src/features/screening/ScreeningPage.test.tsx us-stock-quant/frontend/src/features/stocks/StockDetailPage.tsx us-stock-quant/frontend/src/features/stocks/StockDetailPage.test.tsx us-stock-quant/frontend/src/features/portfolio/PortfolioPage.tsx us-stock-quant/frontend/src/features/portfolio/PortfolioPage.test.tsx us-stock-quant/frontend/src/styles/global.css us-stock-quant/frontend/src/styles/market.css us-stock-quant/frontend/src/styles/research.css
@@ -1029,7 +1029,7 @@ git commit -m "feat: add realtime monitoring workspace"
 - Produces exact local configuration and operational recovery instructions.
 - Produces deterministic E2E coverage using a fake provider mode, plus an opt-in real-provider smoke command.
 
-- [ ] **Step 1: Write failing security scanner fixture test**
+- [x] **Step 1: Write failing security scanner fixture test**
 
 Create `scripts/verify-no-secret.test.mjs` with Node's built-in test runner. The test creates and removes its own fixture under `/private/tmp`, asserts that a file containing a known fake Alpaca secret fails, and asserts `.env.example` passes. The scanner checks tracked files, frontend `dist`, runtime logs, and SQLite text values for configured secret values and common key prefixes; it prints paths only, never matching secret text.
 
@@ -1037,7 +1037,7 @@ Run: `node --test scripts/verify-no-secret.test.mjs`
 
 Expected: test fails because `scripts/verify-no-secret.mjs` does not exist.
 
-- [ ] **Step 2: Implement and verify the scanner**
+- [x] **Step 2: Implement and verify the scanner**
 
 Implement the scanner and run:
 
@@ -1048,7 +1048,7 @@ node scripts/verify-no-secret.mjs
 
 Expected: the scanner tests pass and the repository scan prints `No provider secrets found.`
 
-- [ ] **Step 3: Add deterministic realtime E2E mode**
+- [x] **Step 3: Add deterministic realtime E2E mode**
 
 Add `E2EQuoteProvider`, selected in the application container only when `NORTHSTAR_E2E_QUOTES=1`. Its integration test proves the default container never selects it and that explicit E2E mode emits a fixed AAPL/MSFT sequence through the real QuoteHub/API. Playwright asserts:
 
@@ -1062,7 +1062,7 @@ Add `E2EQuoteProvider`, selected in the application container only when `NORTHST
 
 Add an opt-in `test_official_provider_smoke.py` marked `integration`. It skips unless `NORTHSTAR_LIVE_SMOKE=1` and all required configuration booleans are true; when enabled it checks one approved Alpaca quote, one Twelve Data close, one SEC company fact, and one Treasury rate without printing credentials.
 
-- [ ] **Step 4: Update docs with exact registration and configuration**
+- [x] **Step 4: Update docs with exact registration and configuration**
 
 Document official Alpaca and Twelve Data signup links, `.env` copy instructions, SEC User-Agent format, personal-use boundaries, free feed coverage, rate limits, source responsibilities, fallback behavior, and the fact that private-fund/commercial use requires licensed data.
 
@@ -1078,7 +1078,7 @@ make web
 
 Document provider health endpoint, how to disable realtime by removing keys, and how to recover from rate limits without deleting the previous valid snapshot.
 
-- [ ] **Step 5: Run smoke and E2E**
+- [x] **Step 5: Run smoke and E2E**
 
 Run: `./scripts/smoke.sh`
 
@@ -1086,7 +1086,7 @@ Run: `cd frontend && npm run e2e`
 
 Expected: demo/live fixture smoke succeeds; desktop and iPhone workflows pass.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add us-stock-quant/README.md us-stock-quant/docs/architecture.md us-stock-quant/docs/data-methodology.md us-stock-quant/docs/operations.md us-stock-quant/scripts/smoke.sh us-stock-quant/scripts/verify-no-secret.mjs us-stock-quant/scripts/verify-no-secret.test.mjs us-stock-quant/backend/src/us_stock_quant/infrastructure/e2e_quote_provider.py us-stock-quant/backend/src/us_stock_quant/application/container.py us-stock-quant/backend/tests/integration/test_e2e_quote_provider.py us-stock-quant/backend/tests/integration/test_official_provider_smoke.py us-stock-quant/frontend/e2e/demo-workflow.spec.ts us-stock-quant/frontend/e2e/realtime-monitoring.spec.ts us-stock-quant/frontend/playwright.config.ts
@@ -1103,7 +1103,7 @@ git commit -m "docs: operationalize multi-source monitoring"
 - Consumes the entire implementation.
 - Produces a clean branch with evidence for daily data, realtime fallback, UI, security, and documentation.
 
-- [ ] **Step 1: Install locked dependencies and upgrade a fresh database**
+- [x] **Step 1: Install locked dependencies and upgrade a fresh database**
 
 Run: `make install`
 
@@ -1111,7 +1111,7 @@ Run: `backend/.venv/bin/python -m us_stock_quant.cli --runtime /private/tmp/nort
 
 Expected: dependency install succeeds with no npm vulnerabilities and database reaches `20260807_0002`.
 
-- [ ] **Step 2: Run backend full suite and lint**
+- [x] **Step 2: Run backend full suite and lint**
 
 Run: `backend/.venv/bin/pytest backend/tests -q`
 
@@ -1119,7 +1119,7 @@ Run: `backend/.venv/bin/ruff check backend/src backend/tests`
 
 Expected: zero failures and zero Ruff errors.
 
-- [ ] **Step 3: Run frontend full suite, typecheck, and production build**
+- [x] **Step 3: Run frontend full suite, typecheck, and production build**
 
 Run: `cd frontend && npm test -- --run`
 
@@ -1129,7 +1129,7 @@ Run: `cd frontend && npm run build`
 
 Expected: zero test failures, zero TypeScript errors, and a successful Vite production build.
 
-- [ ] **Step 4: Run security scan, smoke, and Playwright**
+- [x] **Step 4: Run security scan, smoke, and Playwright**
 
 Run: `node scripts/verify-no-secret.mjs`
 
@@ -1139,7 +1139,7 @@ Run: `cd frontend && npm run e2e`
 
 Expected: no secret findings and all desktop/iPhone browser tests pass.
 
-- [ ] **Step 5: Run opt-in official-provider smoke only when credentials are configured**
+- [x] **Step 5: Run opt-in official-provider smoke only when credentials are configured**
 
 Check only configuration booleans with:
 
@@ -1155,7 +1155,7 @@ NORTHSTAR_LIVE_SMOKE=1 backend/.venv/bin/pytest backend/tests/integration/test_o
 
 Expected: provider status is healthy, one approved quote is received, one Twelve Data close validates, one SEC company fact maps, and one Treasury rate maps. If credentials are absent, report this check as not run rather than passed.
 
-- [ ] **Step 6: Verify scope and repository hygiene**
+- [x] **Step 6: Verify scope and repository hygiene**
 
 Run: `git diff --check`
 
@@ -1165,7 +1165,7 @@ Run: `git diff --name-only b1f5a1b..HEAD`
 
 Expected: no whitespace errors, no secret/config/runtime artifacts, and only the planned `us-stock-quant` files changed. Existing A-share changes in the main worktree are outside the isolated execution worktree and must not appear.
 
-- [ ] **Step 7: Mark the plan complete and commit delivery evidence**
+- [x] **Step 7: Mark the plan complete and commit delivery evidence**
 
 Change every completed `- [ ]` in this plan to `- [x]`, then run:
 
@@ -1174,6 +1174,6 @@ git add us-stock-quant/docs/superpowers/plans/2026-08-07-multi-source-realtime-d
 git commit -m "docs: mark multi-source plan complete"
 ```
 
-- [ ] **Step 8: Prepare final report**
+- [x] **Step 8: Prepare final report**
 
 Report exact provider roles, live snapshot status, test counts, build result, E2E counts, security result, commit range, and whether official-key smoke ran. State clearly that free realtime coverage is not full SIP and remains personal-research only.
