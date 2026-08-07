@@ -1,0 +1,94 @@
+from datetime import UTC, datetime
+
+import httpx
+import pytest
+
+from us_stock_quant.infrastructure.provider_errors import ProviderError
+from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
+
+DECISION = datetime(2026, 3, 1, tzinfo=UTC)
+TICKERS = {"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple Inc."}}
+COMPANY_FACTS = {
+    "cik": 320193,
+    "entityName": "Apple Inc.",
+    "facts": {
+        "us-gaap": {
+            "NetIncomeLoss": {
+                "units": {
+                    "USD": [
+                        {
+                            "start": "2025-01-01",
+                            "end": "2025-03-31",
+                            "val": 10,
+                            "fy": 2025,
+                            "fp": "Q1",
+                            "form": "10-Q",
+                            "filed": "2025-05-01",
+                            "accn": "a",
+                            "frame": "CY2025Q1",
+                        },
+                        {
+                            "start": "2025-01-01",
+                            "end": "2025-06-30",
+                            "val": 21,
+                            "fy": 2025,
+                            "fp": "Q2",
+                            "form": "10-Q",
+                            "filed": "2025-08-01",
+                            "accn": "b",
+                            "frame": "CY2025Q2",
+                        },
+                        {
+                            "start": "2025-01-01",
+                            "end": "2025-09-30",
+                            "val": 33,
+                            "fy": 2025,
+                            "fp": "Q3",
+                            "form": "10-Q",
+                            "filed": "2025-11-01",
+                            "accn": "c",
+                            "frame": "CY2025Q3",
+                        },
+                        {
+                            "start": "2025-01-01",
+                            "end": "2025-12-31",
+                            "val": 50,
+                            "fy": 2025,
+                            "fp": "FY",
+                            "form": "10-K",
+                            "filed": "2026-02-01",
+                            "accn": "d",
+                            "frame": "CY2025",
+                        },
+                    ]
+                }
+            }
+        }
+    },
+}
+
+
+def test_sec_provider_declares_user_agent_and_maps_companyfacts() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        payload = TICKERS if request.url.path.endswith("company_tickers.json") else COMPANY_FACTS
+        return httpx.Response(200, json=payload, request=request)
+
+    provider = SecFundamentalProvider(
+        "Northstar research@example.com",
+        transport=httpx.MockTransport(handler),
+        sleeper=lambda _: None,
+    )
+    frame = provider.fundamentals(["AAPL"], DECISION, {"AAPL": 200.0})
+
+    assert requests[0].headers["user-agent"] == "Northstar research@example.com"
+    assert frame.loc[0, "ticker"] == "AAPL"
+    assert frame.loc[0, "provider"] == "sec-edgar"
+    assert frame.loc[0, "available_at"] <= DECISION
+
+
+def test_sec_provider_refuses_to_request_without_declared_user_agent() -> None:
+    with pytest.raises(ProviderError, match="SEC_USER_AGENT"):
+        SecFundamentalProvider("")

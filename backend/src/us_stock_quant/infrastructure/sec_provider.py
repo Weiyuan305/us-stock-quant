@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping
+from datetime import UTC, date, datetime
+from typing import Any
+
+import httpx
+import pandas as pd
+
+from us_stock_quant.domain.fundamentals import FinancialFact, compute_company_fundamentals
+from us_stock_quant.infrastructure.provider_errors import ProviderError
+
+
+class SecFundamentalProvider:
+    TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
+    FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
+
+    def __init__(
+        self,
+        user_agent: str,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        sleeper: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not user_agent.strip():
+            raise ProviderError(
+                "SEC_USER_AGENT is required before SEC requests",
+                category="authentication",
+                retryable=False,
+            )
+        self.user_agent = user_agent.strip()
+        self.transport = transport
+        self.sleeper = sleeper
+        self.monotonic = monotonic
+        self._last_request_at: float | None = None
+
+    def _pace(self) -> None:
+        now = self.monotonic()
+        if self._last_request_at is not None:
+            remaining = 0.12 - (now - self._last_request_at)
+            if remaining > 0:
+                self.sleeper(remaining)
+        self._last_request_at = self.monotonic()
+
+    def _get_json(self, client: httpx.Client, url: str) -> dict[str, Any]:
+        self._pace()
+        try:
+            response = client.get(url)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict):
+                raise ValueError("root must be an object")
+            return payload
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            categories = {403: "license", 429: "rate_limited"}
+            raise ProviderError(
+                "SEC request failed",
+                category=categories.get(status, "unavailable"),
+                retryable=status == 429 or status >= 500,
+                status_code=status,
+            ) from error
+        except httpx.HTTPError as error:
+            raise ProviderError(
+                "SEC network request failed", category="network", retryable=True
+            ) from error
+        except (ValueError, TypeError) as error:
+            raise ProviderError(
+                "SEC response schema changed", category="schema_changed", retryable=False
+            ) from error
+
+    @staticmethod
+    def _ticker_map(payload: Mapping[str, Any]) -> dict[str, int]:
+        result: dict[str, int] = {}
+        for item in payload.values():
+            if isinstance(item, dict) and "ticker" in item and "cik_str" in item:
+                result[str(item["ticker"]).upper().replace(".", "-")] = int(item["cik_str"])
+        return result
+
+    @staticmethod
+    def map_company_facts(ticker: str, payload: Mapping[str, Any]) -> list[FinancialFact]:
+        cik = int(payload["cik"])
+        result: list[FinancialFact] = []
+        for taxonomy, tagged in payload.get("facts", {}).items():
+            for tag, definition in tagged.items():
+                for unit, entries in definition.get("units", {}).items():
+                    for entry in entries:
+                        try:
+                            filed = datetime.combine(
+                                date.fromisoformat(entry["filed"]), datetime.min.time(), UTC
+                            )
+                            result.append(
+                                FinancialFact(
+                                    ticker=ticker,
+                                    cik=cik,
+                                    taxonomy=taxonomy,
+                                    tag=tag,
+                                    value=float(entry["val"]),
+                                    unit=unit,
+                                    start=date.fromisoformat(entry["start"])
+                                    if entry.get("start")
+                                    else None,
+                                    end=date.fromisoformat(entry["end"]),
+                                    fiscal_year=int(entry.get("fy") or entry["end"][:4]),
+                                    fiscal_period=str(entry.get("fp") or ""),
+                                    form=str(entry["form"]),
+                                    filed_at=filed,
+                                    accession=str(entry.get("accn") or ""),
+                                    frame=entry.get("frame"),
+                                )
+                            )
+                        except (KeyError, TypeError, ValueError):
+                            continue
+        return result
+
+    def fundamentals(
+        self,
+        tickers: list[str],
+        decision_time: datetime,
+        latest_prices: Mapping[str, float],
+    ) -> pd.DataFrame:
+        headers = {
+            "User-Agent": self.user_agent,
+            "Accept-Encoding": "gzip, deflate",
+            "Accept": "application/json",
+        }
+        rows: list[dict[str, Any]] = []
+        with httpx.Client(
+            headers=headers,
+            timeout=30,
+            follow_redirects=True,
+            transport=self.transport,
+        ) as client:
+            ticker_map = self._ticker_map(self._get_json(client, self.TICKERS_URL))
+            for raw_ticker in tickers:
+                ticker = raw_ticker.upper().replace(".", "-")
+                cik = ticker_map.get(ticker)
+                if cik is None:
+                    continue
+                payload = self._get_json(client, self.FACTS_URL.format(cik=cik))
+                result = compute_company_fundamentals(
+                    self.map_company_facts(ticker, payload),
+                    decision_time=decision_time,
+                    price=latest_prices[ticker],
+                )
+                rows.append(
+                    {
+                        "ticker": result.ticker,
+                        "observed_at": result.observed_at,
+                        "available_at": result.available_at,
+                        "return_on_equity": result.return_on_equity,
+                        "net_margin": result.net_margin,
+                        "free_cash_flow_margin": result.free_cash_flow_margin,
+                        "debt_to_equity": result.debt_to_equity,
+                        "earnings_yield": result.earnings_yield,
+                        "free_cash_flow_yield": result.free_cash_flow_yield,
+                        "factor_coverage": result.factor_coverage,
+                        "provider": result.provider,
+                    }
+                )
+        return pd.DataFrame(rows)
