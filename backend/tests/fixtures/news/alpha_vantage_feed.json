@@ -1,0 +1,35 @@
+{
+  "items": "2",
+  "sentiment_score_definition": "vendor display legend must not be retained",
+  "relevance_score_definition": "vendor display legend must not be retained",
+  "feed": [
+    {
+      "title": "Apple supplier outlook improves",
+      "url": "https://analysis.example.test/apple-outlook?campaign=private#detail",
+      "time_published": "20260808T101500",
+      "authors": ["Reporter One"],
+      "summary": "Suppliers raised their outlook as demand remained resilient.",
+      "banner_image": "https://images.example.test/private-301.jpg",
+      "source": "Example Analysis",
+      "source_domain": "analysis.example.test",
+      "category_within_source": "Markets",
+      "topics": [{"topic": "Technology", "relevance_score": "0.9"}],
+      "overall_sentiment_score": "0.245",
+      "overall_sentiment_label": "Somewhat-Bullish",
+      "ticker_sentiment": [
+        {"ticker": "AAPL", "relevance_score": "0.95", "ticker_sentiment_score": "0.3"},
+        {"ticker": "PRIVATE", "relevance_score": "0.4", "ticker_sentiment_score": "-0.1"},
+        {"ticker": "AAPL", "relevance_score": "0.2", "ticker_sentiment_score": "0.1"}
+      ],
+      "content": "full content must not be retained"
+    },
+    {
+      "title": "Malformed sibling",
+      "url": "https://analysis.example.test/malformed",
+      "time_published": "00010101T000000",
+      "summary": "This row must be quarantined.",
+      "source": "Example Analysis",
+      "ticker_sentiment": []
+    }
+  ]
+}

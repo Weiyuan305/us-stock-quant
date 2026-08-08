@@ -1,0 +1,33 @@
+{
+  "meta": {"found": 2, "returned": 2, "limit": 3, "page": 1},
+  "data": [
+    {
+      "uuid": "marketaux-201",
+      "title": "Apple and Nvidia announce new products",
+      "description": "Apple and Nvidia announced separate product updates before the market open.",
+      "snippet": "Unused fallback snippet.",
+      "url": "https://wire.example.test/product-roundup?utm_source=vendor#top",
+      "image_url": "https://images.example.test/private-201.jpg",
+      "language": "en",
+      "published_at": "2026-08-08T09:30:00Z",
+      "source": "Example Wire",
+      "source_domain": "wire.example.test",
+      "entities": [
+        {"symbol": "AAPL", "name": "Apple Inc.", "sentiment_score": 0.8},
+        {"symbol": "NVDA", "name": "NVIDIA Corporation", "sentiment_score": 0.7},
+        {"symbol": "PRIVATE", "name": "Unrelated vendor entity", "sentiment_score": -0.2},
+        {"symbol": "AAPL", "name": "Duplicate Apple", "sentiment_score": 0.1}
+      ],
+      "content": "full article body must not be retained"
+    },
+    {
+      "uuid": "marketaux-bad-202",
+      "title": "Malformed sibling",
+      "description": "This row must be quarantined.",
+      "url": "https://wire.example.test/malformed",
+      "published_at": "0001-01-01T00:00:00+14:00",
+      "source": "Example Wire",
+      "entities": []
+    }
+  ]
+}

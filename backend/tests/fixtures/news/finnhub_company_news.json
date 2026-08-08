@@ -1,0 +1,24 @@
+[
+  {
+    "category": "company",
+    "datetime": 1786118400,
+    "headline": "Apple expands its services partnership",
+    "id": 101,
+    "image": "https://images.example.test/private-101.jpg",
+    "related": "AAPL",
+    "source": "Reuters",
+    "summary": "Apple announced an expanded services partnership for enterprise customers.",
+    "url": "https://news.example.test/apple-services?tracking=private#section",
+    "unknown_body": "must not be retained"
+  },
+  {
+    "category": "company",
+    "datetime": "not-a-timestamp",
+    "headline": "Malformed sibling",
+    "id": "bad-102",
+    "related": "AAPL",
+    "source": "Vendor",
+    "summary": "This row must be quarantined.",
+    "url": "https://news.example.test/malformed"
+  }
+]
