@@ -27,6 +27,7 @@ _SENSITIVE_VALUE = re.compile(r"key|secret|token|authorization|bearer(?:\s|$)", 
 _MAX_PROVIDER_ID = 200
 _MAX_VENDOR_TEXT = 200
 _MAX_ROWS_PER_TICKER = 10
+_CURRENT_KEYS = {"title", "canonicalUrl", "pubDate", "finance"}
 _LEGACY_KEYS = {
     "uuid",
     "title",
@@ -283,8 +284,9 @@ class YahooNewsProvider:
         if not isinstance(raw, Mapping):
             return False
         try:
-            if "content" in raw:
-                return True
+            content = raw.get("content")
+            if isinstance(content, Mapping):
+                return all(key in content for key in _CURRENT_KEYS)
             return all(key in raw for key in _LEGACY_KEYS)
         except Exception:
             return False

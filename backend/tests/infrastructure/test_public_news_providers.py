@@ -364,6 +364,63 @@ def test_yahoo_all_unknown_nonempty_rows_are_wholesale_schema_drift() -> None:
     assert probe.message == "Yahoo News returned an invalid response."
 
 
+@pytest.mark.parametrize(
+    "drift",
+    [
+        {"content": None},
+        {"content": {"headline": "unexpected nested shape"}},
+        {"content": _HostileMapping()},
+    ],
+)
+def test_yahoo_nested_wholesale_schema_drift_is_unavailable_and_chain_free(
+    drift: object,
+) -> None:
+    provider = YahooNewsProvider(ticker_factory=_YahooFactory({"AAPL": [drift]}), clock=lambda: NOW)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request(universe=(NewsUniverseIdentity("AAPL", "Apple"),)))
+
+    _assert_fixed_schema_error(captured)
+    probe = YahooNewsProvider(
+        ticker_factory=_YahooFactory({"AAPL": [drift]}), clock=lambda: NOW
+    ).probe()
+    assert probe.state is NewsProviderState.UNAVAILABLE
+    assert probe.message == "Yahoo News returned an invalid response."
+
+
+def test_yahoo_mixed_valid_and_nested_drift_quarantines_only_drift() -> None:
+    valid = _json_fixture("yahoo_news.json")
+    assert isinstance(valid, list)
+    provider = YahooNewsProvider(
+        ticker_factory=_YahooFactory({"AAPL": [valid[0], {"content": {"headline": "unexpected"}}]}),
+        clock=lambda: NOW,
+    )
+
+    page = provider.fetch(_request(universe=(NewsUniverseIdentity("AAPL", "Apple"),)))
+
+    assert len(page.items) == 1
+    assert len(page.rejected) == 1
+
+
+def test_yahoo_structurally_current_but_malformed_row_is_quarantined() -> None:
+    malformed = {
+        "content": {
+            "title": None,
+            "canonicalUrl": None,
+            "pubDate": None,
+            "finance": None,
+        }
+    }
+    provider = YahooNewsProvider(
+        ticker_factory=_YahooFactory({"AAPL": [malformed]}), clock=lambda: NOW
+    )
+
+    page = provider.fetch(_request(universe=(NewsUniverseIdentity("AAPL", "Apple"),)))
+
+    assert page.items == ()
+    assert len(page.rejected) == 1
+
+
 def test_yahoo_mixed_recognizable_and_unknown_rows_quarantines_only_unknown() -> None:
     valid = _json_fixture("yahoo_news.json")
     assert isinstance(valid, list)
@@ -481,6 +538,10 @@ def test_federal_reserve_304_roundtrip_retains_validators_and_advances_as_of() -
         "https://user:pass@example.test/etag",
         "https://user%3Apass%40example.test/etag",
         "https://user%253Apass%2540example.test/etag",
+        '"https://user:pass@example.test/etag"',
+        'W/"https://user:pass@example.test/etag"',
+        'W/"https%3A%2F%2Fuser%3Apass%40example.test%2Fetag"',
+        'W/"https%253A%252F%252Fuser%253Apass%2540example.test%252Fetag"',
     ],
 )
 def test_federal_reserve_rejects_encoded_userinfo_cursor_without_replay(
@@ -503,6 +564,11 @@ def test_federal_reserve_rejects_encoded_userinfo_cursor_without_replay(
 
     assert client.calls == []
     assert captured.value.__cause__ is captured.value.__context__ is None
+    rendered = "".join(
+        (str(captured.value), repr(captured.value), "".join(format_exception(captured.value)))
+    )
+    assert "user:pass" not in rendered
+    assert "user%3Apass" not in rendered
 
 
 def test_federal_reserve_maximal_allowlist_cursor_roundtrips_within_bound() -> None:

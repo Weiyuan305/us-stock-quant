@@ -27,6 +27,7 @@ _UNSAFE_VALIDATOR = re.compile(
     r"(?:api[_-]?key|apikey|secret|token)\s*[:=])",
     re.IGNORECASE,
 )
+_HTTP_AUTHORITY = re.compile(r"https?://[^\s/\"'<>]{1,256}", re.IGNORECASE)
 
 PROVIDER_DISPLAY_ORDER = (
     "alpaca",
@@ -98,14 +99,17 @@ def sanitize_http_validator(value: str | None) -> str | None:
         return None
     if _UNSAFE_VALIDATOR.search(decoded):
         return None
-    try:
-        parsed = urlsplit(decoded)
-    except (TypeError, ValueError, OverflowError, OSError):
-        return None
-    if parsed.scheme.lower() in {"http", "https"} and (
-        parsed.username is not None or parsed.password is not None or "@" in unquote(parsed.netloc)
-    ):
-        return None
+    for match in _HTTP_AUTHORITY.finditer(decoded):
+        try:
+            parsed = urlsplit(match.group(0))
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in unquote(parsed.netloc)
+        ):
+            return None
     return normalized
 
 

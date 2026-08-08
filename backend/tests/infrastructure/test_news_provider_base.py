@@ -273,6 +273,10 @@ def test_http_client_text_response_allows_304_and_sanitizes_validators() -> None
         "https://user:password@example.test/value",
         "https://user%3Apass%40example.test/value",
         "https://user%253Apass%2540example.test/value",
+        '"https://user:password@example.test/value"',
+        'W/"https://user:password@example.test/value"',
+        'W/"https%3A%2F%2Fuser%3Apassword%40example.test%2Fvalue"',
+        'W/"https%253A%252F%252Fuser%253Apassword%2540example.test%252Fvalue"',
     ],
 )
 def test_http_client_discards_unsafe_http_validators(validator: str) -> None:
@@ -293,6 +297,32 @@ def test_http_client_discards_unsafe_http_validators(validator: str) -> None:
 
     assert response.etag is None
     assert response.last_modified is None
+    assert "password" not in repr(response)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        '"ordinary-etag"',
+        'W/"ordinary-etag"',
+        'W/"https://example.test/value"',
+    ],
+)
+def test_http_client_retains_safe_wrapped_and_embedded_url_validators(
+    validator: str,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"feed",
+            headers={"content-type": "text/plain", "etag": validator},
+            request=request,
+        )
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        response = client.get_text_response("https://api.example.test/feed")
+
+    assert response.etag == validator
 
 
 def test_http_client_rejects_304_without_explicit_opt_in() -> None:
