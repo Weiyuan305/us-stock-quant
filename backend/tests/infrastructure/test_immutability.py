@@ -8,6 +8,13 @@ from sqlalchemy.exc import IntegrityError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import ExperimentManifest
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.news_repositories import (
+    EventSymbolRecord,
+    EventVersionRecord,
+    NewsRepository,
+    ProviderCursorRecord,
+    SourceItemRecord,
+)
 from us_stock_quant.infrastructure.repositories import (
     MarketAlertRecord,
     MarketAlertRepository,
@@ -129,3 +136,82 @@ def test_market_alert_payload_is_append_only_but_may_be_resolved(tmp_path: Path)
     with pytest.raises(IntegrityError, match="immutable"):
         with database.engine.begin() as connection:
             connection.execute(text("DELETE FROM market_alerts WHERE id='alert-1'"))
+
+
+def test_terminal_event_payload_is_append_only(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = NewsRepository(database)
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    repository.add_source_item(
+        SourceItemRecord(
+            id="source-1",
+            provider="sec",
+            provider_item_id="1",
+            idempotency_key="sec:1",
+            source_name="SEC",
+            canonical_url="https://sec.test/1",
+            title="Filing",
+            excerpt=None,
+            published_at=now,
+            event_at=None,
+            fetched_at=now,
+            content_hash="hash",
+            is_official=True,
+            metadata={},
+        )
+    )
+    event = EventVersionRecord(
+        id="event-1",
+        cluster_id="cluster-1",
+        version=1,
+        title="Filing",
+        summary=None,
+        event_type="sec_filing",
+        importance="high",
+        importance_score=70,
+        importance_reasons=(),
+        official=True,
+        conflicting_sources=False,
+        low_confidence=False,
+        published_at=now,
+        event_at=None,
+        first_seen_at=now,
+        last_seen_at=now,
+        created_at=now,
+        source_ids=("source-1",),
+        symbols=(EventSymbolRecord("AAPL", 1.0, "cik", False, True),),
+    )
+    repository.add_event_version(event)
+
+    with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.execute(
+            text("UPDATE news_events SET title='changed' WHERE id=:id"), {"id": event.id}
+        )
+
+
+def test_news_cursors_allow_only_operational_progress_updates(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = NewsRepository(database)
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    repository.upsert_cursor(
+        ProviderCursorRecord(
+            provider="sec",
+            scope="market",
+            cursor=None,
+            last_success_at=None,
+            budget_date=None,
+            requests_used=0,
+            consecutive_failures=0,
+            circuit_open_until=None,
+            updated_at=now,
+        )
+    )
+
+    with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.execute(
+            text("UPDATE news_provider_cursors SET provider='other' WHERE provider='sec'")
+        )
+    with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.execute(text("DELETE FROM news_provider_cursors WHERE provider='sec'"))

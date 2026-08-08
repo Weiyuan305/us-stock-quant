@@ -13,6 +13,16 @@ IMMUTABLE_TABLES = (
     "signal_batches",
     "signals",
     "signal_outcomes",
+    "news_universe_snapshots",
+    "news_universe_symbols",
+    "news_source_items",
+    "news_quarantine_items",
+    "news_events",
+    "news_event_sources",
+    "news_event_symbols",
+    "news_ai_analyses",
+    "news_event_reviews",
+    "news_provider_run_items",
 )
 
 
@@ -83,6 +93,74 @@ def install_market_alert_triggers(bind: Engine | Connection) -> None:
         install(bind)
 
 
+def install_news_triggers(bind: Engine | Connection) -> None:
+    def install(connection: Connection) -> None:
+        connection.execute(
+            text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_news_ingestion_runs_update_transition
+                BEFORE UPDATE ON news_ingestion_runs
+                WHEN OLD.status != 'running'
+                  OR NEW.status NOT IN ('succeeded', 'partial', 'failed', 'skipped')
+                  OR NEW.id IS NOT OLD.id
+                  OR NEW.generic_run_id IS NOT OLD.generic_run_id
+                  OR NEW.phase IS NOT OLD.phase
+                  OR NEW.mode IS NOT OLD.mode
+                  OR NEW.slot IS NOT OLD.slot
+                  OR NEW.scheduled_for IS NOT OLD.scheduled_for
+                  OR NEW.started_at IS NOT OLD.started_at
+                  OR NEW.universe_id IS NOT OLD.universe_id
+                  OR NEW.requested_providers_json IS NOT OLD.requested_providers_json
+                BEGIN
+                    SELECT RAISE(ABORT, 'news_ingestion_runs is immutable');
+                END
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_news_ingestion_runs_delete_immutable
+                BEFORE DELETE ON news_ingestion_runs
+                BEGIN
+                    SELECT RAISE(ABORT, 'news_ingestion_runs is immutable');
+                END
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_news_provider_cursors_update_immutable
+                BEFORE UPDATE ON news_provider_cursors
+                WHEN NEW.id IS NOT OLD.id
+                  OR NEW.provider IS NOT OLD.provider
+                  OR NEW.scope IS NOT OLD.scope
+                BEGIN
+                    SELECT RAISE(ABORT, 'news_provider_cursors is immutable');
+                END
+                """
+            )
+        )
+        connection.execute(
+            text(
+                """
+                CREATE TRIGGER IF NOT EXISTS trg_news_provider_cursors_delete_immutable
+                BEFORE DELETE ON news_provider_cursors
+                BEGIN
+                    SELECT RAISE(ABORT, 'news_provider_cursors is immutable');
+                END
+                """
+            )
+        )
+
+    if isinstance(bind, Engine):
+        with bind.begin() as connection:
+            install(connection)
+    else:
+        install(bind)
+
+
 class Database:
     def __init__(self, url: str) -> None:
         self.engine = create_engine(url, future=True, connect_args={"check_same_thread": False})
@@ -107,3 +185,4 @@ class Database:
         Base.metadata.create_all(self.engine)
         install_immutable_triggers(self.engine)
         install_market_alert_triggers(self.engine)
+        install_news_triggers(self.engine)

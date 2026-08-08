@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -236,3 +237,286 @@ class SignalOutcomeORM(Base):
     outcome_session: Mapped[date] = mapped_column(Date)
     return_value: Mapped[float] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NewsUniverseSnapshotORM(Base):
+    __tablename__ = "news_universe_snapshots"
+    __table_args__ = (
+        CheckConstraint("mode IN ('demo', 'live')", name="ck_news_universe_mode"),
+        CheckConstraint(
+            "source_state IN ('fresh', 'stale', 'blocked', 'partial')",
+            name="ck_news_universe_source_state",
+        ),
+        CheckConstraint("symbol_count >= 0", name="ck_news_universe_symbol_count"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    screening_id: Mapped[str | None] = mapped_column(
+        ForeignKey("screenings.id", ondelete="RESTRICT"), nullable=True
+    )
+    market_snapshot_id: Mapped[str | None] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), nullable=True
+    )
+    mode: Mapped[str] = mapped_column(String(8))
+    source_state: Mapped[str] = mapped_column(String(16))
+    symbol_count: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class NewsUniverseSymbolORM(Base):
+    __tablename__ = "news_universe_symbols"
+    __table_args__ = (
+        UniqueConstraint("universe_id", "ticker", name="uq_news_universe_symbol"),
+        CheckConstraint("rank IS NULL OR rank >= 1", name="ck_news_universe_symbol_rank"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    universe_id: Mapped[str] = mapped_column(
+        ForeignKey("news_universe_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    sector: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    cik: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_top30: Mapped[bool] = mapped_column(Boolean)
+    is_holding: Mapped[bool] = mapped_column(Boolean)
+
+
+class NewsSourceItemORM(Base):
+    __tablename__ = "news_source_items"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_news_source_idempotency"),)
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(40), index=True)
+    provider_item_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    idempotency_key: Mapped[str] = mapped_column(String(256))
+    source_name: Mapped[str] = mapped_column(String(160))
+    canonical_url: Mapped[str] = mapped_column(Text)
+    title: Mapped[str] = mapped_column(Text)
+    excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    event_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    content_hash: Mapped[str] = mapped_column(String(64))
+    is_official: Mapped[bool] = mapped_column(Boolean)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class NewsEventORM(Base):
+    __tablename__ = "news_events"
+    __table_args__ = (
+        UniqueConstraint("cluster_id", "version", name="uq_news_event_version"),
+        CheckConstraint("version >= 1", name="ck_news_event_version"),
+        CheckConstraint(
+            "event_type IN ('sec_filing', 'earnings', 'guidance', 'merger', "
+            "'regulatory', 'product', 'management', 'macro', 'recall', 'market', 'other')",
+            name="ck_news_event_type",
+        ),
+        CheckConstraint(
+            "importance IN ('critical', 'high', 'normal', 'low_confidence')",
+            name="ck_news_event_importance",
+        ),
+        CheckConstraint(
+            "importance_score >= 0 AND importance_score <= 100",
+            name="ck_news_event_importance_score",
+        ),
+        Index("ix_news_events_time", "created_at", "id"),
+        Index("ix_news_events_importance", "importance"),
+        Index("ix_news_events_event_type", "event_type"),
+    )
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    cluster_id: Mapped[str] = mapped_column(String(128))
+    version: Mapped[int] = mapped_column(Integer)
+    title: Mapped[str] = mapped_column(Text)
+    summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    event_type: Mapped[str] = mapped_column(String(32))
+    importance: Mapped[str] = mapped_column(String(24))
+    importance_score: Mapped[int] = mapped_column(Integer)
+    importance_reasons_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    official: Mapped[bool] = mapped_column(Boolean)
+    conflicting_sources: Mapped[bool] = mapped_column(Boolean)
+    low_confidence: Mapped[bool] = mapped_column(Boolean)
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    event_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NewsEventSourceORM(Base):
+    __tablename__ = "news_event_sources"
+    __table_args__ = (UniqueConstraint("event_id", "source_item_id", name="uq_news_event_source"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("news_events.id", ondelete="RESTRICT"), index=True
+    )
+    source_item_id: Mapped[str] = mapped_column(
+        ForeignKey("news_source_items.id", ondelete="RESTRICT"), index=True
+    )
+
+
+class NewsEventSymbolORM(Base):
+    __tablename__ = "news_event_symbols"
+    __table_args__ = (
+        UniqueConstraint("event_id", "ticker", name="uq_news_event_symbol"),
+        CheckConstraint(
+            "confidence >= 0 AND confidence <= 1", name="ck_news_event_symbol_confidence"
+        ),
+        Index("ix_news_event_symbols_ticker_event", "ticker", "event_id"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("news_events.id", ondelete="RESTRICT"), index=True
+    )
+    ticker: Mapped[str] = mapped_column(String(16))
+    confidence: Mapped[float] = mapped_column(Float)
+    match_basis: Mapped[str] = mapped_column(String(80))
+    is_holding: Mapped[bool] = mapped_column(Boolean)
+    is_top30: Mapped[bool] = mapped_column(Boolean)
+
+
+class NewsAiAnalysisORM(Base):
+    __tablename__ = "news_ai_analyses"
+    __table_args__ = (
+        UniqueConstraint(
+            "event_id",
+            "event_version",
+            "prompt_version",
+            "model",
+            name="uq_news_ai_analysis",
+        ),
+        CheckConstraint("event_version >= 1", name="ck_news_ai_event_version"),
+        CheckConstraint("state IN ('succeeded', 'failed')", name="ck_news_ai_state"),
+    )
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("news_events.id", ondelete="RESTRICT"), index=True
+    )
+    event_version: Mapped[int] = mapped_column(Integer)
+    prompt_version: Mapped[str] = mapped_column(String(80))
+    model: Mapped[str] = mapped_column(String(160))
+    state: Mapped[str] = mapped_column(String(16))
+    analysis_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    safe_error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class NewsEventReviewORM(Base):
+    __tablename__ = "news_event_reviews"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("news_events.id", ondelete="RESTRICT"), index=True
+    )
+    review_kind: Mapped[str] = mapped_column(String(80))
+    before_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    after_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    reason: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class NewsIngestionRunORM(Base):
+    __tablename__ = "news_ingestion_runs"
+    __table_args__ = (
+        CheckConstraint("phase IN ('fixed', 'incremental')", name="ck_news_run_phase"),
+        CheckConstraint("mode IN ('demo', 'live')", name="ck_news_run_mode"),
+        CheckConstraint(
+            "status IN ('running', 'succeeded', 'partial', 'failed', 'skipped')",
+            name="ck_news_run_status",
+        ),
+        CheckConstraint(
+            "source_count >= 0 AND event_count >= 0 AND symbol_count >= 0 AND unmatched_count >= 0",
+            name="ck_news_run_counts",
+        ),
+        Index("ix_news_ingestion_runs_started_at", "started_at"),
+        Index("ix_news_ingestion_runs_status", "status"),
+    )
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    generic_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("runs.id", ondelete="RESTRICT"), nullable=True
+    )
+    phase: Mapped[str] = mapped_column(String(16))
+    mode: Mapped[str] = mapped_column(String(8))
+    slot: Mapped[str] = mapped_column(String(80))
+    scheduled_for: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(16))
+    universe_id: Mapped[str] = mapped_column(
+        ForeignKey("news_universe_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    requested_providers_json: Mapped[list[str]] = mapped_column(JSON)
+    source_count: Mapped[int] = mapped_column(Integer)
+    event_count: Mapped[int] = mapped_column(Integer)
+    symbol_count: Mapped[int] = mapped_column(Integer)
+    unmatched_count: Mapped[int] = mapped_column(Integer)
+    report_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_summary_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class NewsProviderRunItemORM(Base):
+    __tablename__ = "news_provider_run_items"
+    __table_args__ = (
+        UniqueConstraint("run_id", "provider", name="uq_news_provider_run"),
+        CheckConstraint(
+            "status IN ('succeeded', 'failed', 'skipped', 'unconfigured', 'unavailable', "
+            "'rate_limited', 'degraded')",
+            name="ck_news_provider_run_status",
+        ),
+        CheckConstraint(
+            "requests_used >= 0 AND items_received >= 0 AND items_added >= 0 "
+            "AND symbols_polled >= 0 AND symbols_pending >= 0",
+            name="ck_news_provider_run_counts",
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("news_ingestion_runs.id", ondelete="RESTRICT"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(24))
+    requests_used: Mapped[int] = mapped_column(Integer)
+    items_received: Mapped[int] = mapped_column(Integer)
+    items_added: Mapped[int] = mapped_column(Integer)
+    symbols_polled: Mapped[int] = mapped_column(Integer)
+    symbols_pending: Mapped[int] = mapped_column(Integer)
+    cursor_before: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cursor_after: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retry_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class NewsProviderCursorORM(Base):
+    __tablename__ = "news_provider_cursors"
+    __table_args__ = (
+        UniqueConstraint("provider", "scope", name="uq_news_provider_cursor"),
+        CheckConstraint(
+            "requests_used >= 0 AND consecutive_failures >= 0",
+            name="ck_news_provider_cursor_counts",
+        ),
+        Index("ix_news_provider_cursors_provider_scope", "provider", "scope"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    provider: Mapped[str] = mapped_column(String(40))
+    scope: Mapped[str] = mapped_column(String(120))
+    cursor: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    budget_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    requests_used: Mapped[int] = mapped_column(Integer)
+    consecutive_failures: Mapped[int] = mapped_column(Integer)
+    circuit_open_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class NewsQuarantineItemORM(Base):
+    __tablename__ = "news_quarantine_items"
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("news_ingestion_runs.id", ondelete="RESTRICT"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(40), index=True)
+    reason: Mapped[str] = mapped_column(Text)
+    safe_payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
