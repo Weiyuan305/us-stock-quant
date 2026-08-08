@@ -1,10 +1,22 @@
 import json
 from pathlib import Path
+from traceback import format_exception
 
 import pytest
-from pydantic import ValidationError
 
-from us_stock_quant.infrastructure.settings import ProviderSettings
+from us_stock_quant.infrastructure.settings import ProviderSettings, ProviderSettingsError
+
+
+def _assert_safe_settings_error(error: BaseException) -> None:
+    rendered = "".join((str(error), repr(error), "".join(format_exception(error))))
+    assert isinstance(error, ProviderSettingsError)
+    assert str(error) == "provider settings are invalid"
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    assert not hasattr(error, "errors")
+    assert not hasattr(error, "json")
+    for forbidden in ("secret", "hidden", "api_key", "llm.example"):
+        assert forbidden not in rendered
 
 
 def test_settings_report_configuration_without_exposing_secret_values(tmp_path: Path) -> None:
@@ -123,17 +135,29 @@ def test_blank_news_credentials_and_strings_are_unconfigured(tmp_path: Path) -> 
     ],
 )
 def test_news_ai_base_url_requires_safe_absolute_http_url(value: str) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ProviderSettingsError):
         ProviderSettings(news_ai_base_url=value)
 
 
-def test_invalid_news_ai_url_error_does_not_echo_credentials() -> None:
-    with pytest.raises(ValidationError) as captured:
-        ProviderSettings(news_ai_base_url="https://user:secret@llm.example/v1?api_key=hidden")
+def test_invalid_news_ai_url_error_does_not_echo_credentials_from_direct_construction() -> None:
+    unsafe_url = "".join(("https://user:", "secret", "@llm.example/v1?", "api_key=hidden"))
 
-    rendered = str(captured.value)
-    assert "secret" not in rendered
-    assert "hidden" not in rendered
+    with pytest.raises(ProviderSettingsError) as captured:
+        ProviderSettings(news_ai_base_url=unsafe_url)
+
+    _assert_safe_settings_error(captured.value)
+
+
+def test_invalid_news_ai_url_error_does_not_echo_credentials_from_env_load(
+    tmp_path: Path,
+) -> None:
+    unsafe_url = "".join(("https://user:", "secret", "@llm.example/v1?", "api_key=hidden"))
+    (tmp_path / ".env").write_text(f"NEWS_AI_BASE_URL={unsafe_url}\n", encoding="utf-8")
+
+    with pytest.raises(ProviderSettingsError) as captured:
+        ProviderSettings.load(tmp_path)
+
+    _assert_safe_settings_error(captured.value)
 
 
 def test_news_ai_base_url_is_normalized() -> None:

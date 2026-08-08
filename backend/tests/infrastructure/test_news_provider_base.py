@@ -66,6 +66,26 @@ def _client(handler) -> httpx.Client:  # type: ignore[no-untyped-def]
     return httpx.Client(transport=httpx.MockTransport(handler))
 
 
+def _assert_safe_provider_error(
+    error: BaseException,
+    *,
+    category: str,
+    retryable: bool,
+) -> None:
+    rendered = "".join((str(error), repr(error), "".join(format_exception(error))))
+    assert isinstance(error, ProviderError)
+    assert str(error) in {
+        "news provider request failed",
+        "news provider returned an invalid response",
+    }
+    assert error.category == category
+    assert error.retryable is retryable
+    assert error.__cause__ is None
+    assert error.__context__ is None
+    for forbidden in ("secret", "hidden", "api_key", "private.example", "maximum recursion"):
+        assert forbidden not in rendered
+
+
 def test_safe_error_removes_query_tokens_and_response_bodies() -> None:
     error = sanitize_provider_error(
         "https://api.test/news?api_token=hidden",
@@ -239,6 +259,33 @@ def test_http_client_rejects_invalid_json_without_leaking_body() -> None:
     assert captured.value.category == "invalid_response"
     assert "api_key" not in str(captured.value)
     assert "secret" not in str(captured.value)
+    _assert_safe_provider_error(
+        captured.value,
+        category="invalid_response",
+        retryable=False,
+    )
+
+
+def test_http_client_maps_deep_json_recursion_to_safe_invalid_response() -> None:
+    payload = ("[" * 10_000 + "0" + "]" * 10_000).encode()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-type": "application/json"},
+            request=request,
+        )
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        with pytest.raises(ProviderError) as captured:
+            client.get_json("https://api.example.test/deep")
+
+    _assert_safe_provider_error(
+        captured.value,
+        category="invalid_response",
+        retryable=False,
+    )
 
 
 def test_http_client_caps_decompressed_stream_at_five_mib() -> None:
@@ -276,6 +323,31 @@ def test_http_client_maps_content_decoding_failure_as_invalid_response() -> None
 
     assert captured.value.category == "invalid_response"
     assert captured.value.retryable is False
+    _assert_safe_provider_error(
+        captured.value,
+        category="invalid_response",
+        retryable=False,
+    )
+
+
+def test_http_client_maps_text_decoding_failure_to_safe_invalid_response() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"\xff",
+            headers={"content-type": "text/plain; charset=utf-8"},
+            request=request,
+        )
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        with pytest.raises(ProviderError) as captured:
+            client.get_text("https://api.example.test/text")
+
+    _assert_safe_provider_error(
+        captured.value,
+        category="invalid_response",
+        retryable=False,
+    )
 
 
 @pytest.mark.parametrize(
@@ -351,6 +423,40 @@ def test_http_client_maps_transport_errors_without_raw_exception_text() -> None:
     rendered_traceback = "".join(format_exception(error))
     assert "api_key=secret" not in rendered_traceback
     assert "private.example" not in rendered_traceback
+    _assert_safe_provider_error(error, category="unavailable", retryable=True)
+
+
+def test_http_client_maps_malformed_credential_url_to_safe_invalid_response() -> None:
+    malformed_url = "".join(("https://[invalid", "?api_key=secret"))
+
+    with NewsHttpClient("demo", client=_client(lambda request: httpx.Response(200))) as client:
+        with pytest.raises(ProviderError) as captured:
+            client.get_json(malformed_url)
+
+    _assert_safe_provider_error(
+        captured.value,
+        category="invalid_response",
+        retryable=False,
+    )
+
+
+@pytest.mark.parametrize("error_type", [ValueError, RuntimeError])
+def test_http_client_maps_ordinary_stream_entry_errors_to_safe_invalid_response(
+    error_type: type[Exception],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        raise error_type("api_key=secret request construction detail")
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        with pytest.raises(ProviderError) as captured:
+            client.get_json("https://api.example.test/news")
+
+    _assert_safe_provider_error(
+        captured.value,
+        category="invalid_response",
+        retryable=False,
+    )
 
 
 def test_http_client_supports_custom_text_content_type_and_closes_injected_client() -> None:

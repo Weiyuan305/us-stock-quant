@@ -226,37 +226,30 @@ class NewsHttpClient:
                 pass
         chunks: list[bytes] = []
         size = 0
-        try:
-            for chunk in response.iter_bytes():
-                size += len(chunk)
-                if size > MAX_RESPONSE_BYTES:
-                    raise ProviderError(
-                        "news provider returned an invalid response",
-                        category="invalid_response",
-                        retryable=False,
-                        status_code=response.status_code,
-                    )
-                chunks.append(chunk)
-        except httpx.DecodingError:
-            raise ProviderError(
-                "news provider returned an invalid response",
-                category="invalid_response",
-                retryable=False,
-                status_code=response.status_code,
-            ) from None
+        for chunk in response.iter_bytes():
+            size += len(chunk)
+            if size > MAX_RESPONSE_BYTES:
+                raise ProviderError(
+                    "news provider returned an invalid response",
+                    category="invalid_response",
+                    retryable=False,
+                    status_code=response.status_code,
+                )
+            chunks.append(chunk)
         return b"".join(chunks)
 
     @staticmethod
     def _decode(response: httpx.Response, content: bytes) -> str:
         try:
             return content.decode(response.encoding or "utf-8")
-        except (LookupError, UnicodeDecodeError):
-            raise ProviderError(
-                "news provider returned an invalid response",
-                category="invalid_response",
-                retryable=False,
-                status_code=response.status_code,
-            ) from None
+        except Exception:
+            pass
+        raise ProviderError(
+            "news provider returned an invalid response",
+            category="invalid_response",
+            retryable=False,
+            status_code=response.status_code,
+        )
 
     @staticmethod
     def _raise_for_status(response: httpx.Response) -> None:
@@ -284,6 +277,7 @@ class NewsHttpClient:
         headers: Mapping[str, str] | None,
         accepted_content_types: Sequence[str],
     ) -> tuple[httpx.Response, bytes]:
+        category, retryable = "invalid_response", False
         try:
             with self._client.stream("GET", url, params=params, headers=headers) as response:
                 self._raise_for_status(response)
@@ -298,13 +292,15 @@ class NewsHttpClient:
                 return response, self._read(response)
         except ProviderError:
             raise
-        except httpx.HTTPError:
-            safe = sanitize_provider_error(url)
-            raise ProviderError(
-                "news provider request failed",
-                category=str(safe["category"]),
-                retryable=bool(safe["retryable"]),
-            ) from None
+        except httpx.TransportError:
+            category, retryable = "unavailable", True
+        except Exception:
+            pass
+        raise ProviderError(
+            "news provider request failed",
+            category=category,
+            retryable=retryable,
+        )
 
     def get_json(
         self,
@@ -319,15 +315,17 @@ class NewsHttpClient:
             headers=headers,
             accepted_content_types=("application/json", "application/*+json"),
         )
+        decoded = self._decode(response, content)
         try:
-            return json.loads(self._decode(response, content))
-        except (json.JSONDecodeError, ValueError, TypeError):
-            raise ProviderError(
-                "news provider returned an invalid response",
-                category="invalid_response",
-                retryable=False,
-                status_code=response.status_code,
-            ) from None
+            return json.loads(decoded)
+        except Exception:
+            pass
+        raise ProviderError(
+            "news provider returned an invalid response",
+            category="invalid_response",
+            retryable=False,
+            status_code=response.status_code,
+        )
 
     def get_text(
         self,

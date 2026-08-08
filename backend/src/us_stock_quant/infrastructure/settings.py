@@ -3,8 +3,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import AnyHttpUrl, SecretStr, field_validator
+from pydantic import AnyHttpUrl, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ProviderSettingsError(ValueError):
+    pass
 
 
 class ProviderSettings(BaseSettings):
@@ -27,6 +31,15 @@ class ProviderSettings(BaseSettings):
     news_ai_api_key: SecretStr | None = None
     news_ai_model: str | None = None
     news_background_enabled: bool = True
+
+    def __init__(self, **values: object) -> None:
+        validation_failed = False
+        try:
+            super().__init__(**values)
+        except ValidationError:
+            validation_failed = True
+        if validation_failed:
+            raise ProviderSettingsError("provider settings are invalid")
 
     def __repr__(self) -> str:
         return f"ProviderSettings(usage_tier={self.usage_tier!r})"
