@@ -1,4 +1,8 @@
+import json
 from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
 
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
@@ -31,10 +35,7 @@ def test_alpaca_requires_both_credentials(tmp_path: Path) -> None:
 
 def test_blank_optional_credentials_are_unconfigured(tmp_path: Path) -> None:
     (tmp_path / ".env").write_text(
-        "ALPACA_API_KEY=\n"
-        "ALPACA_SECRET_KEY=   \n"
-        "TWELVE_DATA_API_KEY=\n"
-        "SEC_USER_AGENT=   \n",
+        "ALPACA_API_KEY=\nALPACA_SECRET_KEY=   \nTWELVE_DATA_API_KEY=\nSEC_USER_AGENT=   \n",
         encoding="utf-8",
     )
 
@@ -44,3 +45,98 @@ def test_blank_optional_credentials_are_unconfigured(tmp_path: Path) -> None:
         "twelve_data": False,
         "sec": False,
     }
+
+
+def test_news_settings_never_expose_tokens(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "ALPACA_API_KEY=alpaca-key\n"
+        "ALPACA_SECRET_KEY=alpaca-secret\n"
+        "SEC_USER_AGENT=Northstar test@example.com\n"
+        "FINNHUB_API_KEY=finn-secret\n"
+        "MARKETAUX_API_TOKEN=market-secret\n"
+        "ALPHA_VANTAGE_API_KEY=alpha-secret\n"
+        "NEWS_AI_BASE_URL=https://llm.example/v1\n"
+        "NEWS_AI_API_KEY=model-secret\n"
+        "NEWS_AI_MODEL=my-model\n",
+        encoding="utf-8",
+    )
+
+    settings = ProviderSettings.load(tmp_path)
+
+    assert settings.news_configuration_status() == {
+        "alpaca": True,
+        "sec": True,
+        "finnhub": True,
+        "marketaux": True,
+        "alpha_vantage": True,
+        "gdelt": True,
+        "yahoo": True,
+        "federal_reserve": True,
+        "openfda": True,
+        "ai": True,
+    }
+    assert "secret" not in repr(settings)
+    assert "secret" not in json.dumps(settings.news_configuration_status())
+    assert settings.news_ai_base_url == "https://llm.example/v1"
+    assert settings.news_ai_model == "my-model"
+    assert settings.news_background_enabled is True
+
+
+def test_blank_news_credentials_and_strings_are_unconfigured(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text(
+        "FINNHUB_API_KEY= \n"
+        "MARKETAUX_API_TOKEN=\n"
+        "ALPHA_VANTAGE_API_KEY=   \n"
+        "NEWS_AI_BASE_URL= \n"
+        "NEWS_AI_API_KEY=\n"
+        "NEWS_AI_MODEL=   \n"
+        "NEWS_BACKGROUND_ENABLED=false\n",
+        encoding="utf-8",
+    )
+
+    settings = ProviderSettings.load(tmp_path)
+
+    assert settings.news_configuration_status() == {
+        "alpaca": False,
+        "sec": False,
+        "finnhub": False,
+        "marketaux": False,
+        "alpha_vantage": False,
+        "gdelt": True,
+        "yahoo": True,
+        "federal_reserve": True,
+        "openfda": True,
+        "ai": False,
+    }
+    assert settings.news_ai_base_url is None
+    assert settings.news_ai_model is None
+    assert settings.news_background_enabled is False
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "relative/v1",
+        "ftp://llm.example/v1",
+        "https://user:password@llm.example/v1",
+        "https://llm.example/v1?api_key=secret",
+    ],
+)
+def test_news_ai_base_url_requires_safe_absolute_http_url(value: str) -> None:
+    with pytest.raises(ValidationError):
+        ProviderSettings(news_ai_base_url=value)
+
+
+def test_invalid_news_ai_url_error_does_not_echo_credentials() -> None:
+    with pytest.raises(ValidationError) as captured:
+        ProviderSettings(news_ai_base_url="https://user:secret@llm.example/v1?api_key=hidden")
+
+    rendered = str(captured.value)
+    assert "secret" not in rendered
+    assert "hidden" not in rendered
+
+
+def test_news_ai_base_url_is_normalized() -> None:
+    settings = ProviderSettings(news_ai_base_url=" HTTPS://LLM.EXAMPLE:443/v1 ")
+
+    assert settings.news_ai_base_url == "https://llm.example/v1"
