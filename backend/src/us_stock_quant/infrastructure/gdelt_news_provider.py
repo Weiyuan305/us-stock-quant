@@ -210,14 +210,23 @@ class GdeltNewsProvider:
     @staticmethod
     def _root_rows(payload: object) -> list[object]:
         rows: list[object] | None = None
+        invalid = False
         try:
             if isinstance(payload, Mapping):
                 articles = payload.get("articles")
                 if isinstance(articles, list):
-                    rows = list(articles)
+                    rows = []
+                    iterator = iter(articles)
+                    for _ in range(251):
+                        try:
+                            rows.append(next(iterator))
+                        except StopIteration:
+                            break
+                    if len(rows) > 250:
+                        invalid = True
         except Exception:
-            pass
-        if rows is None:
+            invalid = True
+        if rows is None or invalid:
             raise ProviderError(
                 "GDELT News returned an invalid response.",
                 category="schema_changed",

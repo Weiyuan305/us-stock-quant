@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -103,6 +105,43 @@ def test_demo_provider_rejects_oversize_file_without_reading_it_as_news(tmp_path
 
     with pytest.raises(ProviderError, match=r"^Demo News fixture is invalid\.$"):
         provider.fetch(_request())
+
+
+def test_demo_provider_rejects_symlink_without_following_it(tmp_path: Path) -> None:
+    path = tmp_path / "news-link.json"
+    path.symlink_to(PROJECT_ROOT / "data/demo/news.json")
+    provider = DemoNewsProvider(path)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request())
+
+    assert captured.value.__cause__ is captured.value.__context__ is None
+    assert str(path) not in "".join((str(captured.value), repr(captured.value)))
+
+
+def test_demo_provider_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    path = tmp_path / "news.fifo"
+    os.mkfifo(path)
+    provider = DemoNewsProvider(path)
+
+    interrupted = False
+
+    def interrupt(signum: int, frame: object) -> None:
+        nonlocal interrupted
+        del signum, frame
+        interrupted = True
+        raise TimeoutError("blocking FIFO read")
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.25)
+        with pytest.raises(ProviderError):
+            provider.fetch(_request())
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+    assert interrupted is False
 
 
 def test_demo_provider_probe_is_healthy_only_after_full_validation() -> None:

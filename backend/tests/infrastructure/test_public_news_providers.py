@@ -144,6 +144,21 @@ def _decode_cursor(value: str) -> object:
     return json.loads(base64.urlsafe_b64decode(padded).decode())
 
 
+def _encode_payload(payload: object) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(encoded).decode().rstrip("=")
+
+
+def _assert_fixed_schema_error(captured: pytest.ExceptionInfo[ProviderError]) -> None:
+    rendered = "".join(
+        (str(captured.value), repr(captured.value), "".join(format_exception(captured.value)))
+    )
+    assert captured.value.category == "schema_changed"
+    assert captured.value.retryable is False
+    assert captured.value.__cause__ is captured.value.__context__ is None
+    assert HOSTILE_SENTINEL not in rendered
+
+
 @pytest.mark.parametrize(
     ("provider_name", "expected_official"),
     [("gdelt", False), ("yahoo", False), ("federal_reserve", True), ("openfda", True)],
@@ -259,6 +274,15 @@ def test_gdelt_discards_credential_like_source_fields_and_quarantines_time_overf
     assert "hidden" not in repr(page)
 
 
+def test_gdelt_rejects_more_than_250_articles_as_fixed_schema_error() -> None:
+    client = _JsonClient({"articles": [{} for _ in range(251)]})
+
+    with pytest.raises(ProviderError) as captured:
+        GdeltNewsProvider(client=client, clock=lambda: NOW).fetch(_request(universe=()))
+
+    _assert_fixed_schema_error(captured)
+
+
 def test_yahoo_maps_current_and_legacy_schemas_and_rotates_exact_groups() -> None:
     current = _json_fixture("yahoo_news.json")
     legacy = [
@@ -298,12 +322,74 @@ def test_yahoo_maps_current_and_legacy_schemas_and_rotates_exact_groups() -> Non
     assert legacy_item.url == "https://legacy.example.test/story"
 
 
-@pytest.mark.parametrize("cursor", ["group:-1", "group:1x", "batch:1", "group:"])
+@pytest.mark.parametrize(
+    "cursor",
+    ["group:-1", "group:1x", "batch:1", "group:", "group:00", "group:01", "group:" + "9" * 5000],
+)
 def test_yahoo_rejects_invalid_cursor_before_calls(cursor: str) -> None:
     factory = _YahooFactory({})
-    with pytest.raises(ValueError, match="^invalid Yahoo news cursor$"):
+    with pytest.raises(ValueError, match="^invalid Yahoo news cursor$") as captured:
         YahooNewsProvider(ticker_factory=factory, clock=lambda: NOW).fetch(_request(cursor=cursor))
     assert factory.calls == []
+    assert captured.value.__cause__ is captured.value.__context__ is None
+
+
+def test_yahoo_accepts_canonical_nine_digit_cursor() -> None:
+    factory = _YahooFactory({})
+    universe = tuple(
+        NewsUniverseIdentity(f"T{index:02d}", f"Company {index}") for index in range(11)
+    )
+
+    page = YahooNewsProvider(ticker_factory=factory, clock=lambda: NOW).fetch(
+        _request(universe=universe, cursor="group:999999999")
+    )
+
+    assert factory.calls == [("T10", 10, "news")]
+    assert page.next_cursor == "group:0"
+
+
+def test_yahoo_all_unknown_nonempty_rows_are_wholesale_schema_drift() -> None:
+    factory = _YahooFactory({"AAPL": [{"unexpected": "shape"}]})
+    provider = YahooNewsProvider(ticker_factory=factory, clock=lambda: NOW)
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request(universe=(NewsUniverseIdentity("AAPL", "Apple"),)))
+
+    _assert_fixed_schema_error(captured)
+    probe = YahooNewsProvider(
+        ticker_factory=_YahooFactory({"AAPL": [{"unexpected": "shape"}]}),
+        clock=lambda: NOW,
+    ).probe()
+    assert probe.state is NewsProviderState.UNAVAILABLE
+    assert probe.message == "Yahoo News returned an invalid response."
+
+
+def test_yahoo_mixed_recognizable_and_unknown_rows_quarantines_only_unknown() -> None:
+    valid = _json_fixture("yahoo_news.json")
+    assert isinstance(valid, list)
+    provider = YahooNewsProvider(
+        ticker_factory=_YahooFactory({"AAPL": [valid[0], {"unexpected": "shape"}]}),
+        clock=lambda: NOW,
+    )
+
+    page = provider.fetch(_request(universe=(NewsUniverseIdentity("AAPL", "Apple"),)))
+
+    assert len(page.items) == 1
+    assert len(page.rejected) == 1
+
+
+def test_yahoo_rejects_more_than_ten_rows_per_ticker_as_fixed_schema_error() -> None:
+    valid = _json_fixture("yahoo_news.json")
+    assert isinstance(valid, list)
+    provider = YahooNewsProvider(
+        ticker_factory=_YahooFactory({"AAPL": [deepcopy(valid[0]) for _ in range(11)]}),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request(universe=(NewsUniverseIdentity("AAPL", "Apple"),)))
+
+    _assert_fixed_schema_error(captured)
 
 
 def test_yahoo_invalid_root_is_schema_changed_and_bad_sibling_is_quarantined() -> None:
@@ -387,6 +473,120 @@ def test_federal_reserve_304_roundtrip_retains_validators_and_advances_as_of() -
     }
     assert second_client.calls[0][3] is True
     assert _decode_cursor(second.next_cursor or "")["feeds"] == decoded["feeds"]
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        "https://user:pass@example.test/etag",
+        "https://user%3Apass%40example.test/etag",
+        "https://user%253Apass%2540example.test/etag",
+    ],
+)
+def test_federal_reserve_rejects_encoded_userinfo_cursor_without_replay(
+    validator: str,
+) -> None:
+    cursor = _encode_payload(
+        {
+            "as_of": "2026-08-08T04:05:06+00:00",
+            "feeds": {"press_releases": {"etag": validator, "last_modified": None}},
+        }
+    )
+    client = _TextClient()
+
+    with pytest.raises(ValueError, match="^invalid Federal Reserve news cursor$") as captured:
+        FederalReserveNewsProvider(
+            feeds=(("press_releases", "https://www.federalreserve.gov/feeds/a.xml"),),
+            client=client,
+            clock=lambda: NOW,
+        ).fetch(_request(cursor=cursor))
+
+    assert client.calls == []
+    assert captured.value.__cause__ is captured.value.__context__ is None
+
+
+def test_federal_reserve_maximal_allowlist_cursor_roundtrips_within_bound() -> None:
+    categories = tuple(f"c{index:02d}_" + "x" * 59 for index in range(12))
+    assert all(len(category) == 63 for category in categories)
+    feeds = tuple(
+        (category, f"https://www.federalreserve.gov/feeds/{index}.xml")
+        for index, category in enumerate(categories)
+    )
+    etag = "a" * 256
+    modified = "b" * 256
+    first_client = _TextClient(
+        *(NewsTextResponse(200, "<rss><channel /></rss>", etag, modified) for _ in feeds)
+    )
+    first = FederalReserveNewsProvider(feeds=feeds, client=first_client, clock=lambda: NOW).fetch(
+        _request(universe=())
+    )
+
+    assert first.next_cursor is not None
+    assert len(first.next_cursor.encode()) <= 16_384
+
+    second_client = _TextClient(*(NewsTextResponse(304, "", None, None) for _ in feeds))
+    second = FederalReserveNewsProvider(feeds=feeds, client=second_client, clock=lambda: NOW).fetch(
+        _request(universe=(), cursor=first.next_cursor)
+    )
+    assert second.request_count == 12
+    assert all(
+        call[2] == {"If-None-Match": etag, "If-Modified-Since": modified}
+        for call in second_client.calls
+    )
+
+
+def test_federal_reserve_rejects_noncanonical_and_incomplete_cursors_before_calls() -> None:
+    feeds = (
+        ("press_releases", "https://www.federalreserve.gov/feeds/a.xml"),
+        ("speeches", "https://www.federalreserve.gov/feeds/b.xml"),
+    )
+    canonical_payload = {
+        "as_of": "2026-08-08T04:05:06+00:00",
+        "feeds": {
+            "press_releases": {"etag": None, "last_modified": None},
+            "speeches": {"etag": None, "last_modified": None},
+        },
+    }
+    canonical = _encode_payload(canonical_payload)
+    incomplete = deepcopy(canonical_payload)
+    del incomplete["feeds"]["speeches"]
+    variants = (
+        canonical + "=",
+        base64.urlsafe_b64encode(json.dumps(canonical_payload, indent=1).encode())
+        .decode()
+        .rstrip("="),
+        base64.urlsafe_b64encode(
+            json.dumps(
+                {"feeds": canonical_payload["feeds"], "as_of": canonical_payload["as_of"]},
+                separators=(",", ":"),
+            ).encode()
+        )
+        .decode()
+        .rstrip("="),
+        _encode_payload(incomplete),
+    )
+    for cursor in variants:
+        client = _TextClient()
+        with pytest.raises(ValueError, match="^invalid Federal Reserve news cursor$") as captured:
+            FederalReserveNewsProvider(feeds=feeds, client=client, clock=lambda: NOW).fetch(
+                _request(cursor=cursor)
+            )
+        assert client.calls == []
+        assert captured.value.__cause__ is captured.value.__context__ is None
+
+
+def test_federal_reserve_rejects_more_than_500_entries_as_fixed_schema_error() -> None:
+    text = "<rss><channel>" + "<item />" * 501 + "</channel></rss>"
+    provider = FederalReserveNewsProvider(
+        feeds=(("press_releases", "https://www.federalreserve.gov/feeds/a.xml"),),
+        client=_TextClient(NewsTextResponse(200, text, None, None)),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request(universe=()))
+
+    _assert_fixed_schema_error(captured)
 
 
 @pytest.mark.parametrize(
@@ -476,6 +676,36 @@ def test_openfda_once_per_day_cursor_params_and_dataset_timestamp_separation() -
     assert second.request_count == 0
     assert second.items == ()
     assert client.calls == []
+
+
+def test_openfda_rejects_more_than_requested_results_as_fixed_schema_error() -> None:
+    provider = OpenFdaNewsProvider(
+        client=_JsonClient({"results": [{} for _ in range(6)]}, default={"results": []}),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request(universe=(), limit=5))
+
+    _assert_fixed_schema_error(captured)
+
+
+def test_openfda_rejects_noncanonical_cursors_before_calls() -> None:
+    canonical_payload = {"device": None, "drug": None}
+    canonical = _encode_payload(canonical_payload)
+    variants = (
+        canonical + "=",
+        base64.urlsafe_b64encode(b'{"drug":null,"device":null}').decode().rstrip("="),
+        base64.urlsafe_b64encode(b'{ "device": null, "drug": null }').decode().rstrip("="),
+    )
+    for cursor in variants:
+        client = _JsonClient(default={"results": []})
+        with pytest.raises(ValueError, match="^invalid openFDA news cursor$") as captured:
+            OpenFdaNewsProvider(client=client, clock=lambda: NOW).fetch(
+                _request(universe=(), cursor=cursor)
+            )
+        assert client.calls == []
+        assert captured.value.__cause__ is captured.value.__context__ is None
 
 
 @pytest.mark.parametrize(

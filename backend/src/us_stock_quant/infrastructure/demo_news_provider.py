@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -163,11 +165,36 @@ class DemoNewsProvider:
 
     def _items(self) -> tuple[ProviderNewsItem, ...]:
         result: tuple[ProviderNewsItem, ...] | None = None
+        descriptor: int | None = None
+        content: bytes | None = None
         try:
-            if self._path.stat().st_size > _MAX_FILE_BYTES:
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(self._path, flags)
+            file_status = os.fstat(descriptor)
+            if not stat.S_ISREG(file_status.st_mode) or file_status.st_size > _MAX_FILE_BYTES:
                 raise ValueError
-            content = self._path.read_bytes()
+            chunks: list[bytes] = []
+            remaining = _MAX_FILE_BYTES + 1
+            while remaining:
+                chunk = os.read(descriptor, min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            content = b"".join(chunks)
             if len(content) > _MAX_FILE_BYTES:
+                raise ValueError
+        except Exception:
+            content = None
+        finally:
+            if descriptor is not None:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    content = None
+        try:
+            if content is None:
                 raise ValueError
             payload = json.loads(content)
             if not isinstance(payload, list) or len(payload) != len(_EXPECTED_IDS):

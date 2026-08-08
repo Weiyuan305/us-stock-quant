@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -26,7 +27,6 @@ _UNSAFE_VALIDATOR = re.compile(
     r"(?:api[_-]?key|apikey|secret|token)\s*[:=])",
     re.IGNORECASE,
 )
-_URL_USERINFO = re.compile(r"https?://[^/\s]*@", re.IGNORECASE)
 
 PROVIDER_DISPLAY_ORDER = (
     "alpaca",
@@ -79,6 +79,34 @@ NEWS_PROVIDER_CAPABILITIES: dict[str, NewsProviderCapabilities] = {
         supports_cursor=True,
     ),
 }
+
+
+def sanitize_http_validator(value: str | None) -> str | None:
+    if value is None or not (normalized := value.strip()) or len(normalized) > 256:
+        return None
+    decoded = normalized
+    stable = False
+    for _ in range(4):
+        candidate = unquote(decoded)
+        if candidate == decoded:
+            stable = True
+            break
+        decoded = candidate
+    if not stable and unquote(decoded) != decoded:
+        return None
+    if any(ord(character) < 32 or ord(character) == 127 for character in decoded):
+        return None
+    if _UNSAFE_VALIDATOR.search(decoded):
+        return None
+    try:
+        parsed = urlsplit(decoded)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    if parsed.scheme.lower() in {"http", "https"} and (
+        parsed.username is not None or parsed.password is not None or "@" in unquote(parsed.netloc)
+    ):
+        return None
+    return normalized
 
 
 def sanitize_provider_error(
@@ -227,13 +255,7 @@ class NewsHttpClient:
 
     @staticmethod
     def _validator(value: str | None) -> str | None:
-        if value is None or not (normalized := value.strip()) or len(normalized) > 256:
-            return None
-        if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
-            return None
-        if _UNSAFE_VALIDATOR.search(normalized) or _URL_USERINFO.search(normalized):
-            return None
-        return normalized
+        return sanitize_http_validator(value)
 
     @staticmethod
     def _read(response: httpx.Response) -> bytes:

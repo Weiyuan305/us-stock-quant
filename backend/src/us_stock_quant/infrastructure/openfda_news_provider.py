@@ -77,6 +77,8 @@ class OpenFdaNewsProvider:
     def _cursor(value: str | None) -> dict[str, str | None]:
         if value is None:
             return {"drug": None, "device": None}
+        result: dict[str, str | None] = {}
+        invalid = False
         try:
             if len(value.encode()) > _MAX_CURSOR_BYTES:
                 raise ValueError
@@ -87,7 +89,6 @@ class OpenFdaNewsProvider:
             payload = json.loads(decoded)
             if not isinstance(payload, dict) or set(payload) != {"drug", "device"}:
                 raise ValueError
-            result: dict[str, str | None] = {}
             for dataset in ("drug", "device"):
                 raw = payload[dataset]
                 if raw is None:
@@ -96,7 +97,11 @@ class OpenFdaNewsProvider:
                     result[dataset] = raw
                 else:
                     raise ValueError
+            if OpenFdaNewsProvider._encode_cursor(result) != value:
+                raise ValueError
         except Exception:
+            invalid = True
+        if invalid:
             raise ValueError("invalid openFDA news cursor") from None
         return result
 
@@ -107,7 +112,10 @@ class OpenFdaNewsProvider:
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
-        return base64.urlsafe_b64encode(encoded).decode().rstrip("=")
+        cursor = base64.urlsafe_b64encode(encoded).decode().rstrip("=")
+        if len(cursor.encode()) > _MAX_CURSOR_BYTES:
+            raise ValueError("invalid openFDA news cursor")
+        return cursor
 
     @staticmethod
     def _bounded_text(
@@ -141,20 +149,29 @@ class OpenFdaNewsProvider:
         return parsed
 
     @classmethod
-    def _root_rows(cls, payload: object) -> tuple[list[object], str | None]:
+    def _root_rows(cls, payload: object, *, cap: int) -> tuple[list[object], str | None]:
         rows: list[object] | None = None
         last_updated: str | None = None
+        invalid = False
         try:
             if isinstance(payload, Mapping):
                 results = payload.get("results")
                 if isinstance(results, list):
-                    rows = list(results)
+                    rows = []
+                    iterator = iter(results)
+                    for _ in range(cap + 1):
+                        try:
+                            rows.append(next(iterator))
+                        except StopIteration:
+                            break
+                    if len(rows) > cap:
+                        invalid = True
                 meta = payload.get("meta")
                 if isinstance(meta, Mapping):
                     last_updated = cls._bounded_text(meta.get("last_updated"))
         except Exception:
-            pass
-        if rows is None:
+            invalid = True
+        if rows is None or invalid:
             raise ProviderError(
                 "openFDA News returned an invalid response.",
                 category="schema_changed",
@@ -216,8 +233,9 @@ class OpenFdaNewsProvider:
         *,
         fetched_at: datetime,
         seen_ids: set[str],
+        result_limit: int,
     ) -> tuple[list[ProviderNewsItem], list[RejectedProviderItem]]:
-        rows, last_updated = self._root_rows(payload)
+        rows, last_updated = self._root_rows(payload, cap=result_limit)
         items: list[ProviderNewsItem] = []
         rejected: list[RejectedProviderItem] = []
         for raw in rows:
@@ -277,7 +295,11 @@ class OpenFdaNewsProvider:
             payload = self._get_json(OPENFDA_ENDPOINTS[dataset], self._params(request))
             calls += 1
             mapped, quarantined = self._dataset(
-                dataset, payload, fetched_at=fetched_at, seen_ids=seen_ids
+                dataset,
+                payload,
+                fetched_at=fetched_at,
+                seen_ids=seen_ids,
+                result_limit=min(request.limit, 100),
             )
             items.extend(mapped)
             rejected.extend(quarantined)

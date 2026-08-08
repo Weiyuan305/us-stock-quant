@@ -271,6 +271,8 @@ def test_http_client_text_response_allows_304_and_sanitizes_validators() -> None
         "Authorization hidden",
         "Authorization: Bearer hidden",
         "https://user:password@example.test/value",
+        "https://user%3Apass%40example.test/value",
+        "https://user%253Apass%2540example.test/value",
     ],
 )
 def test_http_client_discards_unsafe_http_validators(validator: str) -> None:

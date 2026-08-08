@@ -21,6 +21,7 @@ from us_stock_quant.infrastructure.news_provider_base import (
     NEWS_PROVIDER_CAPABILITIES,
     NewsHttpClient,
     NewsTextResponse,
+    sanitize_http_validator,
 )
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
@@ -34,15 +35,10 @@ DEFAULT_FEDERAL_RESERVE_FEEDS = (
 )
 _CATEGORY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SENSITIVE_VALUE = re.compile(r"key|secret|token|authorization|bearer(?:\s|$)", re.IGNORECASE)
-_UNSAFE_VALIDATOR = re.compile(
-    r"(?:\?|(?:bearer|authorization)(?:\s|:|=|$)|"
-    r"(?:api[_-]?key|apikey|secret|token)\s*[:=])",
-    re.IGNORECASE,
-)
-_URL_USERINFO = re.compile(r"https?://[^/\s]*@", re.IGNORECASE)
 _TAG = re.compile(r"<[^>]*>")
-_MAX_CURSOR_BYTES = 8192
+_MAX_CURSOR_BYTES = 16_384
 _MAX_VENDOR_TEXT = 200
+_MAX_FEED_ENTRIES = 500
 
 
 class FederalReserveNewsProvider:
@@ -107,20 +103,13 @@ class FederalReserveNewsProvider:
 
     @staticmethod
     def _validator(value: object) -> str | None:
-        if not isinstance(value, str) or not (normalized := value.strip()):
-            return None
-        if len(normalized) > 256:
-            return None
-        if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
-            return None
-        if _UNSAFE_VALIDATOR.search(normalized) or _URL_USERINFO.search(normalized):
-            return None
-        return normalized
+        return sanitize_http_validator(value if isinstance(value, str) else None)
 
     def _cursor(self, value: str | None) -> dict[str, dict[str, str | None]]:
         empty = {category: {"etag": None, "last_modified": None} for category, _ in self._feeds}
         if value is None:
             return empty
+        invalid = False
         try:
             if len(value.encode()) > _MAX_CURSOR_BYTES:
                 raise ValueError
@@ -138,10 +127,10 @@ class FederalReserveNewsProvider:
             if parsed_as_of.tzinfo is None or parsed_as_of.utcoffset() is None:
                 raise ValueError
             feed_state = payload["feeds"]
-            if not isinstance(feed_state, dict) or not set(feed_state) <= set(empty):
+            if not isinstance(feed_state, dict) or set(feed_state) != set(empty):
                 raise ValueError
             for category, raw in feed_state.items():
-                if not isinstance(raw, dict) or not set(raw) <= {"etag", "last_modified"}:
+                if not isinstance(raw, dict) or set(raw) != {"etag", "last_modified"}:
                     raise ValueError
                 for key in ("etag", "last_modified"):
                     raw_value = raw.get(key)
@@ -152,7 +141,11 @@ class FederalReserveNewsProvider:
                         if sanitized is None:
                             raise ValueError
                         empty[category][key] = sanitized
+            if self._encode_cursor(parsed_as_of, empty) != value:
+                raise ValueError
         except Exception:
+            invalid = True
+        if invalid:
             raise ValueError("invalid Federal Reserve news cursor") from None
         return empty
 
@@ -169,7 +162,10 @@ class FederalReserveNewsProvider:
             },
         }
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
-        return base64.urlsafe_b64encode(encoded).decode().rstrip("=")
+        cursor = base64.urlsafe_b64encode(encoded).decode().rstrip("=")
+        if len(cursor.encode()) > _MAX_CURSOR_BYTES:
+            raise ValueError("invalid Federal Reserve news cursor")
+        return cursor
 
     @staticmethod
     def _safe_client_error(error: Exception) -> tuple[str, bool, int | None, float | None]:
@@ -322,16 +318,22 @@ class FederalReserveNewsProvider:
         fetched_at: datetime,
         seen_ids: set[str],
     ) -> tuple[list[ProviderNewsItem], list[RejectedProviderItem]]:
+        rows: list[ET.Element] = []
+        invalid = False
         try:
             root = ET.fromstring(text)
             if self._local_name(root.tag) not in {"rss", "feed"}:
                 raise ValueError
-            rows = [
-                element
-                for element in root.iter()
-                if self._local_name(element.tag) in {"item", "entry"}
-            ]
+            for element in root.iter():
+                if self._local_name(element.tag) not in {"item", "entry"}:
+                    continue
+                if len(rows) >= _MAX_FEED_ENTRIES:
+                    invalid = True
+                    break
+                rows.append(element)
         except Exception:
+            invalid = True
+        if invalid:
             raise ProviderError(
                 "Federal Reserve News returned an invalid response.",
                 category="schema_changed",

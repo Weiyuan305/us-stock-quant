@@ -21,11 +21,20 @@ from us_stock_quant.domain.news import (
 from us_stock_quant.infrastructure.news_provider_base import NEWS_PROVIDER_CAPABILITIES
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
-_CURSOR = re.compile(r"group:(\d+)")
+_CURSOR = re.compile(r"group:(0|[1-9][0-9]{0,8})")
 _TICKER = re.compile(r"[A-Z][A-Z0-9.-]{0,15}")
 _SENSITIVE_VALUE = re.compile(r"key|secret|token|authorization|bearer(?:\s|$)", re.IGNORECASE)
 _MAX_PROVIDER_ID = 200
 _MAX_VENDOR_TEXT = 200
+_MAX_ROWS_PER_TICKER = 10
+_LEGACY_KEYS = {
+    "uuid",
+    "title",
+    "publisher",
+    "link",
+    "providerPublishTime",
+    "relatedTickers",
+}
 
 
 class YahooNewsProvider:
@@ -71,7 +80,8 @@ class YahooNewsProvider:
         selected = groups[group_number % len(groups)]
         if len(groups) == 1:
             return selected, None, True
-        return selected, f"group:{group_number + 1}", False
+        next_group = group_number + 1 if group_number < 999_999_999 else 0
+        return selected, f"group:{next_group}", False
 
     @staticmethod
     def _provider_item_id(value: object) -> str | None:
@@ -246,18 +256,38 @@ class YahooNewsProvider:
     @staticmethod
     def _root_rows(payload: object) -> list[object]:
         rows: list[object] | None = None
+        invalid = False
         try:
             if isinstance(payload, list):
-                rows = list(payload)
+                rows = []
+                iterator = iter(payload)
+                for _ in range(_MAX_ROWS_PER_TICKER + 1):
+                    try:
+                        rows.append(next(iterator))
+                    except StopIteration:
+                        break
+                if len(rows) > _MAX_ROWS_PER_TICKER:
+                    invalid = True
         except Exception:
-            pass
-        if rows is None:
+            invalid = True
+        if rows is None or invalid:
             raise ProviderError(
                 "Yahoo News returned an invalid response.",
                 category="schema_changed",
                 retryable=False,
             ) from None
         return rows
+
+    @staticmethod
+    def _recognizable(raw: object) -> bool:
+        if not isinstance(raw, Mapping):
+            return False
+        try:
+            if "content" in raw:
+                return True
+            return all(key in raw for key in _LEGACY_KEYS)
+        except Exception:
+            return False
 
     def _get_news(self, symbol: str) -> object:
         failure: tuple[str, bool, int | None, float | None] | None = None
@@ -293,9 +323,18 @@ class YahooNewsProvider:
         seen_ids: set[str] = set()
         for symbol in selected:
             rows = self._root_rows(self._get_news(symbol))
-            for raw in rows:
+            recognized = tuple(self._recognizable(raw) for raw in rows)
+            if rows and not any(recognized):
+                raise ProviderError(
+                    "Yahoo News returned an invalid response.",
+                    category="schema_changed",
+                    retryable=False,
+                ) from None
+            for raw, is_recognizable in zip(rows, recognized, strict=True):
                 raw_id: str | None = None
                 try:
+                    if not is_recognizable:
+                        raise ValueError("unknown Yahoo news row")
                     if isinstance(raw, Mapping):
                         raw_id = self._provider_item_id(raw.get("id")) or self._provider_item_id(
                             raw.get("uuid")
