@@ -292,7 +292,7 @@ class TickerResolver:
         supplied_names = {_name_key(name) for name in _metadata_names(item)}
         for identity in universe:
             identity_name = _name_key(identity.name)
-            if _safe_name(identity_name) and identity_name in supplied_names:
+            if identity_name and identity_name in supplied_names:
                 add(identity, 0.94, "exact_name")
 
         tokens = set(_WORD.findall(_text(item)))

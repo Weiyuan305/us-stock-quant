@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
 from us_stock_quant.application.news_processing import (
@@ -11,6 +12,7 @@ from us_stock_quant.application.news_processing import (
     normalize_source_item,
 )
 from us_stock_quant.domain.news import (
+    JsonValue,
     NewsEventType,
     NewsImportance,
     NewsUniverseIdentity,
@@ -21,8 +23,10 @@ from us_stock_quant.domain.news import (
 NOW = datetime(2026, 8, 7, 12, tzinfo=UTC)
 
 
-def item_factory(**overrides: object) -> ProviderNewsItem:
-    values: dict[str, object] = {
+def item_factory(
+    **overrides: str | datetime | tuple[str, ...] | bool | None | Mapping[str, JsonValue],
+) -> ProviderNewsItem:
+    values: dict[str, str | datetime | tuple[str, ...] | bool | None | Mapping[str, JsonValue]] = {
         "provider": "demo",
         "provider_item_id": "item-1",
         "source_name": "Demo Wire",
@@ -36,7 +40,7 @@ def item_factory(**overrides: object) -> ProviderNewsItem:
         "metadata": {},
     }
     values.update(overrides)
-    return ProviderNewsItem(**values)  # type: ignore[arg-type]
+    return ProviderNewsItem(**values)
 
 
 def test_normalizer_removes_tracking_parameters_and_builds_stable_hash() -> None:
@@ -58,12 +62,14 @@ def test_resolver_prefers_explicit_symbol_then_cik_and_quarantines_weak_name() -
 
     explicit = TickerResolver().resolve(item_factory(symbols=("AAPL",)), universe)
     cik = TickerResolver().resolve(item_factory(metadata={"cik": "320193"}), universe)
+    exact_name = TickerResolver().resolve(item_factory(metadata={"name": "Apple Inc."}), universe)
     weak = TickerResolver().resolve(
         item_factory(title="Apple harvest outlook", symbols=()), universe
     )
 
     assert explicit[0].ticker == "AAPL" and explicit[0].confidence == 1.0
     assert cik[0].ticker == "AAPL" and cik[0].confidence == 1.0
+    assert exact_name == (ResolvedSymbol("AAPL", 0.94, "exact_name"),)
     assert weak == ()
 
 
@@ -115,6 +121,46 @@ def test_importance_exposes_each_rule_without_touching_factor_scores() -> None:
         "corroboration",
         "recency",
     ]
+
+
+def test_importance_preserves_unclamped_points_and_low_confidence_override() -> None:
+    context = ImportanceContext(
+        event_type=NewsEventType.OTHER,
+        official=True,
+        holding=True,
+        top30=False,
+        independent_sources=1,
+        affected_symbols=3,
+        age_hours=7,
+        conflicting_sources=True,
+        minimum_symbol_confidence=0.8,
+    )
+    result = ImportanceEngine().score(context)
+    low_confidence = ImportanceEngine().score(
+        ImportanceContext(
+            event_type=context.event_type,
+            official=context.official,
+            holding=context.holding,
+            top30=context.top30,
+            independent_sources=context.independent_sources,
+            affected_symbols=context.affected_symbols,
+            age_hours=context.age_hours,
+            conflicting_sources=context.conflicting_sources,
+            minimum_symbol_confidence=0.79,
+        )
+    )
+
+    assert [(entry.rule, entry.points) for entry in result.contributions] == [
+        ("official", 30),
+        ("holding", 20),
+        ("broad_impact", 8),
+        ("conflict", -10),
+    ]
+    assert result.score == 48
+    assert result.importance is NewsImportance.HIGH
+    assert low_confidence.score == result.score
+    assert low_confidence.contributions == result.contributions
+    assert low_confidence.importance is NewsImportance.LOW_CONFIDENCE
 
 
 def test_clusterer_uses_provider_id_before_url_and_versions_observable_changes() -> None:
