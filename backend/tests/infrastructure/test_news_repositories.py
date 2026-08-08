@@ -501,6 +501,14 @@ def _provider_record_with_error(error: dict[str, object]) -> ProviderRunRecord:
         {"message": "NEWS_AI_API_KEY=hidden"},
         {"message": "DB_PASSWORD=hidden"},
         {"message": "API_KEY_VALUE: hidden"},
+        {"message": "clientSecret=hidden"},
+        {"message": "dbPassword=hidden"},
+        {"message": "refreshToken=hidden"},
+        {"message": "secretKey=hidden"},
+        {"message": "DBPassword: hidden"},
+        {"message": "XApiKey=hidden"},
+        {"message": "oauthAccessToken: hidden"},
+        {"message": "apiKEY=hidden"},
         {"message": "request failed at https://api.test/path?request=1"},
         {"message": "request failed at https://api.test/path?"},
         {"message": "request failed at https://alice:hunter2@example.test/path"},
@@ -520,6 +528,13 @@ def test_safe_errors_reject_secrets_bodies_queries_and_oversize_values(
 def test_safe_error_allows_ordinary_key_and_password_prose() -> None:
     message = "The key idea is to reset your password after support confirms access."
 
+    record = _provider_record_with_error({"message": message})
+
+    assert record.error == {"message": message}
+
+
+@pytest.mark.parametrize("message", ["monkey=value", "hockey_score=2"])
+def test_safe_error_allows_unrelated_assignment_identifiers(message: str) -> None:
     record = _provider_record_with_error({"message": message})
 
     assert record.error == {"message": message}

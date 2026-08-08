@@ -49,6 +49,7 @@ _BEARER_CREDENTIAL = re.compile(r"(?<![a-z0-9_-])bearer\s+", re.IGNORECASE)
 _ASSIGNMENT_IDENTIFIER = re.compile(
     r"(?<![a-z0-9_-])(?P<identifier>[a-z0-9_-]{1,500})\s*[:=]", re.IGNORECASE
 )
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _SENSITIVE_IDENTIFIER_SEGMENTS = frozenset(
     {"key", "token", "secret", "password", "passwd", "authorization", "apikey"}
 )
@@ -229,8 +230,12 @@ def _copy_safe_error(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
 
 def _has_sensitive_assignment(value: str) -> bool:
     for match in _ASSIGNMENT_IDENTIFIER.finditer(value):
-        identifier = match.group("identifier").lower()
-        segments = tuple(segment for segment in re.split(r"[_-]+", identifier) if segment)
+        segments = tuple(
+            word.lower()
+            for part in re.split(r"[_-]+", match.group("identifier"))
+            for word in _CAMEL_BOUNDARY.split(part)
+            if word
+        )
         if any(segment in _SENSITIVE_IDENTIFIER_SEGMENTS for segment in segments):
             return True
         flattened = "".join(segments)
