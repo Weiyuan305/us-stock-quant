@@ -45,12 +45,14 @@ from us_stock_quant.infrastructure.orm import (
 )
 
 _SENSITIVE_KEY = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
-_FORBIDDEN_SAFE_ERROR_VALUE = re.compile(
-    r"(?<![a-z0-9_-])(?:bearer\s+|"
-    r"(?:authorization|password|passwd|x[-_]?api[-_]?key|api[-_]?key|key|secret|token)"
-    r"(?![a-z0-9_-])\s*[:=])",
-    re.IGNORECASE,
+_BEARER_CREDENTIAL = re.compile(r"(?<![a-z0-9_-])bearer\s+", re.IGNORECASE)
+_ASSIGNMENT_IDENTIFIER = re.compile(
+    r"(?<![a-z0-9_-])(?P<identifier>[a-z0-9_-]{1,500})\s*[:=]", re.IGNORECASE
 )
+_SENSITIVE_IDENTIFIER_SEGMENTS = frozenset(
+    {"key", "token", "secret", "password", "passwd", "authorization", "apikey"}
+)
+_SENSITIVE_FLATTENED_NAMES = frozenset({"apikey", "apitoken", "accesstoken"})
 _HTTP_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 _SAFE_ERROR_KEYS = frozenset(
     {
@@ -191,7 +193,7 @@ def _copy_safe_error(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
         if isinstance(item, str):
             if len(item) > _MAX_SAFE_ERROR_STRING_LENGTH:
                 raise ValueError("safe error strings cannot exceed 500 characters")
-            if _FORBIDDEN_SAFE_ERROR_VALUE.search(item):
+            if _BEARER_CREDENTIAL.search(item) or _has_sensitive_assignment(item):
                 raise ValueError("safe error contains credential-like text")
             for match in _HTTP_URL.finditer(item):
                 url = match.group()
@@ -223,6 +225,18 @@ def _copy_safe_error(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if len(encoded) > _MAX_SAFE_ERROR_BYTES:
         raise ValueError("safe error cannot exceed 2048 UTF-8 bytes")
     return copied
+
+
+def _has_sensitive_assignment(value: str) -> bool:
+    for match in _ASSIGNMENT_IDENTIFIER.finditer(value):
+        identifier = match.group("identifier").lower()
+        segments = tuple(segment for segment in re.split(r"[_-]+", identifier) if segment)
+        if any(segment in _SENSITIVE_IDENTIFIER_SEGMENTS for segment in segments):
+            return True
+        flattened = "".join(segments)
+        if any(name in flattened for name in _SENSITIVE_FLATTENED_NAMES):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
