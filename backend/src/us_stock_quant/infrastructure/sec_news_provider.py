@@ -29,6 +29,25 @@ _CIK = re.compile(r"\((\d{1,10})\)")
 _SAFE_DOCUMENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _SENSITIVE_ID = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
 _MATERIAL_FORMS = {"8-K", "10-Q", "10-K", "6-K", "S-4", "SC 13D"}
+_REQUIRED_RECENT_COLUMNS = (
+    "accessionNumber",
+    "form",
+    "filingDate",
+    "primaryDocument",
+)
+_OPTIONAL_RECENT_COLUMNS = (
+    "reportDate",
+    "acceptanceDateTime",
+    "act",
+    "fileNumber",
+    "filmNumber",
+    "items",
+    "size",
+    "isXBRL",
+    "isInlineXBRL",
+    "primaryDocDescription",
+)
+_KNOWN_RECENT_COLUMNS = frozenset((*_REQUIRED_RECENT_COLUMNS, *_OPTIONAL_RECENT_COLUMNS))
 
 
 class SecNewsProvider:
@@ -137,12 +156,43 @@ class SecNewsProvider:
 
     @staticmethod
     def _timestamp(value: object) -> datetime:
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("timestamp is missing")
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            raise ValueError("timestamp must be timezone-aware")
-        return parsed.astimezone(UTC)
+        parsed: datetime | None = None
+        if isinstance(value, str) and value.strip():
+            try:
+                candidate = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if candidate.tzinfo is not None and candidate.utcoffset() is not None:
+                    parsed = candidate.astimezone(UTC)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if parsed is None:
+            raise ValueError("invalid provider timestamp") from None
+        return parsed
+
+    @staticmethod
+    def _filing_timestamp(value: object) -> datetime:
+        parsed: datetime | None = None
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = datetime.combine(
+                    date.fromisoformat(value.strip()), datetime.min.time(), UTC
+                )
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if parsed is None:
+            raise ValueError("invalid provider timestamp") from None
+        return parsed
+
+    @staticmethod
+    def _report_date(value: object) -> str:
+        parsed: date | None = None
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = date.fromisoformat(value.strip())
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if parsed is None:
+            raise ValueError("invalid provider timestamp") from None
+        return parsed.isoformat()
 
     @staticmethod
     def _cursor(value: str | None, since: datetime) -> datetime:
@@ -323,6 +373,7 @@ class SecNewsProvider:
         items: list[ProviderNewsItem] = []
         rejected: list[RejectedProviderItem] = []
         accessions: set[str] = set()
+        provider_ids: set[str] = set()
         for entry in self._atom_entries(payload):
             raw_id = self._safe_provider_id(self._text(entry, "id"))
             try:
@@ -340,7 +391,11 @@ class SecNewsProvider:
                 continue
             if not effective_since <= item.published_at <= until:
                 continue
+            if item.provider_item_id in provider_ids:
+                continue
             items.append(item)
+            assert item.provider_item_id is not None
+            provider_ids.add(item.provider_item_id)
             if accession is not None:
                 accessions.add(accession)
         return items, rejected, accessions
@@ -371,7 +426,23 @@ class SecNewsProvider:
                 category="schema_changed",
                 retryable=False,
             )
-        return recent
+        if not recent:
+            return {}
+        if any(not isinstance(recent.get(key), list) for key in _REQUIRED_RECENT_COLUMNS):
+            raise ProviderError(
+                "SEC submissions returned an invalid response.",
+                category="schema_changed",
+                retryable=False,
+            )
+        if any(
+            key in recent and not isinstance(recent[key], list) for key in _OPTIONAL_RECENT_COLUMNS
+        ):
+            raise ProviderError(
+                "SEC submissions returned an invalid response.",
+                category="schema_changed",
+                retryable=False,
+            )
+        return {key: recent[key] for key in _KNOWN_RECENT_COLUMNS if key in recent}
 
     @staticmethod
     def _row_value(recent: Mapping[str, object], key: str, index: int) -> object:
@@ -380,9 +451,16 @@ class SecNewsProvider:
             return None
         return values[index]
 
-    @classmethod
-    def _submission_row_count(cls, recent: Mapping[str, object]) -> int:
-        return max((len(value) for value in recent.values() if isinstance(value, list)), default=0)
+    @staticmethod
+    def _submission_row_count(recent: Mapping[str, object]) -> int:
+        return max(
+            (
+                len(values)
+                for key in _REQUIRED_RECENT_COLUMNS
+                if isinstance((values := recent.get(key)), list)
+            ),
+            default=0,
+        )
 
     @staticmethod
     def _submission_url(cik: str, accession: str, document: object) -> str:
@@ -416,13 +494,8 @@ class SecNewsProvider:
         acceptance = self._row_value(recent, "acceptanceDateTime", index)
         try:
             published_at = self._timestamp(acceptance)
-        except (TypeError, ValueError):
-            filing_date = self._row_value(recent, "filingDate", index)
-            if not isinstance(filing_date, str):
-                raise ValueError("filing date is invalid") from None
-            published_at = datetime.combine(
-                date.fromisoformat(filing_date), datetime.min.time(), UTC
-            )
+        except ValueError:
+            published_at = self._filing_timestamp(self._row_value(recent, "filingDate", index))
         metadata: dict[str, str] = {
             "form_type": form,
             "cik": cik,
@@ -431,8 +504,7 @@ class SecNewsProvider:
         }
         report_date = self._row_value(recent, "reportDate", index)
         if isinstance(report_date, str) and report_date.strip():
-            date.fromisoformat(report_date.strip())
-            metadata["report_date"] = report_date.strip()
+            metadata["report_date"] = self._report_date(report_date)
         return ProviderNewsItem(
             provider=self.name,
             provider_item_id=accession,
@@ -558,7 +630,11 @@ class SecNewsProvider:
                 state=NewsProviderState.HEALTHY,
                 capabilities=self.capabilities,
             )
-        if failure.retryable:
+        if (
+            failure.status_code == 429
+            or (failure.status_code is not None and 500 <= failure.status_code <= 599)
+            or failure.retryable
+        ):
             state = NewsProviderState.DEGRADED
             message = "SEC current filings are temporarily unavailable."
         else:

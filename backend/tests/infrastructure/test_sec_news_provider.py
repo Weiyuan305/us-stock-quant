@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from traceback import format_exception
+from typing import cast
 
 import pytest
 
@@ -407,3 +408,265 @@ def test_sec_pacing_never_starts_more_than_eight_requests_in_a_rolling_second() 
     starts = [call[4] for call in client.calls]
     assert all(right - left >= 0.125 for left, right in pairwise(starts))
     assert max(sum(start <= other < start + 1.0 for other in starts) for start in starts) <= 8
+
+
+def _append_submission_row(submission: dict[str, object], **row: object) -> None:
+    filings = cast(dict[str, object], submission["filings"])
+    recent = cast(dict[str, object], filings["recent"])
+    for key, value in row.items():
+        column = recent[key]
+        assert isinstance(column, list)
+        column.append(value)
+
+
+def test_sec_extreme_atom_timestamp_is_quarantined_without_aborting_siblings() -> None:
+    raw_timestamp = "0001-01-01T00:00:00+14:00"
+    atom = _atom()
+    entry = atom.split("<entry>", 1)[1].split("</entry>", 1)[0]
+    bad_entry = entry.replace(
+        "urn:tag:sec.gov,2008:accession-number=0001751008-26-000009",
+        "urn:tag:sec.gov,2008:accession-number=0001751008-26-000010",
+    ).replace("2026-08-07T15:30:00-04:00", raw_timestamp)
+    atom = atom.replace("</feed>", f"<entry>{bad_entry}</entry></feed>")
+    client = _SecClient(
+        atom,
+        {"0000320193": _submission(), "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    page = _provider(client).fetch(_request())
+
+    assert page.items[0].provider_item_id == (
+        "urn:tag:sec.gov,2008:accession-number=0001751008-26-000009"
+    )
+    assert any(
+        item.provider_item_id == "urn:tag:sec.gov,2008:accession-number=0001751008-26-000010"
+        for item in page.rejected
+    )
+    assert raw_timestamp not in repr(page)
+
+
+def test_sec_extreme_submission_timestamp_falls_back_without_aborting_sibling() -> None:
+    raw_timestamp = "0001-01-01T00:00:00+14:00"
+    submission = _submission()
+    assert isinstance(submission, dict)
+    recent = submission["filings"]["recent"]
+    recent["acceptanceDateTime"][0] = raw_timestamp
+    recent["filingDate"][0] = "not-a-date"
+    _append_submission_row(
+        submission,
+        accessionNumber="0000320193-26-000083",
+        filingDate="2026-08-07",
+        reportDate="2026-06-27",
+        acceptanceDateTime="2026-08-07T19:00:00Z",
+        form="8-K",
+        primaryDocument="good-sibling.htm",
+    )
+    client = _SecClient(
+        _atom(),
+        {"0000320193": submission, "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    page = _provider(client).fetch(_request())
+
+    assert "0000320193-26-000083" in {item.provider_item_id for item in page.items}
+    assert "0000320193-26-000081" in {item.provider_item_id for item in page.rejected}
+    assert raw_timestamp not in repr(page)
+
+
+def test_sec_timestamp_failure_is_fixed_and_chain_free() -> None:
+    raw_timestamp = "0001-01-01T00:00:00+14:00"
+
+    with pytest.raises(ValueError, match="^invalid provider timestamp$") as captured:
+        SecNewsProvider._timestamp(raw_timestamp)
+
+    rendered = "".join(
+        (
+            str(captured.value),
+            repr(captured.value),
+            "".join(format_exception(captured.value)),
+        )
+    )
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert raw_timestamp not in rendered
+
+
+def test_sec_report_date_failure_is_fixed_and_chain_free() -> None:
+    raw_date = "not-a-provider-date-value"
+
+    with pytest.raises(ValueError, match="^invalid provider timestamp$") as captured:
+        SecNewsProvider._report_date(raw_date)
+
+    rendered = "".join(
+        (
+            str(captured.value),
+            repr(captured.value),
+            "".join(format_exception(captured.value)),
+        )
+    )
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert raw_date not in rendered
+
+
+def test_sec_deduplicates_duplicate_atom_provider_ids_in_input_order() -> None:
+    atom = _atom()
+    entry = atom.split("<entry>", 1)[1].split("</entry>", 1)[0]
+    atom = atom.replace("</feed>", f"<entry>{entry}</entry></feed>")
+    client = _SecClient(
+        atom,
+        {"0000320193": _submission(), "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    page = _provider(client).fetch(_request())
+
+    atom_id = "urn:tag:sec.gov,2008:accession-number=0001751008-26-000009"
+    assert [item.provider_item_id for item in page.items].count(atom_id) == 1
+    assert page.items[0].provider_item_id == atom_id
+
+
+def test_sec_submission_deduplication_starts_from_final_atom_provider_ids() -> None:
+    atom = _atom().replace(
+        "urn:tag:sec.gov,2008:accession-number=0001751008-26-000009",
+        "0000320193-26-000081",
+    )
+    client = _SecClient(
+        atom,
+        {"0000320193": _submission(), "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    page = _provider(client).fetch(_request())
+
+    assert [item.provider_item_id for item in page.items].count("0000320193-26-000081") == 1
+    assert page.items[0].provider_item_id == "0000320193-26-000081"
+
+
+@pytest.mark.parametrize("column", ["accessionNumber", "form", "filingDate", "primaryDocument"])
+def test_sec_rejects_non_list_required_recent_columns_as_schema_change(column: str) -> None:
+    submission = _submission()
+    assert isinstance(submission, dict)
+    submission["filings"]["recent"][column] = "not-a-list"
+    client = _SecClient(
+        _atom(),
+        {"0000320193": submission, "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        _provider(client).fetch(_request())
+
+    assert captured.value.category == "schema_changed"
+    assert captured.value.retryable is False
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+
+
+@pytest.mark.parametrize("column", ["acceptanceDateTime", "reportDate"])
+def test_sec_rejects_non_list_known_optional_recent_columns_as_schema_change(
+    column: str,
+) -> None:
+    submission = _submission()
+    assert isinstance(submission, dict)
+    submission["filings"]["recent"][column] = "not-a-list"
+    client = _SecClient(
+        _atom(),
+        {"0000320193": submission, "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        _provider(client).fetch(_request())
+
+    assert captured.value.category == "schema_changed"
+    assert captured.value.retryable is False
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+
+
+def test_sec_ignores_unknown_recent_arrays_when_required_columns_are_empty() -> None:
+    submission = {
+        "filings": {
+            "recent": {
+                "accessionNumber": [],
+                "form": [],
+                "filingDate": [],
+                "primaryDocument": [],
+                "vendorFutureRows": ["must-not-create-a-row"],
+            }
+        }
+    }
+    client = _SecClient(
+        _atom(),
+        {"0000320193": submission, "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    page = _provider(client).fetch(_request())
+
+    assert page.rejected == ()
+    assert [item.provider_item_id for item in page.items] == [
+        "urn:tag:sec.gov,2008:accession-number=0001751008-26-000009"
+    ]
+
+
+def test_sec_unequal_required_recent_lengths_quarantine_missing_rows() -> None:
+    submission = {
+        "filings": {
+            "recent": {
+                "accessionNumber": ["0000320193-26-000081", "0000320193-26-000084"],
+                "form": ["10-Q"],
+                "filingDate": ["2026-08-07", "2026-08-07"],
+                "primaryDocument": ["first.htm", "missing-form.htm"],
+            }
+        }
+    }
+    client = _SecClient(
+        _atom(),
+        {"0000320193": submission, "0001751008": {"filings": {"recent": {}}}},
+    )
+
+    page = _provider(client).fetch(_request())
+
+    assert "0000320193-26-000081" in {item.provider_item_id for item in page.items}
+    assert "0000320193-26-000084" in {item.provider_item_id for item in page.rejected}
+
+
+@pytest.mark.parametrize(
+    "recent",
+    [
+        {},
+        {
+            "accessionNumber": [],
+            "form": [],
+            "filingDate": [],
+            "primaryDocument": [],
+        },
+    ],
+)
+def test_sec_accepts_absent_or_explicit_empty_recent_payload(recent: object) -> None:
+    client = _SecClient(
+        _atom(),
+        {
+            "0000320193": {"filings": {"recent": recent}},
+            "0001751008": {"filings": {"recent": {}}},
+        },
+    )
+
+    page = _provider(client).fetch(_request())
+
+    assert page.request_count == 3
+    assert page.rejected == ()
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 599])
+def test_sec_probe_treats_rate_limit_and_5xx_as_degraded_when_nonretryable(
+    status_code: int,
+) -> None:
+    failure = ProviderError(
+        "fixed failure",
+        category="invalid_response",
+        retryable=False,
+        status_code=status_code,
+    )
+
+    probe = _provider(_SecClient(failure, {})).probe()
+
+    assert probe.state is NewsProviderState.DEGRADED
+    assert probe.message == "SEC current filings are temporarily unavailable."

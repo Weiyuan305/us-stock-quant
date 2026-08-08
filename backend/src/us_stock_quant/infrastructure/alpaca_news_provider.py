@@ -96,19 +96,29 @@ class AlpacaNewsProvider:
 
     @staticmethod
     def _timestamp(value: object) -> datetime:
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("timestamp is missing")
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        if parsed.tzinfo is None or parsed.utcoffset() is None:
-            raise ValueError("timestamp must be timezone-aware")
-        return parsed.astimezone(UTC)
+        parsed: datetime | None = None
+        if isinstance(value, str) and value.strip():
+            try:
+                candidate = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if candidate.tzinfo is not None and candidate.utcoffset() is not None:
+                    parsed = candidate.astimezone(UTC)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if parsed is None:
+            raise ValueError("invalid provider timestamp") from None
+        return parsed
 
     @staticmethod
     def _article_url(value: object) -> str:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("article URL is missing")
         parsed = urlsplit(value.strip())
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
             raise ValueError("article URL is invalid")
         return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, "", ""))
 

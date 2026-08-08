@@ -281,3 +281,82 @@ def test_alpaca_probe_treats_5xx_as_degraded_even_if_client_marks_nonretryable()
 
     assert probe.state is NewsProviderState.DEGRADED
     assert probe.message == "Alpaca News is temporarily unavailable."
+
+
+def test_alpaca_extreme_offset_timestamp_is_quarantined_without_aborting_siblings() -> None:
+    raw_timestamp = "0001-01-01T00:00:00+14:00"
+    payload = _fixture("alpaca_page.json")
+    assert isinstance(payload, dict)
+    bad_row = payload["news"][1]
+    bad_row["created_at"] = raw_timestamp
+    bad_row["url"] = "https://example.test/articles/extreme-timestamp"
+    payload["news"] = [payload["news"][0], bad_row]
+    key, secret = _credentials()
+
+    page = AlpacaNewsProvider(key, secret, client=_JsonClient(payload), clock=lambda: NOW).fetch(
+        _request()
+    )
+
+    assert [item.provider_item_id for item in page.items] == ["39012894"]
+    assert [item.provider_item_id for item in page.rejected] == ["39012895"]
+    assert raw_timestamp not in repr(page)
+
+
+def test_alpaca_timestamp_failure_is_fixed_and_chain_free() -> None:
+    raw_timestamp = "0001-01-01T00:00:00+14:00"
+
+    with pytest.raises(ValueError, match="^invalid provider timestamp$") as captured:
+        AlpacaNewsProvider._timestamp(raw_timestamp)
+
+    rendered = "".join(
+        (
+            str(captured.value),
+            repr(captured.value),
+            "".join(format_exception(captured.value)),
+        )
+    )
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert raw_timestamp not in rendered
+
+
+def test_alpaca_rejects_article_urls_with_percent_encoded_userinfo() -> None:
+    user_marker = "user-marker"
+    password_marker = "password-marker"
+    payload = _fixture("alpaca_page.json")
+    assert isinstance(payload, dict)
+    row = payload["news"][0]
+    row["url"] = (
+        f"https://{user_marker}%40example.test:{password_marker}%2Fvalue@news.example.test/item"
+    )
+    payload["news"] = [row]
+    key, secret = _credentials()
+
+    page = AlpacaNewsProvider(key, secret, client=_JsonClient(payload), clock=lambda: NOW).fetch(
+        _request()
+    )
+
+    assert page.items == ()
+    assert [entry.provider_item_id for entry in page.rejected] == ["39012894"]
+    rendered = repr(page)
+    for forbidden in (user_marker, password_marker):
+        assert forbidden not in rendered
+
+
+def test_alpaca_article_userinfo_failure_is_fixed_and_chain_free() -> None:
+    raw_url = "https://user-marker:password-marker@news.example.test/item"
+
+    with pytest.raises(ValueError, match="^article URL is invalid$") as captured:
+        AlpacaNewsProvider._article_url(raw_url)
+
+    rendered = "".join(
+        (
+            str(captured.value),
+            repr(captured.value),
+            "".join(format_exception(captured.value)),
+        )
+    )
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert "user-marker" not in rendered
+    assert "password-marker" not in rendered
