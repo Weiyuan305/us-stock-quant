@@ -15,6 +15,20 @@ type JsonValue = JsonScalar | list[JsonValue] | tuple[JsonValue, ...] | Mapping[
 ]
 
 _SENSITIVE_METADATA_KEY = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
+_FORBIDDEN_PAYLOAD_KEYS = frozenset(
+    {
+        "raw",
+        "raw_payload",
+        "payload",
+        "body",
+        "article",
+        "article_body",
+        "full_text",
+        "text",
+        "content",
+        "html",
+    }
+)
 
 
 class NewsImportance(StrEnum):
@@ -113,8 +127,27 @@ def _cik(value: str | None) -> str | None:
     return normalized.zfill(10)
 
 
+def _normalized_metadata_key(key: str) -> str:
+    return re.sub(r"[\s-]+", "_", key.strip().lower())
+
+
+def _validate_json_key(key: object, field_name: str) -> str:
+    if not isinstance(key, str):
+        raise ValueError(f"{field_name} keys must be strings")
+    normalized = _normalized_metadata_key(key)
+    if _SENSITIVE_METADATA_KEY.search(normalized):
+        raise ValueError(f"{field_name} key contains sensitive data")
+    if normalized in _FORBIDDEN_PAYLOAD_KEYS:
+        raise ValueError(f"{field_name} key {normalized!r} cannot retain raw article content")
+    return key
+
+
 def _freeze_json(value: object, field_name: str) -> JsonValue:
-    if value is None or isinstance(value, (str, bool, int)):
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, str):
+        if len(value) > 1000:
+            raise ValueError(f"{field_name} string values cannot exceed 1000 characters")
         return value
     if isinstance(value, float):
         if not math.isfinite(value):
@@ -123,11 +156,8 @@ def _freeze_json(value: object, field_name: str) -> JsonValue:
     if isinstance(value, Mapping):
         frozen: dict[str, JsonValue] = {}
         for key, nested_value in value.items():
-            if not isinstance(key, str):
-                raise ValueError(f"{field_name} keys must be strings")
-            if _SENSITIVE_METADATA_KEY.search(key):
-                raise ValueError(f"{field_name} key contains sensitive data")
-            frozen[key] = _freeze_json(nested_value, field_name)
+            validated_key = _validate_json_key(key, field_name)
+            frozen[validated_key] = _freeze_json(nested_value, field_name)
         return MappingProxyType(frozen)
     if isinstance(value, (list, tuple)):
         return tuple(_freeze_json(item, field_name) for item in value)
@@ -391,7 +421,12 @@ class NewsProviderProbe:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provider", _nonblank(self.provider, "provider"))
-        object.__setattr__(self, "state", NewsProviderState(self.state))
+        state = NewsProviderState(self.state)
+        if not self.configured and state is not NewsProviderState.UNCONFIGURED:
+            raise ValueError("unconfigured providers must use UNCONFIGURED state")
+        if self.configured and state is NewsProviderState.UNCONFIGURED:
+            raise ValueError("configured providers cannot be UNCONFIGURED")
+        object.__setattr__(self, "state", state)
         object.__setattr__(self, "message", _optional_nonblank(self.message, "message"))
 
 

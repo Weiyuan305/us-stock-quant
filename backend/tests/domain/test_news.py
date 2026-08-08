@@ -109,6 +109,45 @@ def test_provider_item_rejects_unsafe_or_non_json_metadata(
         provider_item(metadata=metadata)
 
 
+def test_metadata_and_safe_fields_reject_forbidden_raw_payloads_at_any_depth() -> None:
+    with pytest.raises(ValueError, match="raw_payload"):
+        provider_item(metadata={"nested": {"RAW-PAYLOAD": "untrusted record"}})
+
+    with pytest.raises(ValueError, match="article_body"):
+        RejectedProviderItem(
+            provider="demo",
+            provider_item_id="1",
+            reason="invalid record",
+            safe_fields={"nested": {"article_body": "full article"}},
+        )
+
+
+def test_metadata_and_safe_fields_reject_overlong_string_values() -> None:
+    with pytest.raises(ValueError, match="1000"):
+        provider_item(metadata={"nested": {"description": "x" * 1001}})
+
+    with pytest.raises(ValueError, match="1000"):
+        RejectedProviderItem(
+            provider="demo",
+            provider_item_id="1",
+            reason="invalid record",
+            safe_fields={"description": "x" * 1001},
+        )
+
+
+def test_metadata_allows_content_type_without_retaining_article_content() -> None:
+    item = provider_item(metadata={"content_type": "application/json"})
+    rejection = RejectedProviderItem(
+        provider="demo",
+        provider_item_id="1",
+        reason="invalid record",
+        safe_fields={"content_type": "application/json"},
+    )
+
+    assert item.metadata == {"content_type": "application/json"}
+    assert rejection.safe_fields == {"content_type": "application/json"}
+
+
 def test_other_value_contracts_validate_and_normalize() -> None:
     normalized = NormalizedSourceItem(
         provider="demo",
@@ -144,6 +183,44 @@ def test_other_value_contracts_validate_and_normalize() -> None:
         ResolvedSymbol(ticker="AAPL", confidence=1.01, match_basis="symbol")
     with pytest.raises(ValueError, match="safe_fields key"):
         RejectedProviderItem("demo", None, "bad", {"authorization": "no"})
+
+
+def test_provider_probe_rejects_contradictory_configuration_state() -> None:
+    capabilities = NewsProviderCapabilities(market_wide=True, symbol_scoped=False)
+
+    with pytest.raises(ValueError, match="UNCONFIGURED"):
+        NewsProviderProbe(
+            provider="demo",
+            configured=False,
+            state=NewsProviderState.HEALTHY,
+            capabilities=capabilities,
+        )
+    with pytest.raises(ValueError, match="cannot be UNCONFIGURED"):
+        NewsProviderProbe(
+            provider="demo",
+            configured=True,
+            state=NewsProviderState.UNCONFIGURED,
+            capabilities=capabilities,
+        )
+
+
+def test_provider_probe_allows_configured_pending_healthy_and_public_sources() -> None:
+    capabilities = NewsProviderCapabilities(market_wide=True, symbol_scoped=False)
+    public_capabilities = NewsProviderCapabilities(
+        market_wide=False,
+        symbol_scoped=True,
+        official=True,
+    )
+
+    pending = NewsProviderProbe("demo", True, NewsProviderState.PENDING, capabilities)
+    healthy = NewsProviderProbe("demo", True, NewsProviderState.HEALTHY, capabilities)
+    unconfigured = NewsProviderProbe("demo", False, NewsProviderState.UNCONFIGURED, capabilities)
+    public_source = NewsProviderProbe("sec", True, NewsProviderState.PENDING, public_capabilities)
+
+    assert pending.state is NewsProviderState.PENDING
+    assert healthy.state is NewsProviderState.HEALTHY
+    assert unconfigured.state is NewsProviderState.UNCONFIGURED
+    assert public_source.capabilities.official is True
 
 
 def test_news_enum_values_remain_separate_from_quant_scores() -> None:
