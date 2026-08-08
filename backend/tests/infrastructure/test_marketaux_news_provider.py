@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,23 @@ from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "news"
 NOW = datetime(2026, 8, 8, 12, tzinfo=UTC)
+HOSTILE_SENTINEL = "hostile-root-row-secret-sentinel"
+
+
+class _HostileMapping(Mapping[str, object]):
+    def __getitem__(self, key: str) -> object:
+        del key
+        raise RuntimeError(HOSTILE_SENTINEL)
+
+    def __iter__(self) -> Iterator[str]:
+        raise RuntimeError(HOSTILE_SENTINEL)
+
+    def __len__(self) -> int:
+        raise RuntimeError(HOSTILE_SENTINEL)
+
+    def __deepcopy__(self, memo: object) -> _HostileMapping:
+        del memo
+        return self
 
 
 def _fixture() -> object:
@@ -238,6 +255,69 @@ def test_marketaux_quarantine_omits_bearer_like_vendor_id() -> None:
     assert page.items == ()
     assert page.rejected[0].provider_item_id is None
     assert "private-id" not in repr(page)
+
+
+def test_marketaux_contains_hostile_root_as_fixed_schema_error_and_honest_probe() -> None:
+    request = _request(universe=())
+    fetch_client = _JsonClient(_HostileMapping())
+
+    with pytest.raises(ProviderError) as captured:
+        _provider(fetch_client).fetch(request)
+
+    rendered = "".join(
+        (
+            str(captured.value),
+            repr(captured.value),
+            "".join(format_exception(captured.value)),
+        )
+    )
+    assert str(captured.value) == "Marketaux News returned an invalid response."
+    assert captured.value.category == "schema_changed"
+    assert captured.value.retryable is False
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert HOSTILE_SENTINEL not in rendered
+
+    probe_client = _JsonClient(_HostileMapping())
+    probe = _provider(probe_client).probe()
+    assert len(probe_client.calls) == 1
+    assert probe.state is NewsProviderState.UNAVAILABLE
+    assert probe.message == "Marketaux News returned an invalid response."
+
+
+def test_marketaux_quarantines_hostile_mapping_row_and_keeps_valid_sibling() -> None:
+    payload = _fixture()
+    assert isinstance(payload, dict)
+    payload["data"] = [payload["data"][0], _HostileMapping()]
+
+    page = _provider(_JsonClient(payload)).fetch(
+        _request(universe=(NewsUniverseIdentity("AAPL", "Apple"),))
+    )
+
+    assert [item.provider_item_id for item in page.items] == ["marketaux-201"]
+    assert len(page.rejected) == 1
+    assert page.rejected[0].provider_item_id is None
+    assert dict(page.rejected[0].safe_fields) == {}
+    assert HOSTILE_SENTINEL not in repr(page)
+
+
+def test_marketaux_quarantines_hostile_nested_entity_and_keeps_valid_sibling() -> None:
+    payload = _fixture()
+    assert isinstance(payload, dict)
+    valid = deepcopy(payload["data"][0])
+    invalid = deepcopy(valid)
+    invalid["uuid"] = "marketaux-hostile-entity"
+    invalid["entities"] = [_HostileMapping()]
+    payload["data"] = [invalid, valid]
+
+    page = _provider(_JsonClient(payload)).fetch(
+        _request(universe=(NewsUniverseIdentity("AAPL", "Apple"),))
+    )
+
+    assert [item.provider_item_id for item in page.items] == ["marketaux-201"]
+    assert len(page.rejected) == 1
+    assert page.rejected[0].provider_item_id == "marketaux-hostile-entity"
+    assert HOSTILE_SENTINEL not in repr(page)
 
 
 @pytest.mark.parametrize("payload", [[], {}, {"data": {}}, {"news": []}])

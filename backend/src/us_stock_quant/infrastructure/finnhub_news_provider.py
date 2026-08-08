@@ -231,6 +231,22 @@ class FinnhubNewsProvider:
             metadata=metadata,
         )
 
+    @staticmethod
+    def _root_rows(payload: object) -> list[object]:
+        rows: list[object] | None = None
+        if isinstance(payload, list):
+            try:
+                rows = list(payload)
+            except Exception:
+                pass
+        if rows is None:
+            raise ProviderError(
+                "Finnhub News returned an invalid response.",
+                category="schema_changed",
+                retryable=False,
+            ) from None
+        return rows
+
     def _page(
         self,
         payloads: tuple[tuple[str, object], ...],
@@ -243,17 +259,13 @@ class FinnhubNewsProvider:
         rejected: list[RejectedProviderItem] = []
         seen_ids: set[str] = set()
         for symbol, payload in payloads:
-            if not isinstance(payload, list):
-                raise ProviderError(
-                    "Finnhub News returned an invalid response.",
-                    category="schema_changed",
-                    retryable=False,
-                )
-            for raw in payload:
-                raw_id = self._provider_item_id(raw.get("id")) if isinstance(raw, Mapping) else None
+            for raw in self._root_rows(payload):
+                raw_id: str | None = None
                 try:
+                    if isinstance(raw, Mapping):
+                        raw_id = self._provider_item_id(raw.get("id"))
                     item = self._item(raw, symbol=symbol, fetched_at=fetched_at)
-                except (TypeError, ValueError):
+                except Exception:
                     safe_fields = {"provider_item_id": raw_id} if raw_id is not None else {}
                     rejected.append(
                         RejectedProviderItem(

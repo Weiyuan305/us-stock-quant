@@ -281,6 +281,28 @@ class AlphaVantageNewsProvider:
             metadata=metadata,
         )
 
+    @staticmethod
+    def _root_rows(payload: object) -> tuple[list[object] | None, bool]:
+        rows: list[object] | None = None
+        rate_limited = False
+        failed = False
+        try:
+            if isinstance(payload, Mapping):
+                rate_limited = "Information" in payload or "Note" in payload
+                if not rate_limited:
+                    feed = payload.get("feed")
+                    if isinstance(feed, list):
+                        rows = list(feed)
+        except Exception:
+            failed = True
+        if failed:
+            raise ProviderError(
+                "Alpha Vantage News returned an invalid response.",
+                category="schema_changed",
+                retryable=False,
+            ) from None
+        return rows, rate_limited
+
     def _parse_payload(
         self,
         payload: object,
@@ -289,13 +311,14 @@ class AlphaVantageNewsProvider:
         fetched_at: datetime,
         seen_ids: set[str],
     ) -> tuple[list[ProviderNewsItem], list[RejectedProviderItem]]:
-        if isinstance(payload, Mapping) and ("Information" in payload or "Note" in payload):
+        rows, rate_limited = self._root_rows(payload)
+        if rate_limited:
             raise ProviderError(
                 "Alpha Vantage News rate limit reached.",
                 category="rate_limited",
                 retryable=True,
             )
-        if not isinstance(payload, Mapping) or not isinstance(payload.get("feed"), list):
+        if rows is None:
             raise ProviderError(
                 "Alpha Vantage News returned an invalid response.",
                 category="schema_changed",
@@ -303,15 +326,17 @@ class AlphaVantageNewsProvider:
             )
         items: list[ProviderNewsItem] = []
         rejected: list[RejectedProviderItem] = []
-        for raw in payload["feed"]:
-            raw_id = self._provider_item_id(raw.get("id")) if isinstance(raw, Mapping) else None
+        for raw in rows:
+            raw_id: str | None = None
             try:
+                if isinstance(raw, Mapping):
+                    raw_id = self._provider_item_id(raw.get("id"))
                 item = self._item(
                     raw,
                     allowed_symbols=allowed_symbols,
                     fetched_at=fetched_at,
                 )
-            except (TypeError, ValueError):
+            except Exception:
                 safe_fields = {"provider_item_id": raw_id} if raw_id is not None else {}
                 rejected.append(
                     RejectedProviderItem(

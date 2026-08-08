@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +22,23 @@ from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "news"
 NOW = datetime(2026, 8, 8, 12, tzinfo=UTC)
+HOSTILE_SENTINEL = "hostile-root-row-secret-sentinel"
+
+
+class _HostileMapping(Mapping[str, object]):
+    def __getitem__(self, key: str) -> object:
+        del key
+        raise RuntimeError(HOSTILE_SENTINEL)
+
+    def __iter__(self) -> Iterator[str]:
+        raise RuntimeError(HOSTILE_SENTINEL)
+
+    def __len__(self) -> int:
+        raise RuntimeError(HOSTILE_SENTINEL)
+
+    def __deepcopy__(self, memo: object) -> _HostileMapping:
+        del memo
+        return self
 
 
 def _fixture() -> object:
@@ -299,6 +316,70 @@ def test_alpha_vantage_unsafe_bearer_id_uses_deterministic_fallback() -> None:
     assert page.items[0].provider_item_id != "Bearer private-id"
     assert len(page.items[0].provider_item_id or "") == 64
     assert "private-id" not in repr(page)
+
+
+def test_alpha_vantage_contains_hostile_root_as_fixed_schema_error_and_honest_probe() -> None:
+    request = _request(universe=())
+    fetch_client = _JsonClient(_HostileMapping())
+
+    with pytest.raises(ProviderError) as captured:
+        _provider(fetch_client).fetch(request)
+
+    rendered = "".join(
+        (
+            str(captured.value),
+            repr(captured.value),
+            "".join(format_exception(captured.value)),
+        )
+    )
+    assert str(captured.value) == "Alpha Vantage News returned an invalid response."
+    assert captured.value.category == "schema_changed"
+    assert captured.value.retryable is False
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert HOSTILE_SENTINEL not in rendered
+
+    probe_client = _JsonClient(_HostileMapping())
+    probe = _provider(probe_client).probe()
+    assert len(probe_client.calls) == 1
+    assert probe.state is NewsProviderState.UNAVAILABLE
+    assert probe.message == "Alpha Vantage News returned an invalid response."
+
+
+def test_alpha_vantage_quarantines_hostile_mapping_row_and_keeps_valid_sibling() -> None:
+    payload = _fixture()
+    assert isinstance(payload, dict)
+    payload["feed"] = [payload["feed"][0], _HostileMapping()]
+
+    page = _provider(_JsonClient(payload)).fetch(
+        _request(universe=(NewsUniverseIdentity("AAPL", "Apple", is_holding=True),))
+    )
+
+    assert len(page.items) == 1
+    assert len(page.rejected) == 1
+    assert page.rejected[0].provider_item_id is None
+    assert dict(page.rejected[0].safe_fields) == {}
+    assert HOSTILE_SENTINEL not in repr(page)
+
+
+def test_alpha_vantage_quarantines_hostile_nested_ticker_and_keeps_valid_sibling() -> None:
+    payload = _fixture()
+    assert isinstance(payload, dict)
+    valid = deepcopy(payload["feed"][0])
+    valid["id"] = "alpha-valid-sibling"
+    invalid = deepcopy(valid)
+    invalid["id"] = "alpha-hostile-ticker"
+    invalid["ticker_sentiment"] = [_HostileMapping()]
+    payload["feed"] = [invalid, valid]
+
+    page = _provider(_JsonClient(payload)).fetch(
+        _request(universe=(NewsUniverseIdentity("AAPL", "Apple", is_holding=True),))
+    )
+
+    assert [item.provider_item_id for item in page.items] == ["alpha-valid-sibling"]
+    assert len(page.rejected) == 1
+    assert page.rejected[0].provider_item_id == "alpha-hostile-ticker"
+    assert HOSTILE_SENTINEL not in repr(page)
 
 
 def test_alpha_vantage_requires_nonblank_secretstr_at_construction() -> None:

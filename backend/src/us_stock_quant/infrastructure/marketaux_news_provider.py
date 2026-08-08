@@ -248,6 +248,24 @@ class MarketauxNewsProvider:
             metadata=metadata,
         )
 
+    @staticmethod
+    def _root_rows(payload: object) -> list[object]:
+        rows: list[object] | None = None
+        try:
+            if isinstance(payload, Mapping):
+                data = payload.get("data")
+                if isinstance(data, list):
+                    rows = list(data)
+        except Exception:
+            pass
+        if rows is None:
+            raise ProviderError(
+                "Marketaux News returned an invalid response.",
+                category="schema_changed",
+                retryable=False,
+            ) from None
+        return rows
+
     def _parse_payload(
         self,
         payload: object,
@@ -256,23 +274,19 @@ class MarketauxNewsProvider:
         fetched_at: datetime,
         seen_ids: set[str],
     ) -> tuple[list[ProviderNewsItem], list[RejectedProviderItem]]:
-        if not isinstance(payload, Mapping) or not isinstance(payload.get("data"), list):
-            raise ProviderError(
-                "Marketaux News returned an invalid response.",
-                category="schema_changed",
-                retryable=False,
-            )
         items: list[ProviderNewsItem] = []
         rejected: list[RejectedProviderItem] = []
-        for raw in payload["data"]:
-            raw_id = self._provider_item_id(raw.get("uuid")) if isinstance(raw, Mapping) else None
+        for raw in self._root_rows(payload):
+            raw_id: str | None = None
             try:
+                if isinstance(raw, Mapping):
+                    raw_id = self._provider_item_id(raw.get("uuid"))
                 item = self._item(
                     raw,
                     allowed_symbols=allowed_symbols,
                     fetched_at=fetched_at,
                 )
-            except (TypeError, ValueError):
+            except Exception:
                 safe_fields = {"provider_item_id": raw_id} if raw_id is not None else {}
                 rejected.append(
                     RejectedProviderItem(
