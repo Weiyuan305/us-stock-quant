@@ -485,8 +485,21 @@ def _provider_record_with_error(error: dict[str, object]) -> ProviderRunRecord:
         {"message": "apikey=credential"},
         {"message": "token=credential"},
         {"message": "secret=credential"},
+        {"message": "password=hidden"},
+        {"message": "password: hidden"},
+        {"message": "passwd=hidden"},
+        {"message": "key=hidden"},
+        {"message": "key: hidden"},
+        {"message": "api-key=hidden"},
+        {"message": "api-key: hidden"},
+        {"message": "x-api-key=hidden"},
+        {"message": "X-API-Key: hidden"},
+        {"message": "password = hidden"},
+        {"message": "Secret: hidden"},
         {"message": "request failed at https://api.test/path?request=1"},
         {"message": "request failed at https://api.test/path?"},
+        {"message": "request failed at https://alice:hunter2@example.test/path"},
+        {"message": "request failed at https://alice%40desk:hidden@example.test/path"},
         {"message": "x" * 501},
         {"details": [{"message": "x" * 500}] * 5},
         {"symbols": ("AAPL",)},
@@ -497,6 +510,14 @@ def test_safe_errors_reject_secrets_bodies_queries_and_oversize_values(
 ) -> None:
     with pytest.raises(ValueError, match="safe error"):
         _provider_record_with_error(unsafe_error)
+
+
+def test_safe_error_allows_ordinary_key_and_password_prose() -> None:
+    message = "The key idea is to reset your password after support confirms access."
+
+    record = _provider_record_with_error({"message": message})
+
+    assert record.error == {"message": message}
 
 
 @pytest.mark.parametrize(

@@ -46,7 +46,10 @@ from us_stock_quant.infrastructure.orm import (
 
 _SENSITIVE_KEY = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
 _FORBIDDEN_SAFE_ERROR_VALUE = re.compile(
-    r"bearer\s|authorization:|api_key=|apikey=|token=|secret=", re.IGNORECASE
+    r"(?<![a-z0-9_-])(?:bearer\s+|"
+    r"(?:authorization|password|passwd|x[-_]?api[-_]?key|api[-_]?key|key|secret|token)"
+    r"(?![a-z0-9_-])\s*[:=])",
+    re.IGNORECASE,
 )
 _HTTP_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 _SAFE_ERROR_KEYS = frozenset(
@@ -192,7 +195,10 @@ def _copy_safe_error(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
                 raise ValueError("safe error contains credential-like text")
             for match in _HTTP_URL.finditer(item):
                 url = match.group()
-                if urlsplit(url).query or "?" in url.split("#", 1)[0]:
+                parsed = urlsplit(url)
+                if parsed.username is not None or parsed.password is not None:
+                    raise ValueError("safe error URLs cannot include user information")
+                if parsed.query or "?" in url.split("#", 1)[0]:
                     raise ValueError("safe error URLs cannot include query parameters")
             return item
         if isinstance(item, Mapping):
