@@ -1,0 +1,22 @@
+{
+  "cik": "0000320193",
+  "name": "Example Consumer Devices Inc.",
+  "filings": {
+    "recent": {
+      "accessionNumber": [
+        "0000320193-26-000081",
+        "0000320193-26-000080",
+        "not-an-accession"
+      ],
+      "filingDate": ["2026-08-07", "2026-07-01", "2026-08-07"],
+      "reportDate": ["2026-06-27", "2026-03-28", "2026-06-27"],
+      "acceptanceDateTime": [
+        "2026-08-07T18:20:30.000Z",
+        "2026-07-01T18:20:30.000Z",
+        "2026-08-07T18:21:30.000Z"
+      ],
+      "form": ["10-Q", "10-Q", "8-K"],
+      "primaryDocument": ["aapl-20260627.htm", "aapl-20260328.htm", "../unsafe.htm"]
+    }
+  }
+}

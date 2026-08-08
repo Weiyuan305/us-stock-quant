@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Current Events</title>
+  <entry>
+    <title>8-K - Example Software Corp (0001751008) (Filer)</title>
+    <id>urn:tag:sec.gov,2008:accession-number=0001751008-26-000009</id>
+    <updated>2026-08-07T15:30:00-04:00</updated>
+    <category term="8-K" />
+    <summary type="html">Filed: 2026-08-07 AccNo: 0001751008-26-000009 Size: 42 KB</summary>
+    <link rel="alternate" type="text/html" href="https://www.sec.gov/Archives/edgar/data/1751008/000175100826000009/example-20260807.htm" />
+  </entry>
+</feed>
