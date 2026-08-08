@@ -6,12 +6,16 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.domain.news import NewsRunPhase, NewsRunStatus
 from us_stock_quant.domain.signals import ExperimentManifest
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.news_repositories import (
     EventSymbolRecord,
     EventVersionRecord,
     NewsRepository,
+    NewsRunRecord,
+    NewsRunResult,
+    NewsUniverseSnapshotRecord,
     ProviderCursorRecord,
     SourceItemRecord,
 )
@@ -188,6 +192,71 @@ def test_terminal_event_payload_is_append_only(tmp_path: Path) -> None:
         connection.execute(
             text("UPDATE news_events SET title='changed' WHERE id=:id"), {"id": event.id}
         )
+    with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.execute(text("DELETE FROM news_events WHERE id=:id"), {"id": event.id})
+
+
+def test_terminal_news_run_rejects_all_mutation_and_delete(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = NewsRepository(database)
+    now = datetime(2026, 8, 7, 16, tzinfo=UTC)
+    universe = NewsUniverseSnapshotRecord(
+        id="universe-1",
+        screening_id=None,
+        market_snapshot_id=None,
+        mode=DataMode.LIVE,
+        source_state=DataState.FRESH,
+        identities=(),
+        created_at=now,
+    )
+    repository.add_universe_snapshot(universe)
+    repository.create_run(
+        NewsRunRecord(
+            id="news-run-1",
+            generic_run_id=None,
+            phase=NewsRunPhase.FIXED,
+            mode=DataMode.LIVE,
+            slot="fixed",
+            scheduled_for=None,
+            started_at=now,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id=universe.id,
+            requested_providers=(),
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        )
+    )
+    repository.finish_run(
+        "news-run-1",
+        NewsRunResult(
+            status=NewsRunStatus.SUCCEEDED,
+            completed_at=now,
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        ),
+    )
+
+    for statement in (
+        "UPDATE news_ingestion_runs SET status='failed' WHERE id='news-run-1'",
+        "UPDATE news_ingestion_runs SET slot='changed' WHERE id='news-run-1'",
+        "UPDATE news_ingestion_runs SET source_count=1 WHERE id='news-run-1'",
+        "DELETE FROM news_ingestion_runs WHERE id='news-run-1'",
+    ):
+        with (
+            database.engine.begin() as connection,
+            pytest.raises(IntegrityError, match="immutable"),
+        ):
+            connection.execute(text(statement))
 
 
 def test_news_cursors_allow_only_operational_progress_updates(tmp_path: Path) -> None:
@@ -208,6 +277,19 @@ def test_news_cursors_allow_only_operational_progress_updates(tmp_path: Path) ->
             updated_at=now,
         )
     )
+    advanced = ProviderCursorRecord(
+        provider="sec",
+        scope="market",
+        cursor="cursor-1",
+        last_success_at=now,
+        budget_date=date(2026, 8, 7),
+        requests_used=1,
+        consecutive_failures=0,
+        circuit_open_until=None,
+        updated_at=now,
+    )
+    repository.upsert_cursor(advanced)
+    assert repository.get_cursor("sec", "market") == advanced
 
     with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
         connection.execute(

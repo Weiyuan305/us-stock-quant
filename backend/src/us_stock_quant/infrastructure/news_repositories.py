@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -44,6 +45,33 @@ from us_stock_quant.infrastructure.orm import (
 )
 
 _SENSITIVE_KEY = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
+_FORBIDDEN_SAFE_ERROR_VALUE = re.compile(
+    r"bearer\s|authorization:|api_key=|apikey=|token=|secret=", re.IGNORECASE
+)
+_HTTP_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+_SAFE_ERROR_KEYS = frozenset(
+    {
+        "category",
+        "code",
+        "count",
+        "details",
+        "failures",
+        "field_names",
+        "message",
+        "operation",
+        "provider",
+        "provider_state",
+        "reason_code",
+        "retry_after",
+        "retryable",
+        "scope",
+        "status_code",
+        "symbol",
+        "symbols",
+    }
+)
+_MAX_SAFE_ERROR_STRING_LENGTH = 500
+_MAX_SAFE_ERROR_BYTES = 2048
 _AI_STATES = frozenset({"succeeded", "failed"})
 _PROVIDER_RUN_STATES = frozenset(
     {
@@ -143,6 +171,51 @@ def _safe_mapping(
     ).encode("utf-8")
     if len(encoded) > max_bytes:
         raise ValueError(f"{field_name} cannot exceed {max_bytes} UTF-8 bytes")
+    return copied
+
+
+def _copy_safe_error(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+
+    def copy_value(item: Any) -> Any:
+        if item is None or isinstance(item, (bool, int)):
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("safe error must contain finite JSON values")
+            return item
+        if isinstance(item, str):
+            if len(item) > _MAX_SAFE_ERROR_STRING_LENGTH:
+                raise ValueError("safe error strings cannot exceed 500 characters")
+            if _FORBIDDEN_SAFE_ERROR_VALUE.search(item):
+                raise ValueError("safe error contains credential-like text")
+            for match in _HTTP_URL.finditer(item):
+                url = match.group()
+                if urlsplit(url).query or "?" in url.split("#", 1)[0]:
+                    raise ValueError("safe error URLs cannot include query parameters")
+            return item
+        if isinstance(item, Mapping):
+            copied: dict[str, Any] = {}
+            for key, nested in item.items():
+                if not isinstance(key, str):
+                    raise ValueError("safe error keys must be strings")
+                if _SENSITIVE_KEY.search(key) or key not in _SAFE_ERROR_KEYS:
+                    raise ValueError(f"safe error key {key!r} is not allowed")
+                copied[key] = copy_value(nested)
+            return copied
+        if isinstance(item, list):
+            return [copy_value(nested) for nested in item]
+        raise ValueError("safe error must contain JSON scalars, mappings, and lists only")
+
+    copied = copy_value(value)
+    if not isinstance(copied, dict):
+        raise ValueError("safe error must be a mapping")
+    encoded = json.dumps(
+        copied, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    if len(encoded) > _MAX_SAFE_ERROR_BYTES:
+        raise ValueError("safe error cannot exceed 2048 UTF-8 bytes")
     return copied
 
 
@@ -292,7 +365,10 @@ class EventVersionRecord:
         )
         object.__setattr__(self, "last_seen_at", _require_aware(self.last_seen_at, "last_seen_at"))
         object.__setattr__(self, "created_at", _require_aware(self.created_at, "created_at"))
-        object.__setattr__(self, "source_ids", tuple(self.source_ids))
+        source_ids = tuple(self.source_ids)
+        if not source_ids:
+            raise ValueError("news event requires at least one source")
+        object.__setattr__(self, "source_ids", source_ids)
         object.__setattr__(self, "symbols", tuple(self.symbols))
 
 
@@ -312,9 +388,7 @@ class AiAnalysisRecord:
         if self.state not in _AI_STATES:
             raise ValueError("invalid AI analysis state")
         object.__setattr__(self, "analysis", _copy_json(self.analysis))
-        object.__setattr__(
-            self, "safe_error", _copy_json(self.safe_error) if self.safe_error is not None else None
-        )
+        object.__setattr__(self, "safe_error", _copy_safe_error(self.safe_error))
         object.__setattr__(self, "created_at", _require_aware(self.created_at, "created_at"))
 
 
@@ -381,11 +455,7 @@ class NewsRunRecord:
         object.__setattr__(self, "requested_providers", tuple(self.requested_providers))
         for field_name in ("source_count", "event_count", "symbol_count", "unmatched_count"):
             _nonnegative(getattr(self, field_name), field_name)
-        object.__setattr__(
-            self,
-            "error_summary",
-            _copy_json(self.error_summary) if self.error_summary is not None else None,
-        )
+        object.__setattr__(self, "error_summary", _copy_safe_error(self.error_summary))
 
 
 @dataclass(frozen=True, slots=True)
@@ -407,11 +477,7 @@ class NewsRunResult:
         object.__setattr__(self, "completed_at", _require_aware(self.completed_at, "completed_at"))
         for field_name in ("source_count", "event_count", "symbol_count", "unmatched_count"):
             _nonnegative(getattr(self, field_name), field_name)
-        object.__setattr__(
-            self,
-            "error_summary",
-            _copy_json(self.error_summary) if self.error_summary is not None else None,
-        )
+        object.__setattr__(self, "error_summary", _copy_safe_error(self.error_summary))
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,9 +515,7 @@ class ProviderRunRecord:
         object.__setattr__(
             self, "retry_after", _require_aware_optional(self.retry_after, "retry_after")
         )
-        object.__setattr__(
-            self, "error", _copy_json(self.error) if self.error is not None else None
-        )
+        object.__setattr__(self, "error", _copy_safe_error(self.error))
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,7 +778,7 @@ class NewsRepository:
                 model=analysis.model,
                 state=analysis.state,
                 analysis_json=_copy_json(analysis.analysis),
-                safe_error_json=_copy_json(analysis.safe_error),
+                safe_error_json=_copy_safe_error(analysis.safe_error),
                 created_at=analysis.created_at,
             )
             .on_conflict_do_nothing(
@@ -770,7 +834,7 @@ class NewsRepository:
                     symbol_count=run.symbol_count,
                     unmatched_count=run.unmatched_count,
                     report_id=run.report_id,
-                    error_summary_json=_copy_json(run.error_summary),
+                    error_summary_json=_copy_safe_error(run.error_summary),
                 )
             )
             session.commit()
@@ -791,7 +855,7 @@ class NewsRepository:
                     symbol_count=result.symbol_count,
                     unmatched_count=result.unmatched_count,
                     report_id=result.report_id,
-                    error_summary_json=_copy_json(result.error_summary),
+                    error_summary_json=_copy_safe_error(result.error_summary),
                 )
             )
             if outcome.rowcount != 1:
@@ -815,7 +879,7 @@ class NewsRepository:
                     cursor_after=result.cursor_after,
                     last_success_at=result.last_success_at,
                     retry_after=result.retry_after,
-                    error_json=_copy_json(result.error),
+                    error_json=_copy_safe_error(result.error),
                 )
             )
             session.commit()

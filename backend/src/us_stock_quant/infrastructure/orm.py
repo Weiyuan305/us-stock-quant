@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -304,6 +305,7 @@ class NewsEventORM(Base):
     __tablename__ = "news_events"
     __table_args__ = (
         UniqueConstraint("cluster_id", "version", name="uq_news_event_version"),
+        UniqueConstraint("id", "version", name="uq_news_event_id_version"),
         CheckConstraint("version >= 1", name="ck_news_event_version"),
         CheckConstraint(
             "event_type IN ('sec_filing', 'earnings', 'guidance', 'merger', "
@@ -387,11 +389,15 @@ class NewsAiAnalysisORM(Base):
         ),
         CheckConstraint("event_version >= 1", name="ck_news_ai_event_version"),
         CheckConstraint("state IN ('succeeded', 'failed')", name="ck_news_ai_state"),
+        ForeignKeyConstraint(
+            ["event_id", "event_version"],
+            ["news_events.id", "news_events.version"],
+            ondelete="RESTRICT",
+            name="fk_news_ai_analysis_event_version",
+        ),
     )
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    event_id: Mapped[str] = mapped_column(
-        ForeignKey("news_events.id", ondelete="RESTRICT"), index=True
-    )
+    event_id: Mapped[str] = mapped_column(String(128), index=True)
     event_version: Mapped[int] = mapped_column(Integer)
     prompt_version: Mapped[str] = mapped_column(String(80))
     model: Mapped[str] = mapped_column(String(160))

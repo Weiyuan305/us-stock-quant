@@ -134,6 +134,7 @@ def upgrade() -> None:
             ),
             sa.PrimaryKeyConstraint("id"),
             sa.UniqueConstraint("cluster_id", "version", name="uq_news_event_version"),
+            sa.UniqueConstraint("id", "version", name="uq_news_event_id_version"),
         )
         op.create_index("ix_news_events_time", "news_events", ["created_at", "id"])
         op.create_index("ix_news_events_importance", "news_events", ["importance"])
@@ -200,7 +201,12 @@ def upgrade() -> None:
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
             sa.CheckConstraint("event_version >= 1", name="ck_news_ai_event_version"),
             sa.CheckConstraint("state IN ('succeeded', 'failed')", name="ck_news_ai_state"),
-            sa.ForeignKeyConstraint(["event_id"], ["news_events.id"], ondelete="RESTRICT"),
+            sa.ForeignKeyConstraint(
+                ["event_id", "event_version"],
+                ["news_events.id", "news_events.version"],
+                ondelete="RESTRICT",
+                name="fk_news_ai_analysis_event_version",
+            ),
             sa.PrimaryKeyConstraint("id"),
             sa.UniqueConstraint(
                 "event_id",

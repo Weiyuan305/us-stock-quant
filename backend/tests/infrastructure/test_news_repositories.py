@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.models import DataMode, DataState
 from us_stock_quant.domain.news import (
@@ -139,6 +140,29 @@ def test_source_item_and_event_version_are_idempotent(
     assert first_id == second_id
     assert news_repository.add_event_version(event_record) is True
     assert news_repository.add_event_version(event_record) is False
+
+
+def test_event_record_requires_a_source(event_record: EventVersionRecord) -> None:
+    with pytest.raises(ValueError, match="^news event requires at least one source$"):
+        replace(event_record, source_ids=())
+
+
+def test_event_fk_failure_does_not_create_a_visible_event(
+    news_repository: NewsRepository,
+    event_record: EventVersionRecord,
+) -> None:
+    missing_source_event = replace(
+        event_record,
+        id="event-missing-source",
+        cluster_id="cluster-missing-source",
+        source_ids=("missing-source",),
+    )
+
+    with pytest.raises(IntegrityError):
+        news_repository.add_event_version(missing_source_event)
+
+    assert news_repository.get_event(missing_source_event.id) is None
+    assert news_repository.list_events(NewsEventQuery(), limit=10).items == ()
 
 
 def test_source_record_rejects_full_article_content(source_record: SourceItemRecord) -> None:
@@ -290,6 +314,35 @@ def test_event_queries_return_newest_version_and_compose_filters(
     assert news_repository.get_event("cluster-v1") is not None
 
 
+def test_ai_analysis_requires_matching_event_version(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_source_item(source_record)
+    news_repository.add_event_version(event_record)
+    mismatch = AiAnalysisRecord(
+        id="analysis-mismatch",
+        event_id=event_record.id,
+        event_version=2,
+        prompt_version="v1",
+        model="test-model",
+        state="failed",
+        analysis={},
+        safe_error={"code": "version_mismatch"},
+        created_at=NOW,
+    )
+
+    with pytest.raises(IntegrityError):
+        news_repository.add_ai_analysis(mismatch)
+
+    matching = replace(mismatch, id="analysis-match", event_version=1)
+    assert news_repository.add_ai_analysis(matching) is True
+    stored = news_repository.get_event(event_record.id)
+    assert stored is not None
+    assert stored.ai_analysis == matching
+
+
 def test_run_cursor_and_status_summary_round_trip(
     news_repository: NewsRepository,
     universe_record: NewsUniverseSnapshotRecord,
@@ -400,6 +453,181 @@ def test_provider_run_preserves_empty_safe_error() -> None:
     )
 
     assert record.error == {}
+
+
+def _provider_record_with_error(error: dict[str, object]) -> ProviderRunRecord:
+    return ProviderRunRecord(
+        run_id="run-1",
+        provider="sec",
+        status="failed",
+        requests_used=1,
+        items_received=0,
+        items_added=0,
+        symbols_polled=0,
+        symbols_pending=0,
+        cursor_before=None,
+        cursor_after=None,
+        last_success_at=None,
+        retry_after=None,
+        error=error,
+    )
+
+
+@pytest.mark.parametrize(
+    "unsafe_error",
+    [
+        {"details": {"token": "hidden"}},
+        {"details": {"body": "raw response"}},
+        {"details": {"raw_payload": "raw response"}},
+        {"message": "Bearer credential"},
+        {"message": "Authorization: credential"},
+        {"message": "api_key=credential"},
+        {"message": "apikey=credential"},
+        {"message": "token=credential"},
+        {"message": "secret=credential"},
+        {"message": "request failed at https://api.test/path?request=1"},
+        {"message": "request failed at https://api.test/path?"},
+        {"message": "x" * 501},
+        {"details": [{"message": "x" * 500}] * 5},
+        {"symbols": ("AAPL",)},
+    ],
+)
+def test_safe_errors_reject_secrets_bodies_queries_and_oversize_values(
+    unsafe_error: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="safe error"):
+        _provider_record_with_error(unsafe_error)
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        lambda error: AiAnalysisRecord(
+            id="analysis-1",
+            event_id="event-1",
+            event_version=1,
+            prompt_version="v1",
+            model="test-model",
+            state="failed",
+            analysis={},
+            safe_error=error,
+            created_at=NOW,
+        ),
+        lambda error: NewsRunRecord(
+            id="run-1",
+            generic_run_id=None,
+            phase=NewsRunPhase.FIXED,
+            mode=DataMode.LIVE,
+            slot="fixed",
+            scheduled_for=None,
+            started_at=NOW,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id="universe-1",
+            requested_providers=(),
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=error,
+        ),
+        lambda error: NewsRunResult(
+            status=NewsRunStatus.FAILED,
+            completed_at=NOW,
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=error,
+        ),
+        _provider_record_with_error,
+    ],
+)
+def test_every_safe_error_record_uses_the_same_validation(factory) -> None:
+    with pytest.raises(ValueError, match="safe error"):
+        factory({"message": "token=credential"})
+
+
+def test_safe_errors_round_trip_without_aliasing(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    safe_error = {
+        "category": "upstream",
+        "details": {"provider": "sec", "retryable": True},
+        "message": "request failed at https://api.test/path",
+    }
+    news_repository.add_universe_snapshot(universe_record)
+    news_repository.add_source_item(source_record)
+    news_repository.add_event_version(event_record)
+    analysis = AiAnalysisRecord(
+        id="analysis-safe-error",
+        event_id=event_record.id,
+        event_version=event_record.version,
+        prompt_version="v1",
+        model="test-model",
+        state="failed",
+        analysis={},
+        safe_error=safe_error,
+        created_at=NOW,
+    )
+    news_repository.add_ai_analysis(analysis)
+    run = NewsRunRecord(
+        id="run-safe-error",
+        generic_run_id=None,
+        phase=NewsRunPhase.FIXED,
+        mode=DataMode.LIVE,
+        slot="fixed",
+        scheduled_for=None,
+        started_at=NOW,
+        completed_at=None,
+        status=NewsRunStatus.RUNNING,
+        universe_id=universe_record.id,
+        requested_providers=("sec",),
+        source_count=0,
+        event_count=0,
+        symbol_count=1,
+        unmatched_count=0,
+        report_id=None,
+        error_summary={},
+    )
+    news_repository.create_run(run)
+    provider_result = _provider_record_with_error(safe_error)
+    provider_result = replace(provider_result, run_id=run.id)
+    news_repository.add_provider_run(provider_result)
+    news_repository.finish_run(
+        run.id,
+        NewsRunResult(
+            status=NewsRunStatus.FAILED,
+            completed_at=NOW + timedelta(minutes=1),
+            source_count=0,
+            event_count=0,
+            symbol_count=1,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=safe_error,
+        ),
+    )
+    safe_error["message"] = "mutated"
+
+    stored_event = news_repository.get_event(event_record.id)
+    assert stored_event is not None
+    assert stored_event.ai_analysis is not None
+    assert stored_event.ai_analysis.safe_error["message"] == (
+        "request failed at https://api.test/path"
+    )
+    summary = news_repository.status_summary(DataMode.LIVE)
+    assert summary.latest_run is not None
+    assert summary.latest_run.error_summary["message"] == (
+        "request failed at https://api.test/path"
+    )
+    assert summary.provider_results[0].error["message"] == (
+        "request failed at https://api.test/path"
+    )
 
 
 def test_create_and_finish_run_enforce_state_transitions(
