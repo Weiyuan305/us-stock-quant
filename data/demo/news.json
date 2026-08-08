@@ -1,0 +1,88 @@
+[
+  {
+    "provider_item_id": "demo-sec-1",
+    "source_name": "Northstar Demo / Synthetic SEC",
+    "url": "https://example.com/demo/sec/aapl-8k",
+    "title": "[演示] AAPL 提交合成 8-K 事项",
+    "excerpt": "这是离线演示内容，用于展示监管文件事件，不代表实时披露。",
+    "published_at": "2026-08-07T13:00:00Z",
+    "fetched_at": "2026-08-07T13:05:00Z",
+    "symbols": ["AAPL"],
+    "is_official": false,
+    "metadata": {"source_kind": "demo", "form_type": "8-K"},
+    "event_at": null
+  },
+  {
+    "provider_item_id": "demo-earnings-1",
+    "source_name": "Northstar Demo / Synthetic Earnings",
+    "url": "https://example.com/demo/earnings/nvda-guidance",
+    "title": "[演示] NVDA 合成业绩与指引日程",
+    "excerpt": "这是离线演示内容，未来事件时间仅用于验证日历和提醒功能。",
+    "published_at": "2026-08-07T13:15:00Z",
+    "fetched_at": "2026-08-07T13:20:00Z",
+    "symbols": ["NVDA"],
+    "is_official": false,
+    "metadata": {"source_kind": "demo", "category": "earnings_guidance"},
+    "event_at": "2026-08-20T20:00:00Z"
+  },
+  {
+    "provider_item_id": "demo-macro-1",
+    "source_name": "Northstar Demo / Synthetic Federal Reserve",
+    "url": "https://example.com/demo/macro/federal-reserve",
+    "title": "[演示] 美联储合成宏观政策事件",
+    "excerpt": "这是离线演示内容，用于展示宏观新闻如何进入时间中心。",
+    "published_at": "2026-08-07T14:00:00Z",
+    "fetched_at": "2026-08-07T14:05:00Z",
+    "symbols": [],
+    "is_official": false,
+    "metadata": {"source_kind": "demo", "feed_category": "monetary_policy"},
+    "event_at": null
+  },
+  {
+    "provider_item_id": "demo-recall-1",
+    "source_name": "Northstar Demo / Synthetic openFDA",
+    "url": "https://example.com/demo/recall/lly",
+    "title": "[演示] LLY 相关合成药品召回",
+    "excerpt": "这是离线演示内容，用于展示召回事件及其潜在持仓关联。",
+    "published_at": "2026-08-07T14:30:00Z",
+    "fetched_at": "2026-08-07T14:35:00Z",
+    "symbols": ["LLY"],
+    "is_official": false,
+    "metadata": {
+      "source_kind": "demo",
+      "dataset": "drug",
+      "classification": "Class II",
+      "status": "Ongoing",
+      "affected_products": "Synthetic medicine lots",
+      "product_type": "Drugs",
+      "recalling_firm": "Synthetic Pharma"
+    },
+    "event_at": null
+  },
+  {
+    "provider_item_id": "demo-market-1",
+    "source_name": "Northstar Demo / Synthetic Cross-source",
+    "url": "https://example.com/demo/market/cloud-demand",
+    "title": "[演示] MSFT 与 AMZN 合成跨来源市场事件",
+    "excerpt": "这是离线演示内容，用于展示多个来源和多个标的的聚类效果。",
+    "published_at": "2026-08-07T15:00:00Z",
+    "fetched_at": "2026-08-07T15:05:00Z",
+    "symbols": ["MSFT", "AMZN"],
+    "is_official": false,
+    "metadata": {"source_kind": "demo", "category": "cross_source_market"},
+    "event_at": null
+  },
+  {
+    "provider_item_id": "demo-product-1",
+    "source_name": "Northstar Demo / Synthetic Product News",
+    "url": "https://example.com/demo/product/meta",
+    "title": "[演示] META 发布合成产品公告",
+    "excerpt": "这是离线演示内容，用于展示产品发布事件，不代表真实公司公告。",
+    "published_at": "2026-08-07T15:30:00Z",
+    "fetched_at": "2026-08-07T15:35:00Z",
+    "symbols": ["META"],
+    "is_official": false,
+    "metadata": {"source_kind": "demo", "category": "product_announcement"},
+    "event_at": null
+  }
+]

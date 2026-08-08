@@ -20,6 +20,7 @@ from us_stock_quant.infrastructure.news_provider_base import (
     PROVIDER_DISPLAY_ORDER,
     NewsHttpClient,
     NewsProviderRegistry,
+    NewsTextResponse,
     ProviderBudgetPolicy,
     parse_retry_after,
     sanitize_provider_error,
@@ -222,6 +223,90 @@ def test_http_client_accepts_json_suffix_and_default_feed_text_types() -> None:
     assert client.get_json("https://api.example.test/json") == {"ok": True}
     assert client.get_text("https://api.example.test/feed") == "<rss />"
     client.close()
+
+
+def test_http_client_text_response_allows_304_and_sanitizes_validators() -> None:
+    responses = iter(
+        (
+            httpx.Response(
+                200,
+                content=b"<rss />",
+                headers={
+                    "content-type": "application/rss+xml",
+                    "etag": '  "safe-etag"  ',
+                    "last-modified": " Sat, 08 Aug 2026 00:00:00 GMT ",
+                },
+            ),
+            httpx.Response(304, content=b"secret body", headers={"etag": '"same"'}),
+        )
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = next(responses)
+        response.request = request
+        return response
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        success = client.get_text_response("https://api.example.test/feed")
+        unchanged = client.get_text_response(
+            "https://api.example.test/feed", allow_not_modified=True
+        )
+
+    assert success == NewsTextResponse(
+        status_code=200,
+        text="<rss />",
+        etag='"safe-etag"',
+        last_modified="Sat, 08 Aug 2026 00:00:00 GMT",
+    )
+    assert unchanged == NewsTextResponse(304, "", '"same"', None)
+
+
+@pytest.mark.parametrize(
+    "validator",
+    [
+        "x" * 257,
+        "line\nbreak",
+        "?api_key=secret",
+        "Bearer hidden",
+        "Authorization hidden",
+        "Authorization: Bearer hidden",
+        "https://user:password@example.test/value",
+    ],
+)
+def test_http_client_discards_unsafe_http_validators(validator: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"feed",
+            headers={
+                "content-type": "text/plain",
+                "etag": validator,
+                "last-modified": validator,
+            },
+            request=request,
+        )
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        response = client.get_text_response("https://api.example.test/feed")
+
+    assert response.etag is None
+    assert response.last_modified is None
+
+
+def test_http_client_rejects_304_without_explicit_opt_in() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            304,
+            content=b"must not be accepted",
+            headers={"content-type": "text/plain"},
+            request=request,
+        )
+
+    with NewsHttpClient("demo", client=_client(handler)) as client:
+        with pytest.raises(ProviderError) as captured:
+            client.get_text_response("https://api.example.test/feed")
+
+    assert captured.value.category == "invalid_response"
 
 
 @pytest.mark.parametrize("content_type", [None, "text/html"])

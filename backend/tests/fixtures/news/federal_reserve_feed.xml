@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Federal Reserve synthetic fixture</title>
+    <item>
+      <guid>fed-guid-1</guid>
+      <title>Federal Reserve issues synthetic policy notice</title>
+      <description>Short official-feed fixture excerpt.</description>
+      <pubDate>Fri, 07 Aug 2026 14:00:00 GMT</pubDate>
+      <link>https://www.federalreserve.gov/newsevents/pressreleases/monetary20260807a.htm?source=rss#main</link>
+      <release_time>2026-08-07T18:00:00Z</release_time>
+      <body>must never be retained</body>
+    </item>
+    <item>
+      <guid>fed-bad-2</guid>
+      <title>Invalid sibling</title>
+      <pubDate>not-a-date</pubDate>
+      <link>https://www.federalreserve.gov/invalid.htm</link>
+    </item>
+  </channel>
+</rss>

@@ -1,0 +1,16 @@
+[
+  {
+    "id": "yahoo-current-1",
+    "content": {
+      "title": "Nvidia synthetic earnings preview",
+      "summary": "A short current-schema summary.",
+      "pubDate": "2026-08-07T09:30:00Z",
+      "provider": {"displayName": "Yahoo Finance"},
+      "canonicalUrl": {"url": "https://finance.example.test/nvidia?guccounter=1#story"},
+      "finance": {"stockTickers": ["NVDA", "MSFT", "BAD TOKEN=secret"]},
+      "contentType": "STORY",
+      "thumbnail": {"url": "https://images.example.test/private.jpg"},
+      "body": "must never be retained"
+    }
+  }
+]

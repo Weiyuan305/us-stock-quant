@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -20,6 +21,12 @@ from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 MAX_RETRY_AFTER_SECONDS = 86_400.0
+_UNSAFE_VALIDATOR = re.compile(
+    r"(?:\?|(?:bearer|authorization)(?:\s|:|=|$)|"
+    r"(?:api[_-]?key|apikey|secret|token)\s*[:=])",
+    re.IGNORECASE,
+)
+_URL_USERINFO = re.compile(r"https?://[^/\s]*@", re.IGNORECASE)
 
 PROVIDER_DISPLAY_ORDER = (
     "alpaca",
@@ -128,6 +135,14 @@ class BudgetDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class NewsTextResponse:
+    status_code: int
+    text: str
+    etag: str | None
+    last_modified: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class ProviderBudgetPolicy:
     provider: str
     window: Literal["per_run", "daily", "per_second"]
@@ -211,6 +226,16 @@ class NewsHttpClient:
         return False
 
     @staticmethod
+    def _validator(value: str | None) -> str | None:
+        if value is None or not (normalized := value.strip()) or len(normalized) > 256:
+            return None
+        if any(ord(character) < 32 or ord(character) == 127 for character in normalized):
+            return None
+        if _UNSAFE_VALIDATOR.search(normalized) or _URL_USERINFO.search(normalized):
+            return None
+        return normalized
+
+    @staticmethod
     def _read(response: httpx.Response) -> bytes:
         content_length = response.headers.get("content-length")
         if content_length is not None:
@@ -276,10 +301,20 @@ class NewsHttpClient:
         params: Mapping[str, object] | None,
         headers: Mapping[str, str] | None,
         accepted_content_types: Sequence[str],
+        allow_not_modified: bool = False,
     ) -> tuple[httpx.Response, bytes]:
         category, retryable = "invalid_response", False
         try:
             with self._client.stream("GET", url, params=params, headers=headers) as response:
+                if response.status_code == 304:
+                    if allow_not_modified:
+                        return response, b""
+                    raise ProviderError(
+                        "news provider returned an invalid response",
+                        category="invalid_response",
+                        retryable=False,
+                        status_code=response.status_code,
+                    )
                 self._raise_for_status(response)
                 media_type = self._content_type(response)
                 if not self._matches_content_type(media_type, accepted_content_types):
@@ -335,6 +370,22 @@ class NewsHttpClient:
         headers: Mapping[str, str] | None = None,
         accepted_content_types: Sequence[str] = (),
     ) -> str:
+        return self.get_text_response(
+            url,
+            params=params,
+            headers=headers,
+            accepted_content_types=accepted_content_types,
+        ).text
+
+    def get_text_response(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, object] | None = None,
+        headers: Mapping[str, str] | None = None,
+        accepted_content_types: Sequence[str] = (),
+        allow_not_modified: bool = False,
+    ) -> NewsTextResponse:
         response, content = self._get(
             url,
             params=params,
@@ -346,8 +397,14 @@ class NewsHttpClient:
                 "application/rss+xml",
                 *accepted_content_types,
             ),
+            allow_not_modified=allow_not_modified,
         )
-        return self._decode(response, content)
+        return NewsTextResponse(
+            status_code=response.status_code,
+            text="" if response.status_code == 304 else self._decode(response, content),
+            etag=self._validator(response.headers.get("etag")),
+            last_modified=self._validator(response.headers.get("last-modified")),
+        )
 
     def close(self) -> None:
         self._client.close()

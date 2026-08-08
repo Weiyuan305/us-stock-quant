@@ -1,0 +1,22 @@
+{
+  "articles": [
+    {
+      "title": "Apple announces synthetic services update",
+      "url": "https://news.example.test/apple-services?tracking=private#top",
+      "seendate": "20260807T101500Z",
+      "domain": "news.example.test",
+      "sourcecountry": "United States",
+      "language": "English",
+      "raw": "must never be retained",
+      "body": "must never be retained"
+    },
+    {
+      "title": "Broken discovery row",
+      "url": "https://user:password@news.example.test/private",
+      "seendate": "20260807T111500Z",
+      "domain": "news.example.test",
+      "sourcecountry": "United States",
+      "language": "English"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "meta": {
+    "last_updated": "2026-08-08",
+    "raw": "must never be retained"
+  },
+  "results": [
+    {
+      "recall_number": "D-1001-2026",
+      "classification": "Class II",
+      "product_type": "Drugs",
+      "recalling_firm": "Example Pharma",
+      "status": "Ongoing",
+      "product_description": "Synthetic injectable medicine, selected lots",
+      "reason_for_recall": "Synthetic fixture: label text may be incomplete.",
+      "report_date": "20260807",
+      "raw": "must never be retained",
+      "body": "must never be retained"
+    },
+    {
+      "recall_number": "D-BAD-2026",
+      "classification": "Class III",
+      "product_type": "Drugs",
+      "recalling_firm": "Broken Firm",
+      "status": "Ongoing",
+      "product_description": "Broken row",
+      "reason_for_recall": "Broken row",
+      "report_date": "99999999"
+    }
+  ]
+}
