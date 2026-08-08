@@ -75,7 +75,10 @@ def test_provider_item_normalizes_timestamps_tickers_and_nested_metadata_immutab
         published_at=offset_time,
         fetched_at=offset_time,
         symbols=("brk.b", "aapl"),
-        metadata={"author": "Reuters", "details": {"images": 0}, "tags": ["filing"]},
+        metadata={
+            "author": "Reuters",
+            "entities": [{"symbol": "AAPL", "name": "Apple", "match_score": 1.0}],
+        },
     )
 
     assert item.published_at == NOW
@@ -83,13 +86,12 @@ def test_provider_item_normalizes_timestamps_tickers_and_nested_metadata_immutab
     assert item.symbols == ("BRK-B", "AAPL")
     assert item.metadata == {
         "author": "Reuters",
-        "details": {"images": 0},
-        "tags": ("filing",),
+        "entities": ({"symbol": "AAPL", "name": "Apple", "match_score": 1.0},),
     }
     with pytest.raises(TypeError):
         item.metadata["author"] = "Changed"  # type: ignore[index]
     with pytest.raises(TypeError):
-        item.metadata["details"]["images"] = 1  # type: ignore[index]
+        item.metadata["entities"][0]["name"] = "Changed"  # type: ignore[index]
     with pytest.raises(FrozenInstanceError):
         item.title = "Changed"  # type: ignore[misc]
 
@@ -99,7 +101,7 @@ def test_provider_item_normalizes_timestamps_tickers_and_nested_metadata_immutab
     [
         ({"api_token": "secret"}, "metadata key"),
         ({"author": {"secret": "value"}}, "metadata key"),
-        ({"author": {"score": object()}}, "JSON"),
+        ({"entities": [object()]}, "JSON"),
     ],
 )
 def test_provider_item_rejects_unsafe_or_non_json_metadata(
@@ -110,28 +112,28 @@ def test_provider_item_rejects_unsafe_or_non_json_metadata(
 
 
 def test_metadata_and_safe_fields_reject_forbidden_raw_payloads_at_any_depth() -> None:
-    with pytest.raises(ValueError, match="raw_payload"):
-        provider_item(metadata={"nested": {"RAW-PAYLOAD": "untrusted record"}})
+    with pytest.raises(ValueError, match="not allowed"):
+        provider_item(metadata={"entities": [{"RAW-PAYLOAD": "untrusted record"}]})
 
-    with pytest.raises(ValueError, match="article_body"):
+    with pytest.raises(ValueError, match="not allowed"):
         RejectedProviderItem(
             provider="demo",
             provider_item_id="1",
             reason="invalid record",
-            safe_fields={"nested": {"article_body": "full article"}},
+            safe_fields={"validation_fields": [{"article_body": "full article"}]},
         )
 
 
 def test_metadata_and_safe_fields_reject_overlong_string_values() -> None:
     with pytest.raises(ValueError, match="1000"):
-        provider_item(metadata={"nested": {"description": "x" * 1001}})
+        provider_item(metadata={"related": ["x" * 1001]})
 
     with pytest.raises(ValueError, match="1000"):
         RejectedProviderItem(
             provider="demo",
             provider_item_id="1",
             reason="invalid record",
-            safe_fields={"description": "x" * 1001},
+            safe_fields={"validation_fields": ["x" * 1001]},
         )
 
 
@@ -148,6 +150,84 @@ def test_metadata_allows_content_type_without_retaining_article_content() -> Non
     assert rejection.safe_fields == {"content_type": "application/json"}
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"articleContent": "full article"},
+        {"description": "unbounded summary"},
+        {"data": ["chunked", "payload"]},
+        {"entities": [{"unknown": "nested value"}]},
+    ],
+)
+def test_metadata_rejects_unknown_keys_at_every_nesting_depth(metadata: object) -> None:
+    with pytest.raises(ValueError, match="not allowed"):
+        provider_item(metadata=metadata)
+
+
+def test_metadata_and_safe_fields_enforce_total_serialized_byte_budgets() -> None:
+    with pytest.raises(ValueError, match="4096"):
+        provider_item(metadata={"related": ["x" * 1000] * 5})
+
+    with pytest.raises(ValueError, match="2048"):
+        RejectedProviderItem(
+            provider="demo",
+            provider_item_id="1",
+            reason="invalid record",
+            safe_fields={"validation_fields": ["x" * 1000] * 3},
+        )
+
+
+def test_metadata_rejects_caller_supplied_tuple_before_freezing() -> None:
+    with pytest.raises(ValueError, match="JSON-compatible"):
+        provider_item(metadata={"related": ("AAPL", "MSFT")})
+
+
+def test_metadata_contract_accepts_provider_adapter_representative_fields() -> None:
+    item = provider_item(
+        metadata={
+            "author": "Reuters",
+            "images": 0,
+            "form_type": "8-K",
+            "cik": "0000320193",
+            "category": "filing",
+            "related": ["AAPL", "MSFT"],
+            "entities": [{"symbol": "AAPL", "name": "Apple", "match_score": 1.0}],
+            "overall_sentiment_label": "Neutral",
+            "overall_sentiment_score": 0.1,
+            "sentiment_score": 0.1,
+            "feed_category": "Monetary Policy",
+            "affected_products": ["Device"],
+            "recalling_firm": "Example FDA Firm",
+            "product_type": "Medical device",
+            "event_code": "Z-1234-2026",
+        }
+    )
+
+    assert item.metadata["form_type"] == "8-K"
+    assert item.metadata["related"] == ("AAPL", "MSFT")
+    assert item.metadata["entities"][0]["symbol"] == "AAPL"  # type: ignore[index]
+    assert item.metadata["feed_category"] == "Monetary Policy"
+    assert item.metadata["recalling_firm"] == "Example FDA Firm"
+
+
+def test_safe_fields_contract_accepts_adapter_quarantine_fields() -> None:
+    rejected = RejectedProviderItem(
+        provider="demo",
+        provider_item_id="1",
+        reason="invalid record",
+        safe_fields={
+            "provider_item_id": "1",
+            "title_hash": "abc123",
+            "url_host": "example.com",
+            "validation_fields": ["published_at", "url"],
+            "content_type": "application/json",
+        },
+    )
+
+    assert rejected.safe_fields["provider_item_id"] == "1"
+    assert rejected.safe_fields["validation_fields"] == ("published_at", "url")
+
+
 def test_other_value_contracts_validate_and_normalize() -> None:
     normalized = NormalizedSourceItem(
         provider="demo",
@@ -160,12 +240,15 @@ def test_other_value_contracts_validate_and_normalize() -> None:
         fetched_at=NOW,
         content_hash="hash",
         symbols=("brk.b",),
-        metadata={"kind": "filing"},
+        metadata={"category": "filing"},
     )
     resolved = ResolvedSymbol(ticker="brk.b", confidence=0.86, match_basis="alias")
     contribution = ImportanceContribution(rule="official", points=30, reason="SEC filing")
     rejection = RejectedProviderItem(
-        provider="demo", provider_item_id="1", reason="bad timestamp", safe_fields={"url": "x"}
+        provider="demo",
+        provider_item_id="1",
+        reason="bad timestamp",
+        safe_fields={"url_host": "example.com"},
     )
     probe = NewsProviderProbe(
         provider="demo",
@@ -177,7 +260,7 @@ def test_other_value_contracts_validate_and_normalize() -> None:
     assert normalized.symbols == ("BRK-B",)
     assert resolved.ticker == "BRK-B"
     assert contribution.points == 30
-    assert rejection.safe_fields == {"url": "x"}
+    assert rejection.safe_fields == {"url_host": "example.com"}
     assert probe.capabilities.supports_cursor is False
     with pytest.raises(ValueError, match="confidence"):
         ResolvedSymbol(ticker="AAPL", confidence=1.01, match_basis="symbol")

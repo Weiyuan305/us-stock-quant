@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Mapping
@@ -15,20 +16,53 @@ type JsonValue = JsonScalar | list[JsonValue] | tuple[JsonValue, ...] | Mapping[
 ]
 
 _SENSITIVE_METADATA_KEY = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
-_FORBIDDEN_PAYLOAD_KEYS = frozenset(
-    {
-        "raw",
-        "raw_payload",
-        "payload",
-        "body",
-        "article",
-        "article_body",
-        "full_text",
-        "text",
-        "content",
-        "html",
-    }
-)
+ALLOWED_METADATA_KEYS = {
+    "accession_number",
+    "affected_products",
+    "author",
+    "category",
+    "cik",
+    "classification",
+    "content_type",
+    "country",
+    "dataset",
+    "dataset_last_updated",
+    "domain",
+    "entities",
+    "event_code",
+    "feed_category",
+    "firm",
+    "form_type",
+    "images",
+    "language",
+    "match_score",
+    "name",
+    "overall_sentiment_label",
+    "overall_sentiment_score",
+    "product_type",
+    "recalling_firm",
+    "related",
+    "report_date",
+    "sentiment_score",
+    "source_country",
+    "source_domain",
+    "source_kind",
+    "status",
+    "symbol",
+    "type",
+}
+ALLOWED_SAFE_FIELD_KEYS = {
+    "content_type",
+    "field_names",
+    "provider_item_id",
+    "reason_code",
+    "status_code",
+    "title_hash",
+    "url_host",
+    "validation_fields",
+}
+MAX_METADATA_BYTES = 4096
+MAX_SAFE_FIELDS_BYTES = 2048
 
 
 class NewsImportance(StrEnum):
@@ -131,18 +165,18 @@ def _normalized_metadata_key(key: str) -> str:
     return re.sub(r"[\s-]+", "_", key.strip().lower())
 
 
-def _validate_json_key(key: object, field_name: str) -> str:
+def _validate_json_key(key: object, field_name: str, allowed_keys: set[str]) -> str:
     if not isinstance(key, str):
         raise ValueError(f"{field_name} keys must be strings")
     normalized = _normalized_metadata_key(key)
     if _SENSITIVE_METADATA_KEY.search(normalized):
         raise ValueError(f"{field_name} key contains sensitive data")
-    if normalized in _FORBIDDEN_PAYLOAD_KEYS:
-        raise ValueError(f"{field_name} key {normalized!r} cannot retain raw article content")
-    return key
+    if normalized not in allowed_keys:
+        raise ValueError(f"{field_name} key {normalized!r} is not allowed")
+    return normalized
 
 
-def _freeze_json(value: object, field_name: str) -> JsonValue:
+def _validated_json_value(value: object, field_name: str, allowed_keys: set[str]) -> object:
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, str):
@@ -154,18 +188,53 @@ def _freeze_json(value: object, field_name: str) -> JsonValue:
             raise ValueError(f"{field_name} must contain JSON-compatible values")
         return value
     if isinstance(value, Mapping):
-        frozen: dict[str, JsonValue] = {}
+        validated: dict[str, object] = {}
         for key, nested_value in value.items():
-            validated_key = _validate_json_key(key, field_name)
-            frozen[validated_key] = _freeze_json(nested_value, field_name)
-        return MappingProxyType(frozen)
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json(item, field_name) for item in value)
+            validated_key = _validate_json_key(key, field_name, allowed_keys)
+            if validated_key in validated:
+                raise ValueError(f"{field_name} keys must not duplicate after normalization")
+            validated[validated_key] = _validated_json_value(
+                nested_value, field_name, allowed_keys
+            )
+        return validated
+    if isinstance(value, list):
+        return [_validated_json_value(item, field_name, allowed_keys) for item in value]
+    if isinstance(value, tuple):
+        raise ValueError(f"{field_name} must contain JSON-compatible values")
     raise ValueError(f"{field_name} must contain JSON-compatible values")
 
 
-def _freeze_mapping(value: Mapping[str, JsonValue], field_name: str) -> Mapping[str, JsonValue]:
-    frozen = _freeze_json(value, field_name)
+def _freeze_json(value: object) -> JsonValue:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {key: _freeze_json(nested_value) for key, nested_value in value.items()}
+        )
+    if isinstance(value, list):
+        return tuple(_freeze_json(item) for item in value)
+    raise AssertionError("JSON value must be validated before freezing")
+
+
+def _freeze_mapping(
+    value: Mapping[str, JsonValue],
+    field_name: str,
+    allowed_keys: set[str],
+    max_bytes: int,
+) -> Mapping[str, JsonValue]:
+    validated = _validated_json_value(value, field_name, allowed_keys)
+    if not isinstance(validated, dict):
+        raise ValueError(f"{field_name} must be a mapping")
+    serialized = json.dumps(
+        validated,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if len(serialized.encode("utf-8")) > max_bytes:
+        raise ValueError(f"{field_name} cannot exceed {max_bytes} UTF-8 bytes")
+    frozen = _freeze_json(validated)
     if not isinstance(frozen, Mapping):
         raise ValueError(f"{field_name} must be a mapping")
     return frozen
@@ -244,7 +313,16 @@ class ProviderNewsItem:
         object.__setattr__(self, "published_at", published_at)
         object.__setattr__(self, "fetched_at", fetched_at)
         object.__setattr__(self, "symbols", _tickers(tuple(self.symbols)))
-        object.__setattr__(self, "metadata", _freeze_mapping(self.metadata, "metadata"))
+        object.__setattr__(
+            self,
+            "metadata",
+            _freeze_mapping(
+                self.metadata,
+                "metadata",
+                ALLOWED_METADATA_KEYS,
+                MAX_METADATA_BYTES,
+            ),
+        )
         if self.event_at is not None:
             object.__setattr__(self, "event_at", _utc(self.event_at, "event_at"))
 
@@ -264,7 +342,16 @@ class RejectedProviderItem:
             _optional_nonblank(self.provider_item_id, "provider_item_id"),
         )
         object.__setattr__(self, "reason", _nonblank(self.reason, "reason"))
-        object.__setattr__(self, "safe_fields", _freeze_mapping(self.safe_fields, "safe_fields"))
+        object.__setattr__(
+            self,
+            "safe_fields",
+            _freeze_mapping(
+                self.safe_fields,
+                "safe_fields",
+                ALLOWED_SAFE_FIELD_KEYS,
+                MAX_SAFE_FIELDS_BYTES,
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,7 +388,16 @@ class NormalizedSourceItem:
         object.__setattr__(self, "fetched_at", _utc(self.fetched_at, "fetched_at"))
         object.__setattr__(self, "content_hash", _nonblank(self.content_hash, "content_hash"))
         object.__setattr__(self, "symbols", _tickers(tuple(self.symbols)))
-        object.__setattr__(self, "metadata", _freeze_mapping(self.metadata, "metadata"))
+        object.__setattr__(
+            self,
+            "metadata",
+            _freeze_mapping(
+                self.metadata,
+                "metadata",
+                ALLOWED_METADATA_KEYS,
+                MAX_METADATA_BYTES,
+            ),
+        )
         if self.event_at is not None:
             object.__setattr__(self, "event_at", _utc(self.event_at, "event_at"))
 
