@@ -54,11 +54,19 @@ class _Data:
 
 
 class _Repository:
-    def __init__(self, previous: NewsUniverseSnapshotRecord | None = None) -> None:
+    def __init__(
+        self,
+        previous: NewsUniverseSnapshotRecord | None = None,
+        *,
+        save_error: Exception | None = None,
+    ) -> None:
         self.previous = previous
+        self.save_error = save_error
         self.saved: dict[str, NewsUniverseSnapshotRecord] = {}
 
     def add_universe_snapshot(self, snapshot: NewsUniverseSnapshotRecord) -> str:
+        if self.save_error is not None:
+            raise self.save_error
         self.saved.setdefault(snapshot.id, snapshot)
         self.previous = self.saved[snapshot.id]
         return snapshot.id
@@ -207,6 +215,47 @@ def test_universe_falls_back_only_to_previous_success() -> None:
     assert universe.snapshot_id == "news-universe-live-previous"
     assert universe.identities[0].ticker == "AAPL"
     assert repository.saved == {}
+
+
+@pytest.mark.parametrize("failure_boundary", ["portfolio", "clock", "persist"])
+def test_universe_does_not_fallback_for_non_source_failures(failure_boundary: str) -> None:
+    previous = NewsUniverseSnapshotRecord(
+        id="news-universe-live-previous",
+        screening_id="old-screen",
+        market_snapshot_id="old-market",
+        mode=DataMode.LIVE,
+        source_state="latest_screening",
+        identities=(UniverseSymbolRecord("AAPL", "Apple Inc.", "Technology", None, 1, True, True),),
+        created_at=NOW - timedelta(days=1),
+    )
+    portfolio = SimpleNamespace(default=lambda: {"mode": "live", "positions": []})
+
+    def healthy_clock() -> datetime:
+        return NOW
+
+    clock = healthy_clock
+    repository = _Repository(previous)
+    if failure_boundary == "portfolio":
+        portfolio = SimpleNamespace(
+            default=lambda: (_ for _ in ()).throw(RuntimeError("portfolio"))
+        )
+    elif failure_boundary == "clock":
+
+        def failing_clock() -> datetime:
+            raise RuntimeError("clock")
+
+        clock = failing_clock
+    else:
+        repository = _Repository(previous, save_error=RuntimeError("persist"))
+
+    with pytest.raises(RuntimeError, match=f"^{failure_boundary}$"):
+        NewsUniverseService(
+            _Screenings(_screening_payload(2)),
+            _Data(_universe_frame(2)),
+            repository,
+            portfolio=portfolio,
+            clock=clock,
+        ).resolve(DataMode.LIVE)
 
 
 @pytest.mark.parametrize(

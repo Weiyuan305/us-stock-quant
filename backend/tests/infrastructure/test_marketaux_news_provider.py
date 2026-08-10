@@ -151,6 +151,19 @@ def test_marketaux_zero_budget_preserves_cursor_without_requests() -> None:
     assert page.exhausted is False
 
 
+@pytest.mark.parametrize("successful_requests", [0, 1])
+def test_marketaux_failure_reports_every_consumed_request(successful_requests: int) -> None:
+    results = [{"data": []}] * successful_requests
+    results.append(ProviderError("wire failed", category="unavailable", retryable=True))
+    client = _JsonClient(*results)
+
+    with pytest.raises(ProviderError) as captured:
+        _provider(client).fetch(_request(), requests_remaining=successful_requests + 1)
+
+    assert captured.value.consumed_requests == successful_requests + 1
+    assert len(client.calls) == successful_requests + 1
+
+
 @pytest.mark.parametrize("remaining", [-1, True, 1.5, "2"])
 def test_marketaux_rejects_invalid_budget_before_requests(remaining: object) -> None:
     client = _JsonClient(default={"data": []})

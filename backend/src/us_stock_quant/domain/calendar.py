@@ -24,6 +24,9 @@ class TradingCalendar:
     def next_session(self, session: date) -> date:
         return self._calendar.next_session(self._timestamp(session)).date()
 
+    def is_session(self, session: date) -> bool:
+        return bool(self._calendar.is_session(self._timestamp(session)))
+
     def session_distance(self, older: date, newer: date) -> int:
         if older > newer:
             raise ValueError("older session must not be after newer session")

@@ -1146,6 +1146,25 @@ class NewsRepository:
             .group_by(NewsEventORM.cluster_id)
             .subquery()
         )
+        recent_source_event_ids = (
+            select(NewsEventSourceORM.event_id)
+            .join(
+                NewsSourceItemORM,
+                NewsSourceItemORM.id == NewsEventSourceORM.source_item_id,
+            )
+            .where(
+                or_(
+                    and_(
+                        NewsSourceItemORM.published_at >= since,
+                        NewsSourceItemORM.published_at <= until,
+                    ),
+                    and_(
+                        NewsSourceItemORM.fetched_at >= since,
+                        NewsSourceItemORM.fetched_at <= until,
+                    ),
+                )
+            )
+        )
         statement = (
             select(NewsEventORM)
             .join(
@@ -1156,8 +1175,13 @@ class NewsRepository:
                 ),
             )
             .where(
-                NewsEventORM.published_at >= since,
-                NewsEventORM.published_at <= until,
+                or_(
+                    and_(
+                        NewsEventORM.last_seen_at >= since,
+                        NewsEventORM.last_seen_at <= until,
+                    ),
+                    NewsEventORM.id.in_(recent_source_event_ids),
+                ),
                 NewsEventORM.id.in_(select(NewsEventSourceORM.event_id)),
             )
             .order_by(NewsEventORM.created_at.desc(), NewsEventORM.id.desc())
@@ -1176,6 +1200,23 @@ class NewsRepository:
         )
         with self.database.session_factory() as session:
             return int(session.scalar(select(func.count()).select_from(latest_versions)) or 0)
+
+    def has_usable_event_cache(self, mode: DataMode) -> bool:
+        normalized_mode = DataMode(mode)
+        statement = (
+            select(func.count())
+            .select_from(NewsIngestionRunORM)
+            .where(
+                NewsIngestionRunORM.mode == normalized_mode.value,
+                NewsIngestionRunORM.status.in_(
+                    [NewsRunStatus.SUCCEEDED.value, NewsRunStatus.PARTIAL.value]
+                ),
+                NewsIngestionRunORM.completed_at.is_not(None),
+                NewsIngestionRunORM.event_count > 0,
+            )
+        )
+        with self.database.session_factory() as session:
+            return int(session.scalar(statement) or 0) > 0
 
     def list_events(
         self, query: NewsEventQuery, *, limit: int, cursor: str | None = None

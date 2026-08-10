@@ -110,6 +110,29 @@ def _aliases(value: object, legal_name: str) -> tuple[str, ...]:
     return tuple(result)
 
 
+class _LatestUniverseSourceUnavailable(Exception):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedUniverseRow:
+    ticker: str
+    name: str
+    aliases: tuple[str, ...]
+    frame_cik: str | None
+    sector: str | None
+    exchange: str | None
+    rank: int | None
+    is_top30: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _ValidatedLatestUniverse:
+    screening_id: str
+    market_snapshot_id: str
+    rows: tuple[_ValidatedUniverseRow, ...]
+
+
 class NewsUniverseService:
     def __init__(
         self,
@@ -132,86 +155,129 @@ class NewsUniverseService:
     def resolve(self, mode: DataMode) -> EffectiveNewsUniverse:
         normalized_mode = DataMode(mode)
         try:
-            return self._from_latest_screening(normalized_mode)
-        except Exception:
-            previous = self.repository.latest_universe(normalized_mode)
-            if previous is None:
-                raise NewsUniverseUnavailableError() from None
-            return EffectiveNewsUniverse(
-                snapshot_id=previous.id,
-                screening_id=previous.screening_id,
-                market_snapshot_id=previous.market_snapshot_id,
-                mode=previous.mode,
-                source_state="previous_success",
-                identities=tuple(
-                    NewsUniverseIdentity(
-                        ticker=item.ticker,
-                        name=item.name,
-                        aliases=(item.name,),
-                        cik=item.cik,
-                        sector=item.sector,
-                        rank=item.rank,
-                        is_top30=item.is_top30,
-                        is_holding=item.is_holding,
-                    )
-                    for item in previous.identities
-                ),
-                created_at=previous.created_at,
-            )
+            source = self._read_and_validate_latest(normalized_mode)
+        except _LatestUniverseSourceUnavailable:
+            return self._previous_success(normalized_mode)
+        return self._materialize_latest(normalized_mode, source)
 
-    def _from_latest_screening(self, mode: DataMode) -> EffectiveNewsUniverse:
-        snapshot = self.data.active_snapshot(mode)
-        if snapshot.mode is not mode:
-            raise ValueError("active snapshot mode mismatch")
-        screening = self.screenings.latest_existing(mode)
-        if not isinstance(screening, dict):
-            raise ValueError("screening is unavailable")
-        screening_id = _text(screening.get("id"))
-        market_snapshot_id = _text(screening.get("snapshot_id"))
-        if (
-            screening_id is None
-            or market_snapshot_id != snapshot.id
-            or screening.get("mode") != mode.value
-        ):
-            raise ValueError("screening snapshot mismatch")
-        raw_rows = screening.get("rows")
-        if not isinstance(raw_rows, list) or not 1 <= len(raw_rows) <= _MAX_UNIVERSE_SYMBOLS:
-            raise ValueError("screening rows are invalid")
-        rows: list[tuple[str, bool, int | None]] = []
-        seen: set[str] = set()
-        eligible_ranks: set[int] = set()
-        for raw in raw_rows:
-            if not isinstance(raw, dict):
-                raise ValueError("screening row is invalid")
-            ticker = _ticker(raw.get("ticker"))
-            if ticker in seen:
-                raise ValueError("screening tickers must be unique")
-            seen.add(ticker)
-            eligible = raw.get("eligible")
-            if not isinstance(eligible, bool):
-                raise ValueError("screening eligibility is invalid")
-            rank = raw.get("rank")
-            if rank is not None and (
-                isinstance(rank, bool) or not isinstance(rank, int) or rank < 1
+    def _previous_success(self, mode: DataMode) -> EffectiveNewsUniverse:
+        previous = self.repository.latest_universe(mode)
+        if previous is None:
+            raise NewsUniverseUnavailableError() from None
+        return EffectiveNewsUniverse(
+            snapshot_id=previous.id,
+            screening_id=previous.screening_id,
+            market_snapshot_id=previous.market_snapshot_id,
+            mode=previous.mode,
+            source_state="previous_success",
+            identities=tuple(
+                NewsUniverseIdentity(
+                    ticker=item.ticker,
+                    name=item.name,
+                    aliases=(item.name,),
+                    cik=item.cik,
+                    sector=item.sector,
+                    rank=item.rank,
+                    is_top30=item.is_top30,
+                    is_holding=item.is_holding,
+                )
+                for item in previous.identities
+            ),
+            created_at=previous.created_at,
+        )
+
+    def _read_and_validate_latest(self, mode: DataMode) -> _ValidatedLatestUniverse:
+        try:
+            snapshot = self.data.active_snapshot(mode)
+            screening = self.screenings.latest_existing(mode)
+            frame = self.data.read_frame("universe", mode)
+        except Exception as error:
+            raise _LatestUniverseSourceUnavailable from error
+
+        try:
+            snapshot_mode = getattr(snapshot, "mode", None)
+            snapshot_id = _text(getattr(snapshot, "id", None))
+            if snapshot_mode is not mode or snapshot_id is None:
+                raise ValueError("active snapshot mode mismatch")
+            if not isinstance(screening, dict):
+                raise ValueError("screening is unavailable")
+            screening_id = _text(screening.get("id"))
+            market_snapshot_id = _text(screening.get("snapshot_id"))
+            if (
+                screening_id is None
+                or market_snapshot_id != snapshot_id
+                or screening.get("mode") != mode.value
             ):
-                raise ValueError("screening rank is invalid")
-            if eligible and rank is not None:
-                if rank in eligible_ranks:
-                    raise ValueError("eligible screening ranks must be unique")
-                eligible_ranks.add(rank)
-            rows.append((ticker, eligible, rank))
+                raise ValueError("screening snapshot mismatch")
+            raw_rows = screening.get("rows")
+            if not isinstance(raw_rows, list) or not 1 <= len(raw_rows) <= _MAX_UNIVERSE_SYMBOLS:
+                raise ValueError("screening rows are invalid")
+            screening_rows: list[tuple[str, bool, int | None]] = []
+            seen: set[str] = set()
+            eligible_ranks: set[int] = set()
+            for raw in raw_rows:
+                if not isinstance(raw, dict):
+                    raise ValueError("screening row is invalid")
+                ticker = _ticker(raw.get("ticker"))
+                if ticker in seen:
+                    raise ValueError("screening tickers must be unique")
+                seen.add(ticker)
+                eligible = raw.get("eligible")
+                if not isinstance(eligible, bool):
+                    raise ValueError("screening eligibility is invalid")
+                rank = raw.get("rank")
+                if rank is not None and (
+                    isinstance(rank, bool) or not isinstance(rank, int) or rank < 1
+                ):
+                    raise ValueError("screening rank is invalid")
+                if eligible and rank is not None:
+                    if rank in eligible_ranks:
+                        raise ValueError("eligible screening ranks must be unique")
+                    eligible_ranks.add(rank)
+                screening_rows.append((ticker, eligible, rank))
 
-        frame = self.data.read_frame("universe", mode)
-        if not isinstance(frame, pd.DataFrame) or "ticker" not in frame.columns:
-            raise ValueError("universe frame is invalid")
-        by_ticker: dict[str, pd.Series] = {}
-        for _, frame_row in frame.iterrows():
-            ticker = _ticker(frame_row.get("ticker"))
-            if ticker in by_ticker:
-                raise ValueError("universe frame tickers must be unique")
-            by_ticker[ticker] = frame_row
-        if not seen.issubset(by_ticker):
-            raise ValueError("screening ticker is absent from universe frame")
+            if not isinstance(frame, pd.DataFrame) or "ticker" not in frame.columns:
+                raise ValueError("universe frame is invalid")
+            by_ticker: dict[str, pd.Series] = {}
+            for _, frame_row in frame.iterrows():
+                ticker = _ticker(frame_row.get("ticker"))
+                if ticker in by_ticker:
+                    raise ValueError("universe frame tickers must be unique")
+                by_ticker[ticker] = frame_row
+            if not seen.issubset(by_ticker):
+                raise ValueError("screening ticker is absent from universe frame")
+
+            validated_rows: list[_ValidatedUniverseRow] = []
+            for ticker, eligible, rank in screening_rows:
+                frame_row = by_ticker[ticker]
+                name = _text(frame_row.get("name"))
+                if name is None or len(name) > 200:
+                    raise ValueError("universe legal name is invalid")
+                validated_rows.append(
+                    _ValidatedUniverseRow(
+                        ticker=ticker,
+                        name=name,
+                        aliases=_aliases(frame_row.get("aliases"), name),
+                        frame_cik=(_cik(frame_row.get("cik")) if "cik" in frame.columns else None),
+                        sector=_text(frame_row.get("sector")),
+                        exchange=_text(frame_row.get("exchange")),
+                        rank=rank,
+                        is_top30=eligible and rank is not None and 1 <= rank <= 30,
+                    )
+                )
+            return _ValidatedLatestUniverse(
+                screening_id=screening_id,
+                market_snapshot_id=market_snapshot_id,
+                rows=tuple(validated_rows),
+            )
+        except ValueError as error:
+            raise _LatestUniverseSourceUnavailable from error
+
+    def _materialize_latest(
+        self,
+        mode: DataMode,
+        source: _ValidatedLatestUniverse,
+    ) -> EffectiveNewsUniverse:
 
         holdings: set[str] = set()
         if self.portfolio is not None:
@@ -227,28 +293,21 @@ class NewsUniverseService:
                                 continue
 
         identities: list[NewsUniverseIdentity] = []
-        for ticker, eligible, rank in rows:
-            frame_row = by_ticker[ticker]
-            name = _text(frame_row.get("name"))
-            if name is None or len(name) > 200:
-                raise ValueError("universe legal name is invalid")
-            sector = _text(frame_row.get("sector"))
-            exchange = _text(frame_row.get("exchange"))
-            frame_cik = _cik(frame_row.get("cik")) if "cik" in frame.columns else None
-            cik = frame_cik
-            if cik is None and ticker in self.cik_by_ticker:
-                cik = _cik(self.cik_by_ticker[ticker])
+        for row in source.rows:
+            cik = row.frame_cik
+            if cik is None and row.ticker in self.cik_by_ticker:
+                cik = _cik(self.cik_by_ticker[row.ticker])
             identities.append(
                 NewsUniverseIdentity(
-                    ticker=ticker,
-                    name=name,
-                    aliases=_aliases(frame_row.get("aliases"), name),
+                    ticker=row.ticker,
+                    name=row.name,
+                    aliases=row.aliases,
                     cik=cik,
-                    sector=sector,
-                    exchange=exchange,
-                    rank=rank,
-                    is_top30=eligible and rank is not None and 1 <= rank <= 30,
-                    is_holding=ticker in holdings,
+                    sector=row.sector,
+                    exchange=row.exchange,
+                    rank=row.rank,
+                    is_top30=row.is_top30,
+                    is_holding=row.ticker in holdings,
                 )
             )
         ordered = tuple(sorted(identities, key=lambda identity: identity.ticker))
@@ -267,8 +326,8 @@ class NewsUniverseService:
             for item in ordered
         ]
         digest_input = (
-            screening_id
-            + market_snapshot_id
+            source.screening_id
+            + source.market_snapshot_id
             + json.dumps(
                 canonical,
                 ensure_ascii=False,
@@ -287,8 +346,8 @@ class NewsUniverseService:
             raise ValueError("clock must return an aware datetime")
         effective = EffectiveNewsUniverse(
             snapshot_id=universe_id,
-            screening_id=screening_id,
-            market_snapshot_id=market_snapshot_id,
+            screening_id=source.screening_id,
+            market_snapshot_id=source.market_snapshot_id,
             mode=mode,
             source_state="latest_screening",
             identities=ordered,

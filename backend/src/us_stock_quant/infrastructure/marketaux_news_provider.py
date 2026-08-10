@@ -333,14 +333,20 @@ class MarketauxNewsProvider:
         calls = 0
         index = start
         while index < len(batches) and calls < budget:
-            payload = self._get_json(self._params(request, batches[index]))
             calls += 1
-            mapped, quarantined = self._parse_payload(
-                payload,
-                allowed_symbols=allowed_symbols,
-                fetched_at=fetched_at,
-                seen_ids=seen_ids,
-            )
+            failure: ProviderError | None = None
+            try:
+                payload = self._get_json(self._params(request, batches[index]))
+                mapped, quarantined = self._parse_payload(
+                    payload,
+                    allowed_symbols=allowed_symbols,
+                    fetched_at=fetched_at,
+                    seen_ids=seen_ids,
+                )
+            except ProviderError as error:
+                failure = error
+            if failure is not None:
+                raise failure.with_consumed_requests(calls) from None
             items.extend(mapped)
             rejected.extend(quarantined)
             index += 1

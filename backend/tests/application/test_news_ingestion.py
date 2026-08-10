@@ -226,8 +226,10 @@ def _coordinator(
     policies: dict[str, ProviderBudgetPolicy] | None = None,
     universe: EffectiveNewsUniverse | None = None,
     demo: DemoNewsProvider | None = None,
+    calendar: object | None = None,
 ) -> NewsRunCoordinator:
     effective = universe or _universe()
+    options = {"calendar": calendar} if calendar is not None else {}
     return NewsRunCoordinator(
         _UniverseService(effective),
         repository,
@@ -235,6 +237,7 @@ def _coordinator(
         demo_provider=demo,
         policies=policies,
         clock=lambda: NOW,
+        **options,
     )
 
 
@@ -463,7 +466,7 @@ def test_all_unconfigured_without_cached_events_fails(repository: NewsRepository
     assert result.provider_statuses == {"sec": "unconfigured"}
 
 
-def test_all_budget_skips_are_skipped(repository: NewsRepository) -> None:
+def test_all_circuit_open_without_same_mode_cache_fails(repository: NewsRepository) -> None:
     provider = _Provider("alpaca", [_page()])
     policies = {"alpaca": ProviderBudgetPolicy.per_run("alpaca", cap=1)}
     repository.upsert_cursor(
@@ -482,12 +485,56 @@ def test_all_budget_skips_are_skipped(repository: NewsRepository) -> None:
 
     result = _coordinator(repository, provider, policies=policies).run(_request("alpaca"))
 
-    assert result.status is NewsRunStatus.SKIPPED
+    assert result.status is NewsRunStatus.FAILED
     assert provider.calls == []
     assert result.provider_statuses == {"alpaca": "skipped"}
     provider_result = repository.status_summary(DataMode.LIVE).provider_results[0]
     assert provider_result.error == {"reason_code": "circuit_open"}
     assert provider_result.retry_after == NOW + timedelta(minutes=5)
+
+
+def test_all_circuit_open_with_same_mode_cache_is_partial(repository: NewsRepository) -> None:
+    first = _Provider("alpaca", [_page(_item("alpaca", "cached"))])
+    assert _coordinator(repository, first).run(_request("alpaca", slot="cached")).status is (
+        NewsRunStatus.SUCCEEDED
+    )
+    repository.upsert_cursor(
+        ProviderCursorRecord(
+            provider="alpaca",
+            scope="market",
+            cursor="old",
+            last_success_at=NOW,
+            budget_date=NOW.date(),
+            requests_used=1,
+            consecutive_failures=3,
+            circuit_open_until=NOW + timedelta(minutes=5),
+            updated_at=NOW,
+        )
+    )
+    blocked = _Provider("alpaca", [_page()])
+
+    result = _coordinator(repository, blocked).run(_request("alpaca", slot="blocked"))
+
+    assert result.status is NewsRunStatus.PARTIAL
+    assert blocked.calls == []
+
+
+def test_incremental_run_skips_all_providers_when_exchange_calendar_is_closed(
+    repository: NewsRepository,
+) -> None:
+    class _ClosedCalendar:
+        def is_session(self, session_date):  # type: ignore[no-untyped-def]
+            assert session_date == NOW.date()
+            return False
+
+    provider = _Provider("alpaca", [_page()])
+
+    result = _coordinator(repository, provider, calendar=_ClosedCalendar()).run(_request("alpaca"))
+
+    assert result.status is NewsRunStatus.SKIPPED
+    assert provider.calls == []
+    provider_result = repository.status_summary(DataMode.LIVE).provider_results[0]
+    assert provider_result.error == {"reason_code": "calendar_closed"}
 
 
 def test_exhausted_daily_budget_records_a_safe_skip_reason(
@@ -579,6 +626,74 @@ def test_later_page_failure_preserves_last_committed_page(repository: NewsReposi
     assert repository.status_summary(DataMode.LIVE).visible_event_count == 1
 
 
+def test_provider_failure_debits_exact_consumed_daily_requests(
+    repository: NewsRepository,
+) -> None:
+    provider = _BudgetAwareProvider(
+        "marketaux",
+        [
+            ProviderError(
+                "safe failure",
+                category="unavailable",
+                retryable=True,
+                consumed_requests=2,
+            )
+        ],
+    )
+    repository.upsert_cursor(
+        ProviderCursorRecord(
+            provider="marketaux",
+            scope="market",
+            cursor="old",
+            last_success_at=NOW - timedelta(hours=1),
+            budget_date=NOW.date(),
+            requests_used=1,
+            consecutive_failures=0,
+            circuit_open_until=None,
+            updated_at=NOW - timedelta(hours=1),
+        )
+    )
+
+    result = _coordinator(
+        repository,
+        provider,
+        policies={"marketaux": ProviderBudgetPolicy.daily("marketaux", cap=3)},
+    ).run(_request("marketaux"))
+
+    assert result.status is NewsRunStatus.FAILED
+    assert repository.get_cursor("marketaux", "market").requests_used == 3
+    provider_result = repository.status_summary(DataMode.LIVE).provider_results[0]
+    assert provider_result.requests_used == 2
+
+
+def test_later_page_failure_debits_successful_and_failed_requests(
+    repository: NewsRepository,
+) -> None:
+    provider = _BudgetAwareProvider(
+        "marketaux",
+        [
+            _page(cursor="page-1", exhausted=False, requests=1),
+            ProviderError(
+                "safe failure",
+                category="unavailable",
+                retryable=True,
+                consumed_requests=1,
+            ),
+        ],
+    )
+
+    result = _coordinator(
+        repository,
+        provider,
+        policies={"marketaux": ProviderBudgetPolicy.daily("marketaux", cap=3)},
+    ).run(_request("marketaux"))
+
+    assert result.status is NewsRunStatus.FAILED
+    assert repository.get_cursor("marketaux", "market").requests_used == 2
+    provider_result = repository.status_summary(DataMode.LIVE).provider_results[0]
+    assert provider_result.requests_used == 2
+
+
 def test_non_exhausted_page_requires_forward_progress(repository: NewsRepository) -> None:
     provider = _Provider("alpaca", [_page(cursor=None, exhausted=False, requests=1)])
 
@@ -603,7 +718,7 @@ def test_three_failures_open_circuit_and_success_resets_it(repository: NewsRepos
 
     opened = _Provider("alpaca", [_page()])
     skipped = _coordinator(repository, opened).run(_request("alpaca", slot="open"))
-    assert skipped.status is NewsRunStatus.SKIPPED
+    assert skipped.status is NewsRunStatus.FAILED
     assert opened.calls == []
 
     repository.upsert_cursor(replace(failed_cursor, circuit_open_until=NOW - timedelta(seconds=1)))
@@ -648,6 +763,65 @@ def test_cross_provider_and_cross_run_articles_share_one_cluster(
     assert visible[0].event.version == 2
     assert {source.provider for source in visible[0].sources} == {"alpaca", "sec"}
     assert visible[0].event.official is True
+
+
+def test_hostile_shared_vendor_id_does_not_merge_distinct_articles(
+    repository: NewsRepository,
+) -> None:
+    provider = _Provider(
+        "alpaca",
+        [
+            _page(
+                _item(
+                    "alpaca",
+                    "token=hostile-vendor-id",
+                    title="Apple opens a new retail store in Shanghai",
+                    url="https://one.example/apple-store",
+                ),
+                _item(
+                    "alpaca",
+                    "token=hostile-vendor-id",
+                    title="Apple settles a patent dispute in Europe",
+                    url="https://two.example/patent-settlement",
+                ),
+            )
+        ],
+    )
+
+    result = _coordinator(repository, provider).run(_request("alpaca"))
+
+    assert result.event_count == 2
+    assert repository.status_summary(DataMode.LIVE).visible_event_count == 2
+
+
+@pytest.mark.parametrize(
+    ("cached_mode", "failing_mode"),
+    [(DataMode.DEMO, DataMode.LIVE), (DataMode.LIVE, DataMode.DEMO)],
+)
+def test_cached_events_from_other_mode_do_not_make_failed_run_partial(
+    repository: NewsRepository,
+    cached_mode: DataMode,
+    failing_mode: DataMode,
+) -> None:
+    cached_universe = _universe(cached_mode)
+    failing_universe = _universe(failing_mode)
+    _seed_universe(repository, cached_universe)
+    _seed_universe(repository, failing_universe)
+    cached_provider = _Provider("alpaca", [_page(_item("alpaca", f"cached-{cached_mode}"))])
+    cached = _coordinator(repository, cached_provider, universe=cached_universe).run(
+        _request("alpaca", mode=cached_mode, slot=f"cached-{cached_mode}")
+    )
+    assert cached.status is NewsRunStatus.SUCCEEDED
+    failing_provider = _Provider(
+        "alpaca",
+        [ProviderError("safe failure", category="unavailable", retryable=False)],
+    )
+
+    result = _coordinator(repository, failing_provider, universe=failing_universe).run(
+        _request("alpaca", mode=failing_mode, slot=f"failed-{failing_mode}")
+    )
+
+    assert result.status is NewsRunStatus.FAILED
 
 
 def test_cached_visible_events_make_total_provider_failure_partial(

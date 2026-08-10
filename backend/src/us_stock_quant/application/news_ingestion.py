@@ -6,13 +6,14 @@ import math
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from difflib import SequenceMatcher
 from hashlib import sha256
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from us_stock_quant.application.news_processing import (
     MATERIAL_TYPES,
@@ -28,6 +29,7 @@ from us_stock_quant.application.news_universe import (
     EffectiveNewsUniverse,
     NewsUniverseService,
 )
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import (
     NewsEventType,
@@ -70,6 +72,14 @@ from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _PROVIDER_NAMES = frozenset((*NEWS_PROVIDER_CAPABILITIES, "demo"))
 _FAILURE_STATES = frozenset({"failed", "unavailable", "rate_limited", "degraded"})
+_TERMINAL_SKIP_REASONS = frozenset(
+    {
+        "calendar_closed",
+        "daily_budget_exhausted",
+        "per_run_budget_exhausted",
+        "per_second_budget_exhausted",
+    }
+)
 _SAFE_IDENTIFIER = re.compile(r"^[A-Za-z0-9._:/=-]{1,256}$")
 _SENSITIVE_TEXT = re.compile(r"key|secret|token|authorization|password|bearer", re.IGNORECASE)
 _VALIDATION_FIELDS = frozenset(
@@ -97,6 +107,11 @@ _SAFE_PROVIDER_CATEGORIES = frozenset(
 )
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 _HOSTNAME = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
+_NEW_YORK = ZoneInfo("America/New_York")
+
+
+class SessionCalendar(Protocol):
+    def is_session(self, session: date) -> bool: ...
 
 
 def _aware(value: datetime, field_name: str) -> datetime:
@@ -465,6 +480,7 @@ class NewsRunCoordinator:
         demo_provider: DemoNewsProvider | None = None,
         policies: Mapping[str, ProviderBudgetPolicy] | None = None,
         clock: Callable[[], datetime] | None = None,
+        calendar: SessionCalendar | None = None,
     ) -> None:
         self.universes = universes
         self.repository = repository
@@ -472,6 +488,7 @@ class NewsRunCoordinator:
         self.demo_provider = demo_provider
         self.policies = {**DEFAULT_POLICIES, **dict(policies or {})}
         self.clock = clock or (lambda: datetime.now(UTC))
+        self.calendar = calendar or TradingCalendar()
         self.resolver = TickerResolver()
         self.clusterer = EventClusterer()
         self.importance = ImportanceEngine()
@@ -511,6 +528,13 @@ class NewsRunCoordinator:
         affected_symbols: set[str] = set()
         analysis_event_ids: set[str] = set()
         provider_statuses: dict[str, str] = {}
+        provider_skip_reasons: dict[str, str] = {}
+        calendar_date = (request.scheduled_for or request.until).astimezone(_NEW_YORK).date()
+        calendar_closed = (
+            request.mode is DataMode.LIVE
+            and request.phase is NewsRunPhase.INCREMENTAL
+            and not self.calendar.is_session(calendar_date)
+        )
         selected = dict(
             self.registry.selected(
                 tuple(provider for provider in request.providers if provider != "demo")
@@ -527,6 +551,31 @@ class NewsRunCoordinator:
             scope = request.scope_for(provider_name)
             cursor_before = self.repository.get_cursor(provider_name, scope)
             initial_cursor_value = cursor_before.cursor if cursor_before else None
+            if calendar_closed:
+                provider_statuses[provider_name] = "skipped"
+                provider_skip_reasons[provider_name] = "calendar_closed"
+                self.repository.add_provider_run(
+                    ProviderRunRecord(
+                        run_id=run_id,
+                        provider=provider_name,
+                        status="skipped",
+                        requests_used=0,
+                        items_received=0,
+                        items_added=0,
+                        symbols_polled=0,
+                        symbols_pending=(
+                            0
+                            if capabilities.market_wide and not capabilities.symbol_scoped
+                            else len(universe.identities)
+                        ),
+                        cursor_before=initial_cursor_value,
+                        cursor_after=initial_cursor_value,
+                        last_success_at=(cursor_before.last_success_at if cursor_before else None),
+                        retry_after=None,
+                        error={"reason_code": "calendar_closed"},
+                    )
+                )
+                continue
             if provider is None:
                 status = "unconfigured"
                 provider_statuses[provider_name] = status
@@ -565,6 +614,12 @@ class NewsRunCoordinator:
             )
             self.repository.add_provider_run(provider_result)
             provider_statuses[provider_name] = provider_result.status
+            if (
+                provider_result.status == "skipped"
+                and provider_result.error is not None
+                and isinstance(provider_result.error.get("reason_code"), str)
+            ):
+                provider_skip_reasons[provider_name] = provider_result.error["reason_code"]
             source_count += provider_counts["source_count"]
             event_count += provider_counts["event_count"]
             unmatched_count += provider_counts["unmatched_count"]
@@ -574,13 +629,20 @@ class NewsRunCoordinator:
 
         success_count = sum(status == "succeeded" for status in provider_statuses.values())
         failure_count = sum(status in _FAILURE_STATES for status in provider_statuses.values())
-        if provider_statuses and all(status == "skipped" for status in provider_statuses.values()):
+        if (
+            provider_statuses
+            and all(status == "skipped" for status in provider_statuses.values())
+            and all(
+                provider_skip_reasons.get(provider) in _TERMINAL_SKIP_REASONS
+                for provider in provider_statuses
+            )
+        ):
             status = NewsRunStatus.SKIPPED
         elif success_count and not failure_count:
             status = NewsRunStatus.SUCCEEDED
         elif success_count and failure_count:
             status = NewsRunStatus.PARTIAL
-        elif self.repository.visible_event_count() > 0:
+        elif event_count > 0 or self.repository.has_usable_event_cache(request.mode):
             status = NewsRunStatus.PARTIAL
         else:
             status = NewsRunStatus.FAILED
@@ -755,6 +817,7 @@ class NewsRunCoordinator:
                             )
                         )
                     except ProviderError as error:
+                        run_requests += error.consumed_requests
                         status = self._provider_error_status(error)
                         safe_category = (
                             error.category
@@ -945,6 +1008,10 @@ class NewsRunCoordinator:
                 )
                 continue
             normalized = normalize_source_item(item)
+            normalized = replace(
+                normalized,
+                provider_item_id=_safe_provider_item_id(normalized.provider_item_id),
+            )
             symbols = self.resolver.resolve(normalized, universe.identities)
             normalized = replace(
                 normalized,

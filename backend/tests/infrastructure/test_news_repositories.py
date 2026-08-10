@@ -385,6 +385,76 @@ def test_latest_event_candidates_returns_only_latest_bounded_window(
         news_repository.latest_event_candidates(since=NOW, until=NOW, limit=5001)
 
 
+def test_latest_event_candidates_use_recent_associated_source_evidence_at_36h_boundary(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+) -> None:
+    since = NOW - timedelta(hours=36)
+    old_source = replace(
+        source_record,
+        id="old-source",
+        provider_item_id="old",
+        idempotency_key="sec:old",
+        published_at=since - timedelta(hours=12),
+        fetched_at=since - timedelta(hours=11),
+    )
+    boundary_source = replace(
+        source_record,
+        id="boundary-source",
+        provider="gdelt",
+        provider_item_id="boundary",
+        idempotency_key="gdelt:boundary",
+        canonical_url="https://example.test/boundary",
+        published_at=since,
+        fetched_at=since,
+    )
+    stale_source = replace(
+        source_record,
+        id="stale-source",
+        provider="yahoo",
+        provider_item_id="stale",
+        idempotency_key="yahoo:stale",
+        canonical_url="https://example.test/stale",
+        published_at=since - timedelta(microseconds=1),
+        fetched_at=since - timedelta(microseconds=1),
+    )
+    for source in (old_source, boundary_source, stale_source):
+        news_repository.add_source_item(source)
+    recent_event = EventVersionRecord(
+        id="recent-association-v2",
+        cluster_id="recent-association",
+        version=1,
+        title="Recent associated source",
+        summary=None,
+        event_type=NewsEventType.OTHER,
+        importance=NewsImportance.NORMAL,
+        importance_score=10,
+        importance_reasons=(),
+        official=False,
+        conflicting_sources=False,
+        low_confidence=False,
+        published_at=old_source.published_at,
+        event_at=None,
+        first_seen_at=old_source.published_at,
+        last_seen_at=old_source.fetched_at,
+        created_at=NOW,
+        source_ids=(old_source.id, boundary_source.id),
+        symbols=(EventSymbolRecord("AAPL", 1.0, "provider_symbol", True, True),),
+    )
+    stale_event = replace(
+        recent_event,
+        id="stale-association-v1",
+        cluster_id="stale-association",
+        source_ids=(stale_source.id,),
+    )
+    news_repository.add_event_version(recent_event)
+    news_repository.add_event_version(stale_event)
+
+    candidates = news_repository.latest_event_candidates(since=since, until=NOW)
+
+    assert [candidate.event.id for candidate in candidates] == [recent_event.id]
+
+
 def test_event_record_requires_a_source(event_record: EventVersionRecord) -> None:
     with pytest.raises(ValueError, match="^news event requires at least one source$"):
         replace(event_record, source_ids=())
