@@ -1,0 +1,35 @@
+const moreDestinations = [
+  {
+    to: "/news",
+    title: "新闻事件",
+    description: "查看影响持仓与候选股的重要新闻和时间线。",
+  },
+  {
+    to: "/ai-research",
+    title: "AI 投研",
+    description: "使用多智能体框架分析单只股票的多维证据。",
+  },
+] as const;
+
+export function MorePage() {
+  return (
+    <main className="page-shell more-page" id="main-content" aria-labelledby="more-title">
+      <header>
+        <p className="eyebrow">MORE</p>
+        <h1 id="more-title">更多</h1>
+        <p className="lede">进入新闻事件中心或单股 AI 投研。</p>
+      </header>
+      <nav className="more-destinations" aria-label="更多功能">
+        {moreDestinations.map((destination) => (
+          <a key={destination.to} href={destination.to}>
+            <span>
+              <strong>{destination.title}</strong>
+              <small>{destination.description}</small>
+            </span>
+            <span className="more-affordance" aria-hidden="true">›</span>
+          </a>
+        ))}
+      </nav>
+    </main>
+  );
+}

@@ -1,6 +1,180 @@
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient, ApiError } from "./client";
 
+const eventJson = {
+  id: "event-2",
+  cluster_id: "cluster-1",
+  version: 2,
+  title: "Apple raises quarterly guidance",
+  summary: "Revenue guidance increased.",
+  event_type: "guidance",
+  importance: "high",
+  importance_score: 72,
+  importance_reasons: [{ rule: "official", points: 30, reason: "Official source" }],
+  official: true,
+  conflicting_sources: false,
+  low_confidence: false,
+  published_at: "2026-08-10T12:00:00Z",
+  event_at: null,
+  first_seen_at: "2026-08-10T12:00:01Z",
+  last_seen_at: "2026-08-10T12:01:00Z",
+  symbols: [
+    {
+      ticker: "AAPL",
+      confidence: 0.99,
+      match_basis: "issuer_cik",
+      is_holding: true,
+      is_top30: true,
+      raw_symbol_payload: "must-not-survive",
+    },
+  ],
+  source_count: 2,
+  ai: {
+    state: "succeeded",
+    summary_zh: "公司上调季度指引。",
+    impact_direction: "positive",
+    horizon: "weeks",
+    created_at: "2026-08-10T12:02:00Z",
+    prompt: "must-not-survive",
+  },
+  raw_payload: { api_key: "must-not-survive" },
+};
+
+const snapshotJson = {
+  mode: "live",
+  universe_id: "universe-1",
+  universe_source: "latest_screening",
+  screening_id: "screening-1",
+  market_snapshot_id: "snapshot-1",
+  created_at: "2026-08-10T11:50:00Z",
+  universe_count: 30,
+  secret: "must-not-survive",
+};
+
+const pageJson = {
+  items: [eventJson],
+  next_cursor: "opaque-cursor",
+  snapshot: snapshotJson,
+  internal_cursor: "must-not-survive",
+};
+
+const analysisPayloadJson = {
+  summary_zh: "公司上调指引，短期情绪偏正面。",
+  confirmed_facts: ["公司已发布公告"],
+  impact_direction: "positive",
+  horizon: "weeks",
+  catalysts: ["收入指引上调"],
+  risks: ["需求不及预期"],
+  uncertainties: ["利润率影响待确认"],
+  needs_human_review: ["核对原始公告"],
+  chain_of_thought: "must-not-survive",
+};
+
+const detailJson = {
+  ...eventJson,
+  sources: [
+    {
+      id: "source-1",
+      provider: "sec",
+      source_name: "SEC filing",
+      url: "https://www.sec.gov/example",
+      title: "Apple filing",
+      excerpt: null,
+      published_at: "2026-08-10T12:00:00Z",
+      event_at: null,
+      is_official: true,
+      raw_body: "must-not-survive",
+    },
+  ],
+  versions: [
+    {
+      id: "event-1",
+      version: 1,
+      title: "Apple publishes guidance",
+      event_type: "guidance",
+      importance: "normal",
+      importance_score: 48,
+      published_at: "2026-08-10T11:58:00Z",
+      created_at: "2026-08-10T11:59:00Z",
+      content_hash: "must-not-survive",
+    },
+  ],
+  ai_analysis: {
+    id: "analysis-1",
+    event_id: "event-2",
+    event_version: 2,
+    prompt_version: "news-v1",
+    model: "offline-model",
+    state: "succeeded",
+    analysis: analysisPayloadJson,
+    safe_error: null,
+    created_at: "2026-08-10T12:02:00Z",
+    provider_response: "must-not-survive",
+  },
+};
+
+const statusJson = {
+  mode: "live",
+  market_phase: "pre_market",
+  generated_at: "2026-08-10T12:05:00Z",
+  last_successful_snapshot: snapshotJson,
+  next_fixed_slot: { name: "08:45", scheduled_for: "2026-08-10T12:45:00Z" },
+  stale_age_seconds: 180,
+  coverage: { universe_count: 30, symbols_checked: 24, symbols_pending: 6 },
+  sources: [
+    {
+      provider: "sec",
+      configured: true,
+      state: "healthy",
+      last_success_at: "2026-08-10T12:00:00Z",
+      retry_after: null,
+      message: "Last collection succeeded.",
+      api_key: "must-not-survive",
+    },
+  ],
+  upcoming_earnings: {
+    state: "available",
+    count: 1,
+    items: [
+      {
+        id: "earnings-1",
+        title: "Apple earnings",
+        event_type: "earnings",
+        event_at: "2026-08-20T20:00:00Z",
+        symbols: ["AAPL"],
+      },
+    ],
+  },
+  event_count: 18,
+};
+
+const runJson = {
+  id: "news-run-1",
+  phase: "fixed",
+  mode: "live",
+  slot: "08:45",
+  scheduled_for: "2026-08-10T12:45:00Z",
+  started_at: "2026-08-10T12:45:01Z",
+  completed_at: "2026-08-10T12:46:00Z",
+  status: "partial",
+  universe_id: "universe-1",
+  requested_providers: ["sec", "finnhub"],
+  source_count: 15,
+  event_count: 8,
+  symbol_count: 25,
+  unmatched_count: 2,
+  report_id: null,
+  error_summary: {
+    failures: [{ provider: "finnhub", provider_state: "rate_limited" }],
+    stack: "must-not-survive",
+  },
+  raw_error: "must-not-survive",
+};
+
+function jsonResponse(payload: unknown, status = 200) {
+  return new Response(JSON.stringify(payload), { status });
+}
+
 describe("ApiClient", () => {
   it("decodes provider status and quotes without retaining secret-like fields", async () => {
     const fetcher = vi
@@ -153,5 +327,343 @@ describe("ApiClient", () => {
       "/api/v1/ai-research/runs",
       "/api/v1/ai-research/results/ai-11111111111111111111111111111111",
     ]);
+  });
+
+  it("recursively decodes complete news responses into exact safe objects", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(pageJson))
+      .mockResolvedValueOnce(jsonResponse(detailJson))
+      .mockResolvedValueOnce(jsonResponse(statusJson))
+      .mockResolvedValueOnce(jsonResponse({ items: [runJson], debug: "must-not-survive" }));
+    const client = new ApiClient("", fetcher);
+    client.setMode("live");
+
+    const page = await client.newsEvents({});
+    const detail = await client.newsEvent("event-2");
+    const status = await client.newsStatus();
+    const runs = await client.newsRuns();
+
+    expect(page).toEqual({
+      items: [
+        {
+          id: "event-2",
+          cluster_id: "cluster-1",
+          version: 2,
+          title: "Apple raises quarterly guidance",
+          summary: "Revenue guidance increased.",
+          event_type: "guidance",
+          importance: "high",
+          importance_score: 72,
+          importance_reasons: [{ rule: "official", points: 30, reason: "Official source" }],
+          official: true,
+          conflicting_sources: false,
+          low_confidence: false,
+          published_at: "2026-08-10T12:00:00Z",
+          event_at: null,
+          first_seen_at: "2026-08-10T12:00:01Z",
+          last_seen_at: "2026-08-10T12:01:00Z",
+          symbols: [
+            {
+              ticker: "AAPL",
+              confidence: 0.99,
+              match_basis: "issuer_cik",
+              is_holding: true,
+              is_top30: true,
+            },
+          ],
+          source_count: 2,
+          ai: {
+            state: "succeeded",
+            summary_zh: "公司上调季度指引。",
+            impact_direction: "positive",
+            horizon: "weeks",
+            created_at: "2026-08-10T12:02:00Z",
+          },
+        },
+      ],
+      next_cursor: "opaque-cursor",
+      snapshot: {
+        mode: "live",
+        universe_id: "universe-1",
+        universe_source: "latest_screening",
+        screening_id: "screening-1",
+        market_snapshot_id: "snapshot-1",
+        created_at: "2026-08-10T11:50:00Z",
+        universe_count: 30,
+      },
+    });
+    expect(detail.sources).toEqual([
+      {
+        id: "source-1",
+        provider: "sec",
+        source_name: "SEC filing",
+        url: "https://www.sec.gov/example",
+        title: "Apple filing",
+        excerpt: null,
+        published_at: "2026-08-10T12:00:00Z",
+        event_at: null,
+        is_official: true,
+      },
+    ]);
+    expect(detail.versions).toEqual([
+      {
+        id: "event-1",
+        version: 1,
+        title: "Apple publishes guidance",
+        event_type: "guidance",
+        importance: "normal",
+        importance_score: 48,
+        published_at: "2026-08-10T11:58:00Z",
+        created_at: "2026-08-10T11:59:00Z",
+      },
+    ]);
+    expect(detail.ai_analysis?.analysis).toEqual({
+      summary_zh: "公司上调指引，短期情绪偏正面。",
+      confirmed_facts: ["公司已发布公告"],
+      impact_direction: "positive",
+      horizon: "weeks",
+      catalysts: ["收入指引上调"],
+      risks: ["需求不及预期"],
+      uncertainties: ["利润率影响待确认"],
+      needs_human_review: ["核对原始公告"],
+    });
+    expect(status).toEqual({
+      mode: "live",
+      market_phase: "pre_market",
+      generated_at: "2026-08-10T12:05:00Z",
+      last_successful_snapshot: page.snapshot,
+      next_fixed_slot: { name: "08:45", scheduled_for: "2026-08-10T12:45:00Z" },
+      stale_age_seconds: 180,
+      coverage: { universe_count: 30, symbols_checked: 24, symbols_pending: 6 },
+      sources: [
+        {
+          provider: "sec",
+          configured: true,
+          state: "healthy",
+          last_success_at: "2026-08-10T12:00:00Z",
+          retry_after: null,
+          message: "Last collection succeeded.",
+        },
+      ],
+      upcoming_earnings: {
+        state: "available",
+        count: 1,
+        items: [
+          {
+            id: "earnings-1",
+            title: "Apple earnings",
+            event_type: "earnings",
+            event_at: "2026-08-20T20:00:00Z",
+            symbols: ["AAPL"],
+          },
+        ],
+      },
+      event_count: 18,
+    });
+    expect(runs).toEqual({
+      items: [
+        {
+          id: "news-run-1",
+          phase: "fixed",
+          mode: "live",
+          slot: "08:45",
+          scheduled_for: "2026-08-10T12:45:00Z",
+          started_at: "2026-08-10T12:45:01Z",
+          completed_at: "2026-08-10T12:46:00Z",
+          status: "partial",
+          universe_id: "universe-1",
+          requested_providers: ["sec", "finnhub"],
+          source_count: 15,
+          event_count: 8,
+          symbol_count: 25,
+          unmatched_count: 2,
+          report_id: null,
+          error_summary: {
+            failures: [{ provider: "finnhub", provider_state: "rate_limited" }],
+          },
+        },
+      ],
+    });
+    expect(JSON.stringify({ page, detail, status, runs })).not.toMatch(
+      /raw|secret|api_key|chain_of_thought|provider_response|content_hash|debug|stack/i,
+    );
+  });
+
+  it.each([
+    ["unknown importance", { ...pageJson, items: [{ ...eventJson, importance: "urgent" }] }, "page"],
+    ["unknown event type", { ...pageJson, items: [{ ...eventJson, event_type: "alert" }] }, "page"],
+    [
+      "truthy nested boolean",
+      {
+        ...pageJson,
+        items: [
+          {
+            ...eventJson,
+            symbols: [{ ...eventJson.symbols[0], is_holding: "true" }],
+          },
+        ],
+      },
+      "page",
+    ],
+    ["non-integer version", { ...pageJson, items: [{ ...eventJson, version: 1.5 }] }, "page"],
+    [
+      "unknown provider state",
+      { ...statusJson, sources: [{ ...statusJson.sources[0], state: "recovering" }] },
+      "status",
+    ],
+    ["unknown run status", { items: [{ ...runJson, status: "queued" }] }, "runs"],
+    [
+      "invalid safe-error pair",
+      {
+        ...detailJson,
+        ai_analysis: {
+          ...detailJson.ai_analysis,
+          state: "failed",
+          analysis: null,
+          safe_error: { code: "ai_rate_limited", retryable: false },
+        },
+      },
+      "detail",
+    ],
+    [
+      "successful AI without analysis",
+      {
+        ...detailJson,
+        ai_analysis: { ...detailJson.ai_analysis, analysis: null, safe_error: null },
+      },
+      "detail",
+    ],
+  ])("rejects %s at the news API boundary", async (_name, payload, method) => {
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse(payload)));
+    const request =
+      method === "status"
+        ? client.newsStatus()
+        : method === "runs"
+          ? client.newsRuns()
+          : method === "detail"
+            ? client.newsEvent("event-2")
+            : client.newsEvents({});
+
+    await expect(request).rejects.toMatchObject({ status: 500, code: "invalid_response" });
+  });
+
+  it("rejects unknown scope input before issuing a request", async () => {
+    const fetcher = vi.fn();
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.newsEvents({ scope: "watchlist" as "all" })).rejects.toMatchObject({
+      status: 500,
+      code: "invalid_response",
+    });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("builds safe mode-isolated news queries, forwards signals, and polls refresh runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+        const url = String(input);
+        if (url.startsWith("/api/v1/news/events/")) return jsonResponse(detailJson);
+        if (url.startsWith("/api/v1/news/tickers/")) return jsonResponse(pageJson);
+        if (url.startsWith("/api/v1/news/status")) return jsonResponse(statusJson);
+        if (url.startsWith("/api/v1/news/runs")) return jsonResponse({ items: [runJson] });
+        if (url === "/api/v1/news/refresh") {
+          return jsonResponse({ run_id: "generic-news-run", state: "queued" }, 202);
+        }
+        if (url === "/api/v1/runs/generic-news-run") {
+          return jsonResponse({
+            id: "generic-news-run",
+            kind: "news_refresh",
+            state: "succeeded",
+            progress: 1,
+            result_id: "news-run-1",
+            error: null,
+          });
+        }
+        return jsonResponse(pageJson);
+      });
+      const client = new ApiClient("", fetcher, 10);
+      client.setMode("live");
+      const controller = new AbortController();
+
+      await client.newsEvents(
+        {
+          symbol: "AAPL",
+          importance: ["critical", "high"],
+          event_type: ["earnings", "sec_filing"],
+          official_only: false,
+          scope: "holdings",
+          ai_state: "failed",
+          limit: 25,
+          cursor: "cursor+/?",
+        },
+        controller.signal,
+      );
+      await client.newsEvent("event/a b", controller.signal);
+      await client.tickerNews("BRK/B", "next cursor", controller.signal);
+      await client.newsStatus(controller.signal);
+      await client.newsRuns(controller.signal);
+      const refreshing = client.refreshNews(["sec", "finnhub"]);
+      await vi.runAllTimersAsync();
+      await expect(refreshing).resolves.toMatchObject({
+        id: "generic-news-run",
+        kind: "news_refresh",
+        state: "succeeded",
+        result_id: "news-run-1",
+      });
+
+      const calls = fetcher.mock.calls;
+      expect(calls[0][0]).toBe(
+        "/api/v1/news/events?symbol=AAPL&importance=critical&importance=high&event_type=earnings&event_type=sec_filing&official_only=false&scope=holdings&ai_state=failed&limit=25&cursor=cursor%2B%2F%3F&mode=live",
+      );
+      expect(calls[1][0]).toBe("/api/v1/news/events/event%2Fa%20b?mode=live");
+      expect(calls[2][0]).toBe(
+        "/api/v1/news/tickers/BRK%2FB?cursor=next+cursor&mode=live",
+      );
+      expect(calls[3][0]).toBe("/api/v1/news/status?mode=live");
+      expect(calls[4][0]).toBe("/api/v1/news/runs?mode=live");
+      for (const index of [0, 1, 2, 3, 4]) {
+        expect(calls[index][1]).toEqual(expect.objectContaining({ signal: controller.signal }));
+      }
+      expect(calls[5][0]).toBe("/api/v1/news/refresh");
+      expect(calls[5][1]).toEqual(
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ mode: "live", providers: ["sec", "finnhub"] }),
+        }),
+      );
+      expect(calls[6][0]).toBe("/api/v1/runs/generic-news-run");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("omits undefined news refresh providers", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ run_id: "run-undefined", state: "queued" }, 202))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: "run-undefined",
+            kind: "news_refresh",
+            state: "succeeded",
+            progress: 1,
+            result_id: "news-run-2",
+            error: null,
+          }),
+        );
+      const client = new ApiClient("", fetcher, 10);
+
+      const pending = client.refreshNews();
+      await vi.runAllTimersAsync();
+      await pending;
+
+      expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({ mode: "demo" });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

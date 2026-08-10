@@ -3,6 +3,7 @@ import type { DataMode, ProviderHealth } from "../api/contracts";
 import { ProviderHealthPanel } from "../components/ProviderHealthPanel";
 import { useApi } from "./ApiProvider";
 import { AiResearchPage } from "../features/ai-research/AiResearchPage";
+import { MorePage } from "../features/more/MorePage";
 import { ScreeningPage } from "../features/screening/ScreeningPage";
 import { PortfolioPage } from "../features/portfolio/PortfolioPage";
 import { ResearchPage } from "../features/research/ResearchPage";
@@ -14,13 +15,24 @@ import "../styles/market.css";
 import "../styles/research.css";
 import "../styles/ai-research.css";
 
-const destinations = [
-  { to: "/today", label: "今日决策", short: "决策" },
-  { to: "/screening", label: "筛选股票", short: "筛选" },
-  { to: "/portfolio", label: "我的持仓", short: "持仓" },
-  { to: "/research", label: "策略研究", short: "研究" },
-  { to: "/ai-research", label: "AI 投研", short: "AI" },
+const desktopDestinations = [
+  { to: "/today", label: "今日决策" },
+  { to: "/screening", label: "筛选股票", stockGroup: true },
+  { to: "/portfolio", label: "我的持仓" },
+  { to: "/research", label: "策略研究" },
+  { to: "/news", label: "新闻事件" },
+  { to: "/ai-research", label: "AI 投研" },
 ] as const;
+
+const mobileDestinations = [
+  { to: "/today", label: "决策" },
+  { to: "/screening", label: "筛选", stockGroup: true },
+  { to: "/portfolio", label: "持仓" },
+  { to: "/research", label: "研究" },
+  { to: "/more", label: "更多", activePaths: ["/more", "/news", "/ai-research"] },
+] as const;
+
+const validRoutes = new Set([...(desktopDestinations.map(({ to }) => to)), "/more"]);
 
 function subscribeToLocation(callback: () => void) {
   window.addEventListener("popstate", callback);
@@ -41,14 +53,17 @@ export function usePathname() {
   return useSyncExternalStore(subscribeToLocation, () => window.location.pathname, () => "/today");
 }
 
-export function AppLink({ to, className, children, label }: {
+export function AppLink({ to, className, children, label, activePaths, stockGroup = false }: {
   to: string;
   className?: string;
   children: React.ReactNode;
   label?: string;
+  activePaths?: readonly string[];
+  stockGroup?: boolean;
 }) {
   const pathname = usePathname();
-  const active = pathname === to || (to === "/screening" && pathname.startsWith("/stocks/"));
+  const active = (activePaths?.includes(pathname) ?? pathname === to) ||
+    (stockGroup && pathname.startsWith("/stocks/"));
   const navigate = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -70,14 +85,33 @@ export function AppLink({ to, className, children, label }: {
 }
 
 function Navigation({ mobile = false }: { mobile?: boolean }) {
+  const destinations = mobile ? mobileDestinations : desktopDestinations;
   return (
-    <nav className={mobile ? "mobile-navigation" : "desktop-navigation"} aria-label="主导航">
+    <nav
+      className={mobile ? "mobile-navigation" : "desktop-navigation"}
+      aria-label={mobile ? "移动主导航" : "主导航"}
+    >
       {destinations.map((destination) => (
-        <AppLink key={destination.to} to={destination.to} label={destination.label}>
-          {mobile ? destination.short : destination.label}
+        <AppLink
+          key={destination.to}
+          to={destination.to}
+          activePaths={"activePaths" in destination ? destination.activePaths : undefined}
+          stockGroup={"stockGroup" in destination && destination.stockGroup}
+        >
+          {destination.label}
         </AppLink>
       ))}
     </nav>
+  );
+}
+
+function NewsEntryPage() {
+  return (
+    <main className="page-shell" id="main-content" aria-labelledby="news-entry-title">
+      <p className="eyebrow">NEWS &amp; EVENTS</p>
+      <h1 id="news-entry-title">新闻事件</h1>
+      <p className="lede">聚合重要市场事件，并保留来源与发生时间。</p>
+    </main>
   );
 }
 
@@ -89,7 +123,7 @@ export function App() {
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
   const [providerPanelOpen, setProviderPanelOpen] = useState(false);
   api.setMode(mode);
-  const page = destinations.some(({ to }) => to === pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
+  const page = validRoutes.has(pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
   const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
   const changeMode = async (next: DataMode) => {
     if (next === mode) return;
@@ -156,7 +190,9 @@ export function App() {
       {page === "/screening" && <ScreeningPage key={mode} />}
       {page === "/portfolio" && <PortfolioPage key={mode} />}
       {page === "/research" && <ResearchPage key={mode} />}
+      {page === "/news" && <NewsEntryPage />}
       {page === "/ai-research" && <AiResearchPage />}
+      {page === "/more" && <MorePage />}
       {stockTicker && <StockDetailPage key={`${mode}-${stockTicker}`} ticker={stockTicker} />}
 
       <Navigation mobile />

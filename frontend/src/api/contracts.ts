@@ -129,6 +129,230 @@ export interface AiResearchResult {
   complete_report: string;
 }
 
+export type NewsImportance = "critical" | "high" | "normal" | "low_confidence";
+export type NewsEventType =
+  | "sec_filing"
+  | "earnings"
+  | "guidance"
+  | "merger"
+  | "regulatory"
+  | "product"
+  | "management"
+  | "macro"
+  | "recall"
+  | "market"
+  | "other";
+export type NewsProviderState =
+  | "healthy"
+  | "pending"
+  | "degraded"
+  | "unavailable"
+  | "unconfigured";
+export type NewsRunStatus = "running" | "succeeded" | "partial" | "failed" | "skipped";
+export type NewsScope = "all" | "holdings" | "top30";
+export type NewsAiState = "succeeded" | "failed";
+export type NewsImpactDirection = "positive" | "negative" | "mixed" | "uncertain";
+export type NewsHorizon = "intraday" | "days" | "weeks" | "long_term";
+
+export interface NewsEventFilters {
+  symbol?: string;
+  importance?: NewsImportance[];
+  event_type?: NewsEventType[];
+  official_only?: boolean;
+  scope?: NewsScope;
+  ai_state?: NewsAiState;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface NewsImportanceReason {
+  rule: string;
+  points: number;
+  reason: string;
+}
+
+export interface NewsSymbolSummary {
+  ticker: string;
+  confidence: number;
+  match_basis: string;
+  is_holding: boolean;
+  is_top30: boolean;
+}
+
+export interface NewsSummaryAi {
+  state: NewsAiState;
+  summary_zh: string | null;
+  impact_direction: NewsImpactDirection | null;
+  horizon: NewsHorizon | null;
+  created_at: string;
+}
+
+export interface NewsEventSummary {
+  id: string;
+  cluster_id: string;
+  version: number;
+  title: string;
+  summary: string | null;
+  event_type: NewsEventType;
+  importance: NewsImportance;
+  importance_score: number;
+  importance_reasons: NewsImportanceReason[];
+  official: boolean;
+  conflicting_sources: boolean;
+  low_confidence: boolean;
+  published_at: string;
+  event_at: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  symbols: NewsSymbolSummary[];
+  source_count: number;
+  ai: NewsSummaryAi | null;
+}
+
+export interface NewsSnapshotSummary {
+  mode: DataMode;
+  universe_id: string | null;
+  universe_source: string;
+  screening_id: string | null;
+  market_snapshot_id: string | null;
+  created_at: string | null;
+  universe_count: number;
+}
+
+export interface NewsEventPage {
+  items: NewsEventSummary[];
+  next_cursor: string | null;
+  snapshot: NewsSnapshotSummary;
+}
+
+export interface NewsSourceSummary {
+  id: string;
+  provider: string;
+  source_name: string;
+  url: string;
+  title: string;
+  excerpt: string | null;
+  published_at: string;
+  event_at: string | null;
+  is_official: boolean;
+}
+
+export interface NewsVersionSummary {
+  id: string;
+  version: number;
+  title: string;
+  event_type: NewsEventType;
+  importance: NewsImportance;
+  importance_score: number;
+  published_at: string;
+  created_at: string;
+}
+
+export interface NewsAnalysisPayload {
+  summary_zh: string;
+  confirmed_facts: string[];
+  impact_direction: NewsImpactDirection;
+  horizon: NewsHorizon;
+  catalysts: string[];
+  risks: string[];
+  uncertainties: string[];
+  needs_human_review: string[];
+}
+
+export type NewsSafeErrorCode =
+  | "invalid_ai_response"
+  | "ai_auth_failed"
+  | "ai_rate_limited"
+  | "ai_unavailable"
+  | "ai_request_failed"
+  | "ai_analysis_failed";
+
+export interface NewsSafeError {
+  code: NewsSafeErrorCode;
+  retryable: boolean;
+}
+
+export interface NewsAiAnalysis {
+  id: string;
+  event_id: string;
+  event_version: number;
+  prompt_version: string;
+  model: string;
+  state: NewsAiState;
+  analysis: NewsAnalysisPayload | null;
+  safe_error: NewsSafeError | null;
+  created_at: string;
+}
+
+export interface NewsEventDetail extends NewsEventSummary {
+  sources: NewsSourceSummary[];
+  versions: NewsVersionSummary[];
+  ai_analysis: NewsAiAnalysis | null;
+}
+
+export interface NewsCoverage {
+  universe_count: number;
+  symbols_checked: number;
+  symbols_pending: number;
+}
+
+export interface NewsSourceStateSummary {
+  provider: string;
+  configured: boolean;
+  state: NewsProviderState;
+  last_success_at: string | null;
+  retry_after: string | null;
+  message: string;
+}
+
+export interface UpcomingNewsItem {
+  id: string;
+  title: string;
+  event_type: NewsEventType;
+  event_at: string;
+  symbols: string[];
+}
+
+export interface NewsStatus {
+  mode: DataMode;
+  market_phase: "pre_market" | "regular" | "after_hours" | "closed";
+  generated_at: string;
+  last_successful_snapshot: NewsSnapshotSummary | null;
+  next_fixed_slot: { name: string; scheduled_for: string };
+  stale_age_seconds: number | null;
+  coverage: NewsCoverage;
+  sources: NewsSourceStateSummary[];
+  upcoming_earnings: {
+    state: "available" | "unavailable";
+    count: number;
+    items: UpcomingNewsItem[];
+  };
+  event_count: number;
+}
+
+export type NewsRunFailureState = "failed" | "unavailable" | "rate_limited" | "degraded";
+
+export interface NewsRunSummary {
+  id: string;
+  phase: "fixed" | "incremental";
+  mode: DataMode;
+  slot: string;
+  scheduled_for: string | null;
+  started_at: string;
+  completed_at: string | null;
+  status: NewsRunStatus;
+  universe_id: string;
+  requested_providers: string[];
+  source_count: number;
+  event_count: number;
+  symbol_count: number;
+  unmatched_count: number;
+  report_id: string | null;
+  error_summary: {
+    failures: Array<{ provider: string; provider_state: NewsRunFailureState }>;
+  } | null;
+}
+
 export interface MarketOverview {
   snapshot_id: string;
   session: string;

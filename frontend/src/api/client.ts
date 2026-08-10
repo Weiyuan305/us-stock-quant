@@ -20,6 +20,29 @@ import type {
   QuotesResponse,
   RealtimeQuote,
   MarketAlert,
+  NewsAiAnalysis,
+  NewsAiState,
+  NewsAnalysisPayload,
+  NewsEventDetail,
+  NewsEventFilters,
+  NewsEventPage,
+  NewsEventSummary,
+  NewsEventType,
+  NewsHorizon,
+  NewsImpactDirection,
+  NewsImportance,
+  NewsProviderState,
+  NewsRunFailureState,
+  NewsRunStatus,
+  NewsRunSummary,
+  NewsSafeError,
+  NewsSafeErrorCode,
+  NewsScope,
+  NewsSnapshotSummary,
+  NewsSourceSummary,
+  NewsStatus,
+  NewsSummaryAi,
+  NewsVersionSummary,
   ResearchNote,
   Run,
   Screening,
@@ -70,6 +93,30 @@ function requiredNumber(value: unknown, label: string): number {
   return value;
 }
 
+function requiredInteger(value: unknown, label: string): number {
+  const number = requiredNumber(value, label);
+  if (!Number.isInteger(number)) {
+    throw new ApiError(500, "invalid_response", `${label} is not an integer.`);
+  }
+  return number;
+}
+
+function requiredEnum<T extends string>(
+  value: unknown,
+  label: string,
+  allowed: ReadonlySet<T>,
+): T {
+  const item = requiredString(value, label);
+  if (!(allowed as ReadonlySet<string>).has(item)) {
+    throw new ApiError(500, "invalid_response", `${label} contains an unknown value.`);
+  }
+  return item as T;
+}
+
+function nullableString(value: unknown, label: string): string | null {
+  return value === null ? null : requiredString(value, label);
+}
+
 function requiredBoolean(value: unknown, label: string): boolean {
   if (typeof value !== "boolean") {
     throw new ApiError(500, "invalid_response", `${label} is not a boolean.`);
@@ -79,6 +126,503 @@ function requiredBoolean(value: unknown, label: string): boolean {
 
 function nullableNumber(value: unknown, label: string): number | null {
   return value === null ? null : requiredNumber(value, label);
+}
+
+const DATA_MODES = new Set<DataMode>(["demo", "live"]);
+const NEWS_IMPORTANCES = new Set<NewsImportance>([
+  "critical",
+  "high",
+  "normal",
+  "low_confidence",
+]);
+const NEWS_EVENT_TYPES = new Set<NewsEventType>([
+  "sec_filing",
+  "earnings",
+  "guidance",
+  "merger",
+  "regulatory",
+  "product",
+  "management",
+  "macro",
+  "recall",
+  "market",
+  "other",
+]);
+const NEWS_PROVIDER_STATES = new Set<NewsProviderState>([
+  "healthy",
+  "pending",
+  "degraded",
+  "unavailable",
+  "unconfigured",
+]);
+const NEWS_RUN_STATUSES = new Set<NewsRunStatus>([
+  "running",
+  "succeeded",
+  "partial",
+  "failed",
+  "skipped",
+]);
+const NEWS_SCOPES = new Set<NewsScope>(["all", "holdings", "top30"]);
+const NEWS_AI_STATES = new Set<NewsAiState>(["succeeded", "failed"]);
+const NEWS_IMPACT_DIRECTIONS = new Set<NewsImpactDirection>([
+  "positive",
+  "negative",
+  "mixed",
+  "uncertain",
+]);
+const NEWS_HORIZONS = new Set<NewsHorizon>(["intraday", "days", "weeks", "long_term"]);
+const NEWS_MARKET_PHASES = new Set<NewsStatus["market_phase"]>([
+  "pre_market",
+  "regular",
+  "after_hours",
+  "closed",
+]);
+const NEWS_UPCOMING_STATES = new Set<NewsStatus["upcoming_earnings"]["state"]>([
+  "available",
+  "unavailable",
+]);
+const NEWS_RUN_PHASES = new Set<NewsRunSummary["phase"]>(["fixed", "incremental"]);
+const NEWS_RUN_FAILURE_STATES = new Set<NewsRunFailureState>([
+  "failed",
+  "unavailable",
+  "rate_limited",
+  "degraded",
+]);
+const NEWS_SAFE_ERROR_CODES = new Set<NewsSafeErrorCode>([
+  "invalid_ai_response",
+  "ai_auth_failed",
+  "ai_rate_limited",
+  "ai_unavailable",
+  "ai_request_failed",
+  "ai_analysis_failed",
+]);
+const NEWS_SAFE_ERROR_RETRYABLE: Readonly<Record<NewsSafeErrorCode, boolean>> = {
+  invalid_ai_response: false,
+  ai_auth_failed: false,
+  ai_rate_limited: true,
+  ai_unavailable: true,
+  ai_request_failed: false,
+  ai_analysis_failed: false,
+};
+
+function decodeDataMode(value: unknown, label: string): DataMode {
+  return requiredEnum(value, label, DATA_MODES);
+}
+
+function decodeNewsImportance(value: unknown, label: string): NewsImportance {
+  return requiredEnum(value, label, NEWS_IMPORTANCES);
+}
+
+function decodeNewsEventType(value: unknown, label: string): NewsEventType {
+  return requiredEnum(value, label, NEWS_EVENT_TYPES);
+}
+
+function decodeNullableEnum<T extends string>(
+  value: unknown,
+  label: string,
+  allowed: ReadonlySet<T>,
+): T | null {
+  return value === null ? null : requiredEnum<T>(value, label, allowed);
+}
+
+function decodeNewsSummaryAi(value: unknown): NewsSummaryAi | null {
+  if (value === null) return null;
+  requiredObject(value, "news event.ai");
+  return {
+    state: requiredEnum(value.state, "news event.ai.state", NEWS_AI_STATES),
+    summary_zh: nullableString(value.summary_zh, "news event.ai.summary_zh"),
+    impact_direction: decodeNullableEnum(
+      value.impact_direction,
+      "news event.ai.impact_direction",
+      NEWS_IMPACT_DIRECTIONS,
+    ),
+    horizon: decodeNullableEnum(value.horizon, "news event.ai.horizon", NEWS_HORIZONS),
+    created_at: requiredString(value.created_at, "news event.ai.created_at"),
+  };
+}
+
+function decodeNewsEventSummary(value: unknown): NewsEventSummary {
+  requiredObject(value, "news event");
+  return {
+    id: requiredString(value.id, "news event.id"),
+    cluster_id: requiredString(value.cluster_id, "news event.cluster_id"),
+    version: requiredInteger(value.version, "news event.version"),
+    title: requiredString(value.title, "news event.title"),
+    summary: nullableString(value.summary, "news event.summary"),
+    event_type: decodeNewsEventType(value.event_type, "news event.event_type"),
+    importance: decodeNewsImportance(value.importance, "news event.importance"),
+    importance_score: requiredInteger(value.importance_score, "news event.importance_score"),
+    importance_reasons: requiredArray(
+      value.importance_reasons,
+      "news event.importance_reasons",
+    ).map((reason) => {
+      requiredObject(reason, "news event.importance_reason");
+      return {
+        rule: requiredString(reason.rule, "news event.importance_reason.rule"),
+        points: requiredInteger(reason.points, "news event.importance_reason.points"),
+        reason: requiredString(reason.reason, "news event.importance_reason.reason"),
+      };
+    }),
+    official: requiredBoolean(value.official, "news event.official"),
+    conflicting_sources: requiredBoolean(
+      value.conflicting_sources,
+      "news event.conflicting_sources",
+    ),
+    low_confidence: requiredBoolean(value.low_confidence, "news event.low_confidence"),
+    published_at: requiredString(value.published_at, "news event.published_at"),
+    event_at: nullableString(value.event_at, "news event.event_at"),
+    first_seen_at: requiredString(value.first_seen_at, "news event.first_seen_at"),
+    last_seen_at: requiredString(value.last_seen_at, "news event.last_seen_at"),
+    symbols: requiredArray(value.symbols, "news event.symbols").map((symbol) => {
+      requiredObject(symbol, "news event.symbol");
+      return {
+        ticker: requiredString(symbol.ticker, "news event.symbol.ticker"),
+        confidence: requiredNumber(symbol.confidence, "news event.symbol.confidence"),
+        match_basis: requiredString(symbol.match_basis, "news event.symbol.match_basis"),
+        is_holding: requiredBoolean(symbol.is_holding, "news event.symbol.is_holding"),
+        is_top30: requiredBoolean(symbol.is_top30, "news event.symbol.is_top30"),
+      };
+    }),
+    source_count: requiredInteger(value.source_count, "news event.source_count"),
+    ai: decodeNewsSummaryAi(value.ai),
+  };
+}
+
+function decodeNewsSnapshot(value: unknown): NewsSnapshotSummary {
+  requiredObject(value, "news snapshot");
+  return {
+    mode: decodeDataMode(value.mode, "news snapshot.mode"),
+    universe_id: nullableString(value.universe_id, "news snapshot.universe_id"),
+    universe_source: requiredString(value.universe_source, "news snapshot.universe_source"),
+    screening_id: nullableString(value.screening_id, "news snapshot.screening_id"),
+    market_snapshot_id: nullableString(
+      value.market_snapshot_id,
+      "news snapshot.market_snapshot_id",
+    ),
+    created_at: nullableString(value.created_at, "news snapshot.created_at"),
+    universe_count: requiredInteger(value.universe_count, "news snapshot.universe_count"),
+  };
+}
+
+function decodeNewsEventPage(value: unknown): NewsEventPage {
+  requiredObject(value, "news events");
+  return {
+    items: requiredArray(value.items, "news events.items").map(decodeNewsEventSummary),
+    next_cursor: nullableString(value.next_cursor, "news events.next_cursor"),
+    snapshot: decodeNewsSnapshot(value.snapshot),
+  };
+}
+
+function decodeNewsSource(value: unknown): NewsSourceSummary {
+  requiredObject(value, "news source");
+  return {
+    id: requiredString(value.id, "news source.id"),
+    provider: requiredString(value.provider, "news source.provider"),
+    source_name: requiredString(value.source_name, "news source.source_name"),
+    url: requiredString(value.url, "news source.url"),
+    title: requiredString(value.title, "news source.title"),
+    excerpt: nullableString(value.excerpt, "news source.excerpt"),
+    published_at: requiredString(value.published_at, "news source.published_at"),
+    event_at: nullableString(value.event_at, "news source.event_at"),
+    is_official: requiredBoolean(value.is_official, "news source.is_official"),
+  };
+}
+
+function decodeNewsVersion(value: unknown): NewsVersionSummary {
+  requiredObject(value, "news version");
+  return {
+    id: requiredString(value.id, "news version.id"),
+    version: requiredInteger(value.version, "news version.version"),
+    title: requiredString(value.title, "news version.title"),
+    event_type: decodeNewsEventType(value.event_type, "news version.event_type"),
+    importance: decodeNewsImportance(value.importance, "news version.importance"),
+    importance_score: requiredInteger(value.importance_score, "news version.importance_score"),
+    published_at: requiredString(value.published_at, "news version.published_at"),
+    created_at: requiredString(value.created_at, "news version.created_at"),
+  };
+}
+
+function decodeNonblankStrings(value: unknown, label: string, maximum: number): string[] {
+  const items = requiredArray(value, label);
+  if (items.length > maximum) {
+    throw new ApiError(500, "invalid_response", `${label} contains too many items.`);
+  }
+  return items.map((item, index) => {
+    const text = requiredString(item, `${label}[${index}]`);
+    if (!text.trim()) {
+      throw new ApiError(500, "invalid_response", `${label}[${index}] is blank.`);
+    }
+    return text;
+  });
+}
+
+function decodeNewsAnalysisPayload(value: unknown): NewsAnalysisPayload {
+  requiredObject(value, "news analysis payload");
+  const summary = requiredString(value.summary_zh, "news analysis payload.summary_zh");
+  if (!summary.trim() || summary.length > 800) {
+    throw new ApiError(500, "invalid_response", "news analysis payload.summary_zh is invalid.");
+  }
+  return {
+    summary_zh: summary,
+    confirmed_facts: decodeNonblankStrings(
+      value.confirmed_facts,
+      "news analysis payload.confirmed_facts",
+      12,
+    ),
+    impact_direction: requiredEnum(
+      value.impact_direction,
+      "news analysis payload.impact_direction",
+      NEWS_IMPACT_DIRECTIONS,
+    ),
+    horizon: requiredEnum(value.horizon, "news analysis payload.horizon", NEWS_HORIZONS),
+    catalysts: decodeNonblankStrings(value.catalysts, "news analysis payload.catalysts", 10),
+    risks: decodeNonblankStrings(value.risks, "news analysis payload.risks", 10),
+    uncertainties: decodeNonblankStrings(
+      value.uncertainties,
+      "news analysis payload.uncertainties",
+      10,
+    ),
+    needs_human_review: decodeNonblankStrings(
+      value.needs_human_review,
+      "news analysis payload.needs_human_review",
+      10,
+    ),
+  };
+}
+
+function decodeNewsSafeError(value: unknown): NewsSafeError | null {
+  if (value === null) return null;
+  requiredObject(value, "news analysis.safe_error");
+  const code = requiredEnum<NewsSafeErrorCode>(
+    value.code,
+    "news analysis.safe_error.code",
+    NEWS_SAFE_ERROR_CODES,
+  );
+  const retryable = requiredBoolean(value.retryable, "news analysis.safe_error.retryable");
+  if (NEWS_SAFE_ERROR_RETRYABLE[code] !== retryable) {
+    throw new ApiError(500, "invalid_response", "news analysis.safe_error pair is invalid.");
+  }
+  return { code, retryable };
+}
+
+function decodeNewsAiAnalysis(value: unknown): NewsAiAnalysis | null {
+  if (value === null) return null;
+  requiredObject(value, "news analysis");
+  const state = requiredEnum<NewsAiState>(value.state, "news analysis.state", NEWS_AI_STATES);
+  const analysis = value.analysis === null ? null : decodeNewsAnalysisPayload(value.analysis);
+  const safeError = decodeNewsSafeError(value.safe_error);
+  if (
+    (state === "succeeded" && (analysis === null || safeError !== null)) ||
+    (state === "failed" && (analysis !== null || safeError === null))
+  ) {
+    throw new ApiError(500, "invalid_response", "news analysis state payload is invalid.");
+  }
+  return {
+    id: requiredString(value.id, "news analysis.id"),
+    event_id: requiredString(value.event_id, "news analysis.event_id"),
+    event_version: requiredInteger(value.event_version, "news analysis.event_version"),
+    prompt_version: requiredString(value.prompt_version, "news analysis.prompt_version"),
+    model: requiredString(value.model, "news analysis.model"),
+    state,
+    analysis,
+    safe_error: safeError,
+    created_at: requiredString(value.created_at, "news analysis.created_at"),
+  };
+}
+
+function decodeNewsEventDetail(value: unknown): NewsEventDetail {
+  requiredObject(value, "news event detail");
+  return {
+    ...decodeNewsEventSummary(value),
+    sources: requiredArray(value.sources, "news event detail.sources").map(decodeNewsSource),
+    versions: requiredArray(value.versions, "news event detail.versions").map(
+      decodeNewsVersion,
+    ),
+    ai_analysis: decodeNewsAiAnalysis(value.ai_analysis),
+  };
+}
+
+function decodeNewsStatus(value: unknown): NewsStatus {
+  requiredObject(value, "news status");
+  requiredObject(value.next_fixed_slot, "news status.next_fixed_slot");
+  requiredObject(value.coverage, "news status.coverage");
+  requiredObject(value.upcoming_earnings, "news status.upcoming_earnings");
+  return {
+    mode: decodeDataMode(value.mode, "news status.mode"),
+    market_phase: requiredEnum(
+      value.market_phase,
+      "news status.market_phase",
+      NEWS_MARKET_PHASES,
+    ),
+    generated_at: requiredString(value.generated_at, "news status.generated_at"),
+    last_successful_snapshot:
+      value.last_successful_snapshot === null
+        ? null
+        : decodeNewsSnapshot(value.last_successful_snapshot),
+    next_fixed_slot: {
+      name: requiredString(value.next_fixed_slot.name, "news status.next_fixed_slot.name"),
+      scheduled_for: requiredString(
+        value.next_fixed_slot.scheduled_for,
+        "news status.next_fixed_slot.scheduled_for",
+      ),
+    },
+    stale_age_seconds: nullableNumber(value.stale_age_seconds, "news status.stale_age_seconds"),
+    coverage: {
+      universe_count: requiredInteger(
+        value.coverage.universe_count,
+        "news status.coverage.universe_count",
+      ),
+      symbols_checked: requiredInteger(
+        value.coverage.symbols_checked,
+        "news status.coverage.symbols_checked",
+      ),
+      symbols_pending: requiredInteger(
+        value.coverage.symbols_pending,
+        "news status.coverage.symbols_pending",
+      ),
+    },
+    sources: requiredArray(value.sources, "news status.sources").map((source) => {
+      requiredObject(source, "news status.source");
+      return {
+        provider: requiredString(source.provider, "news status.source.provider"),
+        configured: requiredBoolean(source.configured, "news status.source.configured"),
+        state: requiredEnum(source.state, "news status.source.state", NEWS_PROVIDER_STATES),
+        last_success_at: nullableString(
+          source.last_success_at,
+          "news status.source.last_success_at",
+        ),
+        retry_after: nullableString(source.retry_after, "news status.source.retry_after"),
+        message: requiredString(source.message, "news status.source.message"),
+      };
+    }),
+    upcoming_earnings: {
+      state: requiredEnum(
+        value.upcoming_earnings.state,
+        "news status.upcoming_earnings.state",
+        NEWS_UPCOMING_STATES,
+      ),
+      count: requiredInteger(
+        value.upcoming_earnings.count,
+        "news status.upcoming_earnings.count",
+      ),
+      items: requiredArray(
+        value.upcoming_earnings.items,
+        "news status.upcoming_earnings.items",
+      ).map((item) => {
+        requiredObject(item, "news status.upcoming item");
+        return {
+          id: requiredString(item.id, "news status.upcoming item.id"),
+          title: requiredString(item.title, "news status.upcoming item.title"),
+          event_type: decodeNewsEventType(
+            item.event_type,
+            "news status.upcoming item.event_type",
+          ),
+          event_at: requiredString(item.event_at, "news status.upcoming item.event_at"),
+          symbols: requiredArray(item.symbols, "news status.upcoming item.symbols").map(
+            (symbol) => requiredString(symbol, "news status.upcoming item.symbol"),
+          ),
+        };
+      }),
+    },
+    event_count: requiredInteger(value.event_count, "news status.event_count"),
+  };
+}
+
+function decodeNewsRun(value: unknown): NewsRunSummary {
+  requiredObject(value, "news run");
+  const errorSummary = value.error_summary;
+  let decodedError: NewsRunSummary["error_summary"] = null;
+  if (errorSummary !== null) {
+    requiredObject(errorSummary, "news run.error_summary");
+    const failures = requiredArray(errorSummary.failures, "news run.error_summary.failures");
+    if (failures.length === 0) {
+      throw new ApiError(500, "invalid_response", "news run.error_summary.failures is empty.");
+    }
+    decodedError = {
+      failures: failures.map((failure) => {
+        requiredObject(failure, "news run failure");
+        return {
+          provider: requiredString(failure.provider, "news run failure.provider"),
+          provider_state: requiredEnum(
+            failure.provider_state,
+            "news run failure.provider_state",
+            NEWS_RUN_FAILURE_STATES,
+          ),
+        };
+      }),
+    };
+  }
+  return {
+    id: requiredString(value.id, "news run.id"),
+    phase: requiredEnum(value.phase, "news run.phase", NEWS_RUN_PHASES),
+    mode: decodeDataMode(value.mode, "news run.mode"),
+    slot: requiredString(value.slot, "news run.slot"),
+    scheduled_for: nullableString(value.scheduled_for, "news run.scheduled_for"),
+    started_at: requiredString(value.started_at, "news run.started_at"),
+    completed_at: nullableString(value.completed_at, "news run.completed_at"),
+    status: requiredEnum(value.status, "news run.status", NEWS_RUN_STATUSES),
+    universe_id: requiredString(value.universe_id, "news run.universe_id"),
+    requested_providers: requiredArray(
+      value.requested_providers,
+      "news run.requested_providers",
+    ).map((provider) => requiredString(provider, "news run.requested_provider")),
+    source_count: requiredInteger(value.source_count, "news run.source_count"),
+    event_count: requiredInteger(value.event_count, "news run.event_count"),
+    symbol_count: requiredInteger(value.symbol_count, "news run.symbol_count"),
+    unmatched_count: requiredInteger(value.unmatched_count, "news run.unmatched_count"),
+    report_id: nullableString(value.report_id, "news run.report_id"),
+    error_summary: decodedError,
+  };
+}
+
+function validateNewsFilters(filters: NewsEventFilters) {
+  if (filters.importance !== undefined) {
+    requiredArray(filters.importance, "news filters.importance").forEach((value) =>
+      decodeNewsImportance(value, "news filters.importance"),
+    );
+  }
+  if (filters.event_type !== undefined) {
+    requiredArray(filters.event_type, "news filters.event_type").forEach((value) =>
+      decodeNewsEventType(value, "news filters.event_type"),
+    );
+  }
+  if (filters.scope !== undefined) {
+    requiredEnum(filters.scope, "news filters.scope", NEWS_SCOPES);
+  }
+  if (filters.ai_state !== undefined) {
+    requiredEnum(filters.ai_state, "news filters.ai_state", NEWS_AI_STATES);
+  }
+  if (filters.official_only !== undefined) {
+    requiredBoolean(filters.official_only, "news filters.official_only");
+  }
+  if (filters.limit !== undefined) requiredInteger(filters.limit, "news filters.limit");
+  if (filters.symbol !== undefined) requiredString(filters.symbol, "news filters.symbol");
+  if (filters.cursor !== undefined) requiredString(filters.cursor, "news filters.cursor");
+}
+
+const RUN_STATES = new Set<Run["state"]>(["queued", "running", "succeeded", "failed"]);
+
+function decodeGenericRun(value: unknown): Run {
+  requiredObject(value, "run");
+  let error: ErrorBody | null = null;
+  if (value.error !== null) {
+    requiredObject(value.error, "run.error");
+    requiredObject(value.error.details, "run.error.details");
+    error = {
+      code: requiredString(value.error.code, "run.error.code"),
+      message: requiredString(value.error.message, "run.error.message"),
+      details: value.error.details,
+      retryable: requiredBoolean(value.error.retryable, "run.error.retryable"),
+    };
+  }
+  return {
+    id: requiredString(value.id, "run.id"),
+    kind: requiredString(value.kind, "run.kind"),
+    state: requiredEnum(value.state, "run.state", RUN_STATES),
+    progress: requiredNumber(value.progress, "run.progress"),
+    result_id: nullableString(value.result_id, "run.result_id"),
+    error,
+  };
 }
 
 function decodeQuote(value: unknown): RealtimeQuote {
@@ -249,6 +793,31 @@ export class ApiClient {
     }
   }
 
+  private async acceptedNews(body: Record<string, unknown>): Promise<Run> {
+    const accepted = await this.post<unknown>("/api/v1/news/refresh", body);
+    requiredObject(accepted, "news refresh");
+    const runId = requiredString(accepted.run_id, "news refresh.run_id");
+    const state = requiredString(accepted.state, "news refresh.state");
+    if (state !== "queued") {
+      throw new ApiError(500, "invalid_response", "news refresh.state is invalid.");
+    }
+    for (;;) {
+      await new Promise((resolve) => window.setTimeout(resolve, this.pollIntervalMs));
+      const run = decodeGenericRun(await this.request<unknown>(`/api/v1/runs/${encodeURIComponent(runId)}`));
+      if (run.state === "succeeded") return run;
+      if (run.state === "failed") {
+        const error = run.error;
+        throw new ApiError(
+          409,
+          error?.code ?? "run_failed",
+          error?.message ?? "Run failed.",
+          error?.details,
+          error?.retryable,
+        );
+      }
+    }
+  }
+
   health(signal?: AbortSignal) { return this.request<HealthResponse>("/api/v1/health", { signal }); }
   async aiResearchStatus(signal?: AbortSignal): Promise<AiResearchStatus> {
     return decodeAiResearchStatus(await this.request<unknown>("/api/v1/ai-research/status", { signal }));
@@ -290,6 +859,76 @@ export class ApiClient {
       { signal },
     );
     return { alerts: requiredArray(payload.alerts, "alerts.alerts").map(decodeAlert) };
+  }
+  async newsEvents(
+    filters: NewsEventFilters,
+    signal?: AbortSignal,
+  ): Promise<NewsEventPage> {
+    validateNewsFilters(filters);
+    const params = new URLSearchParams();
+    if (filters.symbol !== undefined) params.append("symbol", filters.symbol);
+    filters.importance?.forEach((importance) => params.append("importance", importance));
+    filters.event_type?.forEach((eventType) => params.append("event_type", eventType));
+    if (filters.official_only !== undefined) {
+      params.append("official_only", String(filters.official_only));
+    }
+    if (filters.scope !== undefined) params.append("scope", filters.scope);
+    if (filters.ai_state !== undefined) params.append("ai_state", filters.ai_state);
+    if (filters.limit !== undefined) params.append("limit", String(filters.limit));
+    if (filters.cursor !== undefined) params.append("cursor", filters.cursor);
+    params.append("mode", this.dataMode);
+    return decodeNewsEventPage(
+      await this.request<unknown>(`/api/v1/news/events?${params.toString()}`, { signal }),
+    );
+  }
+  async newsEvent(id: string, signal?: AbortSignal): Promise<NewsEventDetail> {
+    const params = new URLSearchParams({ mode: this.dataMode });
+    return decodeNewsEventDetail(
+      await this.request<unknown>(
+        `/api/v1/news/events/${encodeURIComponent(id)}?${params.toString()}`,
+        { signal },
+      ),
+    );
+  }
+  async tickerNews(
+    symbol: string,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<NewsEventPage> {
+    const params = new URLSearchParams();
+    if (cursor !== undefined) params.append("cursor", cursor);
+    params.append("mode", this.dataMode);
+    return decodeNewsEventPage(
+      await this.request<unknown>(
+        `/api/v1/news/tickers/${encodeURIComponent(symbol)}?${params.toString()}`,
+        { signal },
+      ),
+    );
+  }
+  async newsStatus(signal?: AbortSignal): Promise<NewsStatus> {
+    const params = new URLSearchParams({ mode: this.dataMode });
+    return decodeNewsStatus(
+      await this.request<unknown>(`/api/v1/news/status?${params.toString()}`, { signal }),
+    );
+  }
+  async newsRuns(signal?: AbortSignal): Promise<{ items: NewsRunSummary[] }> {
+    const params = new URLSearchParams({ mode: this.dataMode });
+    const payload = await this.request<unknown>(`/api/v1/news/runs?${params.toString()}`, {
+      signal,
+    });
+    requiredObject(payload, "news runs");
+    return { items: requiredArray(payload.items, "news runs.items").map(decodeNewsRun) };
+  }
+  refreshNews(providers?: string[]): Promise<Run> {
+    if (providers !== undefined) {
+      requiredArray(providers, "news refresh.providers").forEach((provider) =>
+        requiredString(provider, "news refresh.provider"),
+      );
+    }
+    return this.acceptedNews({
+      mode: this.dataMode,
+      ...(providers === undefined ? {} : { providers }),
+    });
   }
   dataStatus(signal?: AbortSignal) { return this.request<DataStatus>(this.modePath("/api/v1/data/status"), { signal }); }
   refreshData(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/data/refresh", { mode }); }
