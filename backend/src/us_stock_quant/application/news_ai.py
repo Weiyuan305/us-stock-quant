@@ -90,7 +90,7 @@ class NewsAnalysisPayload(BaseModel):
         return value
 
 
-class _AIAnalysisFailure(Exception):
+class NewsAIError(Exception):
     def __init__(self, code: str, *, retryable: bool) -> None:
         super().__init__("AI analysis failed")
         self.code = code
@@ -217,12 +217,12 @@ class OpenAICompatibleNewsAnalyzer:
                 raw = bytearray()
                 for chunk in response.iter_bytes():
                     if len(raw) + len(chunk) > MAX_AI_RESPONSE_BYTES:
-                        raise _AIAnalysisFailure("invalid_ai_response", retryable=False)
+                        raise NewsAIError("invalid_ai_response", retryable=False)
                     raw.extend(chunk)
         except httpx.DecodingError:
-            raise _AIAnalysisFailure("invalid_ai_response", retryable=False) from None
+            raise NewsAIError("invalid_ai_response", retryable=False) from None
         except httpx.RequestError:
-            raise _AIAnalysisFailure("ai_unavailable", retryable=True) from None
+            raise NewsAIError("ai_unavailable", retryable=True) from None
 
         payload = self._parse_response(bytes(raw))
         return NewsAnalysis(
@@ -257,17 +257,17 @@ class OpenAICompatibleNewsAnalyzer:
         if 200 <= status_code < 300:
             return
         if status_code in {401, 403}:
-            raise _AIAnalysisFailure("ai_auth_failed", retryable=False)
+            raise NewsAIError("ai_auth_failed", retryable=False)
         if status_code == 429:
-            raise _AIAnalysisFailure("ai_rate_limited", retryable=True)
+            raise NewsAIError("ai_rate_limited", retryable=True)
         if status_code >= 500:
-            raise _AIAnalysisFailure("ai_unavailable", retryable=True)
-        raise _AIAnalysisFailure("ai_request_failed", retryable=False)
+            raise NewsAIError("ai_unavailable", retryable=True)
+        raise NewsAIError("ai_request_failed", retryable=False)
 
     @staticmethod
     def _parse_response(raw: bytes) -> NewsAnalysisPayload:
         if len(raw) > MAX_AI_RESPONSE_BYTES:
-            raise _AIAnalysisFailure("invalid_ai_response", retryable=False)
+            raise NewsAIError("invalid_ai_response", retryable=False)
         try:
             response = _strict_json_object(raw)
             choices = response.get("choices")
@@ -286,7 +286,7 @@ class OpenAICompatibleNewsAnalyzer:
             _validate_payload_container_types(analysis)
             return NewsAnalysisPayload.model_validate(analysis)
         except (UnicodeDecodeError, json.JSONDecodeError, ValidationError, ValueError, TypeError):
-            raise _AIAnalysisFailure("invalid_ai_response", retryable=False) from None
+            raise NewsAIError("invalid_ai_response", retryable=False) from None
 
 
 class AIEnrichmentService:
@@ -310,9 +310,10 @@ class AIEnrichmentService:
         if existing is not None:
             return existing
 
+        analysis_event = _domain_event(event)
         try:
-            analysis = self._analyzer.analyze(_domain_event(event))
-        except _AIAnalysisFailure as error:
+            analysis = self._analyzer.analyze(analysis_event)
+        except NewsAIError as error:
             record = self._record(
                 event,
                 model=model,
@@ -320,9 +321,11 @@ class AIEnrichmentService:
                 analysis={},
                 safe_error={"code": error.code, "retryable": error.retryable},
             )
-        except (AssertionError, TypeError, AttributeError, KeyError, IndexError):
+        except NotImplementedError:
             raise
-        except Exception:
+        except RuntimeError as error:
+            if type(error) is not RuntimeError:
+                raise
             record = self._record(
                 event,
                 model=model,

@@ -10,6 +10,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from us_stock_quant.application import news_ai
 from us_stock_quant.application.news_ai import (
     AIEnrichmentService,
     DisabledNewsAnalyzer,
@@ -248,6 +249,27 @@ def test_persisted_event_is_converted_to_privacy_safe_domain_event_before_analys
     assert received.symbols == (ResolvedSymbol("AAPL", 1.0, "cik"),)
     assert not hasattr(received.symbols[0], "is_holding")
     assert not hasattr(received.symbols[0], "is_top30")
+
+
+def test_domain_conversion_value_error_propagates_before_analyzer_boundary(
+    repository: NewsRepository,
+    eligible_event: EventVersionRecord,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    analyzer = _Analyzer(_analysis())
+
+    def invalid_domain_event(_: object) -> NewsEventVersion:
+        raise ValueError("invalid persisted domain value")
+
+    monkeypatch.setattr(news_ai, "_domain_event", invalid_domain_event)
+
+    with pytest.raises(ValueError, match="invalid persisted domain value"):
+        AIEnrichmentService(analyzer, repository, clock=lambda: NOW).enrich(eligible_event)
+
+    assert analyzer.calls == []
+    assert repository.get_ai_analysis(eligible_event.id, 1, "news-v1", MODEL) is None
+    stored = repository.get_event(eligible_event.id)
+    assert stored is not None and stored.event == eligible_event
 
 
 def test_request_is_exact_bounded_and_omits_private_selection_context(
@@ -551,11 +573,17 @@ def test_unexpected_analyzer_exception_uses_generic_safe_failure(
 @pytest.mark.parametrize(
     "error",
     [
+        NotImplementedError("analyzer is not implemented"),
+        NameError("missing analyzer name"),
+        UnboundLocalError("unbound analyzer local"),
+        ArithmeticError("analyzer arithmetic failure"),
+        ZeroDivisionError("analyzer divided by zero"),
         AssertionError("port assertion"),
         TypeError("bad analyzer signature"),
         AttributeError("missing analyzer field"),
         KeyError("missing analyzer key"),
         IndexError("missing analyzer item"),
+        ValueError("invalid analyzer value"),
     ],
 )
 def test_obvious_analyzer_programming_errors_propagate_without_failed_record(
@@ -569,6 +597,8 @@ def test_obvious_analyzer_programming_errors_propagate_without_failed_record(
         AIEnrichmentService(analyzer, repository, clock=lambda: NOW).enrich(eligible_event)
 
     assert repository.get_ai_analysis(eligible_event.id, 1, "news-v1", MODEL) is None
+    stored = repository.get_event(eligible_event.id)
+    assert stored is not None and stored.event == eligible_event
 
 
 def test_invalid_completion_body_is_never_persisted(
