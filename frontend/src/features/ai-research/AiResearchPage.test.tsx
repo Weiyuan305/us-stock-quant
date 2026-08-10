@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../../api/client";
 import { ApiProvider } from "../../app/ApiProvider";
 import { AiResearchPage } from "./AiResearchPage";
@@ -12,6 +12,11 @@ const readyStatus = {
   upstream_commit: "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
   message: "TradingAgents 独立环境已就绪",
 };
+
+afterEach(() => {
+  cleanup();
+  window.history.replaceState({}, "", "/ai-research");
+});
 
 it("shows the truthful unavailable state and never pretends analysis can run", async () => {
   const client = {
@@ -74,4 +79,40 @@ it("submits one stock then renders the portfolio decision before native reports"
   expect(screen.getByText("News evidence")).toBeInTheDocument();
   expect(screen.getAllByText(/研究参考，不是交易指令/)).toHaveLength(2);
   expect(screen.getByText("原生完整报告")).toBeInTheDocument();
+});
+
+describe("news event symbol handoff", () => {
+  it("initializes a trimmed valid mixed-case symbol without starting analysis", async () => {
+    const startAiResearch = vi.fn();
+    const client = {
+      aiResearchStatus: async () => readyStatus,
+      startAiResearch,
+    } as unknown as ApiClient;
+    window.history.replaceState({}, "", "/ai-research?symbol=%20brk.b%20");
+
+    render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+    expect(screen.getByLabelText("股票代码")).toHaveValue("BRK.B");
+    expect(startAiResearch).not.toHaveBeenCalled();
+    await screen.findByText("TradingAgents 独立环境已就绪");
+    expect(startAiResearch).not.toHaveBeenCalled();
+  });
+
+  it.each(["bad%2Fsymbol", "ABCDEFGHIJKLMNOPQ", "", "%20%20"])(
+    "keeps the safe default for invalid or missing input %s",
+    async (symbol) => {
+      const startAiResearch = vi.fn();
+      const client = {
+        aiResearchStatus: async () => readyStatus,
+        startAiResearch,
+      } as unknown as ApiClient;
+      window.history.replaceState({}, "", symbol ? `/ai-research?symbol=${symbol}` : "/ai-research");
+
+      render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+      expect(screen.getByLabelText("股票代码")).toHaveValue("AAPL");
+      await screen.findByText("TradingAgents 独立环境已就绪");
+      expect(startAiResearch).not.toHaveBeenCalled();
+    },
+  );
 });

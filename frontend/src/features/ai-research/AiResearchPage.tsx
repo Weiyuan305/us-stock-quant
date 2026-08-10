@@ -35,12 +35,19 @@ function todayInputValue(): string {
   return local.toISOString().slice(0, 10);
 }
 
+const HANDOFF_SYMBOL_PATTERN = /^[A-Za-z0-9.-]{1,16}$/;
+
+function initialTickerValue(): string {
+  const requested = new URLSearchParams(window.location.search).get("symbol")?.trim() ?? "";
+  return HANDOFF_SYMBOL_PATTERN.test(requested) ? requested.toUpperCase() : "AAPL";
+}
+
 export function AiResearchPage() {
   const api = useApi();
   const [today] = useState(todayInputValue);
   const [status, setStatus] = useState<AiResearchStatus | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
-  const [ticker, setTicker] = useState("AAPL");
+  const [ticker, setTicker] = useState(initialTickerValue);
   const [analysisDate, setAnalysisDate] = useState(today);
   const [depth, setDepth] = useState(1);
   const [analysts, setAnalysts] = useState<AiResearchAnalyst[]>(analystOptions.map(({ value }) => value));

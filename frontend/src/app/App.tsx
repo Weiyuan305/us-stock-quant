@@ -4,6 +4,7 @@ import { ProviderHealthPanel } from "../components/ProviderHealthPanel";
 import { useApi } from "./ApiProvider";
 import { AiResearchPage } from "../features/ai-research/AiResearchPage";
 import { MorePage } from "../features/more/MorePage";
+import { NewsPage } from "../features/news/NewsPage";
 import { ScreeningPage } from "../features/screening/ScreeningPage";
 import { PortfolioPage } from "../features/portfolio/PortfolioPage";
 import { ResearchPage } from "../features/research/ResearchPage";
@@ -14,6 +15,7 @@ import "../styles/global.css";
 import "../styles/market.css";
 import "../styles/research.css";
 import "../styles/ai-research.css";
+import "../styles/news.css";
 
 const desktopDestinations = [
   { to: "/today", label: "今日决策" },
@@ -121,16 +123,6 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
   );
 }
 
-function NewsEntryPage() {
-  return (
-    <main className="page-shell" id="main-content" aria-labelledby="news-entry-title">
-      <p className="eyebrow">NEWS &amp; EVENTS</p>
-      <h1 id="news-entry-title">新闻事件</h1>
-      <p className="lede">聚合重要市场事件，并保留来源与发生时间。</p>
-    </main>
-  );
-}
-
 export function App() {
   const api = useApi();
   const pathname = usePathname();
@@ -206,7 +198,7 @@ export function App() {
       {page === "/screening" && <ScreeningPage key={mode} />}
       {page === "/portfolio" && <PortfolioPage key={mode} />}
       {page === "/research" && <ResearchPage key={mode} />}
-      {page === "/news" && <NewsEntryPage />}
+      {page === "/news" && <NewsPage key={mode} />}
       {page === "/ai-research" && <AiResearchPage />}
       {page === "/more" && <MorePage />}
       {stockTicker && <StockDetailPage key={`${mode}-${stockTicker}`} ticker={stockTicker} />}
