@@ -59,6 +59,27 @@ function formatAge(seconds: number): string {
   return `${Math.max(1, Math.floor(seconds / 60))} 分钟`;
 }
 
+function formatCompactNewsDateTime(value: string, reference: string): string {
+  const date = new Date(value);
+  const referenceDate = new Date(reference);
+  const clock = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const sameLocalDay = date.getFullYear() === referenceDate.getFullYear()
+    && date.getMonth() === referenceDate.getMonth()
+    && date.getDate() === referenceDate.getDate();
+  return sameLocalDay ? clock : `${date.getMonth() + 1}/${date.getDate()} ${clock}`;
+}
+
+function OperationTime({ value, reference, prefix }: { value: string; reference: string; prefix?: string }) {
+  const full = `${prefix ? `${prefix} · ` : ""}${formatNewsDateTime(value)}`;
+  const compact = `${prefix ? `${prefix} · ` : ""}${formatCompactNewsDateTime(value, reference)}`;
+  return (
+    <time className="news-operation-time" dateTime={value} aria-label={full} title={full}>
+      <span className="news-operation-time-desktop" aria-hidden="true">{full}</span>
+      <span className="news-operation-time-mobile" aria-hidden="true">{compact}</span>
+    </time>
+  );
+}
+
 function RefreshIcon() {
   return (
     <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -99,13 +120,20 @@ function NewsOperationalStrip({
         <span className="news-operation-icon"><OperationIcon kind="snapshot" /></span>
         <div>
           <small>最近成功快照</small>
-          <strong>{status?.last_successful_snapshot?.created_at ? formatNewsDateTime(status.last_successful_snapshot.created_at) : "暂无成功快照"}</strong>
+          {status?.last_successful_snapshot?.created_at
+            ? <OperationTime value={status.last_successful_snapshot.created_at} reference={status.generated_at} />
+            : <strong>暂无成功快照</strong>}
           {stale ? <span className="news-stale-label">快照已陈旧 · {formatAge(status.stale_age_seconds!)}</span> : null}
         </div>
       </div>
       <div className="news-operation-item">
         <span className="news-operation-icon"><OperationIcon kind="next" /></span>
-        <div><small>下次更新</small><strong>{status ? `${status.next_fixed_slot.name} · ${formatNewsDateTime(status.next_fixed_slot.scheduled_for)}` : "暂不可用"}</strong></div>
+        <div>
+          <small>下次更新</small>
+          {status
+            ? <OperationTime value={status.next_fixed_slot.scheduled_for} reference={status.generated_at} prefix={status.next_fixed_slot.name} />
+            : <strong>暂不可用</strong>}
+        </div>
       </div>
       <div className="news-operation-item">
         <span className="news-operation-icon"><OperationIcon kind="sources" /></span>

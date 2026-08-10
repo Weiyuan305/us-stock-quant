@@ -11,6 +11,7 @@ import type {
 } from "../../api/contracts";
 import { ApiProvider } from "../../app/ApiProvider";
 import newsStyles from "../../styles/news.css?raw";
+import { formatNewsDateTime } from "./NewsEventCard";
 import { NewsPage } from "./NewsPage";
 
 function deferred<T>() {
@@ -21,6 +22,16 @@ function deferred<T>() {
     reject = rejectPromise;
   });
   return { promise, resolve, reject };
+}
+
+function localClock(value: string): string {
+  const date = new Date(value);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+function localCompactDateTime(value: string): string {
+  const date = new Date(value);
+  return `${date.getMonth() + 1}/${date.getDate()} ${localClock(value)}`;
 }
 
 const criticalEvent: NewsEventSummary = {
@@ -227,6 +238,44 @@ afterEach(() => {
 });
 
 describe("NewsPage layout contracts", () => {
+  it("keeps one accessible full value while exposing same-day desktop and mobile time variants", async () => {
+    const view = renderNews();
+    await screen.findByText(criticalEvent.title);
+
+    const snapshotValue = screen.getByText("最近成功快照").closest(".news-operation-item")?.querySelector(".news-operation-time");
+    const nextValue = screen.getByText("下次更新").closest(".news-operation-item")?.querySelector(".news-operation-time");
+    const fullSnapshot = formatNewsDateTime(snapshot.created_at);
+    const fullNext = `${healthyStatus.next_fixed_slot.name} · ${formatNewsDateTime(healthyStatus.next_fixed_slot.scheduled_for)}`;
+
+    expect(snapshotValue).toHaveAccessibleName(fullSnapshot);
+    expect(snapshotValue).toHaveAttribute("title", fullSnapshot);
+    expect(snapshotValue?.querySelector(".news-operation-time-desktop")).toHaveTextContent(fullSnapshot);
+    expect(snapshotValue?.querySelector(".news-operation-time-mobile")).toHaveTextContent(localClock(snapshot.created_at));
+    expect(nextValue).toHaveAccessibleName(fullNext);
+    expect(nextValue).toHaveAttribute("title", fullNext);
+    expect(nextValue?.querySelector(".news-operation-time-desktop")).toHaveTextContent(fullNext);
+    expect(nextValue?.querySelector(".news-operation-time-mobile")).toHaveTextContent(`${healthyStatus.next_fixed_slot.name} · ${localClock(healthyStatus.next_fixed_slot.scheduled_for)}`);
+    expect(view.container.querySelectorAll(".news-operation-time [aria-hidden=\"true\"]")).toHaveLength(4);
+  });
+
+  it("includes local month and day in cross-day compact operational times", async () => {
+    const snapshotAt = "2026-08-07T12:00:00Z";
+    const nextAt = "2026-08-12T12:15:00Z";
+    const crossDayStatus: NewsStatus = {
+      ...healthyStatus,
+      generated_at: "2026-08-10T12:00:00Z",
+      last_successful_snapshot: { ...snapshot, created_at: snapshotAt },
+      next_fixed_slot: { name: "09:15", scheduled_for: nextAt },
+    };
+    renderNews(makeClient({ newsStatus: vi.fn(async () => crossDayStatus) } as Partial<ApiClient>));
+    await screen.findByText(criticalEvent.title);
+
+    const snapshotCompact = screen.getByText("最近成功快照").closest(".news-operation-item")?.querySelector(".news-operation-time-mobile");
+    const nextCompact = screen.getByText("下次更新").closest(".news-operation-item")?.querySelector(".news-operation-time-mobile");
+    expect(snapshotCompact).toHaveTextContent(localCompactDateTime(snapshotAt));
+    expect(nextCompact).toHaveTextContent(`09:15 · ${localCompactDateTime(nextAt)}`);
+  });
+
   it("uses one visible in-bounds axis contract for the timeline line and markers", () => {
     const timelineRule = newsStyles.match(/\.news-timeline\s*\{([^}]*)\}/)?.[1] ?? "";
     const lineRule = newsStyles.match(/\.news-timeline::before\s*\{([^}]*)\}/)?.[1] ?? "";
