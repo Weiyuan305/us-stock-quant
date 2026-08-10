@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type {
   AiResearchAnalyst,
   AiResearchResult,
@@ -42,6 +42,20 @@ function initialTickerValue(): string {
   return HANDOFF_SYMBOL_PATTERN.test(requested) ? requested.toUpperCase() : "AAPL";
 }
 
+function waitForNextPoll(signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const finish = (continuePolling: boolean) => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      resolve(continuePolling);
+    };
+    const timer = window.setTimeout(() => finish(true), 750);
+    const abort = () => finish(false);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
 export function AiResearchPage() {
   const api = useApi();
   const [today] = useState(todayInputValue);
@@ -54,7 +68,29 @@ export function AiResearchPage() {
   const [run, setRun] = useState<Run | null>(null);
   const [result, setResult] = useState<AiResearchResult | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  const activeMonitor = useRef<AbortController | null>(null);
   const working = run?.state === "queued" || run?.state === "running";
+
+  const monitorRun = useCallback(async (initialRun: Run, signal?: AbortSignal) => {
+    let nextRun = initialRun;
+    setRun(nextRun);
+    for (;;) {
+      if (signal?.aborted) return;
+      if (nextRun.state === "failed") return;
+      if (nextRun.state === "succeeded") {
+        if (!nextRun.result_id) throw new Error("分析完成但没有生成报告编号");
+        const loaded = await api.aiResearchResult(nextRun.result_id, signal);
+        if (!signal?.aborted) setResult(loaded);
+        return;
+      }
+      nextRun = await api.run(initialRun.id);
+      if (signal?.aborted) return;
+      setRun(nextRun);
+      if (nextRun.state === "queued" || nextRun.state === "running") {
+        if (!(await waitForNextPoll(signal))) return;
+      }
+    }
+  }, [api]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -63,6 +99,31 @@ export function AiResearchPage() {
     });
     return () => controller.abort();
   }, [api]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    activeMonitor.current = controller;
+    api.aiResearchRuns(20, controller.signal).then(({ items }) => {
+      const latest = items[0];
+      if (!latest || controller.signal.aborted) return;
+      setRunError(null);
+      void monitorRun(latest, controller.signal).catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          setRunError(error instanceof Error ? error.message : "无法恢复最近的 AI 投研任务");
+        }
+      });
+    }, (error: unknown) => {
+      if (!controller.signal.aborted) {
+        setRunError(error instanceof Error ? error.message : "无法恢复最近的 AI 投研任务");
+      }
+    });
+    return () => {
+      controller.abort();
+      if (activeMonitor.current === controller) activeMonitor.current = null;
+    };
+  }, [api, monitorRun]);
+
+  useEffect(() => () => activeMonitor.current?.abort(), []);
 
   const toggleAnalyst = (analyst: AiResearchAnalyst) => {
     setAnalysts((current) => current.includes(analyst)
@@ -75,6 +136,9 @@ export function AiResearchPage() {
     if (!status?.environment_ready || working || analysts.length === 0) return;
     setRunError(null);
     setResult(null);
+    activeMonitor.current?.abort();
+    const controller = new AbortController();
+    activeMonitor.current = controller;
     try {
       const accepted = await api.startAiResearch({
         ticker: ticker.trim().toUpperCase(),
@@ -82,26 +146,19 @@ export function AiResearchPage() {
         depth,
         analysts,
       });
-      let nextRun: Run = {
+      const nextRun: Run = {
         id: accepted.run_id,
         kind: "ai_single_stock",
         state: "queued",
         progress: 0,
       };
-      setRun(nextRun);
-      for (;;) {
-        nextRun = await api.run(accepted.run_id);
-        setRun(nextRun);
-        if (nextRun.state === "succeeded") break;
-        if (nextRun.state === "failed") {
-          throw new Error(nextRun.error?.message ?? "TradingAgents 分析失败");
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 750));
-      }
-      if (!nextRun.result_id) throw new Error("分析完成但没有生成报告编号");
-      setResult(await api.aiResearchResult(nextRun.result_id));
+      await monitorRun(nextRun, controller.signal);
     } catch (error) {
-      setRunError(error instanceof Error ? error.message : "TradingAgents 分析失败");
+      if (!controller.signal.aborted) {
+        setRunError(error instanceof Error ? error.message : "TradingAgents 分析失败");
+      }
+    } finally {
+      if (activeMonitor.current === controller) activeMonitor.current = null;
     }
   };
 

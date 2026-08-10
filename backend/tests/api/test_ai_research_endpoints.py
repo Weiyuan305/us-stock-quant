@@ -100,6 +100,35 @@ def test_status_run_poll_and_result_form_one_truthful_flow(tmp_path: Path) -> No
     ]
 
 
+def test_recent_runs_restore_the_latest_ai_task_after_a_client_remount(tmp_path: Path) -> None:
+    service = FakeAiResearchService()
+    with make_client(tmp_path, service) as client:
+        created = client.post(
+            "/api/v1/ai-research/runs",
+            json={
+                "ticker": "AAPL",
+                "analysis_date": "2026-08-06",
+                "depth": 1,
+                "analysts": ["market"],
+            },
+        )
+        response = client.get("/api/v1/ai-research/runs?limit=1")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [
+            {
+                "id": created.json()["run_id"],
+                "kind": "ai_single_stock",
+                "state": "succeeded",
+                "progress": 1.0,
+                "result_id": service.result_id,
+                "error": None,
+            }
+        ]
+    }
+
+
 def test_run_rejects_a_missing_environment_before_queuing(tmp_path: Path) -> None:
     with make_client(tmp_path, FakeAiResearchService(ready=False)) as client:
         response = client.post(

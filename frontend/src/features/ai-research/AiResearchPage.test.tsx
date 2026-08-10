@@ -21,6 +21,7 @@ afterEach(() => {
 it("shows the truthful unavailable state and never pretends analysis can run", async () => {
   const client = {
     aiResearchStatus: async () => ({ ...readyStatus, environment_ready: false, message: "独立环境尚未安装" }),
+    aiResearchRuns: async () => ({ items: [] }),
   } as unknown as ApiClient;
 
   render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
@@ -35,6 +36,7 @@ it("submits one stock then renders the portfolio decision before native reports"
   const startAiResearch = vi.fn(async () => ({ run_id: "run-ai-1", state: "queued" as const }));
   const client = {
     aiResearchStatus: async () => readyStatus,
+    aiResearchRuns: async () => ({ items: [] }),
     startAiResearch,
     run: async () => ({ id: "run-ai-1", kind: "ai_single_stock", state: "succeeded" as const, progress: 1, result_id: "ai-11111111111111111111111111111111" }),
     aiResearchResult: async () => ({
@@ -81,11 +83,56 @@ it("submits one stock then renders the portfolio decision before native reports"
   expect(screen.getByText("原生完整报告")).toBeInTheDocument();
 });
 
+it("restores the latest running task after remount and loads its completed report", async () => {
+  const aiResearchRuns = vi.fn(async () => ({
+    items: [{
+      id: "run-restored",
+      kind: "ai_single_stock",
+      state: "running" as const,
+      progress: 0.1,
+      result_id: null,
+      error: null,
+    }],
+  }));
+  const run = vi.fn(async () => ({
+    id: "run-restored",
+    kind: "ai_single_stock",
+    state: "succeeded" as const,
+    progress: 1,
+    result_id: "ai-22222222222222222222222222222222",
+    error: null,
+  }));
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns,
+    run,
+    aiResearchResult: async () => ({
+      result_id: "ai-22222222222222222222222222222222",
+      ticker: "AAPL",
+      analysis_date: "2026-08-10",
+      depth: 1,
+      analysts: ["market", "social", "news", "fundamentals"] as const,
+      signal: "Hold",
+      final_decision: "Recovered decision",
+      sections: { market_report: "Recovered market evidence" },
+      complete_report: "# Recovered report",
+    }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  expect(await screen.findByText("Recovered decision")).toBeInTheDocument();
+  expect(aiResearchRuns).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenCalledWith("run-restored");
+  expect(screen.queryByText("等待第一次分析")).not.toBeInTheDocument();
+});
+
 describe("news event symbol handoff", () => {
   it("initializes a trimmed valid mixed-case symbol without starting analysis", async () => {
     const startAiResearch = vi.fn();
     const client = {
       aiResearchStatus: async () => readyStatus,
+      aiResearchRuns: async () => ({ items: [] }),
       startAiResearch,
     } as unknown as ApiClient;
     window.history.replaceState({}, "", "/ai-research?symbol=%20brk.b%20");
@@ -104,6 +151,7 @@ describe("news event symbol handoff", () => {
       const startAiResearch = vi.fn();
       const client = {
         aiResearchStatus: async () => readyStatus,
+        aiResearchRuns: async () => ({ items: [] }),
         startAiResearch,
       } as unknown as ApiClient;
       window.history.replaceState({}, "", symbol ? `/ai-research?symbol=${symbol}` : "/ai-research");

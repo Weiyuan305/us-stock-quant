@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from sqlalchemy import select
+
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import RunORM
@@ -86,16 +88,30 @@ class RunManager:
             run = session.get(RunORM, run_id)
             if run is None:
                 return None
-            return {
-                "id": run.id,
-                "kind": run.kind,
-                "state": run.state,
-                "progress": run.progress,
-                "result_id": run.result_id,
-                "error": run.error_json,
-                "created_at": run.created_at,
-                "updated_at": run.updated_at,
-            }
+            return self._serialize(run)
+
+    def list(self, *, kind: str, limit: int = 20) -> list[dict[str, object]]:
+        with self.database.session_factory() as session:
+            runs = session.scalars(
+                select(RunORM)
+                .where(RunORM.kind == kind)
+                .order_by(RunORM.created_at.desc(), RunORM.id.desc())
+                .limit(limit)
+            ).all()
+            return [self._serialize(run) for run in runs]
+
+    @staticmethod
+    def _serialize(run: RunORM) -> dict[str, object]:
+        return {
+            "id": run.id,
+            "kind": run.kind,
+            "state": run.state,
+            "progress": run.progress,
+            "result_id": run.result_id,
+            "error": run.error_json,
+            "created_at": run.created_at,
+            "updated_at": run.updated_at,
+        }
 
     def shutdown(self) -> None:
         if self.executor is not None:

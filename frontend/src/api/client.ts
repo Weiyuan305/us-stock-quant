@@ -822,6 +822,16 @@ export class ApiClient {
   async aiResearchStatus(signal?: AbortSignal): Promise<AiResearchStatus> {
     return decodeAiResearchStatus(await this.request<unknown>("/api/v1/ai-research/status", { signal }));
   }
+  async aiResearchRuns(limit = 20, signal?: AbortSignal): Promise<{ items: Run[] }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new ApiError(400, "invalid_request", "AI research run limit must be between 1 and 50.");
+    }
+    const payload = await this.request<unknown>(`/api/v1/ai-research/runs?limit=${limit}`, { signal });
+    requiredObject(payload, "AI research runs");
+    return {
+      items: requiredArray(payload.items, "AI research runs.items").map(decodeGenericRun),
+    };
+  }
   async startAiResearch(input: AiResearchRequest): Promise<{ run_id: string; state: "queued" }> {
     const payload = await this.post<unknown>("/api/v1/ai-research/runs", input);
     requiredObject(payload, "AI research run");

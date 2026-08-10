@@ -51,3 +51,14 @@ it("announces run progress and failure accessibly", () => {
   );
   expect(screen.getByRole("alert")).toHaveTextContent("No data");
 });
+
+it("does not present the AI run placeholder as real percentage progress", () => {
+  render(
+    <RunProgress
+      run={{ id: "run-ai", kind: "ai_single_stock", state: "running", progress: 0.1 }}
+    />,
+  );
+
+  expect(screen.getByRole("status")).toHaveTextContent("多智能体分析进行中");
+  expect(screen.queryByText("10%")).not.toBeInTheDocument();
+});

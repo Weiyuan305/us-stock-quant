@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query
 
 from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
@@ -12,6 +14,20 @@ router = APIRouter(prefix="/api/v1/ai-research", tags=["ai-research"])
 @router.get("/status")
 def status(container: Container = Depends(get_container)) -> dict[str, bool | str]:
     return container.ai_research.status()
+
+
+@router.get("/runs")
+def recent_runs(
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    container: Container = Depends(get_container),
+) -> dict[str, list[dict[str, object]]]:
+    public_fields = ("id", "kind", "state", "progress", "result_id", "error")
+    return {
+        "items": [
+            {field: run[field] for field in public_fields}
+            for run in container.runs.list(kind="ai_single_stock", limit=limit)
+        ]
+    }
 
 
 @router.post("/runs", status_code=202, response_model=RunAccepted)

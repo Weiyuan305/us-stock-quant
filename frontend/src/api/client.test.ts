@@ -295,6 +295,18 @@ describe("ApiClient", () => {
         message: "ready",
         api_key: "must-not-survive",
       }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        items: [{
+          id: "run-ai-1",
+          kind: "ai_single_stock",
+          state: "running",
+          progress: 0.1,
+          result_id: null,
+          error: null,
+          raw_payload: { secret: "must-not-survive" },
+        }],
+        api_key: "must-not-survive",
+      }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ run_id: "run-ai-1", state: "queued" }), { status: 202 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
         result_id: "ai-11111111111111111111111111111111",
@@ -311,6 +323,7 @@ describe("ApiClient", () => {
     const client = new ApiClient("", fetcher);
 
     const status = await client.aiResearchStatus();
+    const runs = await client.aiResearchRuns();
     const accepted = await client.startAiResearch({
       ticker: "NVDA",
       analysis_date: "2026-08-06",
@@ -320,10 +333,22 @@ describe("ApiClient", () => {
     const result = await client.aiResearchResult("ai-11111111111111111111111111111111");
 
     expect(status).not.toHaveProperty("api_key");
+    expect(runs).toEqual({
+      items: [{
+        id: "run-ai-1",
+        kind: "ai_single_stock",
+        state: "running",
+        progress: 0.1,
+        result_id: null,
+        error: null,
+      }],
+    });
+    expect(JSON.stringify(runs)).not.toMatch(/raw_payload|secret|api_key/i);
     expect(accepted).toEqual({ run_id: "run-ai-1", state: "queued" });
     expect(result).not.toHaveProperty("secret_key");
     expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
       "/api/v1/ai-research/status",
+      "/api/v1/ai-research/runs?limit=20",
       "/api/v1/ai-research/runs",
       "/api/v1/ai-research/results/ai-11111111111111111111111111111111",
     ]);
