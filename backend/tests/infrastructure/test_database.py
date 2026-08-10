@@ -1,8 +1,149 @@
 from pathlib import Path
 
+import pytest
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError
 
-from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.database import Database, install_immutable_triggers
+from us_stock_quant.infrastructure.orm import Base
+
+LEGACY_UNIVERSE_TABLE = """
+CREATE TABLE news_universe_snapshots (
+    id VARCHAR(64) NOT NULL,
+    screening_id VARCHAR(64),
+    market_snapshot_id VARCHAR(64),
+    mode VARCHAR(8) NOT NULL,
+    source_state VARCHAR(16) NOT NULL,
+    symbol_count INTEGER NOT NULL,
+    created_at DATETIME NOT NULL,
+    CONSTRAINT ck_news_universe_mode CHECK (mode IN ('demo', 'live')),
+    CONSTRAINT ck_news_universe_source_state
+        CHECK (source_state IN ('fresh', 'stale', 'blocked', 'partial')),
+    CONSTRAINT ck_news_universe_symbol_count CHECK (symbol_count >= 0),
+    FOREIGN KEY(screening_id) REFERENCES screenings (id) ON DELETE RESTRICT,
+    FOREIGN KEY(market_snapshot_id) REFERENCES data_snapshots (id) ON DELETE RESTRICT,
+    PRIMARY KEY (id)
+)
+"""
+
+
+def _replace_universe_table(database: Database, create_sql: str) -> None:
+    Base.metadata.create_all(database.engine)
+    with database.engine.begin() as connection:
+        connection.execute(text("DROP TABLE news_universe_snapshots"))
+        connection.execute(text(create_sql))
+        connection.execute(
+            text(
+                "CREATE INDEX ix_news_universe_snapshots_created_at "
+                "ON news_universe_snapshots (created_at)"
+            )
+        )
+
+
+def _seed_legacy_runtime(database: Database) -> None:
+    _replace_universe_table(database, LEGACY_UNIVERSE_TABLE)
+    with database.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO data_snapshots "
+                "(id, mode, state, latest_session, manifest_json, checksum, active, created_at) "
+                "VALUES ('snapshot-1', 'demo', 'fresh', '2026-08-07', '{}', 'checksum-1', 1, "
+                "'2026-08-07 12:00:00')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO screenings "
+                "(id, snapshot_id, mode, session, strategy, payload_json, idempotency_key, "
+                "created_at) "
+                "VALUES ('screening-1', 'snapshot-1', 'demo', '2026-08-07', 'baseline', '{}', "
+                "'screening-key-1', '2026-08-07 12:01:00')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO portfolios (id, name, mode, created_at, updated_at) "
+                "VALUES ('portfolio-1', 'Holdings', 'demo', '2026-08-07 12:02:00', "
+                "'2026-08-07 12:02:00')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO positions (portfolio_id, ticker, shares, cost_basis) "
+                "VALUES ('portfolio-1', 'AAPL', 3.0, 190.0)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO backtests "
+                "(id, snapshot_id, mode, strategy, parameters_json, metrics_json, checksum, "
+                "created_at) "
+                "VALUES ('backtest-1', 'snapshot-1', 'demo', 'baseline', '{}', '{}', "
+                "'backtest-checksum-1', '2026-08-07 12:03:00')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO news_universe_snapshots "
+                "(id, screening_id, market_snapshot_id, mode, source_state, symbol_count, "
+                "created_at) "
+                "VALUES "
+                "('universe-fresh', 'screening-1', 'snapshot-1', 'demo', 'fresh', 1, "
+                "'2026-08-07 12:04:00'), "
+                "('universe-stale', NULL, 'snapshot-1', 'demo', 'stale', 1, "
+                "'2026-08-07 12:05:00'), "
+                "('universe-blocked', NULL, NULL, 'live', 'blocked', 1, "
+                "'2026-08-07 12:06:00'), "
+                "('universe-partial', NULL, NULL, 'live', 'partial', 1, "
+                "'2026-08-07 12:07:00')"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO news_universe_symbols "
+                "(id, universe_id, ticker, name, sector, cik, rank, is_top30, is_holding) "
+                "VALUES "
+                "(1, 'universe-fresh', 'AAPL', 'Apple', 'Technology', '0000320193', 1, 1, 1), "
+                "(2, 'universe-stale', 'MSFT', 'Microsoft', 'Technology', NULL, 2, 1, 0), "
+                "(3, 'universe-blocked', 'NVDA', 'NVIDIA', NULL, NULL, NULL, 0, 1), "
+                "(4, 'universe-partial', 'AMZN', 'Amazon', NULL, NULL, NULL, 0, 0)"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO news_ingestion_runs "
+                "(id, generic_run_id, phase, mode, slot, scheduled_for, started_at, completed_at, "
+                "status, universe_id, requested_providers_json, source_count, event_count, "
+                "symbol_count, unmatched_count, report_id, error_summary_json) "
+                "VALUES ('news-run-legacy', NULL, 'fixed', 'demo', 'manual', NULL, "
+                "'2026-08-07 12:08:00', '2026-08-07 12:09:00', 'succeeded', "
+                "'universe-stale', '[\"demo\"]', 1, 1, 1, 0, NULL, NULL)"
+            )
+        )
+    install_immutable_triggers(database.engine)
+
+
+def _universe_schema_state(database: Database) -> tuple[list[tuple[object, ...]], list[str]]:
+    with database.engine.connect() as connection:
+        schema = (
+            connection.execute(
+                text(
+                    "SELECT type, name, tbl_name, rootpage, sql FROM sqlite_master "
+                    "WHERE name = 'news_universe_snapshots' "
+                    "OR tbl_name = 'news_universe_snapshots' ORDER BY type, name"
+                )
+            )
+            .tuples()
+            .all()
+        )
+        rows = (
+            connection.execute(
+                text("SELECT id || ':' || source_state FROM news_universe_snapshots ORDER BY id")
+            )
+            .scalars()
+            .all()
+        )
+    return [tuple(row) for row in schema], list(rows)
 
 
 def test_database_initialization_enables_sqlite_safety_and_required_tables(tmp_path: Path) -> None:
@@ -42,3 +183,121 @@ def test_database_initialization_enables_sqlite_safety_and_required_tables(tmp_p
     with database.engine.connect() as connection:
         assert connection.execute(text("PRAGMA journal_mode")).scalar_one().lower() == "wal"
         assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
+
+
+def test_initialize_migrates_exact_legacy_news_universe_without_data_loss(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "legacy.sqlite3")
+    _seed_legacy_runtime(database)
+
+    database.initialize()
+
+    with database.engine.connect() as connection:
+        universes = (
+            connection.execute(
+                text(
+                    "SELECT id, screening_id, market_snapshot_id, mode, source_state, "
+                    "symbol_count, "
+                    "created_at FROM news_universe_snapshots ORDER BY id"
+                )
+            )
+            .tuples()
+            .all()
+        )
+        assert universes == [
+            ("universe-blocked", None, None, "live", "previous_success", 1, "2026-08-07 12:06:00"),
+            (
+                "universe-fresh",
+                "screening-1",
+                "snapshot-1",
+                "demo",
+                "latest_screening",
+                1,
+                "2026-08-07 12:04:00",
+            ),
+            ("universe-partial", None, None, "live", "previous_success", 1, "2026-08-07 12:07:00"),
+            (
+                "universe-stale",
+                None,
+                "snapshot-1",
+                "demo",
+                "previous_success",
+                1,
+                "2026-08-07 12:05:00",
+            ),
+        ]
+        assert connection.execute(
+            text(
+                "SELECT id, universe_id, ticker, is_holding FROM news_universe_symbols ORDER BY id"
+            )
+        ).tuples().all() == [
+            (1, "universe-fresh", "AAPL", 1),
+            (2, "universe-stale", "MSFT", 0),
+            (3, "universe-blocked", "NVDA", 1),
+            (4, "universe-partial", "AMZN", 0),
+        ]
+        assert connection.execute(
+            text("SELECT id, universe_id FROM news_ingestion_runs")
+        ).tuples().one() == ("news-run-legacy", "universe-stale")
+        assert connection.execute(
+            text("SELECT portfolio_id, ticker, shares, cost_basis FROM positions")
+        ).tuples().one() == ("portfolio-1", "AAPL", 3.0, 190.0)
+        assert connection.execute(text("SELECT id FROM backtests")).scalar_one() == "backtest-1"
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+
+    with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.execute(
+            text("UPDATE news_universe_snapshots SET symbol_count = 2 WHERE id = 'universe-fresh'")
+        )
+    with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.execute(text("DELETE FROM news_universe_snapshots WHERE id = 'universe-fresh'"))
+
+    first_state = _universe_schema_state(database)
+    database.initialize()
+    assert _universe_schema_state(database) == first_state
+
+
+def test_initialize_is_structural_noop_for_current_news_universe_schema(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "current.sqlite3")
+    database.initialize()
+    with database.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO news_universe_snapshots "
+                "(id, screening_id, market_snapshot_id, mode, source_state, symbol_count, "
+                "created_at) "
+                "VALUES ('current-universe', NULL, NULL, 'demo', 'latest_screening', 0, "
+                "'2026-08-07 13:00:00')"
+            )
+        )
+    before = _universe_schema_state(database)
+
+    database.initialize()
+
+    assert _universe_schema_state(database) == before
+
+
+def test_initialize_rejects_unknown_news_universe_schema_without_changes(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "unknown.sqlite3")
+    unknown_table = LEGACY_UNIVERSE_TABLE.replace(
+        "source_state IN ('fresh', 'stale', 'blocked', 'partial')",
+        "source_state IN ('fresh', 'rogue')",
+    )
+    _replace_universe_table(database, unknown_table)
+    with database.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO news_universe_snapshots "
+                "(id, screening_id, market_snapshot_id, mode, source_state, symbol_count, "
+                "created_at) "
+                "VALUES ('unknown-universe', NULL, NULL, 'demo', 'rogue', 0, "
+                "'2026-08-07 14:00:00')"
+            )
+        )
+    before = _universe_schema_state(database)
+
+    with pytest.raises(RuntimeError, match="unsupported news universe schema"):
+        database.initialize()
+
+    assert _universe_schema_state(database) == before
