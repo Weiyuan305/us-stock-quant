@@ -519,31 +519,30 @@ def test_all_circuit_open_with_same_mode_cache_is_partial(repository: NewsReposi
     assert blocked.calls == []
 
 
-def test_incremental_run_skips_all_providers_when_exchange_calendar_is_closed(
+def test_incremental_run_collects_when_exchange_calendar_is_closed(
     repository: NewsRepository,
 ) -> None:
     class _ClosedCalendar:
         def is_session(self, session_date):  # type: ignore[no-untyped-def]
-            assert session_date == NOW.date()
-            return False
+            raise AssertionError("generic incremental ingestion must be calendar-independent")
 
     provider = _Provider("alpaca", [_page()])
 
     result = _coordinator(repository, provider, calendar=_ClosedCalendar()).run(_request("alpaca"))
 
-    assert result.status is NewsRunStatus.SKIPPED
-    assert provider.calls == []
+    assert result.status is NewsRunStatus.SUCCEEDED
+    assert len(provider.calls) == 1
     provider_result = repository.status_summary(DataMode.LIVE).provider_results[0]
-    assert provider_result.error == {"reason_code": "calendar_closed"}
+    assert provider_result.status == "succeeded"
+    assert provider_result.error is None
 
 
-def test_closed_calendar_does_not_hide_an_unconfigured_provider(
+def test_closed_calendar_still_collects_configured_and_records_unconfigured_provider(
     repository: NewsRepository,
 ) -> None:
     class _ClosedCalendar:
         def is_session(self, session_date):  # type: ignore[no-untyped-def]
-            assert session_date == NOW.date()
-            return False
+            raise AssertionError("generic incremental ingestion must be calendar-independent")
 
     configured = _Provider("alpaca", [_page()])
 
@@ -551,13 +550,13 @@ def test_closed_calendar_does_not_hide_an_unconfigured_provider(
         _request("alpaca", "sec")
     )
 
-    assert result.status is NewsRunStatus.FAILED
-    assert result.provider_statuses == {"alpaca": "skipped", "sec": "unconfigured"}
-    assert configured.calls == []
+    assert result.status is NewsRunStatus.SUCCEEDED
+    assert result.provider_statuses == {"alpaca": "succeeded", "sec": "unconfigured"}
+    assert len(configured.calls) == 1
     provider_results = {
         item.provider: item for item in repository.status_summary(DataMode.LIVE).provider_results
     }
-    assert provider_results["alpaca"].error == {"reason_code": "calendar_closed"}
+    assert provider_results["alpaca"].error is None
     assert provider_results["sec"].error is None
 
 
@@ -902,3 +901,134 @@ def test_request_validation_and_demo_boundary(repository: NewsRepository) -> Non
         _request("not-real")
     with pytest.raises(ValueError, match="demo provider requires demo mode"):
         _coordinator(repository).run(_request("demo"))
+
+
+def test_stream_item_is_atomically_ingested_with_cursor_and_audit_rows(
+    repository: NewsRepository,
+) -> None:
+    coordinator = _coordinator(repository)
+    item = _item("alpaca", "stream-1")
+
+    result = coordinator.ingest_stream_item(item)
+
+    assert result.status is NewsRunStatus.SUCCEEDED
+    assert result.source_count == 1
+    assert result.event_count == 1
+    assert result.symbol_count == 1
+    assert result.provider_statuses == {"alpaca": "succeeded"}
+    cursor = repository.get_cursor("alpaca", "stream")
+    assert cursor is not None
+    assert cursor.cursor == item.published_at.isoformat()
+    assert cursor.last_success_at == NOW
+    assert cursor.requests_used == 0
+    assert cursor.consecutive_failures == 0
+    summary = repository.status_summary(DataMode.LIVE)
+    assert summary.latest_run is not None
+    assert summary.latest_run.phase is NewsRunPhase.INCREMENTAL
+    assert summary.latest_run.slot == "alpaca-stream"
+    assert summary.latest_run.requested_providers == ("alpaca",)
+    assert summary.latest_run.status is NewsRunStatus.SUCCEEDED
+    assert len(summary.provider_results) == 1
+    provider_run = summary.provider_results[0]
+    assert provider_run.status == "succeeded"
+    assert provider_run.requests_used == 0
+    assert provider_run.items_received == 1
+    assert provider_run.cursor_after == item.published_at.isoformat()
+
+
+def test_stream_duplicate_is_successful_and_does_not_create_new_event(
+    repository: NewsRepository,
+) -> None:
+    coordinator = _coordinator(repository)
+    item = _item("alpaca", "stream-duplicate")
+
+    first = coordinator.ingest_stream_item(item)
+    second = coordinator.ingest_stream_item(item)
+
+    assert first.source_count == first.event_count == 1
+    assert second.status is NewsRunStatus.SUCCEEDED
+    assert second.source_count == 0
+    assert second.event_count == 0
+    assert repository.status_summary(DataMode.LIVE).visible_event_count == 1
+
+
+def test_stream_cursor_never_regresses_and_invalid_prior_cursor_is_ignored(
+    repository: NewsRepository,
+) -> None:
+    item = _item("alpaca", "stream-old")
+    future = NOW + timedelta(minutes=10)
+    repository.upsert_cursor(
+        ProviderCursorRecord(
+            provider="alpaca",
+            scope="stream",
+            cursor=future.isoformat(),
+            last_success_at=NOW - timedelta(hours=1),
+            budget_date=NOW.date(),
+            requests_used=19,
+            consecutive_failures=2,
+            circuit_open_until=NOW + timedelta(minutes=1),
+            updated_at=NOW - timedelta(hours=1),
+        )
+    )
+
+    _coordinator(repository).ingest_stream_item(item)
+
+    cursor = repository.get_cursor("alpaca", "stream")
+    assert cursor is not None
+    assert cursor.cursor == future.isoformat()
+    assert cursor.requests_used == 0
+    assert cursor.consecutive_failures == 0
+    assert cursor.circuit_open_until is None
+
+    repository.upsert_cursor(replace(cursor, cursor="not-an-iso-cursor"))
+    newer_item = replace(
+        item,
+        provider_item_id="stream-new",
+        published_at=NOW - timedelta(minutes=5),
+        url="https://news.example/alpaca/stream-new",
+    )
+    _coordinator(repository).ingest_stream_item(newer_item)
+    assert repository.get_cursor("alpaca", "stream").cursor == newer_item.published_at.isoformat()
+
+
+def test_stream_rejects_non_alpaca_without_creating_a_run(repository: NewsRepository) -> None:
+    item = _item("gdelt", "wrong-provider")
+
+    with pytest.raises(ValueError, match="^stream item provider must be alpaca$"):
+        _coordinator(repository).ingest_stream_item(item)
+
+    assert repository.status_summary(DataMode.LIVE).latest_run is None
+    assert repository.get_cursor("alpaca", "stream") is None
+
+
+def test_stream_commit_failure_propagates_without_advancing_cursor(
+    repository: NewsRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prior = NOW - timedelta(hours=2)
+    repository.upsert_cursor(
+        ProviderCursorRecord(
+            provider="alpaca",
+            scope="stream",
+            cursor=prior.isoformat(),
+            last_success_at=prior,
+            budget_date=None,
+            requests_used=0,
+            consecutive_failures=0,
+            circuit_open_until=None,
+            updated_at=prior,
+        )
+    )
+
+    def fail_commit(_commit: object) -> object:
+        raise RuntimeError("persistence failed")
+
+    monkeypatch.setattr(repository, "commit_provider_page", fail_commit)
+
+    with pytest.raises(RuntimeError, match="persistence failed"):
+        _coordinator(repository).ingest_stream_item(_item("alpaca", "stream-fail"))
+
+    cursor = repository.get_cursor("alpaca", "stream")
+    assert cursor is not None
+    assert cursor.cursor == prior.isoformat()
+    assert cursor.last_success_at == prior

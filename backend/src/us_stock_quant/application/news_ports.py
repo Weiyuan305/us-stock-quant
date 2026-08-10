@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Protocol
 
 from us_stock_quant.domain.news import (
@@ -9,6 +10,7 @@ from us_stock_quant.domain.news import (
     NewsFetchRequest,
     NewsProviderCapabilities,
     NewsProviderProbe,
+    ProviderNewsItem,
 )
 
 
@@ -19,6 +21,12 @@ class NewsProvider(Protocol):
     def probe(self) -> NewsProviderProbe: ...
 
     def fetch(self, request: NewsFetchRequest) -> NewsFetchPage: ...
+
+
+class NewsStreamProvider(Protocol):
+    name: str
+
+    async def stream(self, *, cursor: str | None) -> AsyncIterator[ProviderNewsItem]: ...
 
 
 class NewsAnalyzer(Protocol):

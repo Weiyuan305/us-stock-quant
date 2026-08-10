@@ -13,7 +13,6 @@ from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from us_stock_quant.application.news_processing import (
     MATERIAL_TYPES,
@@ -107,7 +106,6 @@ _SAFE_PROVIDER_CATEGORIES = frozenset(
 )
 _SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
 _HOSTNAME = re.compile(r"^[A-Za-z0-9.-]{1,253}$")
-_NEW_YORK = ZoneInfo("America/New_York")
 
 
 class SessionCalendar(Protocol):
@@ -493,6 +491,127 @@ class NewsRunCoordinator:
         self.clusterer = EventClusterer()
         self.importance = ImportanceEngine()
 
+    def ingest_stream_item(self, item: ProviderNewsItem) -> NewsRunResult:
+        if item.provider != "alpaca":
+            raise ValueError("stream item provider must be alpaca")
+        universe = self.universes.resolve(DataMode.LIVE)
+        now = _aware(self.clock(), "clock")
+        run_id = f"news-run-{uuid4().hex[:20]}"
+        self.repository.create_run(
+            NewsRunRecord(
+                id=run_id,
+                generic_run_id=None,
+                phase=NewsRunPhase.INCREMENTAL,
+                mode=DataMode.LIVE,
+                slot="alpaca-stream",
+                scheduled_for=now,
+                started_at=now,
+                completed_at=None,
+                status=NewsRunStatus.RUNNING,
+                universe_id=universe.snapshot_id,
+                requested_providers=("alpaca",),
+                source_count=0,
+                event_count=0,
+                symbol_count=0,
+                unmatched_count=0,
+                report_id=None,
+                error_summary=None,
+            )
+        )
+        previous = self.repository.get_cursor("alpaca", "stream")
+        previous_timestamp: datetime | None = None
+        if previous is not None and previous.cursor is not None and len(previous.cursor) <= 64:
+            try:
+                candidate = datetime.fromisoformat(previous.cursor.replace("Z", "+00:00"))
+                if candidate.tzinfo is not None and candidate.utcoffset() is not None:
+                    previous_timestamp = candidate.astimezone(UTC)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        cursor_timestamp = max(
+            value for value in (previous_timestamp, item.published_at) if value is not None
+        )
+        page = NewsFetchPage(
+            items=(item,),
+            next_cursor=None,
+            request_count=0,
+            exhausted=True,
+            covered_symbols=(),
+        )
+        prepared = self._prepare_page(
+            page=page,
+            universe=universe,
+            run_id=run_id,
+            provider_name="alpaca",
+            page_number=0,
+            now=now,
+            since=item.published_at,
+            until=now,
+        )
+        next_cursor = ProviderCursorRecord(
+            provider="alpaca",
+            scope="stream",
+            cursor=cursor_timestamp.isoformat(),
+            last_success_at=now,
+            budget_date=None,
+            requests_used=0,
+            consecutive_failures=0,
+            circuit_open_until=None,
+            updated_at=now,
+        )
+        committed = self.repository.commit_provider_page(
+            ProviderPageCommit(
+                sources=prepared.sources,
+                quarantines=prepared.quarantines,
+                events=prepared.events,
+                cursor=next_cursor,
+            )
+        )
+        affected = len(prepared.affected_symbols)
+        analysis_ids = tuple(sorted(prepared.analysis_event_ids)) if committed.event_count else ()
+        self.repository.add_provider_run(
+            ProviderRunRecord(
+                run_id=run_id,
+                provider="alpaca",
+                status="succeeded",
+                requests_used=0,
+                items_received=1,
+                items_added=committed.source_count,
+                symbols_polled=affected,
+                symbols_pending=max(0, len(universe.identities) - affected),
+                cursor_before=previous.cursor if previous is not None else None,
+                cursor_after=next_cursor.cursor,
+                last_success_at=now,
+                retry_after=None,
+                error=None,
+            )
+        )
+        self.repository.finish_run(
+            run_id,
+            RepositoryNewsRunResult(
+                status=NewsRunStatus.SUCCEEDED,
+                completed_at=_aware(self.clock(), "clock"),
+                source_count=committed.source_count,
+                event_count=committed.event_count,
+                symbol_count=affected,
+                unmatched_count=prepared.unmatched_count,
+                report_id=None,
+                error_summary=None,
+            ),
+        )
+        return NewsRunResult(
+            run_id=run_id,
+            status=NewsRunStatus.SUCCEEDED,
+            universe_id=universe.snapshot_id,
+            source_count=committed.source_count,
+            event_count=committed.event_count,
+            symbol_count=affected,
+            symbols_pending=max(0, len(universe.identities) - affected),
+            unmatched_count=prepared.unmatched_count,
+            affected_symbol_count=affected,
+            provider_statuses={"alpaca": "succeeded"},
+            analysis_event_ids=analysis_ids,
+        )
+
     def run(self, request: NewsRunRequest) -> NewsRunResult:
         if "demo" in request.providers and request.mode is not DataMode.DEMO:
             raise ValueError("demo provider requires demo mode")
@@ -529,12 +648,6 @@ class NewsRunCoordinator:
         analysis_event_ids: set[str] = set()
         provider_statuses: dict[str, str] = {}
         provider_skip_reasons: dict[str, str] = {}
-        calendar_date = (request.scheduled_for or request.until).astimezone(_NEW_YORK).date()
-        calendar_closed = (
-            request.mode is DataMode.LIVE
-            and request.phase is NewsRunPhase.INCREMENTAL
-            and not self.calendar.is_session(calendar_date)
-        )
         selected = dict(
             self.registry.selected(
                 tuple(provider for provider in request.providers if provider != "demo")
@@ -576,32 +689,6 @@ class NewsRunCoordinator:
                     )
                 )
                 continue
-            if calendar_closed:
-                provider_statuses[provider_name] = "skipped"
-                provider_skip_reasons[provider_name] = "calendar_closed"
-                self.repository.add_provider_run(
-                    ProviderRunRecord(
-                        run_id=run_id,
-                        provider=provider_name,
-                        status="skipped",
-                        requests_used=0,
-                        items_received=0,
-                        items_added=0,
-                        symbols_polled=0,
-                        symbols_pending=(
-                            0
-                            if capabilities.market_wide and not capabilities.symbol_scoped
-                            else len(universe.identities)
-                        ),
-                        cursor_before=initial_cursor_value,
-                        cursor_after=initial_cursor_value,
-                        last_success_at=(cursor_before.last_success_at if cursor_before else None),
-                        retry_after=None,
-                        error={"reason_code": "calendar_closed"},
-                    )
-                )
-                continue
-
             provider_result, provider_counts = self._run_provider(
                 request=request,
                 universe=universe,

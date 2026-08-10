@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
+import json
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+import websockets
 from pydantic import SecretStr
+from websockets.exceptions import WebSocketException
 
 from us_stock_quant.domain.news import (
     NewsFetchPage,
@@ -22,6 +28,9 @@ from us_stock_quant.infrastructure.news_provider_base import (
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _SENSITIVE_ID = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
+_MAX_STREAM_FRAME_BYTES = 1024 * 1024
+_RECONNECT_DELAYS = (1, 2, 4, 8, 16, 30, 60)
+_MAX_BACKFILL_PAGES = 20
 
 
 class AlpacaNewsProvider:
@@ -37,12 +46,16 @@ class AlpacaNewsProvider:
         *,
         client: NewsHttpClient | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        websocket_factory: Callable[[str], Any] = websockets.connect,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._api_key = api_key
         self._secret_key = secret_key
         self._configured = self._has_value(api_key) and self._has_value(secret_key)
         self._client = client or NewsHttpClient(self.name)
         self._clock = clock
+        self._websocket_factory = websocket_factory
+        self._sleep = sleep
 
     @staticmethod
     def _has_value(value: SecretStr | None) -> bool:
@@ -258,6 +271,217 @@ class AlpacaNewsProvider:
             rejected=page.rejected,
             covered_symbols=symbols,
         )
+
+    @staticmethod
+    def _stream_cursor(value: str | None, now: datetime) -> datetime:
+        if value is None:
+            return now - timedelta(minutes=15)
+        parsed: datetime | None = None
+        if isinstance(value, str) and value.strip() and len(value) <= 64:
+            try:
+                candidate = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if candidate.tzinfo is not None and candidate.utcoffset() is not None:
+                    parsed = candidate.astimezone(UTC)
+            except (TypeError, ValueError, OverflowError, OSError):
+                pass
+        if parsed is None:
+            raise ProviderError(
+                "Alpaca News stream cursor is invalid.",
+                category="invalid_response",
+                retryable=False,
+            ) from None
+        return parsed
+
+    def _backfill(self, start: datetime, until: datetime) -> Iterator[ProviderNewsItem]:
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        seen_items: set[str] = set()
+        for _page_number in range(_MAX_BACKFILL_PAGES):
+            params: dict[str, object] = {
+                "start": start.isoformat(),
+                "end": until.isoformat(),
+                "limit": 50,
+                "sort": "asc",
+            }
+            if page_token is not None:
+                params["page_token"] = page_token
+            page = self._page(self._get_json(params), self._clock().astimezone(UTC))
+            for item in page.items:
+                item_id = item.provider_item_id
+                if item_id is not None and item_id not in seen_items:
+                    seen_items.add(item_id)
+                    yield item
+            if page.exhausted:
+                return
+            next_token = page.next_cursor
+            if next_token is None or next_token == page_token or next_token in seen_tokens:
+                raise ProviderError(
+                    "Alpaca News backfill pagination is invalid.",
+                    category="schema_changed",
+                    retryable=False,
+                )
+            seen_tokens.add(next_token)
+            page_token = next_token
+        raise ProviderError(
+            "Alpaca News backfill page limit exceeded.",
+            category="invalid_response",
+            retryable=False,
+        )
+
+    @staticmethod
+    def _stream_messages(frame: object) -> list[Mapping[str, object]]:
+        if isinstance(frame, str):
+            try:
+                frame_size = len(frame.encode("utf-8"))
+            except UnicodeEncodeError:
+                raise ProviderError(
+                    "Alpaca News stream frame is invalid.",
+                    category="schema_changed",
+                    retryable=False,
+                ) from None
+            if frame_size > _MAX_STREAM_FRAME_BYTES:
+                raise ProviderError(
+                    "Alpaca News stream frame is invalid.",
+                    category="schema_changed",
+                    retryable=False,
+                )
+        elif isinstance(frame, bytes):
+            if len(frame) > _MAX_STREAM_FRAME_BYTES:
+                raise ProviderError(
+                    "Alpaca News stream frame is invalid.",
+                    category="schema_changed",
+                    retryable=False,
+                )
+        else:
+            raise ProviderError(
+                "Alpaca News stream frame is invalid.",
+                category="schema_changed",
+                retryable=False,
+            )
+        try:
+            decoded = json.loads(frame)
+        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+            raise ProviderError(
+                "Alpaca News stream frame is invalid.",
+                category="schema_changed",
+                retryable=False,
+            ) from None
+        if isinstance(decoded, Mapping):
+            return [decoded]
+        if isinstance(decoded, list) and all(isinstance(item, Mapping) for item in decoded):
+            return decoded
+        raise ProviderError(
+            "Alpaca News stream frame is invalid.",
+            category="schema_changed",
+            retryable=False,
+        )
+
+    @staticmethod
+    def _raise_stream_error(messages: list[Mapping[str, object]]) -> None:
+        for message in messages:
+            if message.get("T") != "error":
+                continue
+            code = message.get("code")
+            if isinstance(code, bool) or not isinstance(code, int) or not 100 <= code <= 599:
+                raise ProviderError(
+                    "Alpaca News stream error response is invalid.",
+                    category="schema_changed",
+                    retryable=False,
+                )
+            category = "authentication" if code in {401, 403} else "unavailable"
+            raise ProviderError(
+                "Alpaca News stream access failed.",
+                category=category,
+                retryable=False,
+                status_code=code,
+            )
+
+    async def _connect(self) -> Any:
+        connection = self._websocket_factory(self.stream_url)
+        return await connection if inspect.isawaitable(connection) else connection
+
+    async def _authenticate(self, socket: Any) -> None:
+        connected = self._stream_messages(await socket.recv())
+        self._raise_stream_error(connected)
+        if not any(
+            message.get("T") == "success" and message.get("msg") == "connected"
+            for message in connected
+        ):
+            raise ProviderError(
+                "Alpaca News stream handshake failed.",
+                category="schema_changed",
+                retryable=False,
+            )
+        headers = self._headers()
+        await socket.send(
+            json.dumps(
+                {
+                    "action": "auth",
+                    "key": headers["APCA-API-KEY-ID"],
+                    "secret": headers["APCA-API-SECRET-KEY"],
+                }
+            )
+        )
+        authenticated = self._stream_messages(await socket.recv())
+        self._raise_stream_error(authenticated)
+        if not any(
+            message.get("T") == "success" and message.get("msg") == "authenticated"
+            for message in authenticated
+        ):
+            raise ProviderError(
+                "Alpaca News stream authentication failed.",
+                category="authentication",
+                retryable=False,
+            )
+        await socket.send(json.dumps({"action": "subscribe", "news": ["*"]}))
+
+    async def stream(self, *, cursor: str | None) -> AsyncIterator[ProviderNewsItem]:
+        now = self._clock().astimezone(UTC)
+        last_committed = self._stream_cursor(cursor, now)
+        retry_index = 0
+        while True:
+            socket: Any | None = None
+            try:
+                backfill_until = self._clock().astimezone(UTC)
+                for item in self._backfill(last_committed, backfill_until):
+                    yield item
+                    last_committed = max(last_committed, item.published_at)
+
+                socket = await self._connect()
+                await self._authenticate(socket)
+                while True:
+                    messages = self._stream_messages(await socket.recv())
+                    self._raise_stream_error(messages)
+                    for message in messages:
+                        if message.get("T") != "n":
+                            continue
+                        try:
+                            item = self._item(message, self._clock().astimezone(UTC))
+                        except (TypeError, ValueError):
+                            continue
+                        yield item
+                        last_committed = max(last_committed, item.published_at)
+                        retry_index = 0
+            except asyncio.CancelledError:
+                raise
+            except ProviderError as error:
+                if not error.retryable:
+                    raise
+            except (WebSocketException, TimeoutError, OSError, EOFError):
+                pass
+            finally:
+                if socket is not None:
+                    try:
+                        closed = socket.close()
+                        if inspect.isawaitable(closed):
+                            await closed
+                    except asyncio.CancelledError:
+                        raise
+                    except (WebSocketException, TimeoutError, OSError, EOFError):
+                        pass
+            delay = _RECONNECT_DELAYS[min(retry_index, len(_RECONNECT_DELAYS) - 1)]
+            retry_index += 1
+            await self._sleep(delay)
 
     def probe(self) -> NewsProviderProbe:
         if not self._configured:
