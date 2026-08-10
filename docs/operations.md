@@ -55,6 +55,67 @@ make api
 make web
 ```
 
+## 新闻与事件中心配置
+
+新闻中心有九个独立来源；配置了凭据只代表“已配置”，真实可用性仍以运行结果、权限和来源健康为准。
+
+| 来源 | 用途 | 本地/GitHub Secrets 环境变量 |
+| --- | --- | --- |
+| Alpaca News | 股票新闻、可用时流式接收与 REST 补齐 | `ALPACA_API_KEY`、`ALPACA_SECRET_KEY` |
+| SEC EDGAR | 申报、正式事项与权威原始文件 | `SEC_USER_AGENT`，格式为“应用名 联系邮箱” |
+| Finnhub Company News | 个股新闻交叉验证 | `FINNHUB_API_KEY` |
+| Marketaux | 批量市场新闻、实体映射补充 | `MARKETAUX_API_TOKEN` |
+| Alpha Vantage News & Sentiment | 主题、市场与情绪补充 | `ALPHA_VANTAGE_API_KEY` |
+| GDELT | 全球媒体、监管与地缘事件发现 | 无 |
+| Yahoo Finance News | 个股新闻辅助、无 SLA | 无 |
+| Federal Reserve RSS | 货币政策、讲话和官方发布 | 无 |
+| openFDA | 医药、器械召回与安全事件 | 无 |
+
+可选新闻 AI 使用 `NEWS_AI_BASE_URL`、`NEWS_AI_API_KEY`、`NEWS_AI_MODEL`。这组配置只服务事件的结构化补充分析，与 TradingAgents 的独立模型环境不同。`NEWS_BACKGROUND_ENABLED=false` 可关闭 API 在线期间的增量调度；固定 GitHub Actions 不依赖该后台开关。
+
+### 调度、游标与预算
+
+固定调度按 `America/New_York` 与 XNYS 交易日历执行。交易日有 8 个时点：`06:00`、`07:30`、`08:45`、`09:45`、`11:30`、`14:00`、`16:15`、`20:00`；非交易日只执行 `non-trading-12:00`。每天 12:00 的 Actions cron 在交易日会被日历校验记录为跳过，不会伪造一次成功快照。Actions 可能排队或漏跑，因此这里是研究自动化，不是实时告警 SLA。
+
+API 在线且后台调度开启时，增量间隔为：SEC 15 分钟、GDELT/Yahoo 45 分钟、Finnhub 60 分钟、Marketaux 120 分钟、Federal Reserve 30 分钟、openFDA 24 小时；Alpaca News 在权限允许时使用流式接收并以游标补齐。Alpha Vantage 只参加固定批次。每次采集都从最后成功证据继续，不重扫已经确认的时间窗。
+
+应用内部还执行比免费层上限更保守的请求预算：Alpaca 20/轮、SEC 8/秒、Finnhub 20/轮、Marketaux 64/日、Alpha Vantage 8/日、GDELT 4/轮、Yahoo 10/轮、Federal Reserve 12/轮、openFDA 4/轮。这些是 Northstar 的保护上限，不是供应商额度承诺；供应商条款或套餐变更后必须重新核对。网页“手动刷新”和 CLI 复用同一游标、日预算、限流和熔断状态，不能绕过额度。
+
+本地手动运行示例：
+
+```bash
+backend/.venv/bin/python -m us_stock_quant.cli refresh-news \
+  --mode demo --phase fixed --slot 06:00
+
+backend/.venv/bin/python -m us_stock_quant.cli refresh-news \
+  --mode live --phase incremental
+```
+
+`GET /api/v1/news/status?mode=demo|live` 查看快照、覆盖、来源和下次时点；`GET /api/v1/news/runs` 查看运行历史。页面中的“全部事件”为完整时间线，“需要关注”只显示较高重要性或低置信度事件，因此离线演示首次进入该筛选时可能是有效的零结果。
+
+### 状态判读
+
+- `succeeded`：所选来源完成；事件数可以为 0。
+- `partial`：部分来源失败，或所选来源都失败但旧事件缓存仍可用；必须同时看最近成功时间和陈旧程度。
+- `failed`：没有任何成功来源且没有可接受的事件缓存。
+- `skipped`：固定时点与交易日历不匹配；不会推进游标。
+- “已检查 N/M”说明 N 只股票已有本轮覆盖证据。`N=M` 且事件为 0 是可信零结果；`N<M` 才是覆盖未完成。
+- “未配置”“不可用”和“检查中”是不同状态；存在旧事件不等于当前来源健康。
+
+### GitHub Actions 状态与恢复
+
+`.github/workflows/news-refresh.yml` 会尝试恢复最近一次成功运行的脱敏状态，导入后执行固定或增量刷新，再导出公开状态。`northstar-news-state-*` 与安全运行报告的保留期均为 30 天。公开状态删除私人持仓标记，不包含密钥、环境变量或完整文章；它仅供后续 Actions 延续游标与公开事件历史，不会自动下载到本机或同步到 iPhone。
+
+恢复顺序：
+
+1. **单源/部分来源失败**：不要删库或重置游标；保留旧事件，等待 `retry_after`/熔断恢复后再手动刷新。
+2. **artifact 过期或不存在**：恢复脚本会跳过过期产物。Actions 的 `--bootstrap-live-universe` 会重新生成 live 数据快照与筛股股票池再开始新的新闻历史；已过期且无备份的历史不会被伪造或自动找回。
+3. **Alpaca 凭据存在但新闻不可用**：这通常是 Market Data News entitlement 或套餐边界，不是“已配置”等于“可用”。保留其他来源，核对 Alpaca 账户权限；不要把 IEX 行情权限当成 News 权限。
+4. **AI 返回格式错误**：事件照常显示，AI 状态记录安全的 `invalid_ai_response`。同一事件版本、提示版本和模型标识的失败记录不会被覆盖；修正端点后由新事件版本、模型标识或提示版本产生新分析，当前没有就地覆盖重试入口。不要跳过结构校验。
+5. **首次 live 股票池不存在**：本地先执行 `make live`；Actions 使用受控的 `--bootstrap-live-universe`。若基础日线刷新失败，新闻任务应失败而不是用空股票池声称完成。
+
+新闻中心不写量化因子、筛股排名、目标仓位、信号或订单。恢复新闻状态时也只允许新闻表和新闻游标变化。
+
 ## TradingAgents 独立环境
 
 “AI 投研”调用固定在 `third_party/tradingagents` 的 TradingAgents 0.3.1。它的 LangChain、LangGraph 和各模型 SDK 不会安装到 Northstar 主后端环境；首次使用时在项目根目录创建独立环境：
@@ -110,6 +171,7 @@ npm --prefix frontend audit
 - Alpaca 断线：QuoteHub 以 1/2/4/8/16/30 秒上限退避重连；若已配置 Twelve Data，监控值会降级为 REST 延迟报价。网页保留价格并明确显示“延迟/已过期”，不隐藏内容。
 - SEC 403/429：检查 User-Agent 是否包含真实联系邮箱，停止并发抓取，等待访问恢复。SEC 官方总上限是每秒 10 次，本项目节奏更保守。
 - schema_changed：停止把新响应提升为有效快照，查看 `GET /api/v1/providers/status` 后升级映射与测试；不要靠跳过校验强行写库。
+- 新闻来源的 `schema_changed` 或单条异常数据：原响应不会直接进入可见事件，安全字段进入隔离记录；其余来源继续，运行按真实结果标记 `partial` 或 `failed`。
 
 免费行情刷新失败时，网页会继续保留演示模式；旧的有效 live 快照也不会被半成品覆盖。若端口占用，先检查 8000 和 5173 的既有进程。运行数据可整体备份 `runtime/`，其中 SQLite 保存元数据和最新报价，`snapshots/` 保存 Parquet 和校验清单。
 
@@ -125,3 +187,5 @@ NORTHSTAR_LIVE_SMOKE=1 backend/.venv/bin/pytest \
 它检查一个 AAPL Alpaca 行情、一个 Twelve Data 收盘价、一个 SEC Company Fact 结果和一组 Treasury 利率，且不打印凭据。默认测试套件会跳过它。
 
 当前配置用于个人研究原型，不构成投资建议，也不授予向客户展示或再分发数据的权利。进入私募、投顾或商业 SaaS 阶段前，应另行采购全市场 SIP、点时基本面、公司行动和退市数据，确认展示/缓存/再分发授权，并建立独立的下单、盘前盘后、熔断、审计和人工复核机制。
+
+新闻同样保留 provider、原媒体署名、原文链接和短摘录；默认不保存完整付费文章。抓取许可、摘录长度、缓存期限、客户端展示和再分发权必须逐来源核对。进入私募、投顾、客户报告或商业产品阶段时，即使免费个人研究仍能访问，也必须重新进行许可证、专业使用、数据出境、投资建议与人工复核审查。

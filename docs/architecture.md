@@ -11,7 +11,7 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
                  │
  FastAPI routes + RunManager + QuoteHub
                  │
- application services (coordinator, screen, portfolio, alerts)
+ application services (data, screen, portfolio, news, alerts)
                  │
  pure domain modules (factors, scoring, risk, backtest)
                  │
@@ -20,6 +20,14 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
  ┌──────────── daily snapshot ────────────┐  ┌── intraday ──┐
  Yahoo bars · Nasdaq listings · SEC facts   Alpaca IEX stream
  US Treasury rates · Twelve close check     Twelve REST fallback
+
+ fixed slots / online incremental ──> nine news adapters
+                 │
+          NewsRunCoordinator
+                 │
+ source items ──> normalize / resolve / cluster / importance / optional AI
+                 │
+     versioned news events + audit state in SQLite
 ```
 
 量化计算不依赖 FastAPI 或 React，可以由 CLI、测试、未来任务队列和原生客户端重复调用。`demo` 与 `live` 在数据库记录、快照目录、API 查询参数和信号清单中都有显式模式，不允许混算。
@@ -40,6 +48,16 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
 
 `GET /api/v1/providers/status` 是唯一的数据源健康合同，只返回配置布尔值、状态、来源时间和安全说明，不返回密钥。`NORTHSTAR_E2E_QUOTES=1` 只用于自动化测试，正式容器在未显式设置时永远不会选择测试行情源。
 
+## 新闻与事件边界
+
+新闻中心以最新成功筛股股票池为覆盖边界；新股票池不可用时，明确回退到上一份成功版本。九个适配器只负责分页、游标、预算和来源错误，随后由确定性流水线完成结构校验、股票关联、聚类、事件分类和重要性计算。可安全摘取字段的逐条异常记录进入隔离区，整页结构异常则使该来源运行失败；同一事件的来源、版本、冲突标记、重要性贡献以及 AI 的模型/提示/输入事件版本均可追溯。
+
+来源失败不会先清空事件：部分来源成功时运行是 `partial`，全部所选来源失败但仍有可用事件缓存时也保留旧事件并明确显示部分可用与陈旧时间。`symbols_checked` 表示来源实际检查过的股票数；已检查且没有命中新闻是成功的零结果，`symbols_pending` 才表示覆盖缺口。
+
+`AIEnrichmentService` 只消费确定性事件并追加结构化分析。无模型、模型失败或返回结构错误都不会阻断基础事件；低置信度关联进入复核边界。新闻和新闻 AI 没有写入筛股、因子研究、排名、组合目标、信号或订单的端口，系统本身也没有券商订单表或执行服务。
+
+本机状态保存在 `runtime/quant.sqlite3`，包含新闻来源、事件、游标、运行与隔离记录。GitHub Actions 只在运行间导入/导出脱敏的公开状态，并将 artifact 保留 30 天；它不包含私人持仓，也不会把云端状态同步回笔记本、iPhone 或未来 macOS 客户端。多设备同步仍是未实现能力。
+
 ## 客户端演进
 
-网页使用四个一级信息域：今日决策、股票筛选、我的持仓、策略研究。iPhone 可以沿用底部四标签；macOS 可以沿用当前顶部导航或改为侧栏。图表、风险解释和研究清单都通过稳定数据合同传输，原生端只负责交互与展示。
+网页桌面端使用今日决策、股票筛选、我的持仓、策略研究、新闻事件和 AI 投研六个一级入口。iPhone 保持“决策、筛选、持仓、研究、更多”五个底部入口，新闻事件与 AI 投研放在“更多”内；macOS 可以沿用顶部导航或改为侧栏。图表、风险解释、事件详情和研究清单都通过稳定数据合同传输，原生端只负责交互与展示。

@@ -36,17 +36,46 @@ test("@desktop demo supports decisions screening stock portfolio and research", 
 
 test("@iphone layout keeps primary navigation usable without horizontal page overflow", async ({ page }) => {
   await page.goto("/today");
-  await expect(page.locator(".mobile-navigation")).toBeVisible();
-  await page.getByRole("link", { name: "筛选股票" }).last().click();
+  const mobileNavigation = page.getByRole("navigation", { name: "移动主导航" });
+  await expect(mobileNavigation).toBeVisible();
+  await mobileNavigation.getByRole("link", { name: "筛选" }).click();
   await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
   const overflows = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth);
   expect(overflows).toBe(false);
 
-  await page.getByRole("link", { name: "我的持仓" }).last().click();
+  await mobileNavigation.getByRole("link", { name: "持仓" }).click();
   await expect(page.getByRole("tab", { name: "手动填写" })).toBeVisible();
   await expect(page.getByLabel("第 1 行股票代码")).toBeVisible();
   const portfolioOverflows = await page.evaluate(
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
   );
   expect(portfolioOverflows).toBe(false);
+});
+
+test("@desktop News and Event Center refresh leaves screening factors and ranking unchanged", async ({ page }) => {
+  await page.goto("/screening");
+  await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
+  const screeningRows = page.locator(".screening-table tbody tr");
+  await expect(screeningRows).toHaveCount(60);
+  const stableScreening = () => screeningRows.evaluateAll((rows) => rows.map((row) =>
+    Array.from(row.querySelectorAll("td"))
+      .filter((_, index) => index !== 8)
+      .map((cell) => cell.textContent?.trim() ?? ""),
+  ));
+  const before = await stableScreening();
+
+  await page.getByRole("link", { name: "新闻事件" }).first().click();
+  await expect(page.getByRole("heading", { name: "新闻与事件" })).toBeVisible();
+  await page.getByRole("button", { name: "全部事件" }).click();
+  await expect(page.getByTestId("news-event-card")).toHaveCount(6);
+
+  const refresh = page.getByRole("button", { name: "手动刷新" });
+  await refresh.click();
+  await expect(refresh).toBeEnabled({ timeout: 90_000 });
+  await expect(page.getByTestId("news-event-card")).toHaveCount(6);
+
+  await page.getByRole("link", { name: "筛选股票" }).first().click();
+  await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
+  await expect(screeningRows).toHaveCount(60);
+  expect(await stableScreening()).toEqual(before);
 });

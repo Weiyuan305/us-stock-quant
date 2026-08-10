@@ -10,10 +10,14 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 - 市场环境、持仓集中度、相关性、风险贡献和调仓建议；
 - 月频价格基线回测、因子实验、不可变实验账本和模拟信号日记；
 - 独立接入 TradingAgents 0.3.1 的“AI 投研”单股多智能体分析，原生报告不会改写量化评分或持仓决策；
+- 新闻与事件中心覆盖完整筛股股票池，聚合九类免费来源并保留来源、版本、覆盖、隔离和重要性审计；
+- 交易日八个美东固定时点、非交易日一次快照，以及 API 在线时按游标运行的有界增量采集；
 - 确定性的离线演示数据，以及 Yahoo Finance、Nasdaq Trader、SEC EDGAR、美国财政部、Alpaca IEX 与 Twelve Data 组成的可审计免费数据链路；
 - 最多 30 只股票的免费实时监控、来源健康状态、降级行情和风险提醒，榜单分数仍只由已确认的日线快照决定。
 
 系统不连接券商，不自动下单，也不承诺收益。当前免费数据配置仅面向个人研究，不能等同于全市场 SIP 行情；当前基本面不能用于历史回测。历史成分股参考仍可能缺少已退市证券的完整价格历史，报告会明确显示覆盖率。用于客户展示、私募或其他商业用途前，必须重新确认并采购相应的数据展示、再分发和专业使用授权。
+
+新闻和新闻 AI 同样是只读研究证据：它们不会改写四组因子、筛股排名、目标仓位、信号或订单。零新闻在股票池已检查完成时是有效结果；来源失败时页面保留上一批事件并明确显示部分可用或陈旧状态。
 
 ## 本地环境
 
@@ -43,6 +47,8 @@ make web
 
 完全零密钥时仍可使用演示数据以及 Yahoo、Nasdaq Trader、美国财政部日线链路。注册免费的 [Alpaca Basic](https://alpaca.markets/) 和 [Twelve Data Basic](https://twelvedata.com/) 后，把密钥只写入本地 `.env`，即可启用 IEX 实时行情和备用报价；SEC 只要求在 `SEC_USER_AGENT` 中填写“应用名 联系邮箱”。详细配置和限流恢复见 [运行与维护](docs/operations.md)。
 
+新闻中心的离线演示固定生成 6 条可追溯事件。live 模式可组合 Alpaca News、SEC、Finnhub、Marketaux、Alpha Vantage、GDELT、Yahoo News、Federal Reserve RSS 与 openFDA；前五个需配置（SEC 只需可联系的 User-Agent，其余四个需要免费 key/凭据），后四个无需 key。九源用途、环境变量、内部请求预算、固定/增量时间表、GitHub Actions 30 天脱敏状态和恢复步骤见 [新闻与事件中心配置](docs/operations.md#新闻与事件中心配置)，处理与许可边界见 [新闻数据方法](docs/data-methodology.md#新闻数据方法)。
+
 “AI 投研”使用 `third_party/tradingagents` 中固定版本的原生 TradingAgents 引擎和独立 Python 环境。模型供应商、模型名称与 API key 继续按 TradingAgents 原生环境变量配置，Northstar 页面不接收或保存密钥。安装与状态检查见 [TradingAgents 独立环境](docs/operations.md#tradingagents-独立环境)。
 
 ## 数据原则
@@ -53,8 +59,11 @@ make web
 - 新快照先写入暂存区，校验通过后原子提升，失败时保留上一份有效快照；
 - 实时价格只更新观察与风险提示，不会在盘中悄悄重排已发布的选股结果；
 - 实验、信号及其事后结果不可修改或删除，研究备注单独追加。
+- 新闻来源、聚类事件和 AI 分析按版本追加；异常记录隔离，新闻域没有量化或下单写入口。
 
 产品与技术设计见 [`docs/superpowers/specs/2026-08-06-us-stock-quant-mvp-design.md`](docs/superpowers/specs/2026-08-06-us-stock-quant-mvp-design.md)，逐项实现计划见 [`docs/superpowers/plans/2026-08-06-us-stock-quant-mvp.md`](docs/superpowers/plans/2026-08-06-us-stock-quant-mvp.md)。
+
+新闻与事件中心设计见 [`docs/superpowers/specs/2026-08-07-news-event-center-design.md`](docs/superpowers/specs/2026-08-07-news-event-center-design.md)。
 
 进一步说明：
 
