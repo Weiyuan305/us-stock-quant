@@ -34,9 +34,25 @@ const mobileDestinations = [
 
 const validRoutes = new Set([...(desktopDestinations.map(({ to }) => to)), "/more"]);
 
+const locationSubscribers = new Set<() => void>();
+
+function notifyLocationSubscribers() {
+  locationSubscribers.forEach((subscriber) => subscriber());
+}
+
 function subscribeToLocation(callback: () => void) {
-  window.addEventListener("popstate", callback);
-  return () => window.removeEventListener("popstate", callback);
+  const attachListener = locationSubscribers.size === 0;
+  locationSubscribers.add(callback);
+  if (attachListener) window.addEventListener("popstate", notifyLocationSubscribers);
+  let subscribed = true;
+  return () => {
+    if (!subscribed) return;
+    subscribed = false;
+    locationSubscribers.delete(callback);
+    if (locationSubscribers.size === 0) {
+      window.removeEventListener("popstate", notifyLocationSubscribers);
+    }
+  };
 }
 
 function storedMode(): DataMode {

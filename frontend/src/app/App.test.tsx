@@ -1,8 +1,8 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
 import { ApiProvider } from "./ApiProvider";
-import { App } from "./App";
+import { App, AppLink } from "./App";
 
 function renderApp(pathname: string) {
   window.history.replaceState({}, "", pathname);
@@ -27,6 +27,27 @@ function activeLabels(navigation: HTMLElement, hidden = false) {
 afterEach(() => cleanup());
 
 describe("App navigation", () => {
+  it("shares one global popstate listener across AppLink subscribers", () => {
+    window.history.replaceState({}, "", "/today");
+    const addListener = vi.spyOn(window, "addEventListener");
+    const removeListener = vi.spyOn(window, "removeEventListener");
+    const view = render(
+      <>
+        <AppLink to="/today">今日</AppLink>
+        <AppLink to="/news">新闻</AppLink>
+      </>,
+    );
+
+    expect(addListener.mock.calls.filter(([type]) => type === "popstate")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("link", { name: "新闻" }));
+    expect(screen.getByRole("link", { name: "新闻" })).toHaveAttribute("aria-current", "page");
+
+    view.unmount();
+    expect(removeListener.mock.calls.filter(([type]) => type === "popstate")).toHaveLength(1);
+    addListener.mockRestore();
+    removeListener.mockRestore();
+  });
+
   it("renders exact independent desktop and mobile destination sets", () => {
     renderApp("/today");
 

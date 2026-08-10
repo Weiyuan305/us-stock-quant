@@ -579,6 +579,8 @@ describe("ApiClient", () => {
             progress: 1,
             result_id: "news-run-1",
             error: null,
+            api_key: "must-not-survive",
+            raw_payload: { secret: "must-not-survive" },
           });
         }
         return jsonResponse(pageJson);
@@ -606,12 +608,14 @@ describe("ApiClient", () => {
       await client.newsRuns(controller.signal);
       const refreshing = client.refreshNews(["sec", "finnhub"]);
       await vi.runAllTimersAsync();
-      await expect(refreshing).resolves.toMatchObject({
+      const refreshed = await refreshing;
+      expect(refreshed).toMatchObject({
         id: "generic-news-run",
         kind: "news_refresh",
         state: "succeeded",
         result_id: "news-run-1",
       });
+      expect(JSON.stringify(refreshed)).not.toMatch(/api_key|raw_payload|secret/i);
 
       const calls = fetcher.mock.calls;
       expect(calls[0][0]).toBe(
@@ -665,5 +669,118 @@ describe("ApiClient", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("sanitizes failed news refresh details before exposing ApiError", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ run_id: "failed-news", state: "queued" }, 202))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: "failed-news",
+            kind: "news_refresh",
+            state: "failed",
+            progress: 1,
+            result_id: null,
+            error: {
+              code: "run_failed",
+              message: "The background operation failed.",
+              details: {
+                api_key: "must-not-survive",
+                raw_payload: { secret: "must-not-survive" },
+              },
+              retryable: false,
+              secret: "must-not-survive",
+            },
+            api_key: "must-not-survive",
+          }),
+        );
+      const client = new ApiClient("", fetcher, 10);
+
+      const settled = client.refreshNews().catch((reason: unknown) => reason);
+      await vi.runAllTimersAsync();
+      const error = await settled;
+
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({
+        status: 409,
+        code: "run_failed",
+        message: "The background operation failed.",
+        details: {},
+        retryable: false,
+      });
+      expect(JSON.stringify(error)).not.toMatch(/api_key|raw_payload|secret/i);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects non-object failed news refresh details", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ run_id: "invalid-news", state: "queued" }, 202))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            id: "invalid-news",
+            kind: "news_refresh",
+            state: "failed",
+            progress: 1,
+            result_id: null,
+            error: {
+              code: "run_failed",
+              message: "The background operation failed.",
+              details: "unsafe detail",
+              retryable: false,
+            },
+          }),
+        );
+      const client = new ApiClient("", fetcher, 10);
+
+      const settled = client.refreshNews().catch((reason: unknown) => reason);
+      await vi.runAllTimersAsync();
+
+      await expect(settled).resolves.toMatchObject({
+        status: 500,
+        code: "invalid_response",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts AI summary limits by Unicode code points", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ...detailJson,
+          ai_analysis: {
+            ...detailJson.ai_analysis,
+            analysis: { ...analysisPayloadJson, summary_zh: "😀".repeat(800) },
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ...detailJson,
+          ai_analysis: {
+            ...detailJson.ai_analysis,
+            analysis: { ...analysisPayloadJson, summary_zh: "😀".repeat(801) },
+          },
+        }),
+      );
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.newsEvent("event-800")).resolves.toMatchObject({
+      ai_analysis: { analysis: { summary_zh: "😀".repeat(800) } },
+    });
+    await expect(client.newsEvent("event-801")).rejects.toMatchObject({
+      status: 500,
+      code: "invalid_response",
+    });
   });
 });

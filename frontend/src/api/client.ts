@@ -359,7 +359,7 @@ function decodeNonblankStrings(value: unknown, label: string, maximum: number): 
 function decodeNewsAnalysisPayload(value: unknown): NewsAnalysisPayload {
   requiredObject(value, "news analysis payload");
   const summary = requiredString(value.summary_zh, "news analysis payload.summary_zh");
-  if (!summary.trim() || summary.length > 800) {
+  if (!summary.trim() || [...summary].length > 800) {
     throw new ApiError(500, "invalid_response", "news analysis payload.summary_zh is invalid.");
   }
   return {
@@ -611,7 +611,7 @@ function decodeGenericRun(value: unknown): Run {
     error = {
       code: requiredString(value.error.code, "run.error.code"),
       message: requiredString(value.error.message, "run.error.message"),
-      details: value.error.details,
+      details: {},
       retryable: requiredBoolean(value.error.retryable, "run.error.retryable"),
     };
   }
