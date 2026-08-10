@@ -6,9 +6,13 @@ import json
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 import us_stock_quant.cli as cli_module
 import us_stock_quant.infrastructure.news_state_exchange as exchange_module
+from us_stock_quant.api.errors import install_error_handlers
+from us_stock_quant.api.routes.news import router as news_router
 from us_stock_quant.application.container import Container
 from us_stock_quant.application.news_universe import NewsUniverseUnavailableError
 from us_stock_quant.cli import main
@@ -275,6 +279,104 @@ def test_import_accepts_fixed_generic_failed_analysis(tmp_path: Path) -> None:
 
         imported = target.news.import_state(archive)
         assert imported["record_count"] == len(lines) - 1
+    finally:
+        source.close()
+        target.close()
+
+
+@pytest.mark.parametrize(
+    "reasons",
+    [
+        ["not-an-object"],
+        [{"rule": "official", "points": 10}],
+        [{"rule": "official", "points": 10, "reason": "Official", "extra": "field"}],
+        [{"rule": 1, "points": True, "reason": ""}],
+    ],
+)
+def test_import_rejects_malformed_importance_reasons_before_transaction(
+    tmp_path: Path,
+    reasons: list[object],
+) -> None:
+    source = Container.for_demo(tmp_path / "source", inline_runs=True)
+    target = Container.for_demo(tmp_path / "target", inline_runs=True)
+    archive = tmp_path / "malformed-reasons.jsonl.gz"
+    try:
+        _seed_news(source)
+        source.news.export_state(archive, public=False)
+        lines = _read_archive(archive)
+        record = next(item for item in lines if item["type"] == "event")
+        record["data"]["importance_reasons_json"] = reasons  # type: ignore[index]
+        _rehash_record(record)
+        _write_archive(archive, lines)
+
+        with pytest.raises(ValueError, match="importance"):
+            target.news.import_state(archive)
+        assert target.news_repository.visible_event_count() == 0
+        assert target.news_repository.latest_universe(DataMode.DEMO) is None
+    finally:
+        source.close()
+        target.close()
+
+
+@pytest.mark.parametrize(
+    "providers",
+    [
+        ["unknown-provider"],
+        ["demo", "demo"],
+        [1],
+        [],
+    ],
+)
+def test_import_rejects_invalid_requested_providers_before_transaction(
+    tmp_path: Path,
+    providers: list[object],
+) -> None:
+    source = Container.for_demo(tmp_path / "source", inline_runs=True)
+    target = Container.for_demo(tmp_path / "target", inline_runs=True)
+    archive = tmp_path / "invalid-requested-providers.jsonl.gz"
+    try:
+        _seed_news(source)
+        source.news.export_state(archive, public=False)
+        lines = _read_archive(archive)
+        record = next(item for item in lines if item["type"] == "run")
+        record["data"]["requested_providers_json"] = providers  # type: ignore[index]
+        _rehash_record(record)
+        _write_archive(archive, lines)
+
+        with pytest.raises(ValueError, match="provider"):
+            target.news.import_state(archive)
+        assert target.news_repository.visible_event_count() == 0
+        assert target.news_repository.latest_universe(DataMode.DEMO) is None
+    finally:
+        source.close()
+        target.close()
+
+
+def test_private_archive_is_readable_through_service_and_api_dtos(tmp_path: Path) -> None:
+    source = Container.for_demo(tmp_path / "source", inline_runs=True)
+    target = Container.for_demo(tmp_path / "target", inline_runs=True)
+    archive = tmp_path / "private-readable.jsonl.gz"
+    try:
+        _seed_news(source)
+        source.news.export_state(archive, public=False)
+        target.news.import_state(archive)
+
+        service_events = target.news.list_events(mode=DataMode.DEMO)
+        service_runs = target.news.runs(mode=DataMode.DEMO)
+        assert service_events["items"]
+        assert service_runs["items"]
+
+        app = FastAPI()
+        app.state.container = target
+        app.include_router(news_router)
+        install_error_handlers(app)
+        with TestClient(app) as client:
+            events = client.get("/api/v1/news/events?mode=demo")
+            runs = client.get("/api/v1/news/runs?mode=demo")
+        assert events.status_code == 200
+        assert runs.status_code == 200
+        assert events.json()["items"][0]["id"] == service_events["items"][0]["id"]
+        assert runs.json()["items"][0]["id"] == service_runs["items"][0]["id"]
     finally:
         source.close()
         target.close()

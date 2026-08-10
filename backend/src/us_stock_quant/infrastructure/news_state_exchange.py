@@ -21,8 +21,9 @@ from sqlalchemy.orm import Session
 
 from us_stock_quant.application.news_ai import NewsAnalysisPayload
 from us_stock_quant.application.news_processing import classify_importance
-from us_stock_quant.domain.news import NewsImportance
+from us_stock_quant.domain.news import ImportanceContribution, NewsImportance
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.news_provider_base import PROVIDER_DISPLAY_ORDER
 from us_stock_quant.infrastructure.orm import (
     NewsAiAnalysisORM,
     NewsEventORM,
@@ -222,6 +223,7 @@ _ANALYSIS_ERROR_PAIRS = frozenset(
     }
 )
 _RUN_FAILURE_STATES = frozenset({"failed", "unavailable", "rate_limited", "degraded"})
+_PROVIDER_NAMES = frozenset((*PROVIDER_DISPLAY_ORDER, "demo"))
 _PROVIDER_REASON_CODES = frozenset(
     {
         "calendar_closed",
@@ -416,6 +418,34 @@ def _validate_provider_error(value: object) -> None:
     status_code = value.get("status_code")
     if "status_code" in value and (type(status_code) is not int or not 100 <= status_code <= 599):
         raise ValueError("archive provider error is invalid")
+
+
+def _validate_importance_reasons(value: object) -> None:
+    if not isinstance(value, list):
+        raise ValueError("archive event importance reasons are invalid")
+    for item in value:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"rule", "points", "reason"}
+            or type(item["rule"]) is not str
+            or type(item["points"]) is not int
+            or type(item["reason"]) is not str
+        ):
+            raise ValueError("archive event importance reasons are invalid")
+        try:
+            ImportanceContribution(item["rule"], item["points"], item["reason"])
+        except ValueError as error:
+            raise ValueError("archive event importance reasons are invalid") from error
+
+
+def _validate_requested_providers(value: object) -> None:
+    if (
+        not isinstance(value, list)
+        or not value
+        or any(type(provider) is not str or provider not in _PROVIDER_NAMES for provider in value)
+        or len(value) != len(set(value))
+    ):
+        raise ValueError("archive requested providers are invalid")
 
 
 def _dt(value: object, field: str, *, optional: bool = False) -> datetime | None:
@@ -928,6 +958,7 @@ class NewsStateExchange:
                 or not isinstance(data["importance_reasons_json"], list)
             ):
                 raise ValueError("archive event is invalid")
+            _validate_importance_reasons(data["importance_reasons_json"])
         elif kind == "event_symbol":
             confidence = data["confidence"]
             if (
@@ -939,12 +970,9 @@ class NewsStateExchange:
         elif kind == "analysis":
             _validate_analysis(data)
         elif kind == "run":
-            if (
-                data["generic_run_id"] is not None
-                or data["mode"] not in {"demo", "live"}
-                or not isinstance(data["requested_providers_json"], list)
-            ):
+            if data["generic_run_id"] is not None or data["mode"] not in {"demo", "live"}:
                 raise ValueError("archive run is invalid")
+            _validate_requested_providers(data["requested_providers_json"])
             _validate_run_error(data["error_summary_json"])
         elif kind == "provider_run":
             _validate_provider_error(data["error_json"])
