@@ -187,6 +187,11 @@ def test_three_source_failure_preserves_the_previous_live_event_cache(
         before = container.news.list_events(mode=DataMode.LIVE, limit=50)["items"]
         assert seeded.status is NewsRunStatus.SUCCEEDED
         assert len(before) == 1
+        detail_before = container.news.event_detail(before[0]["id"], mode=DataMode.LIVE)
+        assert detail_before is not None
+        assert detail_before["sources"]
+        assert detail_before["versions"]
+        assert detail_before["symbols"]
 
         failure = ProviderError("offline source unavailable", retryable=False)
         _install_registry(
@@ -204,6 +209,7 @@ def test_three_source_failure_preserves_the_previous_live_event_cache(
             slot="acceptance-three-source-failure",
         )
         after = container.news.list_events(mode=DataMode.LIVE, limit=50)["items"]
+        detail_after = container.news.event_detail(after[0]["id"], mode=DataMode.LIVE)
         status = container.news.status(DataMode.LIVE)
 
         assert failed_refresh.status is NewsRunStatus.PARTIAL
@@ -212,7 +218,8 @@ def test_three_source_failure_preserves_the_previous_live_event_cache(
             "gdelt": "unavailable",
             "yahoo": "unavailable",
         }
-        assert [item["id"] for item in after] == [item["id"] for item in before]
+        assert after == before
+        assert detail_after == detail_before
         assert status["event_count"] == 1
         assert status["last_successful_snapshot"] is not None
     finally:

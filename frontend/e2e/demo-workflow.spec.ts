@@ -1,4 +1,59 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function refreshNewsAndWaitForSuccess(page: Page): Promise<string> {
+  const refresh = page.getByRole("button", { name: "手动刷新" });
+  const acceptedResponsePromise = page.waitForResponse((response) =>
+    response.request().method() === "POST"
+      && new URL(response.url()).pathname === "/api/v1/news/refresh",
+  );
+  await refresh.click();
+  const acceptedResponse = await acceptedResponsePromise;
+  if (acceptedResponse.status() !== 202) {
+    throw new Error(`Expected news refresh HTTP 202, received ${acceptedResponse.status()}.`);
+  }
+  const accepted: unknown = await acceptedResponse.json();
+  if (!isRecord(accepted) || typeof accepted.run_id !== "string" || !accepted.run_id.trim()) {
+    throw new Error("News refresh response did not contain a valid run_id.");
+  }
+  if (accepted.state !== "queued") {
+    throw new Error("News refresh response was not queued.");
+  }
+  const runId = accepted.run_id;
+  const terminalResponse = await page.waitForResponse(async (response) => {
+    if (
+      response.request().method() !== "GET"
+      || new URL(response.url()).pathname !== `/api/v1/runs/${encodeURIComponent(runId)}`
+    ) return false;
+    if (response.status() !== 200) return true;
+    const payload: unknown = await response.json().catch(() => null);
+    return isRecord(payload) && (payload.state === "succeeded" || payload.state === "failed");
+  }, { timeout: 90_000 });
+  if (terminalResponse.status() !== 200) {
+    throw new Error(`News refresh run ${runId} returned HTTP ${terminalResponse.status()}.`);
+  }
+  const terminal: unknown = await terminalResponse.json();
+  if (
+    !isRecord(terminal)
+    || terminal.id !== runId
+    || typeof terminal.kind !== "string"
+    || typeof terminal.progress !== "number"
+    || !Number.isFinite(terminal.progress)
+    || !(terminal.result_id === null || typeof terminal.result_id === "string")
+    || !(terminal.error === null || isRecord(terminal.error))
+  ) {
+    throw new Error(`News refresh run ${runId} returned an invalid terminal contract.`);
+  }
+  if (terminal.state !== "succeeded") {
+    throw new Error(`News refresh run ${runId} finished as ${String(terminal.state)}.`);
+  }
+  await expect(refresh).toBeEnabled({ timeout: 90_000 });
+  await expect(page.locator(".news-page").getByRole("alert")).toHaveCount(0);
+  return runId;
+}
 
 test("@desktop demo supports decisions screening stock portfolio and research", async ({ page }) => {
   await page.goto("/today");
@@ -69,13 +124,32 @@ test("@desktop News and Event Center refresh leaves screening factors and rankin
   await page.getByRole("button", { name: "全部事件" }).click();
   await expect(page.getByTestId("news-event-card")).toHaveCount(6);
 
-  const refresh = page.getByRole("button", { name: "手动刷新" });
-  await refresh.click();
-  await expect(refresh).toBeEnabled({ timeout: 90_000 });
+  await refreshNewsAndWaitForSuccess(page);
   await expect(page.getByTestId("news-event-card")).toHaveCount(6);
 
   await page.getByRole("link", { name: "筛选股票" }).first().click();
   await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
   await expect(screeningRows).toHaveCount(60);
   expect(await stableScreening()).toEqual(before);
+});
+
+test("@desktop News and Event Center refresh guard rejects a non-202 response", async ({ page }) => {
+  await page.goto("/news");
+  await page.route("**/api/v1/news/refresh", async (route) => {
+    await route.fulfill({
+      status: 503,
+      contentType: "application/json",
+      body: JSON.stringify({
+        error: {
+          code: "acceptance_fault",
+          message: "Injected acceptance fault.",
+          details: {},
+          retryable: false,
+        },
+      }),
+    });
+  });
+
+  await expect(refreshNewsAndWaitForSuccess(page)).rejects.toThrow(/202/);
+  await expect(page.getByRole("alert")).toBeVisible();
 });

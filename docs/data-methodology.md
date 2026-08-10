@@ -21,7 +21,7 @@ S&P 500 历史成员参考固定到 `fja05680/sp500` 的提交 `c31ac3cc56f28cf9
 
 ## 新闻数据方法
 
-新闻与行情是两条独立证据链。新闻中心使用 Alpaca News、SEC EDGAR、Finnhub、Marketaux、Alpha Vantage、GDELT、Yahoo Finance News、Federal Reserve RSS 和 openFDA 九类来源；每条可见事件至少保留 provider、原媒体/机构名称、原文 URL、原发布时间、首次抓取时间和短摘录。默认不复制完整文章，来源署名和链接不能因聚类而丢失。
+新闻与行情是两条独立证据链。新闻中心使用 Alpaca News、SEC EDGAR、Finnhub、Marketaux、Alpha Vantage、GDELT、Yahoo Finance News、Federal Reserve RSS 和 openFDA 九类来源；每条可见事件至少保留 provider、原媒体/机构名称、原文 URL、原发布时间和首次抓取时间。来源提供摘要时仅保留有界短摘录，不保证每条来源都有摘要，也不保存全文；来源署名和链接不能因聚类而丢失。
 
 处理顺序为：来源结构校验 → URL/字段规范化 → 股票代码、法定名称、别名和 CIK 关联 → 原始 ID、规范化 URL、标题指纹、股票集合和时间窗口聚类 → 事件分类 → 确定性重要性规则。无效 URL、未来时间、异常结构和不能安全持久化的记录进入隔离区；它们不会被当作零新闻，也不会污染可见时间线。
 
