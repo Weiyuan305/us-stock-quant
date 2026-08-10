@@ -218,6 +218,32 @@ def test_incremental_cadence_order_boundaries_missing_and_future() -> None:
     assert due == ("sec", "yahoo", "finnhub", "federal_reserve")
 
 
+@pytest.mark.parametrize(
+    ("provider", "cadence"),
+    [
+        ("sec", timedelta(minutes=15)),
+        ("gdelt", timedelta(minutes=45)),
+        ("yahoo", timedelta(minutes=45)),
+        ("finnhub", timedelta(minutes=60)),
+        ("marketaux", timedelta(minutes=120)),
+        ("federal_reserve", timedelta(minutes=30)),
+        ("openfda", timedelta(hours=24)),
+    ],
+)
+def test_each_incremental_cadence_has_exact_due_boundary(
+    provider: str,
+    cadence: timedelta,
+) -> None:
+    policy = NewsSchedulePolicy("XNYS")
+    all_current = {name: NOW for name in PROVIDERS}
+
+    exact = {**all_current, provider: NOW - cadence}
+    just_before = {**all_current, provider: NOW - cadence + timedelta(microseconds=1)}
+
+    assert policy.due_incremental_providers(NOW, exact) == (provider,)
+    assert policy.due_incremental_providers(NOW, just_before) == ()
+
+
 def test_due_policy_rejects_naive_now_and_naive_success() -> None:
     policy = NewsSchedulePolicy("XNYS")
 
@@ -336,6 +362,117 @@ async def test_start_stop_are_idempotent_and_leave_no_owned_tasks() -> None:
     await scheduler.stop()
 
     assert first is not None and first.done()
+    assert scheduler._polling_task is None
+    assert scheduler._stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_start_stop_cancels_both_owned_tasks() -> None:
+    entered_sleep = asyncio.Event()
+
+    async def sleep_forever(_seconds: float) -> None:
+        entered_sleep.set()
+        await asyncio.Event().wait()
+
+    scheduler = _scheduler(
+        repository=_Repository({provider: NOW for provider in PROVIDERS}),
+        stream_provider=_StreamProvider(),
+        sleep=sleep_forever,
+    )
+
+    await scheduler.start()
+    polling = scheduler._polling_task
+    streaming = scheduler._stream_task
+    assert polling is not None and streaming is not None
+    await asyncio.wait_for(entered_sleep.wait(), timeout=1)
+
+    await scheduler.stop()
+
+    assert polling.done() and streaming.done()
+    assert scheduler._polling_task is None
+    assert scheduler._stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_stop_reraises_one_child_failure_and_clears_tasks() -> None:
+    scheduler = _scheduler()
+
+    async def fail() -> None:
+        raise RuntimeError("poll failed")
+
+    scheduler._polling_task = asyncio.create_task(fail())
+    await asyncio.sleep(0)
+
+    with pytest.raises(RuntimeError, match="^poll failed$"):
+        await scheduler.stop()
+
+    assert scheduler._polling_task is None
+    assert scheduler._stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_stop_reraises_single_failure_when_other_child_succeeded() -> None:
+    scheduler = _scheduler()
+
+    async def fail() -> None:
+        raise RuntimeError("stream failed")
+
+    async def succeed() -> None:
+        return None
+
+    scheduler._polling_task = asyncio.create_task(succeed())
+    scheduler._stream_task = asyncio.create_task(fail())
+    await asyncio.sleep(0)
+
+    with pytest.raises(RuntimeError, match="^stream failed$"):
+        await scheduler.stop()
+
+    assert scheduler._polling_task is None
+    assert scheduler._stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_stop_aggregates_two_child_failures() -> None:
+    scheduler = _scheduler()
+
+    async def fail(message: str) -> None:
+        raise RuntimeError(message)
+
+    scheduler._polling_task = asyncio.create_task(fail("poll failed"))
+    scheduler._stream_task = asyncio.create_task(fail("stream failed"))
+    await asyncio.sleep(0)
+
+    with pytest.raises(BaseExceptionGroup) as captured:
+        await scheduler.stop()
+
+    assert [str(error) for error in captured.value.exceptions] == [
+        "poll failed",
+        "stream failed",
+    ]
+    assert scheduler._polling_task is None
+    assert scheduler._stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_stop_propagates_caller_cancellation_and_clears_tasks() -> None:
+    scheduler = _scheduler()
+    cleanup_started = asyncio.Event()
+
+    async def slow_cancel() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_started.set()
+            await asyncio.Event().wait()
+
+    scheduler._polling_task = asyncio.create_task(slow_cancel())
+    stop_task = asyncio.create_task(scheduler.stop())
+    await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+
     assert scheduler._polling_task is None
     assert scheduler._stream_task is None
 

@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -597,6 +598,28 @@ class ProviderPageCommitResult:
 
 
 @dataclass(frozen=True, slots=True)
+class StreamRunCommit:
+    run: NewsRunRecord
+    page: ProviderPageCommit
+    provider_run: ProviderRunRecord
+    result: NewsRunResult
+
+    def __post_init__(self) -> None:
+        if self.run.status is not NewsRunStatus.RUNNING or self.run.completed_at is not None:
+            raise ValueError("stream run must start in running state")
+        if self.run.mode is not DataMode.LIVE or self.run.phase is not NewsRunPhase.INCREMENTAL:
+            raise ValueError("stream run must be live incremental")
+        if self.run.requested_providers != ("alpaca",):
+            raise ValueError("stream run provider must be alpaca")
+        if self.provider_run.run_id != self.run.id or self.provider_run.provider != "alpaca":
+            raise ValueError("stream provider audit does not match run")
+        if self.page.cursor.provider != "alpaca" or self.page.cursor.scope != "stream":
+            raise ValueError("stream cursor must be alpaca stream scope")
+        if any(item.run_id != self.run.id for item in self.page.quarantines):
+            raise ValueError("stream quarantine does not match run")
+
+
+@dataclass(frozen=True, slots=True)
 class NewsEventQuery:
     symbol: str | None = None
     importance: NewsImportance | None = None
@@ -989,11 +1012,14 @@ class NewsRepository:
             )
             return self._to_cursor(row) if row is not None else None
 
-    def commit_provider_page(self, commit: ProviderPageCommit) -> ProviderPageCommitResult:
-        """Atomically persist a provider page and advance its cursor."""
+    def _commit_provider_page_session(
+        self,
+        session: Session,
+        commit: ProviderPageCommit,
+    ) -> ProviderPageCommitResult:
         inserted_sources = 0
         inserted_events = 0
-        with self.database.session_factory() as session, session.begin():
+        with nullcontext():
             for item in commit.sources:
                 values = {
                     "id": item.id,
@@ -1145,6 +1171,79 @@ class NewsRepository:
             session.execute(cursor_statement)
 
         return ProviderPageCommitResult(inserted_sources, inserted_events)
+
+    def commit_provider_page(self, commit: ProviderPageCommit) -> ProviderPageCommitResult:
+        """Atomically persist a provider page and advance its cursor."""
+        with self.database.session_factory() as session, session.begin():
+            return self._commit_provider_page_session(session, commit)
+
+    def commit_stream_run(self, command: StreamRunCommit) -> ProviderPageCommitResult:
+        """Persist a complete audited stream item as one transaction."""
+        run = command.run
+        provider = command.provider_run
+        terminal = command.result
+        with self.database.session_factory() as session, session.begin():
+            session.add(
+                NewsIngestionRunORM(
+                    id=run.id,
+                    generic_run_id=run.generic_run_id,
+                    phase=run.phase.value,
+                    mode=run.mode.value,
+                    slot=run.slot,
+                    scheduled_for=run.scheduled_for,
+                    started_at=run.started_at,
+                    completed_at=None,
+                    status=NewsRunStatus.RUNNING.value,
+                    universe_id=run.universe_id,
+                    requested_providers_json=list(run.requested_providers),
+                    source_count=0,
+                    event_count=0,
+                    symbol_count=run.symbol_count,
+                    unmatched_count=run.unmatched_count,
+                    report_id=None,
+                    error_summary_json=None,
+                )
+            )
+            session.flush()
+            inserted = self._commit_provider_page_session(session, command.page)
+            session.add(
+                NewsProviderRunItemORM(
+                    run_id=provider.run_id,
+                    provider=provider.provider,
+                    status=provider.status,
+                    requests_used=provider.requests_used,
+                    items_received=provider.items_received,
+                    items_added=inserted.source_count,
+                    symbols_polled=provider.symbols_polled,
+                    symbols_pending=provider.symbols_pending,
+                    cursor_before=provider.cursor_before,
+                    cursor_after=provider.cursor_after,
+                    last_success_at=provider.last_success_at,
+                    retry_after=provider.retry_after,
+                    error_json=_copy_safe_error(provider.error),
+                )
+            )
+            session.flush()
+            outcome = session.execute(
+                update(NewsIngestionRunORM)
+                .where(
+                    NewsIngestionRunORM.id == run.id,
+                    NewsIngestionRunORM.status == NewsRunStatus.RUNNING.value,
+                )
+                .values(
+                    status=terminal.status.value,
+                    completed_at=terminal.completed_at,
+                    source_count=inserted.source_count,
+                    event_count=inserted.event_count,
+                    symbol_count=terminal.symbol_count,
+                    unmatched_count=terminal.unmatched_count,
+                    report_id=terminal.report_id,
+                    error_summary_json=_copy_safe_error(terminal.error_summary),
+                )
+            )
+            if outcome.rowcount != 1:
+                raise ValueError("news run is not running")
+        return inserted
 
     def latest_event_candidates(
         self, *, since: datetime, until: datetime, limit: int = 5000

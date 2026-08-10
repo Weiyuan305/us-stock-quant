@@ -193,21 +193,20 @@ class NewsIncrementalScheduler:
         tasks = tuple(task for task in (self._polling_task, self._stream_task) if task is not None)
         for task in tasks:
             task.cancel()
-        failure: BaseException | None = None
         try:
-            for task in tasks:
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-                except BaseException as error:
-                    if failure is None:
-                        failure = error
+            results = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             self._polling_task = None
             self._stream_task = None
-        if failure is not None:
-            raise failure
+        failures = [
+            result
+            for result in results
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+        ]
+        if len(failures) == 1:
+            raise failures[0]
+        if failures:
+            raise BaseExceptionGroup("news scheduler task failures", failures)
 
     def _now(self) -> datetime:
         return _aware_utc(self.clock(), "clock")

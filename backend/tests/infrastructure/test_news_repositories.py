@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.models import DataMode
@@ -33,10 +33,14 @@ from us_stock_quant.infrastructure.news_repositories import (
     ProviderRunRecord,
     QuarantineRecord,
     SourceItemRecord,
+    StreamRunCommit,
     UniverseSymbolRecord,
 )
 from us_stock_quant.infrastructure.orm import (
     NewsEventORM,
+    NewsIngestionRunORM,
+    NewsProviderCursorORM,
+    NewsProviderRunItemORM,
     NewsQuarantineItemORM,
     NewsSourceItemORM,
 )
@@ -344,6 +348,190 @@ def test_provider_page_failure_rolls_back_sources_quarantine_events_and_cursor(
         assert session.scalar(select(func.count()).select_from(NewsSourceItemORM)) == 0
         assert session.scalar(select(func.count()).select_from(NewsEventORM)) == 0
         assert session.scalar(select(func.count()).select_from(NewsQuarantineItemORM)) == 0
+
+
+def _stream_run_commit(
+    universe: NewsUniverseSnapshotRecord,
+    source: SourceItemRecord,
+    event_record: EventVersionRecord,
+    *,
+    run_id: str = "stream-run",
+    include_quarantine: bool = False,
+) -> StreamRunCommit:
+    stream_source = replace(
+        source,
+        id="stream-source",
+        provider="alpaca",
+        provider_item_id="stream-item",
+        idempotency_key="alpaca:stream-item",
+        source_name="Alpaca",
+    )
+    stream_event = replace(
+        event_record,
+        id="stream-event",
+        cluster_id="stream-cluster",
+        source_ids=(stream_source.id,),
+    )
+    run = NewsRunRecord(
+        id=run_id,
+        generic_run_id=None,
+        phase=NewsRunPhase.INCREMENTAL,
+        mode=DataMode.LIVE,
+        slot="alpaca-stream",
+        scheduled_for=NOW,
+        started_at=NOW,
+        completed_at=None,
+        status=NewsRunStatus.RUNNING,
+        universe_id=universe.id,
+        requested_providers=("alpaca",),
+        source_count=99,
+        event_count=99,
+        symbol_count=1,
+        unmatched_count=0,
+        report_id=None,
+        error_summary=None,
+    )
+    cursor = ProviderCursorRecord(
+        provider="alpaca",
+        scope="stream",
+        cursor=NOW.isoformat(),
+        last_success_at=NOW,
+        budget_date=None,
+        requests_used=0,
+        consecutive_failures=0,
+        circuit_open_until=None,
+        updated_at=NOW,
+    )
+    provider_run = ProviderRunRecord(
+        run_id=run_id,
+        provider="alpaca",
+        status="succeeded",
+        requests_used=0,
+        items_received=1,
+        items_added=99,
+        symbols_polled=1,
+        symbols_pending=0,
+        cursor_before=None,
+        cursor_after=cursor.cursor,
+        last_success_at=NOW,
+        retry_after=None,
+        error=None,
+    )
+    terminal = NewsRunResult(
+        status=NewsRunStatus.SUCCEEDED,
+        completed_at=NOW + timedelta(seconds=1),
+        source_count=99,
+        event_count=99,
+        symbol_count=1,
+        unmatched_count=0,
+        report_id=None,
+        error_summary=None,
+    )
+    quarantines = (
+        (
+            QuarantineRecord(
+                id=f"{run_id}-quarantine",
+                run_id=run_id,
+                provider="alpaca",
+                reason="invalid_provider_item",
+                safe_payload={"validation_fields": ["title"]},
+                created_at=NOW,
+            ),
+        )
+        if include_quarantine
+        else ()
+    )
+    return StreamRunCommit(
+        run=run,
+        page=ProviderPageCommit((stream_source,), quarantines, (stream_event,), cursor),
+        provider_run=provider_run,
+        result=terminal,
+    )
+
+
+def _assert_no_stream_transaction_rows(news_repository: NewsRepository) -> None:
+    assert news_repository.get_cursor("alpaca", "stream") is None
+    with news_repository.database.session_factory() as session:
+        for model in (
+            NewsIngestionRunORM,
+            NewsProviderRunItemORM,
+            NewsSourceItemORM,
+            NewsEventORM,
+            NewsQuarantineItemORM,
+            NewsProviderCursorORM,
+        ):
+            assert session.scalar(select(func.count()).select_from(model)) == 0
+
+
+def test_stream_run_commit_is_atomic_and_uses_actual_insert_counts(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_universe_snapshot(universe_record)
+    command = _stream_run_commit(universe_record, source_record, event_record)
+
+    inserted = news_repository.commit_stream_run(command)
+
+    assert (inserted.source_count, inserted.event_count) == (1, 1)
+    summary = news_repository.status_summary(DataMode.LIVE)
+    assert summary.latest_run is not None
+    assert summary.latest_run.status is NewsRunStatus.SUCCEEDED
+    assert (summary.latest_run.source_count, summary.latest_run.event_count) == (1, 1)
+    assert len(summary.provider_results) == 1
+    assert summary.provider_results[0].items_added == 1
+
+    duplicate = replace(
+        command,
+        run=replace(command.run, id="stream-run-duplicate"),
+        provider_run=replace(command.provider_run, run_id="stream-run-duplicate"),
+    )
+    duplicate_result = news_repository.commit_stream_run(duplicate)
+    assert (duplicate_result.source_count, duplicate_result.event_count) == (0, 0)
+    duplicate_summary = news_repository.status_summary(DataMode.LIVE)
+    assert duplicate_summary.latest_run is not None
+    assert duplicate_summary.latest_run.source_count == 0
+    assert duplicate_summary.provider_results[0].items_added == 0
+
+
+@pytest.mark.parametrize("failure_point", ["provider_audit", "terminal_update"])
+def test_stream_run_late_audit_failure_rolls_back_everything(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+    failure_point: str,
+) -> None:
+    news_repository.add_universe_snapshot(universe_record)
+    command = _stream_run_commit(
+        universe_record,
+        source_record,
+        event_record,
+        include_quarantine=True,
+    )
+
+    def fail_late_write(
+        _connection, _cursor, statement, _parameters, _context, _executemany
+    ) -> None:  # type: ignore[no-untyped-def]
+        normalized = statement.strip().upper()
+        if failure_point == "provider_audit" and normalized.startswith(
+            "INSERT INTO NEWS_PROVIDER_RUN_ITEMS"
+        ):
+            raise RuntimeError("provider audit insert failed")
+        if failure_point == "terminal_update" and normalized.startswith(
+            "UPDATE NEWS_INGESTION_RUNS"
+        ):
+            raise RuntimeError("terminal update failed")
+
+    event.listen(news_repository.database.engine, "before_cursor_execute", fail_late_write)
+    try:
+        with pytest.raises(RuntimeError, match="failed"):
+            news_repository.commit_stream_run(command)
+    finally:
+        event.remove(news_repository.database.engine, "before_cursor_execute", fail_late_write)
+
+    _assert_no_stream_transaction_rows(news_repository)
 
 
 def test_latest_event_candidates_returns_only_latest_bounded_window(

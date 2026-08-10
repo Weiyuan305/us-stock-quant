@@ -1023,7 +1023,7 @@ def test_stream_commit_failure_propagates_without_advancing_cursor(
     def fail_commit(_commit: object) -> object:
         raise RuntimeError("persistence failed")
 
-    monkeypatch.setattr(repository, "commit_provider_page", fail_commit)
+    monkeypatch.setattr(repository, "commit_stream_run", fail_commit)
 
     with pytest.raises(RuntimeError, match="persistence failed"):
         _coordinator(repository).ingest_stream_item(_item("alpaca", "stream-fail"))
@@ -1032,3 +1032,29 @@ def test_stream_commit_failure_propagates_without_advancing_cursor(
     assert cursor is not None
     assert cursor.cursor == prior.isoformat()
     assert cursor.last_success_at == prior
+
+
+def test_stream_ingestion_uses_only_atomic_repository_command(
+    repository: NewsRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = repository.commit_stream_run
+    atomic_calls: list[object] = []
+
+    def atomic(command: object) -> object:
+        atomic_calls.append(command)
+        return original(command)  # type: ignore[arg-type]
+
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("stream ingestion must not use split repository transactions")
+
+    monkeypatch.setattr(repository, "commit_stream_run", atomic)
+    monkeypatch.setattr(repository, "create_run", forbidden)
+    monkeypatch.setattr(repository, "commit_provider_page", forbidden)
+    monkeypatch.setattr(repository, "add_provider_run", forbidden)
+    monkeypatch.setattr(repository, "finish_run", forbidden)
+
+    result = _coordinator(repository).ingest_stream_item(_item("alpaca", "stream-atomic"))
+
+    assert result.status is NewsRunStatus.SUCCEEDED
+    assert len(atomic_calls) == 1

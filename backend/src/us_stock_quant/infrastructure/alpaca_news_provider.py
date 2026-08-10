@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -48,6 +48,7 @@ class AlpacaNewsProvider:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         websocket_factory: Callable[[str], Any] = websockets.connect,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        to_thread: Callable[..., Awaitable[Any]] = asyncio.to_thread,
     ) -> None:
         self._api_key = api_key
         self._secret_key = secret_key
@@ -56,6 +57,7 @@ class AlpacaNewsProvider:
         self._clock = clock
         self._websocket_factory = websocket_factory
         self._sleep = sleep
+        self._to_thread = to_thread
 
     @staticmethod
     def _has_value(value: SecretStr | None) -> bool:
@@ -292,7 +294,11 @@ class AlpacaNewsProvider:
             ) from None
         return parsed
 
-    def _backfill(self, start: datetime, until: datetime) -> Iterator[ProviderNewsItem]:
+    async def _backfill(
+        self,
+        start: datetime,
+        until: datetime,
+    ) -> AsyncIterator[ProviderNewsItem]:
         page_token: str | None = None
         seen_tokens: set[str] = set()
         seen_items: set[str] = set()
@@ -305,7 +311,8 @@ class AlpacaNewsProvider:
             }
             if page_token is not None:
                 params["page_token"] = page_token
-            page = self._page(self._get_json(params), self._clock().astimezone(UTC))
+            payload = await self._to_thread(self._get_json, params)
+            page = self._page(payload, self._clock().astimezone(UTC))
             for item in page.items:
                 item_id = item.provider_item_id
                 if item_id is not None and item_id not in seen_items:
@@ -388,11 +395,20 @@ class AlpacaNewsProvider:
                     category="schema_changed",
                     retryable=False,
                 )
-            category = "authentication" if code in {401, 403} else "unavailable"
+            if code in {401, 403}:
+                category, retryable = "authentication", False
+            elif code in {402, 406}:
+                category, retryable = "license", False
+            elif code == 429:
+                category, retryable = "rate_limited", True
+            elif 500 <= code <= 599:
+                category, retryable = "unavailable", True
+            else:
+                category, retryable = "invalid_response", False
             raise ProviderError(
                 "Alpaca News stream access failed.",
                 category=category,
-                retryable=False,
+                retryable=retryable,
                 status_code=code,
             )
 
@@ -429,8 +445,8 @@ class AlpacaNewsProvider:
             for message in authenticated
         ):
             raise ProviderError(
-                "Alpaca News stream authentication failed.",
-                category="authentication",
+                "Alpaca News stream authentication response is invalid.",
+                category="schema_changed",
                 retryable=False,
             )
         await socket.send(json.dumps({"action": "subscribe", "news": ["*"]}))
@@ -443,7 +459,7 @@ class AlpacaNewsProvider:
             socket: Any | None = None
             try:
                 backfill_until = self._clock().astimezone(UTC)
-                for item in self._backfill(last_committed, backfill_until):
+                async for item in self._backfill(last_committed, backfill_until):
                     yield item
                     last_committed = max(last_committed, item.published_at)
 

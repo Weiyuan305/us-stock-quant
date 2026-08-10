@@ -63,6 +63,7 @@ from us_stock_quant.infrastructure.news_repositories import (
     ProviderRunRecord,
     QuarantineRecord,
     SourceItemRecord,
+    StreamRunCommit,
 )
 from us_stock_quant.infrastructure.news_repositories import (
     NewsRunResult as RepositoryNewsRunResult,
@@ -497,26 +498,24 @@ class NewsRunCoordinator:
         universe = self.universes.resolve(DataMode.LIVE)
         now = _aware(self.clock(), "clock")
         run_id = f"news-run-{uuid4().hex[:20]}"
-        self.repository.create_run(
-            NewsRunRecord(
-                id=run_id,
-                generic_run_id=None,
-                phase=NewsRunPhase.INCREMENTAL,
-                mode=DataMode.LIVE,
-                slot="alpaca-stream",
-                scheduled_for=now,
-                started_at=now,
-                completed_at=None,
-                status=NewsRunStatus.RUNNING,
-                universe_id=universe.snapshot_id,
-                requested_providers=("alpaca",),
-                source_count=0,
-                event_count=0,
-                symbol_count=0,
-                unmatched_count=0,
-                report_id=None,
-                error_summary=None,
-            )
+        run = NewsRunRecord(
+            id=run_id,
+            generic_run_id=None,
+            phase=NewsRunPhase.INCREMENTAL,
+            mode=DataMode.LIVE,
+            slot="alpaca-stream",
+            scheduled_for=now,
+            started_at=now,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id=universe.snapshot_id,
+            requested_providers=("alpaca",),
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
         )
         previous = self.repository.get_cursor("alpaca", "stream")
         previous_timestamp: datetime | None = None
@@ -558,46 +557,46 @@ class NewsRunCoordinator:
             circuit_open_until=None,
             updated_at=now,
         )
-        committed = self.repository.commit_provider_page(
-            ProviderPageCommit(
-                sources=prepared.sources,
-                quarantines=prepared.quarantines,
-                events=prepared.events,
-                cursor=next_cursor,
-            )
-        )
         affected = len(prepared.affected_symbols)
-        analysis_ids = tuple(sorted(prepared.analysis_event_ids)) if committed.event_count else ()
-        self.repository.add_provider_run(
-            ProviderRunRecord(
-                run_id=run_id,
-                provider="alpaca",
-                status="succeeded",
-                requests_used=0,
-                items_received=1,
-                items_added=committed.source_count,
-                symbols_polled=affected,
-                symbols_pending=max(0, len(universe.identities) - affected),
-                cursor_before=previous.cursor if previous is not None else None,
-                cursor_after=next_cursor.cursor,
-                last_success_at=now,
-                retry_after=None,
-                error=None,
+        provider_run = ProviderRunRecord(
+            run_id=run_id,
+            provider="alpaca",
+            status="succeeded",
+            requests_used=0,
+            items_received=1,
+            items_added=len(prepared.sources),
+            symbols_polled=affected,
+            symbols_pending=max(0, len(universe.identities) - affected),
+            cursor_before=previous.cursor if previous is not None else None,
+            cursor_after=next_cursor.cursor,
+            last_success_at=now,
+            retry_after=None,
+            error=None,
+        )
+        terminal = RepositoryNewsRunResult(
+            status=NewsRunStatus.SUCCEEDED,
+            completed_at=_aware(self.clock(), "clock"),
+            source_count=len(prepared.sources),
+            event_count=len(prepared.events),
+            symbol_count=affected,
+            unmatched_count=prepared.unmatched_count,
+            report_id=None,
+            error_summary=None,
+        )
+        committed = self.repository.commit_stream_run(
+            StreamRunCommit(
+                run=run,
+                page=ProviderPageCommit(
+                    sources=prepared.sources,
+                    quarantines=prepared.quarantines,
+                    events=prepared.events,
+                    cursor=next_cursor,
+                ),
+                provider_run=provider_run,
+                result=terminal,
             )
         )
-        self.repository.finish_run(
-            run_id,
-            RepositoryNewsRunResult(
-                status=NewsRunStatus.SUCCEEDED,
-                completed_at=_aware(self.clock(), "clock"),
-                source_count=committed.source_count,
-                event_count=committed.event_count,
-                symbol_count=affected,
-                unmatched_count=prepared.unmatched_count,
-                report_id=None,
-                error_summary=None,
-            ),
-        )
+        analysis_ids = tuple(sorted(prepared.analysis_event_ids)) if committed.event_count else ()
         return NewsRunResult(
             run_id=run_id,
             status=NewsRunStatus.SUCCEEDED,

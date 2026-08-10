@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -64,6 +65,24 @@ class _JsonClient:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _BlockingJsonClient(_JsonClient):
+    def __init__(self) -> None:
+        super().__init__({"news": [], "next_page_token": None})
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def get_json(
+        self,
+        url: str,
+        *,
+        params: Mapping[str, object] | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> object:
+        self.started.set()
+        self.release.wait(timeout=2)
+        return super().get_json(url, params=params, headers=headers)
 
 
 class _Socket:
@@ -679,6 +698,177 @@ async def test_alpaca_stream_websocket_library_failure_is_retried_without_raw_de
 
     assert delays == [1]
     assert marker not in str(captured.value)
+
+
+@pytest.mark.asyncio
+async def test_alpaca_stream_accumulated_backoff_resets_only_after_acknowledged_news() -> None:
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    first_news = _connected_socket(
+        json.dumps(_raw_news("socket-after-retries")),
+        OSError("disconnect after acknowledged item"),
+    )
+    second_news = _connected_socket(json.dumps(_raw_news("socket-after-reset")))
+    rest = _JsonClient(*({"news": [], "next_page_token": None} for _ in range(4)))
+    key, secret = _credentials()
+    provider = AlpacaNewsProvider(
+        key,
+        secret,
+        client=rest,
+        websocket_factory=_WebSocketFactory(
+            OSError("first disconnect"),
+            OSError("second disconnect"),
+            first_news,
+            second_news,
+        ),
+        clock=lambda: NOW,
+        sleep=sleep,
+    )
+    stream = provider.stream(cursor="2026-08-08T11:45:00Z")
+
+    assert (await anext(stream)).provider_item_id == "socket-after-retries"
+    assert delays == [1, 2]
+    assert (await anext(stream)).provider_item_id == "socket-after-reset"
+    await stream.aclose()
+
+    assert delays == [1, 2, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 500, 503, 599])
+async def test_alpaca_stream_retryable_control_errors_reconnect(
+    status: int,
+) -> None:
+    delays: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+
+    failed = _Socket(
+        json.dumps({"T": "success", "msg": "connected"}),
+        json.dumps({"T": "error", "code": status, "msg": "private upstream error"}),
+    )
+    recovered = _connected_socket(json.dumps(_raw_news(f"recovered-{status}")))
+    rest = _JsonClient(
+        {"news": [], "next_page_token": None},
+        {"news": [], "next_page_token": None},
+    )
+    key, secret = _credentials()
+    provider = AlpacaNewsProvider(
+        key,
+        secret,
+        client=rest,
+        websocket_factory=_WebSocketFactory(failed, recovered),
+        clock=lambda: NOW,
+        sleep=sleep,
+    )
+    stream = provider.stream(cursor="2026-08-08T11:45:00Z")
+
+    item = await anext(stream)
+    await stream.aclose()
+
+    assert item.provider_item_id == f"recovered-{status}"
+    assert delays == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [
+        (401, "authentication"),
+        (403, "authentication"),
+        (402, "license"),
+        (406, "license"),
+        (400, "invalid_response"),
+    ],
+)
+async def test_alpaca_stream_fixed_control_error_classification(
+    status: int,
+    category: str,
+) -> None:
+    socket = _Socket(
+        json.dumps({"T": "success", "msg": "connected"}),
+        json.dumps({"T": "error", "code": status, "msg": "private upstream error"}),
+    )
+    key, secret = _credentials()
+    provider = AlpacaNewsProvider(
+        key,
+        secret,
+        client=_JsonClient({"news": [], "next_page_token": None}),
+        websocket_factory=_WebSocketFactory(socket),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        await anext(provider.stream(cursor="2026-08-08T11:45:00Z"))
+
+    assert captured.value.category == category
+    assert captured.value.retryable is False
+    assert captured.value.status_code == status
+    assert "private upstream error" not in str(captured.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "messages",
+    [
+        (json.dumps({"T": "success", "msg": 1}),),
+        (
+            json.dumps({"T": "success", "msg": "connected"}),
+            json.dumps({"T": "success", "msg": ["authenticated"]}),
+        ),
+    ],
+)
+async def test_alpaca_stream_rejects_malformed_control_frames_as_schema(
+    messages: tuple[str, ...],
+) -> None:
+    key, secret = _credentials()
+    provider = AlpacaNewsProvider(
+        key,
+        secret,
+        client=_JsonClient({"news": [], "next_page_token": None}),
+        websocket_factory=_WebSocketFactory(_Socket(*messages)),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        await anext(provider.stream(cursor="2026-08-08T11:45:00Z"))
+
+    assert captured.value.category == "schema_changed"
+    assert captured.value.retryable is False
+
+
+@pytest.mark.asyncio
+async def test_alpaca_rest_backfill_never_blocks_event_loop_and_is_cancellable() -> None:
+    client = _BlockingJsonClient()
+    key, secret = _credentials()
+    provider = AlpacaNewsProvider(
+        key,
+        secret,
+        client=client,
+        websocket_factory=_WebSocketFactory(),
+        clock=lambda: NOW,
+    )
+    stream = provider.stream(cursor="2026-08-08T11:45:00Z")
+    request = asyncio.create_task(anext(stream))
+    watchdog = threading.Timer(1, client.release.set)
+    watchdog.start()
+    started_at = asyncio.get_running_loop().time()
+    try:
+        while not client.started.is_set():
+            await asyncio.sleep(0)
+        assert asyncio.get_running_loop().time() - started_at < 0.5
+
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(request, timeout=0.5)
+    finally:
+        client.release.set()
+        watchdog.cancel()
+        await stream.aclose()
 
 
 @pytest.mark.asyncio
