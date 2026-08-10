@@ -28,13 +28,13 @@ IMMUTABLE_TABLES = (
 _NEWS_UNIVERSE_TABLE = "news_universe_snapshots"
 _NEWS_UNIVERSE_COMPAT_TABLE = "_news_universe_snapshots_compat"
 _NEWS_UNIVERSE_COLUMNS = (
-    (0, "id", "VARCHAR(64)", 1, None, 1),
-    (1, "screening_id", "VARCHAR(64)", 0, None, 0),
-    (2, "market_snapshot_id", "VARCHAR(64)", 0, None, 0),
-    (3, "mode", "VARCHAR(8)", 1, None, 0),
-    (4, "source_state", "VARCHAR(16)", 1, None, 0),
-    (5, "symbol_count", "INTEGER", 1, None, 0),
-    (6, "created_at", "DATETIME", 1, None, 0),
+    (0, "id", "VARCHAR(64)", 1, None, 1, 0),
+    (1, "screening_id", "VARCHAR(64)", 0, None, 0, 0),
+    (2, "market_snapshot_id", "VARCHAR(64)", 0, None, 0, 0),
+    (3, "mode", "VARCHAR(8)", 1, None, 0, 0),
+    (4, "source_state", "VARCHAR(16)", 1, None, 0, 0),
+    (5, "symbol_count", "INTEGER", 1, None, 0, 0),
+    (6, "created_at", "DATETIME", 1, None, 0, 0),
 )
 _NEWS_UNIVERSE_COMMON_CHECKS = {
     "ck_news_universe_mode": "mode IN ('demo', 'live')",
@@ -72,6 +72,15 @@ def _normalize_schema_sql(value: str) -> str:
     return " ".join(value.split()).lower()
 
 
+def _table_ddl_body(value: str) -> str:
+    normalized = _normalize_schema_sql(value)
+    body_start = normalized.find("(")
+    body_end = normalized.rfind(")")
+    if body_start < 0 or body_end <= body_start or normalized[body_end + 1 :].strip():
+        raise _unsupported_news_universe_schema("table DDL does not match")
+    return normalized[body_start + 1 : body_end].strip()
+
+
 def _immutable_trigger_sql(table: str, operation: str) -> str:
     trigger = f"trg_{table}_{operation.lower()}_immutable"
     return f"""
@@ -106,7 +115,7 @@ def _news_universe_schema_state(connection: Connection) -> str:
 
     columns = tuple(
         tuple(row)
-        for row in connection.exec_driver_sql(f'PRAGMA table_info("{_NEWS_UNIVERSE_TABLE}")').all()
+        for row in connection.exec_driver_sql(f'PRAGMA table_xinfo("{_NEWS_UNIVERSE_TABLE}")').all()
     )
     if columns != _NEWS_UNIVERSE_COLUMNS:
         raise _unsupported_news_universe_schema("columns do not match the audited schema")
@@ -130,33 +139,50 @@ def _news_universe_schema_state(connection: Connection) -> str:
     if len(checks) != 3 or len(source_checks) != 1 or actual_common_checks != common_checks:
         raise _unsupported_news_universe_schema("check constraints do not match")
 
-    foreign_keys = sorted(
-        (
-            constraint.get("name"),
-            tuple(constraint.get("constrained_columns") or ()),
-            constraint.get("referred_schema"),
-            constraint.get("referred_table"),
-            tuple(constraint.get("referred_columns") or ()),
-            str((constraint.get("options") or {}).get("ondelete", "NO ACTION")).upper(),
-        )
-        for constraint in inspector.get_foreign_keys(_NEWS_UNIVERSE_TABLE)
-    )
-    expected_foreign_keys = sorted(
-        [
-            (None, ("market_snapshot_id",), None, "data_snapshots", ("id",), "RESTRICT"),
-            (None, ("screening_id",), None, "screenings", ("id",), "RESTRICT"),
-        ]
-    )
+    foreign_keys = {
+        tuple(row)[1:]
+        for row in connection.exec_driver_sql(
+            f'PRAGMA foreign_key_list("{_NEWS_UNIVERSE_TABLE}")'
+        ).all()
+    }
+    expected_foreign_keys = {
+        (0, "data_snapshots", "market_snapshot_id", "id", "NO ACTION", "RESTRICT", "NONE"),
+        (0, "screenings", "screening_id", "id", "NO ACTION", "RESTRICT", "NONE"),
+    }
     if foreign_keys != expected_foreign_keys:
         raise _unsupported_news_universe_schema("foreign keys do not match")
 
-    indexes = inspector.get_indexes(_NEWS_UNIVERSE_TABLE)
-    if len(indexes) != 1 or (
-        indexes[0].get("name"),
-        indexes[0].get("column_names"),
-        bool(indexes[0].get("unique")),
-    ) != ("ix_news_universe_snapshots_created_at", ["created_at"], False):
+    indexes = {
+        tuple(row)[1:]
+        for row in connection.exec_driver_sql(f'PRAGMA index_list("{_NEWS_UNIVERSE_TABLE}")').all()
+    }
+    if indexes != {
+        ("ix_news_universe_snapshots_created_at", 0, "c", 0),
+        ("sqlite_autoindex_news_universe_snapshots_1", 1, "pk", 0),
+    }:
         raise _unsupported_news_universe_schema("indexes do not match")
+    if connection.exec_driver_sql(
+        'PRAGMA index_xinfo("ix_news_universe_snapshots_created_at")'
+    ).all() != [
+        (0, 6, "created_at", 0, "BINARY", 1),
+        (1, -1, None, 0, "BINARY", 0),
+    ]:
+        raise _unsupported_news_universe_schema("created-at index columns do not match")
+    if connection.exec_driver_sql(
+        'PRAGMA index_xinfo("sqlite_autoindex_news_universe_snapshots_1")'
+    ).all() != [
+        (0, 0, "id", 0, "BINARY", 1),
+        (1, -1, None, 0, "BINARY", 0),
+    ]:
+        raise _unsupported_news_universe_schema("primary-key index columns do not match")
+    index_sql = connection.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :index"),
+        {"index": "ix_news_universe_snapshots_created_at"},
+    ).scalar_one()
+    if _normalize_schema_sql(index_sql) != _normalize_schema_sql(
+        "CREATE INDEX ix_news_universe_snapshots_created_at ON news_universe_snapshots (created_at)"
+    ):
+        raise _unsupported_news_universe_schema("created-at index DDL does not match")
 
     trigger_rows = (
         connection.execute(
@@ -183,14 +209,18 @@ def _news_universe_schema_state(connection: Connection) -> str:
         text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :table"),
         {"table": _NEWS_UNIVERSE_TABLE},
     ).scalar_one()
-    normalized_table_sql = _normalize_schema_sql(table_sql)
-    if normalized_table_sql.endswith(" without rowid") or normalized_table_sql.endswith(" strict"):
-        raise _unsupported_news_universe_schema("unsupported SQLite table options")
-
     source_check = source_checks[0]
     if source_check == _normalize_schema_sql(_NEWS_UNIVERSE_CURRENT_STATE_CHECK):
+        if _table_ddl_body(table_sql) != _table_ddl_body(_NEWS_UNIVERSE_CURRENT_TABLE_SQL):
+            raise _unsupported_news_universe_schema("current table DDL does not match")
         return "current"
     if source_check == _normalize_schema_sql(_NEWS_UNIVERSE_LEGACY_STATE_CHECK):
+        legacy_table_sql = _NEWS_UNIVERSE_CURRENT_TABLE_SQL.replace(
+            _NEWS_UNIVERSE_CURRENT_STATE_CHECK,
+            _NEWS_UNIVERSE_LEGACY_STATE_CHECK,
+        )
+        if _table_ddl_body(table_sql) != _table_ddl_body(legacy_table_sql):
+            raise _unsupported_news_universe_schema("legacy table DDL does not match")
         states = set(
             connection.execute(
                 text(f"SELECT DISTINCT source_state FROM {_NEWS_UNIVERSE_TABLE}")
@@ -206,9 +236,6 @@ def _news_universe_schema_state(connection: Connection) -> str:
 
 def migrate_legacy_news_universe_state(connection: Connection) -> bool:
     """Normalize the one audited legacy universe schema without touching any other table."""
-    if _news_universe_schema_state(connection) != "legacy":
-        return False
-
     foreign_keys_enabled = int(connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one())
     connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
     if int(connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one()) != 0:
@@ -216,51 +243,51 @@ def migrate_legacy_news_universe_state(connection: Connection) -> bool:
             "legacy news universe migration requires a transaction-free SQLite connection"
         )
 
-    savepoint = "news_universe_state_compat"
-    savepoint_started = False
+    transaction_started = False
     try:
-        connection.exec_driver_sql(f"SAVEPOINT {savepoint}")
-        savepoint_started = True
-        connection.execute(text(_NEWS_UNIVERSE_CURRENT_TABLE_SQL))
-        connection.execute(
-            text(
-                f"""
-                INSERT INTO {_NEWS_UNIVERSE_COMPAT_TABLE}
-                    (id, screening_id, market_snapshot_id, mode, source_state, symbol_count,
-                     created_at)
-                SELECT id, screening_id, market_snapshot_id, mode,
-                    CASE source_state
-                        WHEN 'fresh' THEN 'latest_screening'
-                        WHEN 'stale' THEN 'previous_success'
-                        WHEN 'blocked' THEN 'previous_success'
-                        WHEN 'partial' THEN 'previous_success'
-                    END,
-                    symbol_count, created_at
-                FROM {_NEWS_UNIVERSE_TABLE}
-                """
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+        transaction_started = True
+        migrated = _news_universe_schema_state(connection) == "legacy"
+        if migrated:
+            connection.execute(text(_NEWS_UNIVERSE_CURRENT_TABLE_SQL))
+            connection.execute(
+                text(
+                    f"""
+                    INSERT INTO {_NEWS_UNIVERSE_COMPAT_TABLE}
+                        (id, screening_id, market_snapshot_id, mode, source_state, symbol_count,
+                         created_at)
+                    SELECT id, screening_id, market_snapshot_id, mode,
+                        CASE source_state
+                            WHEN 'fresh' THEN 'latest_screening'
+                            WHEN 'stale' THEN 'previous_success'
+                            WHEN 'blocked' THEN 'previous_success'
+                            WHEN 'partial' THEN 'previous_success'
+                        END,
+                        symbol_count, created_at
+                    FROM {_NEWS_UNIVERSE_TABLE}
+                    """
+                )
             )
-        )
-        connection.exec_driver_sql(f"DROP TABLE {_NEWS_UNIVERSE_TABLE}")
-        connection.exec_driver_sql(
-            f"ALTER TABLE {_NEWS_UNIVERSE_COMPAT_TABLE} RENAME TO {_NEWS_UNIVERSE_TABLE}"
-        )
-        connection.exec_driver_sql(
-            "CREATE INDEX ix_news_universe_snapshots_created_at "
-            "ON news_universe_snapshots (created_at)"
-        )
-        _create_table_immutable_triggers(connection, _NEWS_UNIVERSE_TABLE)
+            connection.exec_driver_sql(f"DROP TABLE {_NEWS_UNIVERSE_TABLE}")
+            connection.exec_driver_sql(
+                f"ALTER TABLE {_NEWS_UNIVERSE_COMPAT_TABLE} RENAME TO {_NEWS_UNIVERSE_TABLE}"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX ix_news_universe_snapshots_created_at "
+                "ON news_universe_snapshots (created_at)"
+            )
+            _create_table_immutable_triggers(connection, _NEWS_UNIVERSE_TABLE)
         if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
             raise _unsupported_news_universe_schema("migration produced foreign key violations")
-        connection.exec_driver_sql(f"RELEASE SAVEPOINT {savepoint}")
-        savepoint_started = False
+        connection.exec_driver_sql("COMMIT")
+        transaction_started = False
     except BaseException:
-        if savepoint_started:
-            connection.exec_driver_sql(f"ROLLBACK TO SAVEPOINT {savepoint}")
-            connection.exec_driver_sql(f"RELEASE SAVEPOINT {savepoint}")
+        if transaction_started:
+            connection.exec_driver_sql("ROLLBACK")
         raise
     finally:
         connection.exec_driver_sql(f"PRAGMA foreign_keys={foreign_keys_enabled}")
-    return True
+    return migrated
 
 
 def install_immutable_triggers(bind: Engine | Connection) -> None:

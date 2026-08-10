@@ -1,9 +1,11 @@
+import threading
 from pathlib import Path
 
 import pytest
-from sqlalchemy import inspect, text
+from sqlalchemy import Engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
+import us_stock_quant.infrastructure.database as database_module
 from us_stock_quant.infrastructure.database import Database, install_immutable_triggers
 from us_stock_quant.infrastructure.orm import Base
 
@@ -16,28 +18,31 @@ CREATE TABLE news_universe_snapshots (
     source_state VARCHAR(16) NOT NULL,
     symbol_count INTEGER NOT NULL,
     created_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
     CONSTRAINT ck_news_universe_mode CHECK (mode IN ('demo', 'live')),
     CONSTRAINT ck_news_universe_source_state
         CHECK (source_state IN ('fresh', 'stale', 'blocked', 'partial')),
     CONSTRAINT ck_news_universe_symbol_count CHECK (symbol_count >= 0),
     FOREIGN KEY(screening_id) REFERENCES screenings (id) ON DELETE RESTRICT,
-    FOREIGN KEY(market_snapshot_id) REFERENCES data_snapshots (id) ON DELETE RESTRICT,
-    PRIMARY KEY (id)
+    FOREIGN KEY(market_snapshot_id) REFERENCES data_snapshots (id) ON DELETE RESTRICT
 )
 """
 
 
-def _replace_universe_table(database: Database, create_sql: str) -> None:
+def _replace_universe_table(
+    database: Database,
+    create_sql: str,
+    *,
+    index_sql: str = (
+        "CREATE INDEX ix_news_universe_snapshots_created_at ON news_universe_snapshots (created_at)"
+    ),
+) -> None:
     Base.metadata.create_all(database.engine)
     with database.engine.begin() as connection:
         connection.execute(text("DROP TABLE news_universe_snapshots"))
         connection.execute(text(create_sql))
-        connection.execute(
-            text(
-                "CREATE INDEX ix_news_universe_snapshots_created_at "
-                "ON news_universe_snapshots (created_at)"
-            )
-        )
+        connection.execute(text(index_sql))
+    install_immutable_triggers(database.engine)
 
 
 def _seed_legacy_runtime(database: Database) -> None:
@@ -301,3 +306,176 @@ def test_initialize_rejects_unknown_news_universe_schema_without_changes(tmp_pat
         database.initialize()
 
     assert _universe_schema_state(database) == before
+    with database.engine.connect() as connection:
+        assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
+        assert (
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM sqlite_master "
+                    "WHERE type = 'table' AND name = '_news_universe_snapshots_compat'"
+                )
+            ).scalar_one()
+            == 0
+        )
+    with pytest.raises(RuntimeError, match="unsupported news universe schema"):
+        database.initialize()
+
+
+def test_initialize_rejects_unknown_foreign_key_semantics_without_changes(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "unknown-fk.sqlite3")
+    unknown_table = LEGACY_UNIVERSE_TABLE.replace(
+        "REFERENCES screenings (id) ON DELETE RESTRICT",
+        "REFERENCES screenings (id) ON UPDATE CASCADE ON DELETE RESTRICT",
+    )
+    _replace_universe_table(database, unknown_table)
+    before = _universe_schema_state(database)
+
+    with pytest.raises(RuntimeError, match="unsupported news universe schema"):
+        database.initialize()
+
+    assert _universe_schema_state(database) == before
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("source_state VARCHAR(16) NOT NULL", "source_state VARCHAR(16) COLLATE NOCASE NOT NULL"),
+        ("PRIMARY KEY (id)", "PRIMARY KEY (id) ON CONFLICT REPLACE"),
+        (
+            "REFERENCES data_snapshots (id) ON DELETE RESTRICT",
+            "REFERENCES data_snapshots (id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED",
+        ),
+        (
+            "REFERENCES screenings (id) ON DELETE RESTRICT",
+            "REFERENCES screenings (id) MATCH FULL ON DELETE RESTRICT",
+        ),
+    ],
+    ids=("collation", "conflict-policy", "deferrable", "match"),
+)
+def test_initialize_rejects_noncanonical_table_ddl_without_changes(
+    tmp_path: Path,
+    old: str,
+    new: str,
+) -> None:
+    database = Database.from_path(tmp_path / "noncanonical-table.sqlite3")
+    _replace_universe_table(database, LEGACY_UNIVERSE_TABLE.replace(old, new))
+    before = _universe_schema_state(database)
+
+    with pytest.raises(RuntimeError, match="unsupported news universe schema"):
+        database.initialize()
+
+    assert _universe_schema_state(database) == before
+
+
+def test_initialize_rejects_partial_universe_index_without_changes(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "partial-index.sqlite3")
+    _replace_universe_table(
+        database,
+        LEGACY_UNIVERSE_TABLE,
+        index_sql=(
+            "CREATE INDEX ix_news_universe_snapshots_created_at "
+            "ON news_universe_snapshots (created_at) WHERE created_at IS NOT NULL"
+        ),
+    )
+    before = _universe_schema_state(database)
+
+    with pytest.raises(RuntimeError, match="unsupported news universe schema"):
+        database.initialize()
+
+    assert _universe_schema_state(database) == before
+
+
+def test_concurrent_initialize_serializes_legacy_schema_decision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "concurrent-legacy.sqlite3"
+    database = Database.from_path(path)
+    _seed_legacy_runtime(database)
+    database.engine.dispose()
+
+    real_audit = database_module._news_universe_schema_state
+    start = threading.Barrier(3)
+    audit_lock = threading.Lock()
+    both_begin_attempted = threading.Event()
+    begin_attempt_count = 0
+    legacy_audit_count = 0
+    errors: list[BaseException] = []
+
+    def observe_begin_immediate(
+        _connection,  # type: ignore[no-untyped-def]
+        _cursor,  # type: ignore[no-untyped-def]
+        statement: str,
+        _parameters,  # type: ignore[no-untyped-def]
+        _context,  # type: ignore[no-untyped-def]
+        _executemany: bool,
+    ) -> None:
+        nonlocal begin_attempt_count
+        if statement != "BEGIN IMMEDIATE":
+            return
+        with audit_lock:
+            begin_attempt_count += 1
+            if begin_attempt_count == 2:
+                both_begin_attempted.set()
+
+    def synchronized_audit(connection):  # type: ignore[no-untyped-def]
+        nonlocal legacy_audit_count
+        state = real_audit(connection)
+        if state == "legacy":
+            with audit_lock:
+                legacy_audit_count += 1
+            if not both_begin_attempted.wait(timeout=5):
+                raise TimeoutError("both initializers did not attempt the serialized write lock")
+        return state
+
+    monkeypatch.setattr(database_module, "_news_universe_schema_state", synchronized_audit)
+
+    def initialize() -> None:
+        worker_database = Database.from_path(path)
+        try:
+            start.wait(timeout=5)
+            worker_database.initialize()
+        except BaseException as error:
+            errors.append(error)
+        finally:
+            worker_database.engine.dispose()
+
+    workers = [threading.Thread(target=initialize) for _ in range(2)]
+    event.listen(Engine, "before_cursor_execute", observe_begin_immediate)
+    try:
+        for worker in workers:
+            worker.start()
+        start.wait(timeout=5)
+        for worker in workers:
+            worker.join(timeout=10)
+    finally:
+        event.remove(Engine, "before_cursor_execute", observe_begin_immediate)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert errors == []
+    assert begin_attempt_count == 2
+    assert legacy_audit_count == 1
+
+    verified = Database.from_path(path)
+    with verified.engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT id, source_state FROM news_universe_snapshots ORDER BY id")
+        ).tuples().all() == [
+            ("universe-blocked", "previous_success"),
+            ("universe-fresh", "latest_screening"),
+            ("universe-partial", "previous_success"),
+            ("universe-stale", "previous_success"),
+        ]
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+        assert (
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM sqlite_master "
+                    "WHERE type = 'table' AND name = '_news_universe_snapshots_compat'"
+                )
+            ).scalar_one()
+            == 0
+        )
+    verified.engine.dispose()

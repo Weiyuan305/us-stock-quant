@@ -21,13 +21,13 @@ CREATE TABLE news_universe_snapshots (
     source_state VARCHAR(16) NOT NULL,
     symbol_count INTEGER NOT NULL,
     created_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
     CONSTRAINT ck_news_universe_mode CHECK (mode IN ('demo', 'live')),
     CONSTRAINT ck_news_universe_source_state
         CHECK (source_state IN ('fresh', 'stale', 'blocked', 'partial')),
     CONSTRAINT ck_news_universe_symbol_count CHECK (symbol_count >= 0),
     FOREIGN KEY(screening_id) REFERENCES screenings (id) ON DELETE RESTRICT,
-    FOREIGN KEY(market_snapshot_id) REFERENCES data_snapshots (id) ON DELETE RESTRICT,
-    PRIMARY KEY (id)
+    FOREIGN KEY(market_snapshot_id) REFERENCES data_snapshots (id) ON DELETE RESTRICT
 )
 """
 
