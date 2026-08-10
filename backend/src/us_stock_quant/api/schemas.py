@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from us_stock_quant.domain.models import DataMode
 
@@ -172,11 +172,17 @@ class NewsSymbolRead(StrictApiModel):
 
 
 class NewsSummaryAiRead(StrictApiModel):
-    state: str
+    state: Literal["succeeded", "failed"]
     summary_zh: str | None = None
     impact_direction: str | None = None
     horizon: str | None = None
     created_at: datetime
+
+
+class NewsImportanceReasonRead(StrictApiModel):
+    rule: str
+    points: int
+    reason: str
 
 
 class NewsEventSummary(StrictApiModel):
@@ -188,7 +194,7 @@ class NewsEventSummary(StrictApiModel):
     event_type: str
     importance: str
     importance_score: int
-    importance_reasons: list[dict[str, Any]]
+    importance_reasons: list[NewsImportanceReasonRead]
     official: bool
     conflicting_sources: bool
     low_confidence: bool
@@ -240,16 +246,76 @@ class NewsVersionRead(StrictApiModel):
     created_at: datetime
 
 
+class NewsAnalysisPayloadRead(StrictApiModel):
+    summary_zh: str = Field(min_length=1, max_length=800)
+    confirmed_facts: list[str] = Field(max_length=12)
+    impact_direction: Literal["positive", "negative", "mixed", "uncertain"]
+    horizon: Literal["intraday", "days", "weeks", "long_term"]
+    catalysts: list[str] = Field(max_length=10)
+    risks: list[str] = Field(max_length=10)
+    uncertainties: list[str] = Field(max_length=10)
+    needs_human_review: list[str] = Field(max_length=10)
+
+    @field_validator(
+        "summary_zh",
+        "confirmed_facts",
+        "catalysts",
+        "risks",
+        "uncertainties",
+        "needs_human_review",
+    )
+    @classmethod
+    def strings_must_be_nonblank(cls, value: str | list[str]) -> str | list[str]:
+        candidates = [value] if isinstance(value, str) else value
+        if any(not candidate.strip() for candidate in candidates):
+            raise ValueError("analysis strings must be nonblank")
+        return value
+
+
+class NewsSafeErrorRead(StrictApiModel):
+    code: Literal[
+        "invalid_ai_response",
+        "ai_auth_failed",
+        "ai_rate_limited",
+        "ai_unavailable",
+        "ai_request_failed",
+        "ai_analysis_failed",
+    ]
+    retryable: bool
+
+    @model_validator(mode="after")
+    def validate_code_retryable_pair(self) -> NewsSafeErrorRead:
+        pairs = {
+            ("invalid_ai_response", False),
+            ("ai_auth_failed", False),
+            ("ai_rate_limited", True),
+            ("ai_unavailable", True),
+            ("ai_request_failed", False),
+            ("ai_analysis_failed", False),
+        }
+        if (self.code, self.retryable) not in pairs:
+            raise ValueError("analysis error pair is invalid")
+        return self
+
+
 class NewsAiAnalysisRead(StrictApiModel):
     id: str
     event_id: str
     event_version: int
     prompt_version: str
     model: str
-    state: str
-    analysis: dict[str, Any]
-    safe_error: dict[str, Any] | None = None
+    state: Literal["succeeded", "failed"]
+    analysis: NewsAnalysisPayloadRead | None = None
+    safe_error: NewsSafeErrorRead | None = None
     created_at: datetime
+
+    @model_validator(mode="after")
+    def validate_state_payload(self) -> NewsAiAnalysisRead:
+        if self.state == "succeeded" and (self.analysis is None or self.safe_error is not None):
+            raise ValueError("successful analysis payload is invalid")
+        if self.state == "failed" and (self.analysis is not None or self.safe_error is None):
+            raise ValueError("failed analysis payload is invalid")
+        return self
 
 
 class NewsEventDetail(NewsEventSummary):
@@ -292,17 +358,31 @@ class UpcomingNewsRead(StrictApiModel):
     items: list[UpcomingNewsItemRead]
 
 
+class NewsFixedSlotRead(StrictApiModel):
+    name: str
+    scheduled_for: datetime
+
+
 class NewsStatusResponse(StrictApiModel):
     mode: DataMode
     market_phase: str
     generated_at: datetime
     last_successful_snapshot: NewsSnapshotSummary | None = None
-    next_fixed_slot: dict[str, Any]
+    next_fixed_slot: NewsFixedSlotRead
     stale_age_seconds: float | None = None
     coverage: NewsCoverageRead
     sources: list[NewsSourceStateRead]
     upcoming_earnings: UpcomingNewsRead
     event_count: int
+
+
+class NewsRunFailureRead(StrictApiModel):
+    provider: str
+    provider_state: Literal["failed", "unavailable", "rate_limited", "degraded"]
+
+
+class NewsRunErrorSummaryRead(StrictApiModel):
+    failures: list[NewsRunFailureRead] = Field(min_length=1)
 
 
 class NewsRunRead(StrictApiModel):
@@ -321,7 +401,7 @@ class NewsRunRead(StrictApiModel):
     symbol_count: int
     unmatched_count: int
     report_id: str | None = None
-    error_summary: dict[str, Any] | None = None
+    error_summary: NewsRunErrorSummaryRead | None = None
 
 
 class NewsRunListResponse(StrictApiModel):

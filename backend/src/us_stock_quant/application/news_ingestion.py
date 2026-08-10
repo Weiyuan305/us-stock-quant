@@ -138,6 +138,7 @@ class NewsRunRequest:
     slot: str
     scheduled_for: datetime | None = None
     generic_run_id: str | None = None
+    provider_since: Mapping[str, datetime] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", DataMode(self.mode))
@@ -166,12 +167,25 @@ class NewsRunRequest:
                 "generic_run_id",
                 _bounded(self.generic_run_id, "generic_run_id", 128),
             )
+        provider_since = dict(self.provider_since or {})
+        if any(provider not in providers for provider in provider_since):
+            raise ValueError("provider since contains an unselected provider")
+        normalized_since: dict[str, datetime] = {}
+        for provider, value in provider_since.items():
+            normalized = _aware(value, f"provider since for {provider}")
+            if normalized > until:
+                raise ValueError("provider since must not be after until")
+            normalized_since[provider] = normalized
+        object.__setattr__(self, "provider_since", MappingProxyType(normalized_since))
 
     def scope_for(self, provider: str) -> str:
         if provider == "demo":
             return "market"
         capabilities = NEWS_PROVIDER_CAPABILITIES[provider]
         return "market" if capabilities.market_wide else self.scope.value
+
+    def since_for(self, provider: str) -> datetime:
+        return self.provider_since.get(provider, self.since)  # type: ignore[union-attr]
 
 
 @dataclass(frozen=True, slots=True)
@@ -779,6 +793,7 @@ class NewsRunCoordinator:
         now: datetime,
     ) -> tuple[ProviderRunRecord, dict[str, object]]:
         scope = request.scope_for(provider_name)
+        since = request.since_for(provider_name)
         current = cursor_before or ProviderCursorRecord(
             provider=provider_name,
             scope=scope,
@@ -835,7 +850,7 @@ class NewsRunCoordinator:
                             break
                     try:
                         fetch_request = NewsFetchRequest(
-                            since=request.since,
+                            since=since,
                             until=request.until,
                             universe=universe.identities,
                             cursor=current.cursor,
@@ -875,7 +890,7 @@ class NewsRunCoordinator:
                             provider_name=provider_name,
                             page_number=page_number,
                             now=now,
-                            since=request.since,
+                            since=since,
                             until=request.until,
                         )
                         cursor_requests = (

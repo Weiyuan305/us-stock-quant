@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
+from us_stock_quant.api.schemas import NewsAiAnalysisRead, NewsRunRead
 from us_stock_quant.domain.news import NewsRunStatus
 
 
@@ -93,3 +96,76 @@ def test_repeated_filters_and_invalid_cursor_contract(client: TestClient) -> Non
     invalid = client.get("/api/v1/news/events?mode=demo&cursor=not-opaque")
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "invalid_news_cursor"
+
+
+def test_news_api_models_reject_unstructured_analysis_and_run_errors() -> None:
+    with pytest.raises(ValidationError):
+        NewsAiAnalysisRead.model_validate(
+            {
+                "id": "analysis-1",
+                "event_id": "event-1",
+                "event_version": 1,
+                "prompt_version": "news-v1",
+                "model": "offline-model",
+                "state": "succeeded",
+                "analysis": {"raw_payload": "provider response"},
+                "safe_error": None,
+                "created_at": "2026-08-10T10:00:00Z",
+            }
+        )
+
+    with pytest.raises(ValidationError):
+        NewsRunRead.model_validate(
+            {
+                "id": "run-1",
+                "phase": "fixed",
+                "mode": "demo",
+                "slot": "manual",
+                "scheduled_for": None,
+                "started_at": "2026-08-10T10:00:00Z",
+                "completed_at": "2026-08-10T10:01:00Z",
+                "status": "failed",
+                "universe_id": "universe-1",
+                "requested_providers": ["demo"],
+                "source_count": 0,
+                "event_count": 0,
+                "symbol_count": 0,
+                "unmatched_count": 0,
+                "report_id": None,
+                "error_summary": {"message": "internal stack detail"},
+            }
+        )
+
+
+def test_news_api_analysis_model_enforces_payload_and_safe_error_contract() -> None:
+    base = {
+        "id": "analysis-1",
+        "event_id": "event-1",
+        "event_version": 1,
+        "prompt_version": "news-v1",
+        "model": "offline-model",
+        "created_at": "2026-08-10T10:00:00Z",
+    }
+    invalid_payload = {
+        "summary_zh": " ",
+        "confirmed_facts": [],
+        "impact_direction": "uncertain",
+        "horizon": "days",
+        "catalysts": [],
+        "risks": [],
+        "uncertainties": [],
+        "needs_human_review": [],
+    }
+    with pytest.raises(ValidationError):
+        NewsAiAnalysisRead.model_validate(
+            {**base, "state": "succeeded", "analysis": invalid_payload, "safe_error": None}
+        )
+    with pytest.raises(ValidationError):
+        NewsAiAnalysisRead.model_validate(
+            {
+                **base,
+                "state": "failed",
+                "analysis": None,
+                "safe_error": {"code": "ai_rate_limited", "retryable": False},
+            }
+        )

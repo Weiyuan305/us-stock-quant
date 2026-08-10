@@ -12,11 +12,14 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from us_stock_quant.application.news_ai import NewsAnalysisPayload
 from us_stock_quant.application.news_processing import classify_importance
 from us_stock_quant.domain.news import NewsImportance
 from us_stock_quant.infrastructure.database import Database
@@ -190,6 +193,55 @@ _CREDENTIAL_VALUE = re.compile(
     r"(?:authorization\s*:|bearer\s+[A-Za-z0-9._~+/-]{12,}|(?:secret|token)\s*[:=])",
     re.IGNORECASE,
 )
+_URL_CREDENTIAL_KEY = re.compile(
+    r"(?:api[_-]?key|secret|token|authorization|password|signature)", re.IGNORECASE
+)
+_ANALYSIS_KEYS = frozenset(
+    {
+        "summary_zh",
+        "confirmed_facts",
+        "impact_direction",
+        "horizon",
+        "catalysts",
+        "risks",
+        "uncertainties",
+        "needs_human_review",
+    }
+)
+_ANALYSIS_LIST_KEYS = frozenset(
+    {"confirmed_facts", "catalysts", "risks", "uncertainties", "needs_human_review"}
+)
+_ANALYSIS_ERROR_PAIRS = frozenset(
+    {
+        ("invalid_ai_response", False),
+        ("ai_auth_failed", False),
+        ("ai_rate_limited", True),
+        ("ai_unavailable", True),
+        ("ai_request_failed", False),
+        ("ai_analysis_failed", False),
+    }
+)
+_RUN_FAILURE_STATES = frozenset({"failed", "unavailable", "rate_limited", "degraded"})
+_PROVIDER_REASON_CODES = frozenset(
+    {
+        "calendar_closed",
+        "circuit_open",
+        "daily_budget_exhausted",
+        "per_run_budget_exhausted",
+        "per_second_budget_exhausted",
+    }
+)
+_PROVIDER_ERROR_CATEGORIES = frozenset(
+    {
+        "authentication",
+        "invalid_response",
+        "provider_error",
+        "rate_limited",
+        "schema_changed",
+        "unavailable",
+        "validation",
+    }
+)
 
 
 def _json_default(value: object) -> object:
@@ -265,6 +317,105 @@ def _validate_safe(value: object, *, public: bool) -> None:
             _validate_safe(item, public=public)
         return
     raise ValueError("archive contains an unsupported value")
+
+
+def _validate_http_url(value: object) -> None:
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        raise ValueError("archive source URL is invalid")
+    if any(ord(character) < 32 or character.isspace() for character in value):
+        raise ValueError("archive source URL is invalid")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("archive source URL is invalid") from error
+    if (
+        parsed.scheme not in {"http", "https"}
+        or parsed.hostname is None
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or port is not None
+        and not 1 <= port <= 65535
+        or any(_URL_CREDENTIAL_KEY.search(key) for key, _value in parse_qsl(parsed.query))
+    ):
+        raise ValueError("archive source URL is invalid")
+
+
+def _validate_analysis(data: Mapping[str, Any]) -> None:
+    state = data["state"]
+    analysis = data["analysis_json"]
+    safe_error = data["safe_error_json"]
+    if state == "succeeded":
+        if (
+            not isinstance(analysis, dict)
+            or set(analysis) != _ANALYSIS_KEYS
+            or safe_error is not None
+        ):
+            raise ValueError("archive analysis payload is invalid")
+        if any(
+            type(analysis[field]) is not str
+            for field in ("summary_zh", "impact_direction", "horizon")
+        ) or any(
+            type(analysis[field]) is not list
+            or any(type(item) is not str for item in analysis[field])
+            for field in _ANALYSIS_LIST_KEYS
+        ):
+            raise ValueError("archive analysis payload is invalid")
+        try:
+            NewsAnalysisPayload.model_validate(analysis)
+        except ValidationError as error:
+            raise ValueError("archive analysis payload is invalid") from error
+        return
+    if state != "failed" or analysis != {} or not isinstance(safe_error, dict):
+        raise ValueError("archive analysis payload is invalid")
+    if set(safe_error) != {"code", "retryable"} or type(safe_error["retryable"]) is not bool:
+        raise ValueError("archive analysis error is invalid")
+    if (safe_error["code"], safe_error["retryable"]) not in _ANALYSIS_ERROR_PAIRS:
+        raise ValueError("archive analysis error is invalid")
+
+
+def _validate_run_error(value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict) or set(value) != {"failures"}:
+        raise ValueError("archive run error is invalid")
+    failures = value["failures"]
+    if not isinstance(failures, list) or not failures:
+        raise ValueError("archive run error is invalid")
+    providers: set[str] = set()
+    for failure in failures:
+        if (
+            not isinstance(failure, dict)
+            or set(failure) != {"provider", "provider_state"}
+            or not isinstance(failure["provider"], str)
+            or not failure["provider"]
+            or failure["provider"] in providers
+            or failure["provider_state"] not in _RUN_FAILURE_STATES
+        ):
+            raise ValueError("archive run error is invalid")
+        providers.add(failure["provider"])
+
+
+def _validate_provider_error(value: object) -> None:
+    if value is None:
+        return
+    if not isinstance(value, dict):
+        raise ValueError("archive provider error is invalid")
+    if set(value) == {"reason_code"}:
+        if value["reason_code"] not in _PROVIDER_REASON_CODES:
+            raise ValueError("archive provider error is invalid")
+        return
+    if set(value) not in (
+        {"category", "retryable"},
+        {"category", "retryable", "status_code"},
+    ):
+        raise ValueError("archive provider error is invalid")
+    if value["category"] not in _PROVIDER_ERROR_CATEGORIES or type(value["retryable"]) is not bool:
+        raise ValueError("archive provider error is invalid")
+    status_code = value.get("status_code")
+    if "status_code" in value and (type(status_code) is not int or not 100 <= status_code <= 599):
+        raise ValueError("archive provider error is invalid")
 
 
 def _dt(value: object, field: str, *, optional: bool = False) -> datetime | None:
@@ -596,6 +747,8 @@ class NewsStateExchange:
         if any(not line.endswith(b"\n") or len(line) > MAX_LINE_BYTES for line in lines):
             raise ValueError("archive line is invalid")
         manifest = _strict_json(lines[0][:-1])
+        if lines[0] != (_canonical(manifest) + "\n").encode("utf-8"):
+            raise ValueError("archive manifest line is not canonical")
         if set(manifest) != {"type", "schema_version", "exported_at", "public", "sha256"}:
             raise ValueError("archive manifest fields are invalid")
         if (
@@ -618,6 +771,8 @@ class NewsStateExchange:
         last_identity_by_kind: dict[str, tuple[str, ...]] = {}
         for line in lines[1:]:
             parsed = _strict_json(line[:-1])
+            if line != (_canonical(parsed) + "\n").encode("utf-8"):
+                raise ValueError("archive record line is not canonical")
             if set(parsed) != {"type", "data", "sha256"}:
                 raise ValueError("archive record fields are invalid")
             kind = parsed["type"]
@@ -652,6 +807,8 @@ class NewsStateExchange:
             if _digest(data) != checksum:
                 raise ValueError("archive record hash does not match")
             _validate_safe(data, public=public)
+            if kind == "event_symbol":
+                data = {**data, "confidence": float(data["confidence"])}
             identity = self._identity(kind, data)
             if identity in identities:
                 raise ValueError("archive contains duplicate identities")
@@ -763,6 +920,7 @@ class NewsStateExchange:
         elif kind == "source":
             if not isinstance(data["metadata_json"], dict):
                 raise ValueError("archive source metadata is invalid")
+            _validate_http_url(data["canonical_url"])
         elif kind == "event":
             if (
                 data["version"] < 1
@@ -778,8 +936,8 @@ class NewsStateExchange:
                 or not 0 <= confidence <= 1
             ):
                 raise ValueError("archive symbol confidence is invalid")
-        elif kind == "analysis" and not isinstance(data["analysis_json"], dict):
-            raise ValueError("archive analysis is invalid")
+        elif kind == "analysis":
+            _validate_analysis(data)
         elif kind == "run":
             if (
                 data["generic_run_id"] is not None
@@ -787,6 +945,9 @@ class NewsStateExchange:
                 or not isinstance(data["requested_providers_json"], list)
             ):
                 raise ValueError("archive run is invalid")
+            _validate_run_error(data["error_summary_json"])
+        elif kind == "provider_run":
+            _validate_provider_error(data["error_json"])
         elif kind == "cursor" and data["budget_date"] is not None:
             try:
                 date.fromisoformat(data["budget_date"])

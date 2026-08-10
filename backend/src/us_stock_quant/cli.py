@@ -115,44 +115,40 @@ def main(argv: list[str] | None = None) -> int:
             }
         )
         return 2
+    output: dict[str, Any]
+    exit_code = 0
     try:
         if args.command == "seed-demo":
             snapshot = container.data.ensure_demo()
-            _print(
-                {
-                    "snapshot_id": snapshot.id,
-                    "mode": snapshot.mode.value,
-                    "session": snapshot.latest_session,
-                }
-            )
+            output = {
+                "snapshot_id": snapshot.id,
+                "mode": snapshot.mode.value,
+                "session": snapshot.latest_session,
+            }
         elif args.command == "refresh-live":
             snapshot = container.data.refresh_live(years=args.years)
             container.screenings.create(DataMode.LIVE)
-            _print(
-                {
-                    "snapshot_id": snapshot.id,
-                    "mode": snapshot.mode.value,
-                    "session": snapshot.latest_session,
-                }
-            )
+            output = {
+                "snapshot_id": snapshot.id,
+                "mode": snapshot.mode.value,
+                "session": snapshot.latest_session,
+            }
         elif args.command == "screen":
             mode = DataMode(args.mode)
             if mode is DataMode.DEMO:
                 container.data.ensure_demo()
             screening = container.screenings.create(mode)
-            _print(
-                {
-                    "screening_id": screening["id"],
-                    "session": screening["session"],
-                    "eligible": screening["eligible_count"],
-                }
-            )
+            output = {
+                "screening_id": screening["id"],
+                "session": screening["session"],
+                "eligible": screening["eligible_count"],
+            }
         elif args.command == "backtest":
             mode = DataMode(args.mode)
             if mode is DataMode.DEMO:
                 container.data.ensure_demo()
             backtest_id = container.backtests.create(mode)
-            _print({"backtest_id": backtest_id})
+            output = {"backtest_id": backtest_id}
         elif args.command == "refresh-news":
             mode = DataMode(args.mode)
             phase = NewsRunPhase(args.phase)
@@ -188,27 +184,38 @@ def main(argv: list[str] | None = None) -> int:
                 container.data.refresh_live(years=2)
                 container.screenings.create(DataMode.LIVE)
                 result = collect()
-            _print({"run_id": result.run_id, "status": result.status.value})
+            output = {"run_id": result.run_id, "status": result.status.value}
         elif args.command == "export-news-state":
-            _print(container.news.export_state(args.output, public=args.public))
+            output = container.news.export_state(args.output, public=args.public)
         elif args.command == "import-news-state":
-            _print(container.news.import_state(args.input))
+            output = container.news.import_state(args.input)
     except Exception as error:
         code = error.code if isinstance(error, DomainError) else "cli_validation_failed"
-        _print(
-            {
-                "error": {
-                    "code": code,
-                    "message": "The command could not be completed.",
-                    "details": {},
-                    "retryable": False,
-                }
+        output = {
+            "error": {
+                "code": code,
+                "message": "The command could not be completed.",
+                "details": {},
+                "retryable": False,
             }
-        )
-        return 2
+        }
+        exit_code = 2
     finally:
-        container.close()
-    return 0
+        try:
+            container.close()
+        except BaseException:
+            if exit_code == 0:
+                output = {
+                    "error": {
+                        "code": "cli_shutdown_failed",
+                        "message": "The local service could not be closed cleanly.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+                exit_code = 2
+    _print(output)
+    return exit_code
 
 
 if __name__ == "__main__":

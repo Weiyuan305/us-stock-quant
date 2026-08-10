@@ -241,6 +241,32 @@ def _coordinator(
     )
 
 
+def test_coordinator_uses_provider_specific_since_for_each_fetch(
+    repository: NewsRepository,
+) -> None:
+    sec = _Provider("sec", [_page()])
+    gdelt = _Provider("gdelt", [_page()])
+    sec_since = NOW - timedelta(hours=6)
+    gdelt_since = NOW - timedelta(minutes=45)
+
+    _coordinator(repository, sec, gdelt).run(
+        NewsRunRequest(
+            mode=DataMode.LIVE,
+            phase=NewsRunPhase.INCREMENTAL,
+            since=sec_since,
+            until=NOW,
+            providers=("sec", "gdelt"),
+            scope=NewsScope.ALL,
+            slot="incremental-per-provider",
+            scheduled_for=NOW,
+            provider_since={"sec": sec_since, "gdelt": gdelt_since},
+        )
+    )
+
+    assert sec.calls[0].since == sec_since
+    assert gdelt.calls[0].since == gdelt_since
+
+
 def test_one_provider_failure_marks_partial_and_advances_only_successful_cursor(
     repository: NewsRepository,
 ) -> None:

@@ -175,13 +175,13 @@ class NewsService:
         normalized_phase = NewsRunPhase(phase)
         selected = self._providers(normalized_mode, normalized_phase, providers)
         now = self._now()
+        provider_since: dict[str, datetime] = {}
         if normalized_mode is DataMode.DEMO:
             self._ensure_demo_universe()
         if since is None:
             if normalized_phase is NewsRunPhase.FIXED:
                 since = now - timedelta(hours=72)
             else:
-                evidence: list[datetime] = []
                 scope_request = NewsRunRequest(
                     mode=normalized_mode,
                     phase=normalized_phase,
@@ -194,15 +194,16 @@ class NewsService:
                 for provider in selected:
                     cursor = self.repository.get_cursor(provider, scope_request.scope_for(provider))
                     if cursor is not None and cursor.last_success_at is not None:
-                        evidence.append(cursor.last_success_at)
+                        evidence = cursor.last_success_at
                     else:
                         cadence = (
                             self.schedule.cadence(provider)
                             if provider in _INCREMENTAL_DEFAULTS
                             else timedelta(minutes=15)
                         )
-                        evidence.append(now - cadence)
-                since = max(now - timedelta(hours=72), min(evidence, default=now))
+                        evidence = now - cadence
+                    provider_since[provider] = max(now - timedelta(hours=72), evidence)
+                since = min(provider_since.values(), default=now)
         if since.tzinfo is None or since.utcoffset() is None:
             raise ValueError("news since must be timezone-aware")
         result = self.coordinator.run(
@@ -216,6 +217,7 @@ class NewsService:
                 slot=slot,
                 scheduled_for=(scheduled_for or now),
                 generic_run_id=generic_run_id,
+                provider_since=provider_since,
             )
         )
         for event_id in result.analysis_event_ids:
@@ -514,7 +516,11 @@ class NewsService:
                     "prompt_version": detail.current.ai_analysis.prompt_version,
                     "model": detail.current.ai_analysis.model,
                     "state": detail.current.ai_analysis.state,
-                    "analysis": detail.current.ai_analysis.analysis,
+                    "analysis": (
+                        detail.current.ai_analysis.analysis
+                        if detail.current.ai_analysis.state == "succeeded"
+                        else None
+                    ),
                     "safe_error": self._ai_safe_error(detail.current.ai_analysis.safe_error),
                     "created_at": detail.current.ai_analysis.created_at,
                 }
