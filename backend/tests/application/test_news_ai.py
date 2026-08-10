@@ -9,11 +9,13 @@ from typing import Any
 import httpx
 import pytest
 from pydantic import SecretStr
+from sqlalchemy import func, select
 
 from us_stock_quant.application import news_ai
 from us_stock_quant.application.news_ai import (
     AIEnrichmentService,
     DisabledNewsAnalyzer,
+    NewsAIError,
     OpenAICompatibleNewsAnalyzer,
 )
 from us_stock_quant.domain.news import (
@@ -31,6 +33,7 @@ from us_stock_quant.infrastructure.news_repositories import (
     NewsRepository,
     SourceItemRecord,
 )
+from us_stock_quant.infrastructure.orm import NewsAiAnalysisORM
 
 NOW = datetime(2026, 8, 10, 16, 30, tzinfo=UTC)
 API_KEY = "test-only-private-key"
@@ -568,6 +571,80 @@ def test_unexpected_analyzer_exception_uses_generic_safe_failure(
     assert record is not None
     assert record.safe_error == {"code": "ai_analysis_failed", "retryable": False}
     assert API_KEY not in repr(record)
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [
+        ("invalid_ai_response", False),
+        ("ai_auth_failed", False),
+        ("ai_rate_limited", True),
+        ("ai_unavailable", True),
+        ("ai_request_failed", False),
+    ],
+)
+def test_news_ai_error_accepts_only_fixed_safe_pairs(code: str, retryable: bool) -> None:
+    error = NewsAIError(code, retryable=retryable)
+
+    assert error.code == code
+    assert error.retryable is retryable
+    assert str(error) == "AI analysis failed"
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable"),
+    [
+        (f"api_key={API_KEY}", False),
+        ("ai_analysis_failed", False),
+        ("ai_unavailable", False),
+        ("ai_auth_failed", True),
+        ("invalid_ai_response", 0),
+        ("ai_rate_limited", 1),
+        ("ai_unavailable", "true"),
+        ("ai_request_failed", None),
+    ],
+)
+def test_news_ai_error_rejects_unsafe_code_pair_or_non_bool_without_disclosure(
+    code: str, retryable: object
+) -> None:
+    with pytest.raises(ValueError) as captured:
+        NewsAIError(code, retryable=retryable)  # type: ignore[arg-type]
+
+    rendered = f"{captured.value!s}{captured.value!r}"
+    assert str(captured.value) == "news AI error configuration is invalid"
+    assert code not in rendered
+    assert API_KEY not in rendered
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+
+
+class _UnsafeNewsAIErrorAnalyzer:
+    model = MODEL
+
+    def analyze(self, event: NewsEventVersion) -> NewsAnalysis:
+        del event
+        raise NewsAIError(f"api_key={API_KEY}", retryable=False)
+
+
+def test_invalid_news_ai_error_propagates_without_record_or_secret_in_database(
+    repository: NewsRepository, eligible_event: EventVersionRecord
+) -> None:
+    with pytest.raises(ValueError) as captured:
+        AIEnrichmentService(_UnsafeNewsAIErrorAnalyzer(), repository, clock=lambda: NOW).enrich(
+            eligible_event
+        )
+
+    rendered = f"{captured.value!s}{captured.value!r}"
+    assert str(captured.value) == "news AI error configuration is invalid"
+    assert API_KEY not in rendered
+    assert captured.value.__cause__ is None
+    assert captured.value.__context__ is None
+    assert repository.get_ai_analysis(eligible_event.id, 1, "news-v1", MODEL) is None
+    stored = repository.get_event(eligible_event.id)
+    assert stored is not None and stored.event == eligible_event
+    assert API_KEY not in repr(stored)
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(NewsAiAnalysisORM)) == 0
 
 
 @pytest.mark.parametrize(

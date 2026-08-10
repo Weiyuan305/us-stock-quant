@@ -44,6 +44,15 @@ _LIST_FIELDS = frozenset(
         "needs_human_review",
     }
 )
+_NEWS_AI_ERROR_PAIRS = frozenset(
+    {
+        ("invalid_ai_response", False),
+        ("ai_auth_failed", False),
+        ("ai_rate_limited", True),
+        ("ai_unavailable", True),
+        ("ai_request_failed", False),
+    }
+)
 _SYSTEM_MESSAGE = """你是新闻事件结构化分析器。必须遵守以下规则：
 1. 仅使用用户消息中提供的事件事实，不得补充外部信息。
 2. 仅使用简体中文回答，并严格输出请求的 JSON 对象。
@@ -92,6 +101,12 @@ class NewsAnalysisPayload(BaseModel):
 
 class NewsAIError(Exception):
     def __init__(self, code: str, *, retryable: bool) -> None:
+        if (
+            type(code) is not str
+            or type(retryable) is not bool
+            or (code, retryable) not in _NEWS_AI_ERROR_PAIRS
+        ):
+            raise ValueError("news AI error configuration is invalid") from None
         super().__init__("AI analysis failed")
         self.code = code
         self.retryable = retryable
