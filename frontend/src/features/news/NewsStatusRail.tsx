@@ -46,13 +46,14 @@ function uniqueAffected(events: NewsEventSummary[], kind: "holding" | "top30"): 
 function overallSourceLabel(sources: NewsSourceStateSummary[]): string {
   const configured = sources.filter((source) => source.configured);
   if (configured.length === 0) return "未配置";
+  if (configured.every((source) => source.state === "unavailable")) return "不可用";
   if (configured.some((source) => source.state === "unavailable" || source.state === "degraded")) return "部分可用";
   if (configured.some((source) => source.state === "pending")) return "检查中";
   return configured.every((source) => source.state === "healthy") ? "健康" : "状态未知";
 }
 
-function sourceHealthInitiallyOpen(): boolean {
-  return typeof window.matchMedia !== "function" || !window.matchMedia("(max-width: 760px)").matches;
+function sourceHealthInitiallyMobile(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 760px)").matches;
 }
 
 export function NewsStatusRail({
@@ -66,15 +67,34 @@ export function NewsStatusRail({
 }) {
   const holdings = uniqueAffected(events, "holding");
   const top30 = uniqueAffected(events, "top30");
-  const [sourceHealthOpen, setSourceHealthOpen] = useState(sourceHealthInitiallyOpen);
+  const [isMobile, setIsMobile] = useState(sourceHealthInitiallyMobile);
+  const [sourceHealthOpen, setSourceHealthOpen] = useState(false);
 
   useEffect(() => {
     if (typeof window.matchMedia !== "function") return;
     const media = window.matchMedia("(max-width: 760px)");
-    const syncBreakpointDefault = (event: MediaQueryListEvent) => setSourceHealthOpen(!event.matches);
+    const syncBreakpoint = (matches: boolean) => {
+      setIsMobile(matches);
+      if (matches) setSourceHealthOpen(false);
+    };
+    const syncBreakpointDefault = (event: MediaQueryListEvent) => syncBreakpoint(event.matches);
+    syncBreakpoint(media.matches);
     media.addEventListener("change", syncBreakpointDefault);
     return () => media.removeEventListener("change", syncBreakpointDefault);
   }, []);
+
+  const sourceHealthHeading = (
+    <>
+      <span><strong id="news-source-health-heading">来源健康</strong><small>{statusUnavailable ? "状态暂不可用" : status ? `${status.sources.length} 个来源` : "正在载入"}</small></span>
+      <span className={`news-source-overall ${status ? `overall-${overallSourceLabel(status.sources)}` : ""}`}>
+        {statusUnavailable ? "不可用" : status ? overallSourceLabel(status.sources) : "检查中"}
+      </span>
+      {isMobile ? <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5" /></svg> : null}
+    </>
+  );
+  const sourceHealthBody = status
+    ? <SourceList sources={status.sources} />
+    : <p className="news-source-unavailable">来源与覆盖状态暂不可用</p>;
 
   return (
     <aside className="news-decision-rail" aria-label="新闻决策信息">
@@ -106,20 +126,22 @@ export function NewsStatusRail({
         ) : <p>覆盖状态暂不可用</p>}
       </section>
 
-      <details
-        className="news-source-health"
-        open={sourceHealthOpen}
-        onToggle={(event) => setSourceHealthOpen(event.currentTarget.open)}
-      >
-        <summary>
-          <span><strong>来源健康</strong><small>{statusUnavailable ? "状态暂不可用" : status ? `${status.sources.length} 个来源` : "正在载入"}</small></span>
-          <span className={`news-source-overall ${status ? `overall-${overallSourceLabel(status.sources)}` : ""}`}>
-            {statusUnavailable ? "不可用" : status ? overallSourceLabel(status.sources) : "检查中"}
-          </span>
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5" /></svg>
-        </summary>
-        {status ? <SourceList sources={status.sources} /> : <p className="news-source-unavailable">来源与覆盖状态暂不可用</p>}
-      </details>
+      {isMobile ? (
+        <details
+          className="news-source-health"
+          open={sourceHealthOpen}
+          aria-labelledby="news-source-health-heading"
+          onToggle={(event) => setSourceHealthOpen(event.currentTarget.open)}
+        >
+          <summary className="news-source-health-heading">{sourceHealthHeading}</summary>
+          {sourceHealthBody}
+        </details>
+      ) : (
+        <section className="news-source-health" aria-labelledby="news-source-health-heading">
+          <div className="news-source-health-heading">{sourceHealthHeading}</div>
+          {sourceHealthBody}
+        </section>
+      )}
     </aside>
   );
 }

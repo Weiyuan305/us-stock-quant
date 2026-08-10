@@ -10,6 +10,7 @@ import type {
   Run,
 } from "../../api/contracts";
 import { ApiProvider } from "../../app/ApiProvider";
+import newsStyles from "../../styles/news.css?raw";
 import { NewsPage } from "./NewsPage";
 
 function deferred<T>() {
@@ -221,7 +222,55 @@ function renderNews(client = makeClient()) {
 
 afterEach(() => {
   cleanup();
+  vi.unstubAllGlobals();
   document.body.style.overflow = "";
+});
+
+describe("NewsPage layout contracts", () => {
+  it("uses one visible in-bounds axis contract for the timeline line and markers", () => {
+    const timelineRule = newsStyles.match(/\.news-timeline\s*\{([^}]*)\}/)?.[1] ?? "";
+    const lineRule = newsStyles.match(/\.news-timeline::before\s*\{([^}]*)\}/)?.[1] ?? "";
+    const markerRule = newsStyles.match(/\.news-timeline-marker\s*\{([^}]*)\}/)?.[1] ?? "";
+    const pageRule = newsStyles.match(/\.news-page\s*\{([^}]*)\}/)?.[1] ?? "";
+
+    expect(timelineRule).toContain("--news-timeline-gutter: 32px");
+    expect(timelineRule).toContain("--news-timeline-axis: 13px");
+    expect(timelineRule).toContain("--news-timeline-marker-size: 13px");
+    expect(timelineRule).toContain("padding-left: var(--news-timeline-gutter)");
+    expect(lineRule).toContain("left: var(--news-timeline-axis)");
+    expect(markerRule).toContain("left: calc(var(--news-timeline-axis) - var(--news-timeline-gutter) - var(--news-timeline-marker-size) / 2)");
+    expect(newsStyles).toContain("--news-timeline-gutter: 25px");
+    expect(newsStyles).toContain("--news-timeline-axis: 8px");
+    expect(pageRule).not.toContain("overflow-x");
+  });
+
+  it("renders source health as a non-collapsible desktop section", async () => {
+    const view = renderNews();
+    await screen.findByText(criticalEvent.title);
+
+    expect(view.container.querySelector("section.news-source-health")).not.toBeNull();
+    expect(view.container.querySelector("details.news-source-health")).toBeNull();
+  });
+
+  it("renders source health as a collapsed details disclosure on mobile", async () => {
+    vi.stubGlobal("matchMedia", vi.fn((query: string) => ({
+      matches: query === "(max-width: 760px)",
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    })));
+    const view = renderNews();
+    await screen.findByText(criticalEvent.title);
+
+    const disclosure = view.container.querySelector("details.news-source-health");
+    expect(disclosure).not.toBeNull();
+    expect(disclosure).not.toHaveAttribute("open");
+    expect(view.container.querySelector("section.news-source-health")).toBeNull();
+  });
 });
 
 describe("NewsPage data ownership", () => {
@@ -414,6 +463,38 @@ describe("NewsPage rail, pagination, and refresh", () => {
     expect(screen.getByText("marketaux")).toBeVisible();
   });
 
+  it("labels all configured unavailable providers as unavailable", async () => {
+    const view = renderNews(makeClient({
+      newsStatus: vi.fn(async () => ({
+        ...healthyStatus,
+        sources: [
+          { ...healthyStatus.sources[0], state: "unavailable" as const },
+          { ...healthyStatus.sources[1], state: "unavailable" as const },
+          healthyStatus.sources[2],
+        ],
+      })),
+    } as Partial<ApiClient>));
+    await screen.findByText(criticalEvent.title);
+
+    expect(view.container.querySelector(".news-source-overall")).toHaveTextContent("不可用");
+  });
+
+  it("labels mixed healthy and unavailable configured providers as partially available", async () => {
+    const view = renderNews(makeClient({
+      newsStatus: vi.fn(async () => ({
+        ...healthyStatus,
+        sources: [
+          healthyStatus.sources[0],
+          { ...healthyStatus.sources[1], state: "unavailable" as const },
+          healthyStatus.sources[2],
+        ],
+      })),
+    } as Partial<ApiClient>));
+    await screen.findByText(criticalEvent.title);
+
+    expect(view.container.querySelector(".news-source-overall")).toHaveTextContent("部分可用");
+  });
+
   it("passes cursor, appends unique events, re-sorts, and preserves data on pagination failure", async () => {
     const user = userEvent.setup();
     const newsEvents = vi.fn()
@@ -442,6 +523,48 @@ describe("NewsPage rail, pagination, and refresh", () => {
     expect(screen.getAllByTestId("news-event-card")).toHaveLength(5);
   });
 
+  it("releases pagination loading when a filter first-page request takes ownership", async () => {
+    const user = userEvent.setup();
+    const pagination = deferred<NewsEventPage>();
+    const newsEvents = vi.fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockImplementationOnce((_filters: object, _signal?: AbortSignal) => pagination.promise)
+      .mockResolvedValueOnce(firstPage);
+    renderNews(makeClient({ newsEvents } as Partial<ApiClient>));
+    await screen.findByText(criticalEvent.title);
+
+    await user.click(screen.getByRole("button", { name: "加载更多" }));
+    const paginationSignal = newsEvents.mock.calls[1][1] as AbortSignal;
+    expect(screen.getByRole("button", { name: "加载中…" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "持仓" }));
+    await waitFor(() => expect(newsEvents).toHaveBeenCalledTimes(3));
+
+    expect(paginationSignal.aborted).toBe(true);
+    expect(await screen.findByRole("button", { name: "加载更多" })).toBeEnabled();
+  });
+
+  it("releases pagination loading when refresh reloads the current first page", async () => {
+    const user = userEvent.setup();
+    const pagination = deferred<NewsEventPage>();
+    const newsEvents = vi.fn()
+      .mockResolvedValueOnce(firstPage)
+      .mockImplementationOnce((_filters: object, _signal?: AbortSignal) => pagination.promise)
+      .mockResolvedValueOnce(firstPage);
+    renderNews(makeClient({ newsEvents } as Partial<ApiClient>));
+    await screen.findByText(criticalEvent.title);
+
+    await user.click(screen.getByRole("button", { name: "加载更多" }));
+    const paginationSignal = newsEvents.mock.calls[1][1] as AbortSignal;
+    expect(screen.getByRole("button", { name: "加载中…" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "手动刷新" }));
+    await waitFor(() => expect(newsEvents).toHaveBeenCalledTimes(3));
+
+    expect(paginationSignal.aborted).toBe(true);
+    expect(await screen.findByRole("button", { name: "加载更多" })).toBeEnabled();
+  });
+
   it("runs manual refresh once, disables it, then reloads status and the current first page without claiming full success", async () => {
     const user = userEvent.setup();
     const refresh = deferred<Run>();
@@ -467,6 +590,25 @@ describe("NewsPage rail, pagination, and refresh", () => {
     expect(newsEvents).toHaveBeenCalledTimes(2);
     expect(screen.getByText("刷新后仍部分可用")).toBeVisible();
     expect(screen.queryByText("刷新成功")).not.toBeInTheDocument();
+  });
+
+  it("does not mix stale rail data with an unavailable status after refresh", async () => {
+    const user = userEvent.setup();
+    const newsStatus = vi.fn()
+      .mockResolvedValueOnce(healthyStatus)
+      .mockRejectedValueOnce(new Error("status refresh unavailable"));
+    renderNews(makeClient({ newsStatus } as Partial<ApiClient>));
+    expect(await screen.findByText(/已检查 96\/120/)).toBeVisible();
+    expect(screen.getByText(/2 个待发生事件/)).toBeVisible();
+    expect(screen.getByText("sec")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "手动刷新" }));
+
+    expect(await screen.findByText("覆盖状态暂不可用")).toBeVisible();
+    expect(screen.getByText("来源与覆盖状态暂不可用")).toBeVisible();
+    expect(screen.queryByText(/已检查 96\/120/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/2 个待发生事件/)).not.toBeInTheDocument();
+    expect(screen.queryByText("sec")).not.toBeInTheDocument();
   });
 });
 

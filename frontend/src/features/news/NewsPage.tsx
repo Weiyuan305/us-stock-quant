@@ -172,6 +172,7 @@ export function NewsPage() {
       }
     } catch {
       if (!controller.signal.aborted && sequence === statusSequenceRef.current && mountedRef.current) {
+        setStatus(null);
         setStatusError(true);
       }
     } finally {
@@ -183,6 +184,7 @@ export function NewsPage() {
 
   const loadFirstPage = useCallback(async (filter: NewsFilterKey) => {
     listControllerRef.current?.abort();
+    setPaginationLoading(false);
     const controller = new AbortController();
     const sequence = ++listSequenceRef.current;
     listControllerRef.current = controller;
