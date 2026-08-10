@@ -12,6 +12,7 @@ from us_stock_quant.api.errors import install_error_handlers
 from us_stock_quant.api.routes import ROUTERS
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
+from us_stock_quant.domain.models import DataMode
 
 
 def create_app(
@@ -31,16 +32,24 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if auto_seed:
-            container.data.ensure_demo()
-        container.monitoring.refresh()
-        if container.realtime_enabled:
-            await container.quote_hub.start()
         try:
+            if auto_seed:
+                container.data.ensure_demo()
+                container.screenings.create(DataMode.DEMO)
+                container.news.refresh(mode=DataMode.DEMO, providers=("demo",))
+            container.monitoring.refresh()
+            if container.realtime_enabled:
+                await container.quote_hub.start()
+            await container.news_scheduler.start()
             yield
         finally:
-            await container.quote_hub.stop()
-            container.close()
+            try:
+                await container.news_scheduler.stop()
+            finally:
+                try:
+                    await container.quote_hub.stop()
+                finally:
+                    container.close()
 
     app = FastAPI(
         title="US Stock Quant API",

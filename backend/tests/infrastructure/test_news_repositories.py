@@ -154,6 +154,71 @@ def test_source_item_and_event_version_are_idempotent(
     assert news_repository.add_event_version(event_record) is False
 
 
+def test_mode_reads_exclude_a_cluster_mixed_across_versions(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    demo_source = replace(
+        source_record,
+        id="source-demo-mixed",
+        provider="demo",
+        provider_item_id="demo-mixed",
+        idempotency_key="demo:mixed",
+    )
+    news_repository.add_source_item(source_record)
+    news_repository.add_source_item(demo_source)
+    news_repository.add_event_version(event_record)
+    news_repository.add_event_version(
+        replace(
+            event_record,
+            id="event-mixed-v2",
+            version=2,
+            source_ids=(demo_source.id,),
+            created_at=NOW + timedelta(minutes=1),
+        )
+    )
+
+    demo = news_repository.list_events(NewsEventQuery(mode=DataMode.DEMO), limit=50)
+    live = news_repository.list_events(NewsEventQuery(mode=DataMode.LIVE), limit=50)
+
+    assert demo.items == ()
+    assert live.items == ()
+
+
+def test_point_in_time_brief_chooses_highest_version_known_by_as_of(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_source_item(source_record)
+    news_repository.add_event_version(event_record)
+    news_repository.add_event_version(
+        replace(
+            event_record,
+            id="event-1-v2",
+            version=2,
+            title="Apple files an amended 8-K",
+            created_at=NOW + timedelta(hours=1),
+            last_seen_at=NOW + timedelta(hours=1),
+        )
+    )
+
+    before = news_repository.brief_candidates(
+        mode=DataMode.LIVE,
+        as_of=NOW + timedelta(minutes=30),
+        limit=20,
+    )
+    after = news_repository.brief_candidates(
+        mode=DataMode.LIVE,
+        as_of=NOW + timedelta(hours=2),
+        limit=20,
+    )
+
+    assert [item.event.id for item in before] == ["event-1"]
+    assert [item.event.id for item in after] == ["event-1-v2"]
+
+
 def test_provider_page_commit_is_atomic_and_idempotent(
     news_repository: NewsRepository,
     universe_record: NewsUniverseSnapshotRecord,

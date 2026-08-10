@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import (
@@ -444,6 +444,12 @@ class NewsEventRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class NewsEventDetailRecord:
+    current: NewsEventRecord
+    versions: tuple[EventVersionRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class EventPage:
     items: tuple[NewsEventRecord, ...]
     next_cursor: str | None
@@ -624,6 +630,9 @@ class NewsEventQuery:
     symbol: str | None = None
     importance: NewsImportance | None = None
     event_type: NewsEventType | None = None
+    importances: tuple[NewsImportance, ...] = ()
+    event_types: tuple[NewsEventType, ...] = ()
+    mode: DataMode | None = None
     official_only: bool | None = None
     scope: NewsScope = NewsScope.ALL
     ai_state: str | None = None
@@ -635,6 +644,18 @@ class NewsEventQuery:
             object.__setattr__(self, "importance", NewsImportance(self.importance))
         if self.event_type is not None:
             object.__setattr__(self, "event_type", NewsEventType(self.event_type))
+        object.__setattr__(
+            self,
+            "importances",
+            tuple(dict.fromkeys(NewsImportance(item) for item in self.importances)),
+        )
+        object.__setattr__(
+            self,
+            "event_types",
+            tuple(dict.fromkeys(NewsEventType(item) for item in self.event_types)),
+        )
+        if self.mode is not None:
+            object.__setattr__(self, "mode", DataMode(self.mode))
         object.__setattr__(self, "scope", NewsScope(self.scope))
         if self.ai_state is not None and self.ai_state not in _AI_STATES:
             raise ValueError("invalid AI analysis state")
@@ -648,6 +669,21 @@ class NewsStatusSummary:
     latest_universe: NewsUniverseSnapshotRecord | None
     provider_results: tuple[ProviderRunRecord, ...]
     visible_event_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarSkippedRun:
+    run: NewsRunRecord
+    provider_runs: tuple[ProviderRunRecord, ...]
+    result: NewsRunResult
+
+    def __post_init__(self) -> None:
+        if self.run.status is not NewsRunStatus.RUNNING:
+            raise ValueError("calendar skipped run must start as running")
+        if self.result.status is not NewsRunStatus.SKIPPED:
+            raise ValueError("calendar skipped result must be skipped")
+        if any(item.run_id != self.run.id for item in self.provider_runs):
+            raise ValueError("calendar skipped provider audit does not match run")
 
 
 def _encode_cursor(created_at: datetime, event_id: str) -> str:
@@ -691,6 +727,35 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
         binascii.Error,
     ) as error:
         raise ValueError("invalid news cursor") from error
+
+
+def _cluster_mode_predicate(cluster_id: Any, mode: DataMode) -> Any:
+    mode_event = aliased(NewsEventORM)
+    demo_source = (
+        select(NewsEventSourceORM.id)
+        .join(mode_event, mode_event.id == NewsEventSourceORM.event_id)
+        .join(NewsSourceItemORM, NewsSourceItemORM.id == NewsEventSourceORM.source_item_id)
+        .where(
+            mode_event.cluster_id == cluster_id,
+            NewsSourceItemORM.provider == "demo",
+        )
+        .exists()
+    )
+    live_source = (
+        select(NewsEventSourceORM.id)
+        .join(mode_event, mode_event.id == NewsEventSourceORM.event_id)
+        .join(NewsSourceItemORM, NewsSourceItemORM.id == NewsEventSourceORM.source_item_id)
+        .where(
+            mode_event.cluster_id == cluster_id,
+            NewsSourceItemORM.provider != "demo",
+        )
+        .exists()
+    )
+    return (
+        and_(demo_source, ~live_source)
+        if mode is DataMode.DEMO
+        else and_(live_source, ~demo_source)
+    )
 
 
 class NewsRepository:
@@ -740,6 +805,11 @@ class NewsRepository:
                 )
                 .limit(1)
             )
+            return self._to_universe(session, row) if row is not None else None
+
+    def get_universe(self, universe_id: str) -> NewsUniverseSnapshotRecord | None:
+        with self.database.session_factory() as session:
+            row = session.get(NewsUniverseSnapshotORM, universe_id)
             return self._to_universe(session, row) if row is not None else None
 
     def add_source_item(self, item: SourceItemRecord) -> str:
@@ -1245,6 +1315,51 @@ class NewsRepository:
                 raise ValueError("news run is not running")
         return inserted
 
+    def commit_calendar_skipped_run(self, command: CalendarSkippedRun) -> None:
+        """Persist an explicit calendar skip and its provider audit atomically."""
+        run = command.run
+        terminal = command.result
+        with self.database.session_factory.begin() as session:
+            session.add(
+                NewsIngestionRunORM(
+                    id=run.id,
+                    generic_run_id=run.generic_run_id,
+                    phase=run.phase.value,
+                    mode=run.mode.value,
+                    slot=run.slot,
+                    scheduled_for=run.scheduled_for,
+                    started_at=run.started_at,
+                    completed_at=terminal.completed_at,
+                    status=terminal.status.value,
+                    universe_id=run.universe_id,
+                    requested_providers_json=list(run.requested_providers),
+                    source_count=0,
+                    event_count=0,
+                    symbol_count=0,
+                    unmatched_count=0,
+                    report_id=terminal.report_id,
+                    error_summary_json=_copy_safe_error(terminal.error_summary),
+                )
+            )
+            session.add_all(
+                NewsProviderRunItemORM(
+                    run_id=item.run_id,
+                    provider=item.provider,
+                    status=item.status,
+                    requests_used=item.requests_used,
+                    items_received=item.items_received,
+                    items_added=item.items_added,
+                    symbols_polled=item.symbols_polled,
+                    symbols_pending=item.symbols_pending,
+                    cursor_before=item.cursor_before,
+                    cursor_after=item.cursor_after,
+                    last_success_at=item.last_success_at,
+                    retry_after=item.retry_after,
+                    error_json=_copy_safe_error(item.error),
+                )
+                for item in command.provider_runs
+            )
+
     def latest_event_candidates(
         self, *, since: datetime, until: datetime, limit: int = 5000
     ) -> tuple[NewsEventRecord, ...]:
@@ -1308,9 +1423,14 @@ class NewsRepository:
                 self._to_news_event(session, row) for row in session.scalars(statement).all()
             )
 
-    def visible_event_count(self) -> int:
+    def visible_event_count(self, mode: DataMode | None = None) -> int:
         latest_versions = (
             select(NewsEventORM.cluster_id, func.max(NewsEventORM.version).label("version"))
+            .where(
+                _cluster_mode_predicate(NewsEventORM.cluster_id, DataMode(mode))
+                if mode is not None
+                else True
+            )
             .group_by(NewsEventORM.cluster_id)
             .subquery()
         )
@@ -1337,12 +1457,17 @@ class NewsRepository:
     def list_events(
         self, query: NewsEventQuery, *, limit: int, cursor: str | None = None
     ) -> EventPage:
-        if isinstance(limit, bool) or limit < 1:
-            raise ValueError("limit must be at least one")
+        if isinstance(limit, bool) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between one and 100")
         latest_versions = (
             select(
                 NewsEventORM.cluster_id.label("cluster_id"),
                 func.max(NewsEventORM.version).label("version"),
+            )
+            .where(
+                _cluster_mode_predicate(NewsEventORM.cluster_id, query.mode)
+                if query.mode is not None
+                else True
             )
             .group_by(NewsEventORM.cluster_id)
             .subquery()
@@ -1364,8 +1489,16 @@ class NewsRepository:
             )
         if query.importance is not None:
             statement = statement.where(NewsEventORM.importance == query.importance.value)
+        if query.importances:
+            statement = statement.where(
+                NewsEventORM.importance.in_([item.value for item in query.importances])
+            )
         if query.event_type is not None:
             statement = statement.where(NewsEventORM.event_type == query.event_type.value)
+        if query.event_types:
+            statement = statement.where(
+                NewsEventORM.event_type.in_([item.value for item in query.event_types])
+            )
         if query.official_only:
             statement = statement.where(NewsEventORM.official.is_(True))
         if query.scope is NewsScope.HOLDINGS:
@@ -1426,16 +1559,143 @@ class NewsRepository:
             row = session.get(NewsEventORM, event_id)
             return self._to_news_event(session, row) if row is not None else None
 
+    def get_event_detail(
+        self, event_id: str, *, mode: DataMode | None = None
+    ) -> NewsEventDetailRecord | None:
+        with self.database.session_factory() as session:
+            requested = session.get(NewsEventORM, event_id)
+            if requested is None:
+                return None
+            rows = session.scalars(
+                select(NewsEventORM)
+                .where(NewsEventORM.cluster_id == requested.cluster_id)
+                .order_by(NewsEventORM.version.asc(), NewsEventORM.id.asc())
+            ).all()
+            if not rows:
+                return None
+            current = rows[-1]
+            if mode is not None and not session.scalar(
+                select(_cluster_mode_predicate(current.cluster_id, DataMode(mode)))
+            ):
+                return None
+            return NewsEventDetailRecord(
+                current=self._to_news_event(session, current),
+                versions=tuple(self._to_event(session, row) for row in rows),
+            )
+
     def ticker_timeline(
-        self, ticker: str, *, limit: int = 50, cursor: str | None = None
+        self,
+        ticker: str,
+        *,
+        mode: DataMode | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
     ) -> EventPage:
-        return self.list_events(NewsEventQuery(symbol=_ticker(ticker)), limit=limit, cursor=cursor)
+        return self.list_events(
+            NewsEventQuery(symbol=_ticker(ticker), mode=mode), limit=limit, cursor=cursor
+        )
+
+    def brief_candidates(
+        self, *, mode: DataMode, as_of: datetime, limit: int
+    ) -> tuple[NewsEventRecord, ...]:
+        as_of = _require_aware(as_of, "as_of")
+        if isinstance(limit, bool) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between one and 100")
+        eligible = (
+            select(
+                NewsEventORM.cluster_id.label("cluster_id"),
+                func.max(NewsEventORM.version).label("version"),
+            )
+            .where(
+                NewsEventORM.created_at <= as_of,
+                NewsEventORM.first_seen_at <= as_of,
+                _cluster_mode_predicate(NewsEventORM.cluster_id, DataMode(mode)),
+            )
+            .group_by(NewsEventORM.cluster_id)
+            .subquery()
+        )
+        statement = (
+            select(NewsEventORM)
+            .join(
+                eligible,
+                and_(
+                    NewsEventORM.cluster_id == eligible.c.cluster_id,
+                    NewsEventORM.version == eligible.c.version,
+                ),
+            )
+            .order_by(
+                NewsEventORM.importance_score.desc(),
+                NewsEventORM.published_at.desc(),
+                NewsEventORM.id.desc(),
+            )
+            .limit(limit)
+        )
+        with self.database.session_factory() as session:
+            return tuple(
+                self._to_news_event(session, row) for row in session.scalars(statement).all()
+            )
+
+    def reliable_future_events(
+        self, *, mode: DataMode, now: datetime
+    ) -> tuple[NewsEventRecord, ...]:
+        now = _require_aware(now, "now")
+        latest = (
+            select(
+                NewsEventORM.cluster_id.label("cluster_id"),
+                func.max(NewsEventORM.version).label("version"),
+            )
+            .where(_cluster_mode_predicate(NewsEventORM.cluster_id, DataMode(mode)))
+            .group_by(NewsEventORM.cluster_id)
+            .subquery()
+        )
+        reliable_source = (
+            select(NewsEventSourceORM.id)
+            .join(NewsSourceItemORM, NewsSourceItemORM.id == NewsEventSourceORM.source_item_id)
+            .where(
+                NewsEventSourceORM.event_id == NewsEventORM.id,
+                NewsSourceItemORM.event_at.is_not(None),
+                NewsSourceItemORM.event_at == NewsEventORM.event_at,
+                NewsSourceItemORM.event_at > now,
+            )
+            .exists()
+        )
+        statement = (
+            select(NewsEventORM)
+            .join(
+                latest,
+                and_(
+                    NewsEventORM.cluster_id == latest.c.cluster_id,
+                    NewsEventORM.version == latest.c.version,
+                ),
+            )
+            .where(
+                NewsEventORM.event_at > now,
+                NewsEventORM.event_type.in_(
+                    [NewsEventType.EARNINGS.value, NewsEventType.GUIDANCE.value]
+                ),
+                reliable_source,
+            )
+            .order_by(NewsEventORM.event_at.asc(), NewsEventORM.id.asc())
+        )
+        with self.database.session_factory() as session:
+            return tuple(
+                self._to_news_event(session, row) for row in session.scalars(statement).all()
+            )
+
+    def list_provider_cursors(self) -> tuple[ProviderCursorRecord, ...]:
+        with self.database.session_factory() as session:
+            rows = session.scalars(
+                select(NewsProviderCursorORM).order_by(
+                    NewsProviderCursorORM.provider, NewsProviderCursorORM.scope
+                )
+            ).all()
+            return tuple(self._to_cursor(row) for row in rows)
 
     def list_runs(
         self, *, mode: DataMode | None = None, limit: int = 50
     ) -> tuple[NewsRunRecord, ...]:
-        if isinstance(limit, bool) or limit < 1:
-            raise ValueError("limit must be at least one")
+        if isinstance(limit, bool) or not 1 <= limit <= 100:
+            raise ValueError("limit must be between one and 100")
         statement = select(NewsIngestionRunORM)
         if mode is not None:
             statement = statement.where(NewsIngestionRunORM.mode == DataMode(mode).value)
@@ -1465,15 +1725,23 @@ class NewsRepository:
                 .order_by(NewsIngestionRunORM.started_at.desc(), NewsIngestionRunORM.id.desc())
                 .limit(1)
             )
-            provider_rows = (
-                session.scalars(
-                    select(NewsProviderRunItemORM)
-                    .where(NewsProviderRunItemORM.run_id == latest_row.id)
-                    .order_by(NewsProviderRunItemORM.provider)
-                ).all()
-                if latest_row is not None
-                else []
-            )
+            provider_candidates = session.execute(
+                select(NewsProviderRunItemORM, NewsIngestionRunORM.started_at)
+                .join(
+                    NewsIngestionRunORM,
+                    NewsIngestionRunORM.id == NewsProviderRunItemORM.run_id,
+                )
+                .where(NewsIngestionRunORM.mode == normalized_mode.value)
+                .order_by(
+                    NewsIngestionRunORM.started_at.desc(),
+                    NewsIngestionRunORM.id.desc(),
+                    NewsProviderRunItemORM.provider,
+                )
+            ).all()
+            provider_rows_by_name: dict[str, NewsProviderRunItemORM] = {}
+            for provider_row, _started_at in provider_candidates:
+                provider_rows_by_name.setdefault(provider_row.provider, provider_row)
+            provider_rows = [provider_rows_by_name[name] for name in sorted(provider_rows_by_name)]
             universe_row = session.scalar(
                 select(NewsUniverseSnapshotORM)
                 .where(NewsUniverseSnapshotORM.mode == normalized_mode.value)
@@ -1488,6 +1756,7 @@ class NewsRepository:
                     NewsEventORM.cluster_id,
                     func.max(NewsEventORM.version).label("version"),
                 )
+                .where(_cluster_mode_predicate(NewsEventORM.cluster_id, normalized_mode))
                 .group_by(NewsEventORM.cluster_id)
                 .subquery()
             )

@@ -57,14 +57,14 @@ class RunManager:
                     "retryable": False,
                 },
             )
-        except Exception as error:  # the boundary records a safe failure for polling clients
+        except Exception:  # the boundary records a fixed safe failure for polling clients
             self._update(
                 run_id,
                 state="failed",
                 progress=1.0,
                 error_json={
                     "code": "run_failed",
-                    "message": str(error),
+                    "message": "The background operation failed.",
                     "details": {},
                     "retryable": False,
                 },
