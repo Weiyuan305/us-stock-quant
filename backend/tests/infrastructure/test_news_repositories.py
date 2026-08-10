@@ -656,6 +656,40 @@ def test_ai_analysis_requires_matching_event_version(
     assert stored.ai_analysis == matching
 
 
+def test_ai_analysis_tuple_lookup_returns_exact_version_prompt_and_model(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_source_item(source_record)
+    news_repository.add_event_version(event_record)
+    expected = AiAnalysisRecord(
+        id="analysis-tuple",
+        event_id=event_record.id,
+        event_version=event_record.version,
+        prompt_version="news-v1",
+        model="model-a",
+        state="succeeded",
+        analysis={"summary_zh": "摘要"},
+        safe_error=None,
+        created_at=NOW,
+    )
+    assert news_repository.add_ai_analysis(expected) is True
+
+    assert (
+        news_repository.get_ai_analysis(
+            event_record.id,
+            event_record.version,
+            expected.prompt_version,
+            expected.model,
+        )
+        == expected
+    )
+    assert news_repository.get_ai_analysis(event_record.id, 2, "news-v1", "model-a") is None
+    assert news_repository.get_ai_analysis(event_record.id, 1, "news-v2", "model-a") is None
+    assert news_repository.get_ai_analysis(event_record.id, 1, "news-v1", "model-b") is None
+
+
 def test_run_cursor_and_status_summary_round_trip(
     news_repository: NewsRepository,
     universe_record: NewsUniverseSnapshotRecord,

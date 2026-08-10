@@ -848,6 +848,23 @@ class NewsRepository:
             session.commit()
             return result.rowcount == 1
 
+    def get_ai_analysis(
+        self,
+        event_id: str,
+        event_version: int,
+        prompt_version: str,
+        model: str,
+    ) -> AiAnalysisRecord | None:
+        statement = select(NewsAiAnalysisORM).where(
+            NewsAiAnalysisORM.event_id == event_id,
+            NewsAiAnalysisORM.event_version == event_version,
+            NewsAiAnalysisORM.prompt_version == prompt_version,
+            NewsAiAnalysisORM.model == model,
+        )
+        with self.database.session_factory() as session:
+            row = session.scalar(statement)
+            return self._to_ai_analysis(row) if row is not None else None
+
     def add_review(self, review: ReviewRecord) -> None:
         with self.database.session_factory() as session:
             session.add(
