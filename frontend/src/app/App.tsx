@@ -57,16 +57,6 @@ function subscribeToLocation(callback: () => void) {
   };
 }
 
-function storedMode(): DataMode {
-  try {
-    return typeof window.localStorage?.getItem === "function" && window.localStorage.getItem("northstar-mode") === "live" ? "live" : "demo";
-  } catch { return "demo"; }
-}
-
-function storeMode(mode: DataMode) {
-  try { window.localStorage?.setItem?.("northstar-mode", mode); } catch { /* storage can be unavailable in private contexts */ }
-}
-
 export function usePathname() {
   return useSyncExternalStore(subscribeToLocation, () => window.location.pathname, () => "/today");
 }
@@ -126,7 +116,7 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
 export function App() {
   const api = useApi();
   const pathname = usePathname();
-  const [mode, setMode] = useState<DataMode>(storedMode);
+  const [mode, setMode] = useState<DataMode>("live");
   const [modeState, setModeState] = useState<"idle" | "refreshing" | "failed">("idle");
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
   const [providerPanelOpen, setProviderPanelOpen] = useState(false);
@@ -145,10 +135,21 @@ export function App() {
       }
     }
     api.setMode(next);
-    storeMode(next);
     setMode(next);
     setModeState("idle");
   };
+
+  useEffect(() => {
+    if (mode !== "live") return;
+    const controller = new AbortController();
+    api.dataStatus(controller.signal).catch(() => {
+      if (controller.signal.aborted) return;
+      api.setMode("demo");
+      setMode("demo");
+      setModeState("failed");
+    });
+    return () => controller.abort();
+  }, [api, mode]);
 
   useEffect(() => {
     const controller = new AbortController();

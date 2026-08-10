@@ -1,20 +1,24 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
 import { ApiProvider } from "./ApiProvider";
 import { App, AppLink } from "./App";
 
-function renderApp(pathname: string) {
-  window.history.replaceState({}, "", pathname);
-  const client = new ApiClient(
+function makeClient() {
+  return new ApiClient(
     "",
     vi.fn(() => new Promise<Response>(() => undefined)),
   );
-  return render(
+}
+
+function renderApp(pathname: string, client = makeClient()) {
+  window.history.replaceState({}, "", pathname);
+  const view = render(
     <ApiProvider client={client}>
       <App />
     </ApiProvider>,
   );
+  return { ...view, client };
 }
 
 function activeLabels(navigation: HTMLElement, hidden = false) {
@@ -24,7 +28,75 @@ function activeLabels(navigation: HTMLElement, hidden = false) {
     .map((link) => link.textContent);
 }
 
-afterEach(() => cleanup());
+const modeStorage = new Map<string, string>();
+const originalLocalStorage = window.localStorage;
+
+beforeEach(() => {
+  modeStorage.clear();
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: {
+      getItem: (key: string) => modeStorage.get(key) ?? null,
+      setItem: (key: string, value: string) => modeStorage.set(key, value),
+    },
+  });
+});
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    value: originalLocalStorage,
+  });
+});
+
+describe("App data mode", () => {
+  it("defaults a new browser session to live data", () => {
+    const { client } = renderApp("/more");
+
+    expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("live");
+    expect(client.getMode()).toBe("live");
+  });
+
+  it("migrates the legacy demo default to live data", () => {
+    modeStorage.set("northstar-mode", "demo");
+
+    const { client } = renderApp("/more");
+
+    expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("live");
+    expect(client.getMode()).toBe("live");
+  });
+
+  it("keeps an explicit demo selection session-only", () => {
+    const first = renderApp("/more");
+
+    fireEvent.change(screen.getByRole("combobox", { name: "数据模式" }), {
+      target: { value: "demo" },
+    });
+
+    expect(first.client.getMode()).toBe("demo");
+    expect(modeStorage.has("northstar-data-mode-v2")).toBe(false);
+
+    first.unmount();
+    const second = renderApp("/more");
+    expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("live");
+    expect(second.client.getMode()).toBe("live");
+  });
+
+  it("falls back to demo when the initial live status is unavailable without persisting the fallback", async () => {
+    const client = makeClient();
+    vi.spyOn(client, "dataStatus").mockRejectedValue(new Error("live unavailable"));
+
+    renderApp("/more", client);
+
+    await waitFor(() => {
+      expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("demo");
+    });
+    expect(client.getMode()).toBe("demo");
+    expect(screen.getByRole("alert")).toHaveTextContent("免费源暂时不可用");
+    expect(modeStorage.has("northstar-data-mode-v2")).toBe(false);
+  });
+});
 
 describe("App navigation", () => {
   it("shares one global popstate listener across AppLink subscribers", () => {
