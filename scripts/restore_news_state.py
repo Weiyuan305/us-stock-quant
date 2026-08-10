@@ -30,6 +30,10 @@ class ArtifactApi(Protocol):
         self, *, repository: str, page: int, per_page: int
     ) -> Mapping[str, Any]: ...
 
+    def get_workflow_run(
+        self, *, repository: str, run_id: int
+    ) -> Mapping[str, Any]: ...
+
     def download_artifact(self, archive_url: str) -> bytes: ...
 
 
@@ -103,6 +107,7 @@ def select_artifact(
     artifacts: Sequence[Mapping[str, Any]],
     current_run_id: int,
     now: datetime | None = None,
+    successful_run_ids: set[int] | None = None,
 ) -> Artifact | None:
     reference_time = now or datetime.now(UTC)
     if reference_time.tzinfo is None:
@@ -118,6 +123,7 @@ def select_artifact(
             )
         )
         is not None
+        and (successful_run_ids is None or candidate.run_id in successful_run_ids)
     ]
     return max(candidates, key=lambda item: (item.created_at, item.id), default=None)
 
@@ -212,10 +218,42 @@ def restore_latest_news_state(
     now: datetime | None = None,
 ) -> Path | None:
     artifacts = _artifact_pages(api, repository)
+    reference_time = now or datetime.now(UTC)
+    candidates = [
+        candidate
+        for payload in artifacts
+        if (
+            candidate := _artifact_from_payload(
+                payload,
+                current_run_id=current_run_id,
+                now=reference_time,
+            )
+        )
+        is not None
+    ]
+    successful_run_ids: set[int] = set()
+    checked_run_ids: set[int] = set()
+    for candidate in sorted(
+        candidates, key=lambda item: (item.created_at, item.id), reverse=True
+    ):
+        if candidate.run_id in checked_run_ids:
+            continue
+        checked_run_ids.add(candidate.run_id)
+        try:
+            run = api.get_workflow_run(repository=repository, run_id=candidate.run_id)
+        except Exception:  # noqa: BLE001, S112 - skip unavailable runs without details.
+            continue
+        if (
+            isinstance(run, Mapping)
+            and run.get("status") == "completed"
+            and run.get("conclusion") == "success"
+        ):
+            successful_run_ids.add(candidate.run_id)
     selected = select_artifact(
         artifacts=artifacts,
         current_run_id=current_run_id,
         now=now,
+        successful_run_ids=successful_run_ids,
     )
     if selected is None:
         return None
@@ -261,6 +299,14 @@ class GitHubActionsApi:
         payload = json.loads(self._request(url, limit=MAX_API_BYTES))
         if not isinstance(payload, Mapping):
             raise TypeError("invalid artifact response")
+        return payload
+
+    def get_workflow_run(self, *, repository: str, run_id: int) -> Mapping[str, Any]:
+        owner, name = repository.split("/", 1)
+        url = f"https://api.github.com/repos/{quote(owner)}/{quote(name)}/actions/runs/{run_id}"
+        payload = json.loads(self._request(url, limit=MAX_API_BYTES))
+        if not isinstance(payload, Mapping):
+            raise TypeError("invalid workflow run response")
         return payload
 
     def download_artifact(self, archive_url: str) -> bytes:

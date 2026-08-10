@@ -125,6 +125,8 @@ jobs:
           python -m us_stock_quant.cli --runtime runtime export-news-state
           --output runtime/news-state.jsonl.gz --public
       - name: Verify no secrets
+        if: always()
+        id: secret_scan
         run: node scripts/verify-no-secret.mjs
       - name: Upload sanitized state
         uses: actions/upload-artifact@v4
@@ -134,7 +136,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Upload safe run report
-        if: always()
+        if: always() && steps.secret_scan.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: northstar-news-report-${{ github.run_id }}

@@ -2,6 +2,10 @@ import { execFileSync } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
+
+const DEFAULT_MAX_SCANNED_BYTES = 100 * 1024 * 1024;
+const DEFAULT_MAX_COMPRESSED_BYTES = 100 * 1024 * 1024;
 
 const secretNames = [
   "ALPACA_API_KEY",
@@ -35,8 +39,9 @@ const sensitiveBasenames = new Set([
   "quant.sqlite3",
 ]);
 
-function isSensitivePath(file) {
+function isSensitivePath(file, allowedBasenames) {
   const basename = path.basename(file);
+  if (allowedBasenames.has(basename)) return false;
   if (sensitiveBasenames.has(basename)) return true;
   if (basename === ".env.example" || basename.endsWith(".env.example")) return false;
   return basename === ".env" || basename.startsWith(".env.");
@@ -48,27 +53,19 @@ function isPlaceholder(value) {
     || /@example\.(?:com|test)\b/i.test(normalized)
     || /^\$\{[^}]+\}$/.test(normalized)
     || /^\$\{\{[^}]+\}\}$/.test(normalized)
+    || /^\{[A-Z][A-Z0-9_]*\}$/.test(normalized)
     || /^<[^>]+>$/.test(normalized)
     || /^\.{3}$/.test(normalized)
     || /^(?:key|secret|private|hidden|credential)(?:[-_ ](?:value|id|token|key|secret|detail|upstream))*$/i.test(
       normalized,
     )
+    || /^(?:discarded|must-not-persist)$/i.test(normalized)
     || /^(?:TEST_PLACEHOLDER(?:_[A-Z0-9]+)*|YOUR_[A-Z0-9_]+|EXAMPLE(?:_[A-Z0-9_]+)?|REDACTED|PLACEHOLDER)$/i.test(
       normalized,
     );
 }
 
-function isFixtureSource(file) {
-  const normalized = file.split(path.sep).join("/");
-  return normalized.startsWith("tests/")
-    || normalized.includes("/tests/")
-    || normalized.startsWith("backend/tests/")
-    || /(?:^|\/)test[^/]*\.[^/]+$/i.test(normalized)
-    || /\.test\.[^/]+$/i.test(normalized);
-}
-
-function containsCredentialContent(content, file) {
-  if (isFixtureSource(file)) return false;
+function containsCredentialContent(content) {
   for (const pattern of credentialPatterns) {
     pattern.lastIndex = 0;
     for (const match of content.matchAll(pattern)) {
@@ -78,20 +75,29 @@ function containsCredentialContent(content, file) {
   return environmentDumpPattern.test(content);
 }
 
-async function filesUnder(target) {
+async function filesUnder(target, options = {}) {
   try {
-    const info = await stat(target);
-    if (info.isFile()) return [target];
-    if (!info.isDirectory()) return [];
-    const entries = await readdir(target, { withFileTypes: true });
+    const info = await (options.stat ?? stat)(target);
+    if (info.isFile()) return { files: [target], failures: [] };
+    if (!info.isDirectory()) return { files: [], failures: [path.resolve(target)] };
+    const entries = await (options.readdir ?? readdir)(target, { withFileTypes: true });
     const nested = await Promise.all(
       entries
         .filter((entry) => !["node_modules", ".git", ".venv"].includes(entry.name))
-        .map((entry) => filesUnder(path.join(target, entry.name))),
+        .map((entry) => filesUnder(path.join(target, entry.name), {
+          ...options,
+          allowMissing: false,
+        })),
     );
-    return nested.flat();
-  } catch {
-    return [];
+    return {
+      files: nested.flatMap((result) => result.files),
+      failures: nested.flatMap((result) => result.failures),
+    };
+  } catch (error) {
+    if (options.allowMissing === true && error?.code === "ENOENT") {
+      return { files: [], failures: [] };
+    }
+    return { files: [], failures: [path.resolve(target)] };
   }
 }
 
@@ -99,17 +105,44 @@ export async function scanPaths(targets, options = {}) {
   const configured = options.secrets ?? secretNames.map((name) => process.env[name]).filter(
     (value) => typeof value === "string" && value.length >= 8 && !isPlaceholder(value),
   );
-  const files = (await Promise.all(targets.map(filesUnder))).flat();
-  const findings = [];
+  const boundaries = {
+    allowMissing: options.allowMissing === true,
+    readdir: options.readdir,
+    stat: options.stat,
+  };
+  const discovered = await Promise.all(targets.map((target) => filesUnder(target, boundaries)));
+  const files = discovered.flatMap((result) => result.files);
+  const findings = discovered.flatMap((result) => result.failures);
+  const fileReader = options.readFile ?? readFile;
+  const maxDecompressedBytes = options.maxDecompressedBytes ?? DEFAULT_MAX_SCANNED_BYTES;
+  const maxCompressedBytes = options.maxCompressedBytes ?? DEFAULT_MAX_COMPRESSED_BYTES;
+  const allowedSensitiveBasenames = new Set(options.allowedSensitiveBasenames ?? []);
   for (const file of new Set(files)) {
-    if (options.rejectSensitivePaths !== false && isSensitivePath(file)) {
+    if (
+      options.rejectSensitivePaths !== false
+      && isSensitivePath(file, allowedSensitiveBasenames)
+    ) {
       findings.push(path.resolve(file));
       continue;
     }
     let content;
     try {
-      content = (await readFile(file)).toString("utf8");
+      const info = await (options.stat ?? stat)(file);
+      if (!info.isFile() || info.size > maxCompressedBytes) {
+        findings.push(path.resolve(file));
+        continue;
+      }
+      const raw = await fileReader(file);
+      const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      if (bytes.length > maxCompressedBytes) {
+        findings.push(path.resolve(file));
+        continue;
+      }
+      content = path.basename(file) === "news-state.jsonl.gz"
+        ? gunzipSync(bytes, { maxOutputLength: maxDecompressedBytes }).toString("utf8")
+        : bytes.toString("utf8");
     } catch {
+      findings.push(path.resolve(file));
       continue;
     }
     const exact = configured.some((secret) => content.includes(secret));
@@ -117,7 +150,7 @@ export async function scanPaths(targets, options = {}) {
       pattern.lastIndex = 0;
       return pattern.test(content);
     });
-    if (exact || prefixed || containsCredentialContent(content, file)) {
+    if (exact || prefixed || containsCredentialContent(content)) {
       findings.push(path.resolve(file));
     }
   }
@@ -125,23 +158,33 @@ export async function scanPaths(targets, options = {}) {
 }
 
 function trackedFiles() {
-  try {
-    return execFileSync("git", ["ls-files"], { encoding: "utf8" })
-      .split("\n")
-      .filter(Boolean);
-  } catch {
-    return [];
-  }
+  return execFileSync("git", ["ls-files"], { encoding: "utf8" })
+    .split("\n")
+    .filter(Boolean);
 }
 
 async function main() {
-  const targets = process.argv.slice(2);
-  const findings = targets.length > 0
-    ? await scanPaths(targets)
-    : [
-      ...await scanPaths(trackedFiles()),
-      ...await scanPaths(["frontend/dist", "runtime"], { rejectSensitivePaths: false }),
-    ];
+  let findings;
+  try {
+    const targets = process.argv.slice(2);
+    findings = targets.length > 0
+      ? await scanPaths(targets)
+      : [
+        ...await scanPaths(trackedFiles()),
+        ...await scanPaths(["frontend/dist", "runtime"], {
+          allowedSensitiveBasenames: [
+            "news-state.jsonl.gz",
+            "news-report.json",
+            "quant.sqlite3",
+          ],
+          allowMissing: true,
+        }),
+      ];
+  } catch {
+    console.error("Secret scan could not complete.");
+    process.exitCode = 1;
+    return;
+  }
   const uniqueFindings = [...new Set(findings)].sort();
   if (uniqueFindings.length > 0) {
     console.error("Provider secret material found in:");

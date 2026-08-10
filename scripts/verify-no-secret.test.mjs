@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import test from "node:test";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 
 import { scanPaths } from "./verify-no-secret.mjs";
 
@@ -84,6 +85,83 @@ test("allows example environment names and explicit fixture placeholders", async
   await writeFile(fixture, `${placeholderHeader}\n${placeholderQuery}\n`);
   try {
     assert.deepEqual(await scanPaths([example, fixture], { secrets: [] }), []);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("gunzips runtime news state before applying normal secret detection", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-gzip-secret-"));
+  const fixture = path.join(directory, "news-state.jsonl.gz");
+  const secret = "known-gzip-provider-value-123456";
+  await writeFile(fixture, gzipSync(`credential=${secret}\n`));
+  try {
+    const findings = await scanPaths([fixture], {
+      allowedSensitiveBasenames: ["news-state.jsonl.gz"],
+      secrets: [secret],
+    });
+    assert.deepEqual(findings, [fixture]);
+    await writeFile(fixture, gzipSync("safe-public-state\n"));
+    assert.deepEqual(
+      await scanPaths([fixture], {
+        allowedSensitiveBasenames: ["news-state.jsonl.gz"],
+        secrets: [],
+      }),
+      [],
+    );
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("fails closed for corrupt or over-limit runtime news state", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-gzip-invalid-"));
+  const corrupt = path.join(directory, "news-state.jsonl.gz");
+  const oversized = path.join(directory, "oversized", "news-state.jsonl.gz");
+  await writeFile(corrupt, Buffer.from([0x1f, 0x8b, 0x00, 0x01]));
+  await mkdir(path.dirname(oversized), { recursive: true });
+  await writeFile(oversized, gzipSync("content-exceeds-test-limit"));
+  try {
+    const findings = await scanPaths([corrupt, oversized], {
+      allowedSensitiveBasenames: ["news-state.jsonl.gz"],
+      secrets: [],
+      maxDecompressedBytes: 8,
+    });
+    assert.deepEqual(findings, [corrupt, oversized].sort());
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("does not exempt test or fixture paths from credential heuristics", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-test-path-"));
+  const fixture = path.join(directory, "test-provider-fixture.py");
+  const attack = ["Author", "ization: Bearer credential-bearing-test-path-123"].join("");
+  await writeFile(fixture, `${attack}\n`);
+  try {
+    assert.deepEqual(await scanPaths([fixture], { secrets: [] }), [fixture]);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("fails closed for stat and read errors while allowing explicit optional absence", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-io-errors-"));
+  const missing = path.join(directory, "missing.log");
+  const unreadable = path.join(directory, "unreadable.log");
+  await writeFile(unreadable, "benign\n");
+  try {
+    assert.deepEqual(await scanPaths([missing], { secrets: [] }), [missing]);
+    assert.deepEqual(await scanPaths([missing], { secrets: [], allowMissing: true }), []);
+    assert.deepEqual(
+      await scanPaths([unreadable], {
+        secrets: [],
+        readFile: async () => {
+          throw new Error("credential-bearing-read-error");
+        },
+      }),
+      [unreadable],
+    );
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

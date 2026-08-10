@@ -37,7 +37,7 @@ def artifact(
     created: str,
     expired: bool = False,
     expires_at: str = "2026-09-01T00:00:00Z",
-    conclusion: str | None = "success",
+    conclusion: str | None = None,
     archive_url: str | None = None,
 ) -> dict[str, Any]:
     workflow_run: dict[str, Any] = {"id": run_id}
@@ -76,12 +76,17 @@ class FakeApi:
         *,
         pages: dict[int, dict[str, Any]] | None = None,
         downloads: dict[str, bytes] | None = None,
+        runs: dict[int, dict[str, Any]] | None = None,
+        run_errors: dict[int, Exception] | None = None,
         error: Exception | None = None,
     ) -> None:
         self.pages = pages or {1: {"total_count": 0, "artifacts": []}}
         self.downloads = downloads or {}
+        self.runs = runs or {}
+        self.run_errors = run_errors or {}
         self.error = error
         self.list_calls: list[tuple[str, int, int]] = []
+        self.run_calls: list[tuple[str, int]] = []
         self.download_calls: list[str] = []
 
     def list_artifacts(self, *, repository: str, page: int, per_page: int) -> dict[str, Any]:
@@ -89,6 +94,12 @@ class FakeApi:
         if self.error is not None:
             raise self.error
         return self.pages.get(page, {"total_count": 0, "artifacts": []})
+
+    def get_workflow_run(self, *, repository: str, run_id: int) -> dict[str, Any]:
+        self.run_calls.append((repository, run_id))
+        if run_id in self.run_errors:
+            raise self.run_errors[run_id]
+        return self.runs.get(run_id, {})
 
     def download_artifact(self, archive_url: str) -> bytes:
         self.download_calls.append(archive_url)
@@ -166,6 +177,7 @@ def test_restore_paginates_by_100_and_downloads_the_advertised_archive(tmp_path:
             2: {"total_count": 101, "artifacts": [chosen]},
         },
         downloads={archive_url: zip_bytes({"news-state.jsonl.gz": b"portable-state"})},
+        runs={101: {"status": "completed", "conclusion": "success"}},
     )
 
     restored = restore.restore_latest_news_state(
@@ -179,7 +191,108 @@ def test_restore_paginates_by_100_and_downloads_the_advertised_archive(tmp_path:
     assert restored == tmp_path / "news-state.jsonl.gz"
     assert restored.read_bytes() == b"portable-state"
     assert api.list_calls == [("owner/repo", 1, 100), ("owner/repo", 2, 100)]
+    assert api.run_calls == [("owner/repo", 101)]
     assert api.download_calls == [archive_url]
+
+
+@pytest.mark.parametrize(
+    "run_payload",
+    [
+        {},
+        {"status": None, "conclusion": None},
+        {"status": "in_progress", "conclusion": None},
+        {"status": "completed", "conclusion": "failure"},
+    ],
+)
+def test_restore_rejects_missing_null_incomplete_or_failed_run_status(
+    tmp_path: Path, run_payload: dict[str, Any]
+) -> None:
+    item = artifact(11, "northstar-news-state-11", run_id=11, created="2026-08-07T11:00:00Z")
+    url = item["archive_download_url"]
+    api = FakeApi(
+        pages={1: {"total_count": 1, "artifacts": [item]}},
+        downloads={url: zip_bytes({"news-state.jsonl.gz": b"unsafe-to-restore"})},
+        runs={11: run_payload},
+    )
+
+    restored = restore.restore_latest_news_state(
+        api=api,
+        repository="owner/repo",
+        output_dir=tmp_path,
+        current_run_id=12,
+        now=datetime(2026, 8, 7, 12, 0, tzinfo=UTC),
+    )
+
+    assert restored is None
+    assert api.run_calls == [("owner/repo", 11)]
+    assert api.download_calls == []
+
+
+def test_restore_skips_run_lookup_failure_without_leaking_and_falls_back(
+    tmp_path: Path,
+) -> None:
+    newer = artifact(12, "northstar-news-state-12", run_id=12, created="2026-08-07T11:30:00Z")
+    older = artifact(11, "northstar-news-state-11", run_id=11, created="2026-08-07T11:00:00Z")
+    newer_url = newer["archive_download_url"]
+    older_url = older["archive_download_url"]
+    marker = "https://api.github.com/private?" + "token=credential-bearing-query"
+    api = FakeApi(
+        pages={1: {"total_count": 2, "artifacts": [newer, older]}},
+        downloads={
+            newer_url: zip_bytes({"news-state.jsonl.gz": b"newer"}),
+            older_url: zip_bytes({"news-state.jsonl.gz": b"older"}),
+        },
+        runs={11: {"status": "completed", "conclusion": "success"}},
+        run_errors={12: RuntimeError(marker)},
+    )
+
+    restored = restore.restore_latest_news_state(
+        api=api,
+        repository="owner/repo",
+        output_dir=tmp_path,
+        current_run_id=13,
+        now=datetime(2026, 8, 7, 12, 0, tzinfo=UTC),
+    )
+
+    assert restored is not None
+    assert restored.read_bytes() == b"older"
+    assert api.run_calls == [("owner/repo", 12), ("owner/repo", 11)]
+    assert api.download_calls == [older_url]
+    assert marker not in restored.read_text(encoding="utf-8")
+
+
+def test_restore_checks_each_candidate_run_once_and_uses_newest_success(tmp_path: Path) -> None:
+    same_run_old = artifact(
+        20,
+        "northstar-news-state-20-old",
+        run_id=20,
+        created="2026-08-07T10:00:00Z",
+    )
+    same_run_new = artifact(
+        21,
+        "northstar-news-state-20-new",
+        run_id=20,
+        created="2026-08-07T11:00:00Z",
+    )
+    url = same_run_new["archive_download_url"]
+    api = FakeApi(
+        pages={1: {"total_count": 2, "artifacts": [same_run_old, same_run_new]}},
+        downloads={url: zip_bytes({"news-state.jsonl.gz": b"newest"})},
+        runs={20: {"status": "completed", "conclusion": "success"}},
+    )
+
+    restored = restore.restore_latest_news_state(
+        api=api,
+        repository="owner/repo",
+        output_dir=tmp_path,
+        current_run_id=21,
+        now=datetime(2026, 8, 7, 12, 0, tzinfo=UTC),
+    )
+
+    assert restored is not None
+    assert restored.read_bytes() == b"newest"
+    assert api.run_calls == [("owner/repo", 20)]
+    assert api.download_calls == [url]
 
 
 def test_no_previous_artifact_is_a_clean_bootstrap(tmp_path: Path) -> None:
@@ -282,6 +395,7 @@ def test_cli_prints_only_fixed_status_for_bootstrap_and_restore(tmp_path: Path, 
     available = FakeApi(
         pages={1: {"total_count": 1, "artifacts": [item]}},
         downloads={url: zip_bytes({"news-state.jsonl.gz": b"state"})},
+        runs={11: {"status": "completed", "conclusion": "success"}},
     )
     result = restore.main(
         [
@@ -376,7 +490,11 @@ def test_workflow_uses_only_safe_artifacts_and_named_secret_environment() -> Non
     assert "--public" in text
     assert text.index("node scripts/verify-no-secret.mjs") < text.index("Upload sanitized state")
     assert text.index("Export sanitized state") < text.index("Upload sanitized state")
-    assert "if: always()\n        uses: actions/upload-artifact@v4" in text
+    assert "- name: Verify no secrets\n        if: always()\n        id: secret_scan" in text
+    assert (
+        "- name: Upload safe run report\n"
+        "        if: always() && steps.secret_scan.outcome == 'success'"
+    ) in text
     assert "set -x" not in text
     assert "printenv" not in text
     assert "refresh-news --mode live --phase incremental --bootstrap-live-universe" in text
