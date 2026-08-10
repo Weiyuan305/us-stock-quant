@@ -551,31 +551,6 @@ class NewsRunCoordinator:
             scope = request.scope_for(provider_name)
             cursor_before = self.repository.get_cursor(provider_name, scope)
             initial_cursor_value = cursor_before.cursor if cursor_before else None
-            if calendar_closed:
-                provider_statuses[provider_name] = "skipped"
-                provider_skip_reasons[provider_name] = "calendar_closed"
-                self.repository.add_provider_run(
-                    ProviderRunRecord(
-                        run_id=run_id,
-                        provider=provider_name,
-                        status="skipped",
-                        requests_used=0,
-                        items_received=0,
-                        items_added=0,
-                        symbols_polled=0,
-                        symbols_pending=(
-                            0
-                            if capabilities.market_wide and not capabilities.symbol_scoped
-                            else len(universe.identities)
-                        ),
-                        cursor_before=initial_cursor_value,
-                        cursor_after=initial_cursor_value,
-                        last_success_at=(cursor_before.last_success_at if cursor_before else None),
-                        retry_after=None,
-                        error={"reason_code": "calendar_closed"},
-                    )
-                )
-                continue
             if provider is None:
                 status = "unconfigured"
                 provider_statuses[provider_name] = status
@@ -598,6 +573,31 @@ class NewsRunCoordinator:
                         last_success_at=cursor_before.last_success_at if cursor_before else None,
                         retry_after=None,
                         error=None,
+                    )
+                )
+                continue
+            if calendar_closed:
+                provider_statuses[provider_name] = "skipped"
+                provider_skip_reasons[provider_name] = "calendar_closed"
+                self.repository.add_provider_run(
+                    ProviderRunRecord(
+                        run_id=run_id,
+                        provider=provider_name,
+                        status="skipped",
+                        requests_used=0,
+                        items_received=0,
+                        items_added=0,
+                        symbols_polled=0,
+                        symbols_pending=(
+                            0
+                            if capabilities.market_wide and not capabilities.symbol_scoped
+                            else len(universe.identities)
+                        ),
+                        cursor_before=initial_cursor_value,
+                        cursor_after=initial_cursor_value,
+                        last_success_at=(cursor_before.last_success_at if cursor_before else None),
+                        retry_after=None,
+                        error={"reason_code": "calendar_closed"},
                     )
                 )
                 continue

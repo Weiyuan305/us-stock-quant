@@ -537,6 +537,30 @@ def test_incremental_run_skips_all_providers_when_exchange_calendar_is_closed(
     assert provider_result.error == {"reason_code": "calendar_closed"}
 
 
+def test_closed_calendar_does_not_hide_an_unconfigured_provider(
+    repository: NewsRepository,
+) -> None:
+    class _ClosedCalendar:
+        def is_session(self, session_date):  # type: ignore[no-untyped-def]
+            assert session_date == NOW.date()
+            return False
+
+    configured = _Provider("alpaca", [_page()])
+
+    result = _coordinator(repository, configured, calendar=_ClosedCalendar()).run(
+        _request("alpaca", "sec")
+    )
+
+    assert result.status is NewsRunStatus.FAILED
+    assert result.provider_statuses == {"alpaca": "skipped", "sec": "unconfigured"}
+    assert configured.calls == []
+    provider_results = {
+        item.provider: item for item in repository.status_summary(DataMode.LIVE).provider_results
+    }
+    assert provider_results["alpaca"].error == {"reason_code": "calendar_closed"}
+    assert provider_results["sec"].error is None
+
+
 def test_exhausted_daily_budget_records_a_safe_skip_reason(
     repository: NewsRepository,
 ) -> None:
