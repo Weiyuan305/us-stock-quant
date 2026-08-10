@@ -22,4 +22,6 @@ class NewsProvider(Protocol):
 
 
 class NewsAnalyzer(Protocol):
+    model: str
+
     def analyze(self, event: NewsEventVersion) -> NewsAnalysis: ...

@@ -111,13 +111,25 @@ class _Analyzer:
     def __init__(self, result: NewsAnalysis | BaseException, *, model: str = MODEL) -> None:
         self.model = model
         self.result = result
-        self.calls: list[EventVersionRecord] = []
+        self.calls: list[NewsEventVersion] = []
 
-    def analyze(self, event: EventVersionRecord) -> NewsAnalysis:
+    def analyze(self, event: NewsEventVersion) -> NewsAnalysis:
         self.calls.append(event)
         if isinstance(self.result, BaseException):
             raise self.result
         return self.result
+
+
+class _DomainOnlyAnalyzer:
+    model = MODEL
+
+    def __init__(self) -> None:
+        self.received: NewsEventVersion | None = None
+
+    def analyze(self, event: NewsEventVersion) -> NewsAnalysis:
+        assert type(event) is NewsEventVersion
+        self.received = event
+        return _analysis()
 
 
 def _analysis() -> NewsAnalysis:
@@ -222,6 +234,22 @@ def test_service_accepts_domain_event_version(
     assert record.event_version == domain_event.version
 
 
+def test_persisted_event_is_converted_to_privacy_safe_domain_event_before_analysis(
+    repository: NewsRepository, eligible_event: EventVersionRecord
+) -> None:
+    analyzer = _DomainOnlyAnalyzer()
+
+    record = AIEnrichmentService(analyzer, repository, clock=lambda: NOW).enrich(eligible_event)
+
+    assert record is not None and record.state == "succeeded"
+    received = analyzer.received
+    assert received is not None
+    assert received.importance_contributions == eligible_event.importance_reasons
+    assert received.symbols == (ResolvedSymbol("AAPL", 1.0, "cik"),)
+    assert not hasattr(received.symbols[0], "is_holding")
+    assert not hasattr(received.symbols[0], "is_top30")
+
+
 def test_request_is_exact_bounded_and_omits_private_selection_context(
     repository: NewsRepository, eligible_event: EventVersionRecord
 ) -> None:
@@ -257,6 +285,22 @@ def test_request_is_exact_bounded_and_omits_private_selection_context(
     assert "推断" in system_message
     assert "思维链" in system_message
     assert "买入" in system_message and "卖出" in system_message
+    for field_name in _valid_payload():
+        assert field_name in system_message
+    for enum_value in (
+        "positive",
+        "negative",
+        "mixed",
+        "uncertain",
+        "intraday",
+        "days",
+        "weeks",
+        "long_term",
+    ):
+        assert enum_value in system_message
+    assert "800" in system_message
+    assert "12" in system_message
+    assert "10" in system_message
     user_facts = json.loads(body["messages"][1]["content"])
     assert user_facts == {
         "title": eligible_event.title,
@@ -355,6 +399,27 @@ def test_timeout_failure_is_retryable(
 
     assert record is not None
     assert record.safe_error == {"code": "ai_unavailable", "retryable": True}
+
+
+def test_malformed_content_encoding_is_an_invalid_response_without_raw_error(
+    repository: NewsRepository, eligible_event: EventVersionRecord
+) -> None:
+    analyzer, client = _http_analyzer(
+        lambda _: httpx.Response(
+            200,
+            headers={"content-encoding": "gzip"},
+            content=f"not-gzip-{API_KEY}".encode(),
+        )
+    )
+    try:
+        record = AIEnrichmentService(analyzer, repository, clock=lambda: NOW).enrich(eligible_event)
+    finally:
+        client.close()
+
+    assert record is not None
+    assert record.state == "failed"
+    assert record.safe_error == {"code": "invalid_ai_response", "retryable": False}
+    assert API_KEY not in repr(record)
 
 
 @pytest.mark.parametrize(
@@ -483,6 +548,29 @@ def test_unexpected_analyzer_exception_uses_generic_safe_failure(
     assert API_KEY not in repr(record)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        AssertionError("port assertion"),
+        TypeError("bad analyzer signature"),
+        AttributeError("missing analyzer field"),
+        KeyError("missing analyzer key"),
+        IndexError("missing analyzer item"),
+    ],
+)
+def test_obvious_analyzer_programming_errors_propagate_without_failed_record(
+    repository: NewsRepository,
+    eligible_event: EventVersionRecord,
+    error: BaseException,
+) -> None:
+    analyzer = _Analyzer(error)
+
+    with pytest.raises(type(error)):
+        AIEnrichmentService(analyzer, repository, clock=lambda: NOW).enrich(eligible_event)
+
+    assert repository.get_ai_analysis(eligible_event.id, 1, "news-v1", MODEL) is None
+
+
 def test_invalid_completion_body_is_never_persisted(
     repository: NewsRepository, eligible_event: EventVersionRecord
 ) -> None:
@@ -557,9 +645,44 @@ def test_deterministic_id_and_injected_aware_time(
     )
 
     assert record is not None
-    assert record.id == "news-ai-407af5665b878979d63f9010"
+    assert record.id == "news-ai-8ebb972c5e6ae0a0d40dd229"
     assert record.created_at == NOW
     assert record.created_at.utcoffset() == timedelta(0)
+
+
+class _CollectingRepository:
+    def __init__(self) -> None:
+        self.records: list[AiAnalysisRecord] = []
+
+    def get_ai_analysis(self, *key: object) -> None:
+        del key
+        return None
+
+    def add_ai_analysis(self, record: AiAnalysisRecord) -> bool:
+        self.records.append(record)
+        return True
+
+
+def test_deterministic_id_uses_unambiguous_tuple_serialization(
+    eligible_event: EventVersionRecord,
+) -> None:
+    repository = _CollectingRepository()
+    first_event = replace(eligible_event, id="a")
+    second_event = replace(eligible_event, id="a\n1\nnews-v1\nx")
+
+    first = AIEnrichmentService(
+        _Analyzer(_analysis(), model="x\n1\nnews-v1\nb"),
+        repository,
+        clock=lambda: NOW,
+    ).enrich(first_event)
+    second = AIEnrichmentService(
+        _Analyzer(_analysis(), model="b"),
+        repository,
+        clock=lambda: NOW,
+    ).enrich(second_event)
+
+    assert first is not None and second is not None
+    assert first.id != second.id
 
 
 def test_naive_clock_is_rejected_without_persisting(
@@ -688,6 +811,8 @@ def test_repository_failures_propagate(fail_on: str) -> None:
         "https://user:password@llm.example/v1",
         "https://llm.example/v1?token=private",
         "https://llm.example/v1#fragment",
+        "https://llm.example/v1?",
+        "https://llm.example/v1#",
         "https://llm.example/" + "a" * 2049,
     ],
 )

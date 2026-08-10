@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, f
 
 from us_stock_quant.application.news_ingestion import should_analyze
 from us_stock_quant.application.news_ports import NewsAnalyzer
-from us_stock_quant.domain.news import NewsAnalysis, NewsEventVersion
+from us_stock_quant.domain.news import NewsAnalysis, NewsEventVersion, ResolvedSymbol
 from us_stock_quant.infrastructure.news_repositories import (
     AiAnalysisRecord,
     EventVersionRecord,
@@ -50,6 +50,15 @@ _SYSTEM_MESSAGE = """你是新闻事件结构化分析器。必须遵守以下�
 3. confirmed_facts 只写确认事实；其他字段中的推断必须与确认事实清楚分开。
 4. 不得输出思维链、隐藏推理过程或未经提供材料支持的结论。
 5. 不得给出下单、买入、卖出或持仓建议。
+6. 输出对象必须且只能包含以下八个字段：
+   - summary_zh：非空字符串，最多 800 个字符。
+   - confirmed_facts：非空字符串数组，最多 12 项。
+   - impact_direction：只能是 positive、negative、mixed、uncertain 之一。
+   - horizon：只能是 intraday、days、weeks、long_term 之一。
+   - catalysts：非空字符串数组，最多 10 项。
+   - risks：非空字符串数组，最多 10 项。
+   - uncertainties：非空字符串数组，最多 10 项。
+   - needs_human_review：非空字符串数组，最多 10 项。
 """
 
 
@@ -119,7 +128,12 @@ class OpenAICompatibleNewsAnalyzer:
         if not isinstance(value, str):
             raise ValueError("AI base URL is invalid")
         normalized = value.strip().rstrip("/")
-        if not normalized or len(normalized) > MAX_BASE_URL_LENGTH:
+        if (
+            not normalized
+            or len(normalized) > MAX_BASE_URL_LENGTH
+            or "?" in normalized
+            or "#" in normalized
+        ):
             raise ValueError("AI base URL is invalid")
         try:
             parsed = urlsplit(normalized)
@@ -169,7 +183,7 @@ class OpenAICompatibleNewsAnalyzer:
         del args
         self.close()
 
-    def analyze(self, event: EventVersionRecord | NewsEventVersion) -> NewsAnalysis:
+    def analyze(self, event: NewsEventVersion) -> NewsAnalysis:
         request_json = {
             "model": self.model,
             "messages": [
@@ -205,7 +219,9 @@ class OpenAICompatibleNewsAnalyzer:
                     if len(raw) + len(chunk) > MAX_AI_RESPONSE_BYTES:
                         raise _AIAnalysisFailure("invalid_ai_response", retryable=False)
                     raw.extend(chunk)
-        except (httpx.TimeoutException, httpx.TransportError):
+        except httpx.DecodingError:
+            raise _AIAnalysisFailure("invalid_ai_response", retryable=False) from None
+        except httpx.RequestError:
             raise _AIAnalysisFailure("ai_unavailable", retryable=True) from None
 
         payload = self._parse_response(bytes(raw))
@@ -221,7 +237,7 @@ class OpenAICompatibleNewsAnalyzer:
         )
 
     @staticmethod
-    def _event_facts(event: EventVersionRecord | NewsEventVersion) -> dict[str, Any]:
+    def _event_facts(event: NewsEventVersion) -> dict[str, Any]:
         return {
             "title": event.title,
             "summary": event.summary,
@@ -295,7 +311,7 @@ class AIEnrichmentService:
             return existing
 
         try:
-            analysis = self._analyzer.analyze(event)
+            analysis = self._analyzer.analyze(_domain_event(event))
         except _AIAnalysisFailure as error:
             record = self._record(
                 event,
@@ -304,6 +320,8 @@ class AIEnrichmentService:
                 analysis={},
                 safe_error={"code": error.code, "retryable": error.retryable},
             )
+        except (AssertionError, TypeError, AttributeError, KeyError, IndexError):
+            raise
         except Exception:
             record = self._record(
                 event,
@@ -341,7 +359,12 @@ class AIEnrichmentService:
         if created_at.tzinfo is None or created_at.utcoffset() is None:
             raise ValueError("AI analysis timestamp must be timezone-aware")
         created_at = created_at.astimezone(UTC)
-        unique_key = "\n".join((event.id, str(event.version), PROMPT_VERSION, model))
+        unique_key = json.dumps(
+            (event.id, event.version, PROMPT_VERSION, model),
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
         identifier = sha256(unique_key.encode()).hexdigest()[:24]
         return AiAnalysisRecord(
             id=f"news-ai-{identifier}",
@@ -394,6 +417,34 @@ def _validated_service_model(value: object) -> str:
     if not normalized or len(normalized) > MAX_MODEL_LENGTH:
         raise ValueError("AI model is invalid")
     return normalized
+
+
+def _domain_event(event: EventVersionRecord | NewsEventVersion) -> NewsEventVersion:
+    if isinstance(event, NewsEventVersion):
+        return event
+    return NewsEventVersion(
+        id=event.id,
+        cluster_id=event.cluster_id,
+        version=event.version,
+        title=event.title,
+        summary=event.summary,
+        event_type=event.event_type,
+        importance=event.importance,
+        importance_score=event.importance_score,
+        importance_contributions=event.importance_reasons,
+        official=event.official,
+        conflicting_sources=event.conflicting_sources,
+        low_confidence=event.low_confidence,
+        published_at=event.published_at,
+        first_seen_at=event.first_seen_at,
+        last_seen_at=event.last_seen_at,
+        source_ids=event.source_ids,
+        symbols=tuple(
+            ResolvedSymbol(symbol.ticker, symbol.confidence, symbol.match_basis)
+            for symbol in event.symbols
+        ),
+        event_at=event.event_at,
+    )
 
 
 def _analysis_dict(analysis: NewsAnalysis) -> dict[str, Any]:
