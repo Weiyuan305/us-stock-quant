@@ -470,6 +470,9 @@ class NewsProviderRegistry:
             if (provider := self._providers.get(name)) is not None
         )
 
+    def selected(self, names: Sequence[str]) -> tuple[tuple[str, NewsProvider | None], ...]:
+        return tuple((name, self._providers.get(name)) for name in names)
+
     def probes(self) -> tuple[NewsProviderProbe, ...]:
         probes: list[NewsProviderProbe] = []
         for name in PROVIDER_DISPLAY_ORDER:

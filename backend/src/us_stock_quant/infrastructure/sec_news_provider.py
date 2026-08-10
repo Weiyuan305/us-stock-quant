@@ -608,6 +608,7 @@ class SecNewsProvider:
             request_count=request_count,
             exhausted=True,
             rejected=tuple(rejected),
+            covered_symbols=tuple(symbol for cik in ordered_ciks for symbol in symbols_by_cik[cik]),
         )
 
     def probe(self) -> NewsProviderProbe:

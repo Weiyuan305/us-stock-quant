@@ -6,9 +6,10 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
-from us_stock_quant.domain.models import DataMode, DataState
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import (
     ImportanceContribution,
     NewsEventType,
@@ -28,9 +29,16 @@ from us_stock_quant.infrastructure.news_repositories import (
     NewsRunResult,
     NewsUniverseSnapshotRecord,
     ProviderCursorRecord,
+    ProviderPageCommit,
     ProviderRunRecord,
+    QuarantineRecord,
     SourceItemRecord,
     UniverseSymbolRecord,
+)
+from us_stock_quant.infrastructure.orm import (
+    NewsEventORM,
+    NewsQuarantineItemORM,
+    NewsSourceItemORM,
 )
 
 NOW = datetime(2026, 8, 7, 16, tzinfo=UTC)
@@ -55,7 +63,7 @@ def universe_record() -> NewsUniverseSnapshotRecord:
         screening_id=None,
         market_snapshot_id=None,
         mode=DataMode.LIVE,
-        source_state=DataState.FRESH,
+        source_state="latest_screening",
         identities=(
             UniverseSymbolRecord(
                 ticker="aapl",
@@ -140,6 +148,241 @@ def test_source_item_and_event_version_are_idempotent(
     assert first_id == second_id
     assert news_repository.add_event_version(event_record) is True
     assert news_repository.add_event_version(event_record) is False
+
+
+def test_provider_page_commit_is_atomic_and_idempotent(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_universe_snapshot(universe_record)
+    news_repository.create_run(
+        NewsRunRecord(
+            id="run-page",
+            generic_run_id=None,
+            phase=NewsRunPhase.INCREMENTAL,
+            mode=DataMode.LIVE,
+            slot="page",
+            scheduled_for=NOW,
+            started_at=NOW,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id=universe_record.id,
+            requested_providers=("sec",),
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        )
+    )
+    quarantine = QuarantineRecord(
+        id="quarantine-page-1",
+        run_id="run-page",
+        provider="sec",
+        reason="invalid_provider_item",
+        safe_payload={"provider_item_id": "bad-1", "validation_fields": ["title"]},
+        created_at=NOW,
+    )
+    cursor = ProviderCursorRecord(
+        provider="sec",
+        scope="market",
+        cursor="page-1",
+        last_success_at=NOW,
+        budget_date=NOW.date(),
+        requests_used=1,
+        consecutive_failures=0,
+        circuit_open_until=None,
+        updated_at=NOW,
+    )
+    commit = ProviderPageCommit(
+        sources=(source_record,),
+        quarantines=(quarantine,),
+        events=(event_record,),
+        cursor=cursor,
+    )
+
+    first = news_repository.commit_provider_page(commit)
+    second = news_repository.commit_provider_page(commit)
+
+    assert (first.source_count, first.event_count) == (1, 1)
+    assert (second.source_count, second.event_count) == (0, 0)
+    assert news_repository.get_cursor("sec", "market") == cursor
+    with news_repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(NewsSourceItemORM)) == 1
+        assert session.scalar(select(func.count()).select_from(NewsEventORM)) == 1
+        assert session.scalar(select(func.count()).select_from(NewsQuarantineItemORM)) == 1
+
+
+def test_provider_page_idempotency_collision_rolls_back_cursor(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_universe_snapshot(universe_record)
+    news_repository.create_run(
+        NewsRunRecord(
+            id="run-collision",
+            generic_run_id=None,
+            phase=NewsRunPhase.INCREMENTAL,
+            mode=DataMode.LIVE,
+            slot="collision",
+            scheduled_for=NOW,
+            started_at=NOW,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id=universe_record.id,
+            requested_providers=("sec",),
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        )
+    )
+    first_cursor = ProviderCursorRecord(
+        provider="sec",
+        scope="market",
+        cursor="page-1",
+        last_success_at=NOW,
+        budget_date=NOW.date(),
+        requests_used=1,
+        consecutive_failures=0,
+        circuit_open_until=None,
+        updated_at=NOW,
+    )
+    news_repository.commit_provider_page(
+        ProviderPageCommit((source_record,), (), (event_record,), first_cursor)
+    )
+    collision = replace(source_record, title="Different payload with the same idempotency key")
+
+    with pytest.raises(ValueError, match="idempotency"):
+        news_repository.commit_provider_page(
+            ProviderPageCommit(
+                (collision,),
+                (),
+                (),
+                replace(first_cursor, cursor="must-not-advance", requests_used=2),
+            )
+        )
+
+    assert news_repository.get_cursor("sec", "market") == first_cursor
+    stored = news_repository.get_event(event_record.id)
+    assert stored is not None
+    assert stored.sources[0].title == source_record.title
+
+
+def test_provider_page_failure_rolls_back_sources_quarantine_events_and_cursor(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_universe_snapshot(universe_record)
+    news_repository.create_run(
+        NewsRunRecord(
+            id="run-rollback",
+            generic_run_id=None,
+            phase=NewsRunPhase.INCREMENTAL,
+            mode=DataMode.LIVE,
+            slot="rollback",
+            scheduled_for=NOW,
+            started_at=NOW,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id=universe_record.id,
+            requested_providers=("sec",),
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        )
+    )
+    bad_event = replace(
+        event_record,
+        id="bad-event",
+        cluster_id="bad-cluster",
+        source_ids=("missing-source",),
+    )
+    commit = ProviderPageCommit(
+        sources=(source_record,),
+        quarantines=(
+            QuarantineRecord(
+                id="quarantine-rollback",
+                run_id="run-rollback",
+                provider="sec",
+                reason="invalid_provider_item",
+                safe_payload={"validation_fields": ["title"]},
+                created_at=NOW,
+            ),
+        ),
+        events=(bad_event,),
+        cursor=ProviderCursorRecord(
+            provider="sec",
+            scope="market",
+            cursor="must-not-commit",
+            last_success_at=NOW,
+            budget_date=NOW.date(),
+            requests_used=1,
+            consecutive_failures=0,
+            circuit_open_until=None,
+            updated_at=NOW,
+        ),
+    )
+
+    with pytest.raises(IntegrityError):
+        news_repository.commit_provider_page(commit)
+
+    assert news_repository.get_cursor("sec", "market") is None
+    with news_repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(NewsSourceItemORM)) == 0
+        assert session.scalar(select(func.count()).select_from(NewsEventORM)) == 0
+        assert session.scalar(select(func.count()).select_from(NewsQuarantineItemORM)) == 0
+
+
+def test_latest_event_candidates_returns_only_latest_bounded_window(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+) -> None:
+    news_repository.add_source_item(source_record)
+    for version in (1, 2):
+        news_repository.add_event_version(
+            EventVersionRecord(
+                id=f"cluster-v{version}",
+                cluster_id="cluster",
+                version=version,
+                title=f"Version {version}",
+                summary=None,
+                event_type=NewsEventType.OTHER,
+                importance=NewsImportance.NORMAL,
+                importance_score=10,
+                importance_reasons=(),
+                official=False,
+                conflicting_sources=False,
+                low_confidence=False,
+                published_at=NOW - timedelta(hours=version),
+                event_at=None,
+                first_seen_at=NOW - timedelta(hours=2),
+                last_seen_at=NOW,
+                created_at=NOW + timedelta(minutes=version),
+                source_ids=(source_record.id,),
+                symbols=(EventSymbolRecord("AAPL", 1.0, "provider_symbol", True, True),),
+            )
+        )
+
+    candidates = news_repository.latest_event_candidates(
+        since=NOW - timedelta(hours=3), until=NOW, limit=5000
+    )
+
+    assert [item.event.id for item in candidates] == ["cluster-v2"]
+    with pytest.raises(ValueError, match="limit"):
+        news_repository.latest_event_candidates(since=NOW, until=NOW, limit=5001)
 
 
 def test_event_record_requires_a_source(event_record: EventVersionRecord) -> None:

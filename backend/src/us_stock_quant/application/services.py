@@ -343,6 +343,21 @@ class ScreeningService:
                 return dict(row.payload_json)
         return self.create(snapshot.mode)
 
+    def latest_existing(self, mode: DataMode) -> dict[str, Any] | None:
+        """Read the active snapshot's latest screening without generating one."""
+        snapshot = self.data.active_snapshot(mode)
+        with self.database.session_factory() as session:
+            row = session.scalar(
+                select(ScreeningORM)
+                .where(
+                    ScreeningORM.mode == snapshot.mode.value,
+                    ScreeningORM.snapshot_id == snapshot.id,
+                )
+                .order_by(ScreeningORM.created_at.desc(), ScreeningORM.id.desc())
+                .limit(1)
+            )
+            return dict(row.payload_json) if row is not None else None
+
 
 class StockService:
     def __init__(self, data: DataService, screenings: ScreeningService) -> None:

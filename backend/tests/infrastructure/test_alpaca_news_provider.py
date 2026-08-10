@@ -79,6 +79,7 @@ def test_alpaca_maps_entitlement_pagination_and_quarantine() -> None:
     assert provider.capabilities == NEWS_PROVIDER_CAPABILITIES["alpaca"]
     assert provider.stream_url == "wss://stream.data.alpaca.markets/v1beta1/news"
     assert page.request_count == 1
+    assert page.covered_symbols == ("AAPL", "MSFT")
     assert page.next_cursor == "next-page-token"
     assert page.exhausted is False
     assert len(page.items) == 1

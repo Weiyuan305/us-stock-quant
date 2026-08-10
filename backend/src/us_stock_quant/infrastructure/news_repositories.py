@@ -15,7 +15,7 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from us_stock_quant.domain.models import DataMode, DataState
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import (
     ALLOWED_METADATA_KEYS,
     ALLOWED_SAFE_FIELD_KEYS,
@@ -98,6 +98,7 @@ _TERMINAL_RUN_STATES = frozenset(
         NewsRunStatus.SKIPPED,
     }
 )
+_NEWS_UNIVERSE_STATES = frozenset({"latest_screening", "previous_success"})
 
 
 def _ticker(value: str) -> str:
@@ -266,13 +267,14 @@ class NewsUniverseSnapshotRecord:
     screening_id: str | None
     market_snapshot_id: str | None
     mode: DataMode
-    source_state: DataState
+    source_state: str
     identities: tuple[UniverseSymbolRecord, ...]
     created_at: datetime
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "mode", DataMode(self.mode))
-        object.__setattr__(self, "source_state", DataState(self.source_state))
+        if self.source_state not in _NEWS_UNIVERSE_STATES:
+            raise ValueError("invalid news universe source state")
         object.__setattr__(self, "identities", tuple(self.identities))
         object.__setattr__(self, "created_at", _require_aware(self.created_at, "created_at"))
 
@@ -572,6 +574,29 @@ class ProviderCursorRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class ProviderPageCommit:
+    sources: tuple[SourceItemRecord, ...]
+    quarantines: tuple[QuarantineRecord, ...]
+    events: tuple[EventVersionRecord, ...]
+    cursor: ProviderCursorRecord
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "sources", tuple(self.sources))
+        object.__setattr__(self, "quarantines", tuple(self.quarantines))
+        object.__setattr__(self, "events", tuple(self.events))
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderPageCommitResult:
+    source_count: int
+    event_count: int
+
+    def __post_init__(self) -> None:
+        _nonnegative(self.source_count, "source_count")
+        _nonnegative(self.event_count, "event_count")
+
+
+@dataclass(frozen=True, slots=True)
 class NewsEventQuery:
     symbol: str | None = None
     importance: NewsImportance | None = None
@@ -651,13 +676,16 @@ class NewsRepository:
 
     def add_universe_snapshot(self, snapshot: NewsUniverseSnapshotRecord) -> str:
         with self.database.session_factory() as session:
+            existing = session.get(NewsUniverseSnapshotORM, snapshot.id)
+            if existing is not None:
+                return snapshot.id
             session.add(
                 NewsUniverseSnapshotORM(
                     id=snapshot.id,
                     screening_id=snapshot.screening_id,
                     market_snapshot_id=snapshot.market_snapshot_id,
                     mode=snapshot.mode.value,
-                    source_state=snapshot.source_state.value,
+                    source_state=snapshot.source_state,
                     symbol_count=snapshot.symbol_count,
                     created_at=snapshot.created_at,
                 )
@@ -944,6 +972,211 @@ class NewsRepository:
             )
             return self._to_cursor(row) if row is not None else None
 
+    def commit_provider_page(self, commit: ProviderPageCommit) -> ProviderPageCommitResult:
+        """Atomically persist a provider page and advance its cursor."""
+        inserted_sources = 0
+        inserted_events = 0
+        with self.database.session_factory() as session, session.begin():
+            for item in commit.sources:
+                values = {
+                    "id": item.id,
+                    "provider": item.provider,
+                    "provider_item_id": item.provider_item_id,
+                    "idempotency_key": item.idempotency_key,
+                    "source_name": item.source_name,
+                    "canonical_url": item.canonical_url,
+                    "title": item.title,
+                    "excerpt": item.excerpt,
+                    "published_at": item.published_at,
+                    "event_at": item.event_at,
+                    "fetched_at": item.fetched_at,
+                    "content_hash": item.content_hash,
+                    "is_official": item.is_official,
+                    "metadata_json": _copy_json(item.metadata),
+                }
+                statement = (
+                    sqlite_insert(NewsSourceItemORM)
+                    .values(**values)
+                    .on_conflict_do_nothing(index_elements=[NewsSourceItemORM.idempotency_key])
+                )
+                result = session.execute(statement)
+                if result.rowcount == 1:
+                    inserted_sources += 1
+                else:
+                    stored_source = session.scalar(
+                        select(NewsSourceItemORM).where(
+                            NewsSourceItemORM.idempotency_key == item.idempotency_key
+                        )
+                    )
+                    if stored_source is None or self._to_source(stored_source) != item:
+                        raise ValueError("source idempotency key resolved to a different payload")
+
+            for item in commit.quarantines:
+                statement = (
+                    sqlite_insert(NewsQuarantineItemORM)
+                    .values(
+                        id=item.id,
+                        run_id=item.run_id,
+                        provider=item.provider,
+                        reason=item.reason,
+                        safe_payload_json=_copy_json(item.safe_payload),
+                        created_at=item.created_at,
+                    )
+                    .on_conflict_do_nothing(index_elements=[NewsQuarantineItemORM.id])
+                )
+                result = session.execute(statement)
+                if result.rowcount != 1:
+                    stored_quarantine = session.get(NewsQuarantineItemORM, item.id)
+                    if (
+                        stored_quarantine is None
+                        or QuarantineRecord(
+                            id=stored_quarantine.id,
+                            run_id=stored_quarantine.run_id,
+                            provider=stored_quarantine.provider,
+                            reason=stored_quarantine.reason,
+                            safe_payload=_copy_json(stored_quarantine.safe_payload_json),
+                            created_at=_aware(stored_quarantine.created_at),
+                        )
+                        != item
+                    ):
+                        raise ValueError(
+                            "quarantine idempotency key resolved to a different payload"
+                        )
+
+            for event in commit.events:
+                statement = (
+                    sqlite_insert(NewsEventORM)
+                    .values(
+                        id=event.id,
+                        cluster_id=event.cluster_id,
+                        version=event.version,
+                        title=event.title,
+                        summary=event.summary,
+                        event_type=event.event_type.value,
+                        importance=event.importance.value,
+                        importance_score=event.importance_score,
+                        importance_reasons_json=[
+                            {
+                                "rule": reason.rule,
+                                "points": reason.points,
+                                "reason": reason.reason,
+                            }
+                            for reason in event.importance_reasons
+                        ],
+                        official=event.official,
+                        conflicting_sources=event.conflicting_sources,
+                        low_confidence=event.low_confidence,
+                        published_at=event.published_at,
+                        event_at=event.event_at,
+                        first_seen_at=event.first_seen_at,
+                        last_seen_at=event.last_seen_at,
+                        created_at=event.created_at,
+                    )
+                    .on_conflict_do_nothing(
+                        index_elements=[NewsEventORM.cluster_id, NewsEventORM.version]
+                    )
+                )
+                result = session.execute(statement)
+                if result.rowcount != 1:
+                    stored_event = session.scalar(
+                        select(NewsEventORM).where(
+                            NewsEventORM.cluster_id == event.cluster_id,
+                            NewsEventORM.version == event.version,
+                        )
+                    )
+                    if stored_event is None or self._to_event(session, stored_event) != event:
+                        raise ValueError("event idempotency key resolved to a different payload")
+                    continue
+                inserted_events += 1
+                session.add_all(
+                    NewsEventSourceORM(event_id=event.id, source_item_id=source_id)
+                    for source_id in event.source_ids
+                )
+                session.add_all(
+                    NewsEventSymbolORM(
+                        event_id=event.id,
+                        ticker=symbol.ticker,
+                        confidence=symbol.confidence,
+                        match_basis=symbol.match_basis,
+                        is_holding=symbol.is_holding,
+                        is_top30=symbol.is_top30,
+                    )
+                    for symbol in event.symbols
+                )
+
+            cursor = commit.cursor
+            cursor_values = {
+                "provider": cursor.provider,
+                "scope": cursor.scope,
+                "cursor": cursor.cursor,
+                "last_success_at": cursor.last_success_at,
+                "budget_date": cursor.budget_date,
+                "requests_used": cursor.requests_used,
+                "consecutive_failures": cursor.consecutive_failures,
+                "circuit_open_until": cursor.circuit_open_until,
+                "updated_at": cursor.updated_at,
+            }
+            cursor_statement = sqlite_insert(NewsProviderCursorORM).values(**cursor_values)
+            cursor_statement = cursor_statement.on_conflict_do_update(
+                index_elements=[NewsProviderCursorORM.provider, NewsProviderCursorORM.scope],
+                set_={
+                    key: getattr(cursor_statement.excluded, key)
+                    for key in cursor_values
+                    if key not in {"provider", "scope"}
+                },
+            )
+            session.execute(cursor_statement)
+
+        return ProviderPageCommitResult(inserted_sources, inserted_events)
+
+    def latest_event_candidates(
+        self, *, since: datetime, until: datetime, limit: int = 5000
+    ) -> tuple[NewsEventRecord, ...]:
+        since = _require_aware(since, "since")
+        until = _require_aware(until, "until")
+        if since > until:
+            raise ValueError("since must not be after until")
+        if isinstance(limit, bool) or not 1 <= limit <= 5000:
+            raise ValueError("limit must be between one and 5000")
+        latest_versions = (
+            select(
+                NewsEventORM.cluster_id.label("cluster_id"),
+                func.max(NewsEventORM.version).label("version"),
+            )
+            .group_by(NewsEventORM.cluster_id)
+            .subquery()
+        )
+        statement = (
+            select(NewsEventORM)
+            .join(
+                latest_versions,
+                and_(
+                    NewsEventORM.cluster_id == latest_versions.c.cluster_id,
+                    NewsEventORM.version == latest_versions.c.version,
+                ),
+            )
+            .where(
+                NewsEventORM.published_at >= since,
+                NewsEventORM.published_at <= until,
+                NewsEventORM.id.in_(select(NewsEventSourceORM.event_id)),
+            )
+            .order_by(NewsEventORM.created_at.desc(), NewsEventORM.id.desc())
+            .limit(limit)
+        )
+        with self.database.session_factory() as session:
+            return tuple(
+                self._to_news_event(session, row) for row in session.scalars(statement).all()
+            )
+
+    def visible_event_count(self) -> int:
+        latest_versions = (
+            select(NewsEventORM.cluster_id, func.max(NewsEventORM.version).label("version"))
+            .group_by(NewsEventORM.cluster_id)
+            .subquery()
+        )
+        with self.database.session_factory() as session:
+            return int(session.scalar(select(func.count()).select_from(latest_versions)) or 0)
+
     def list_events(
         self, query: NewsEventQuery, *, limit: int, cursor: str | None = None
     ) -> EventPage:
@@ -1147,7 +1380,7 @@ class NewsRepository:
             screening_id=row.screening_id,
             market_snapshot_id=row.market_snapshot_id,
             mode=DataMode(row.mode),
-            source_state=DataState(row.source_state),
+            source_state=row.source_state,
             identities=identities,
             created_at=_aware(row.created_at),
         )

@@ -358,7 +358,14 @@ class YahooNewsProvider:
                     continue
                 seen_ids.add(item.provider_item_id)
                 items.append(item)
-        return NewsFetchPage(tuple(items), next_cursor, len(selected), exhausted, tuple(rejected))
+        return NewsFetchPage(
+            tuple(items),
+            next_cursor,
+            len(selected),
+            exhausted,
+            tuple(rejected),
+            selected,
+        )
 
     def probe(self) -> NewsProviderProbe:
         now = self._clock().astimezone(UTC)

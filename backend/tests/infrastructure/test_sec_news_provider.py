@@ -139,6 +139,7 @@ def test_sec_maps_atom_and_submissions_with_stable_paced_requests() -> None:
     assert all(item.is_official for item in page.items)
     assert all(item.source_name == "SEC" for item in page.items)
     assert page.request_count == 3
+    assert page.covered_symbols == ("AAPL", "MSFT")
     assert page.next_cursor == "2026-08-08T00:00:00+00:00"
     assert page.exhausted is True
     assert [call[1] for call in client.calls] == [

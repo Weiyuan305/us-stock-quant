@@ -345,13 +345,20 @@ class MarketauxNewsProvider:
             rejected.extend(quarantined)
             index += 1
         has_more = index < len(batches)
+        covered_symbols = tuple(symbol for batch in batches[start:index] for symbol in batch)
         return NewsFetchPage(
             items=tuple(items),
             next_cursor=f"batch:{index}" if has_more else None,
             request_count=calls,
             exhausted=not has_more,
             rejected=tuple(rejected),
+            covered_symbols=covered_symbols,
         )
+
+    def fetch_with_budget(
+        self, request: NewsFetchRequest, *, requests_remaining: int
+    ) -> NewsFetchPage:
+        return self.fetch(request, requests_remaining=requests_remaining)
 
     def probe(self) -> NewsProviderProbe:
         now = self._clock().astimezone(UTC)

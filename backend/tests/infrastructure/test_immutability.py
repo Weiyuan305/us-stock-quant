@@ -206,7 +206,7 @@ def test_terminal_news_run_rejects_all_mutation_and_delete(tmp_path: Path) -> No
         screening_id=None,
         market_snapshot_id=None,
         mode=DataMode.LIVE,
-        source_state=DataState.FRESH,
+        source_state="latest_screening",
         identities=(),
         created_at=now,
     )

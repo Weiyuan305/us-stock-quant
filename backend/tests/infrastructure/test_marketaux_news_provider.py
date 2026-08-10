@@ -110,6 +110,7 @@ def test_marketaux_batches_symbols_and_stops_at_remaining_daily_budget() -> None
     assert all(len(batch) <= 50 for batch in batches)
     assert batches[0][:2] == ["AAPL", "NVDA"]
     assert len({symbol for batch in batches for symbol in batch}) == 100
+    assert page.covered_symbols == tuple(symbol for batch in batches for symbol in batch)
     assert page.next_cursor == "batch:2"
     assert page.exhausted is False
     assert client.calls[0] == (

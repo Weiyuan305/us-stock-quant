@@ -35,7 +35,7 @@ def upgrade() -> None:
             sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
             sa.CheckConstraint("mode IN ('demo', 'live')", name="ck_news_universe_mode"),
             sa.CheckConstraint(
-                "source_state IN ('fresh', 'stale', 'blocked', 'partial')",
+                "source_state IN ('latest_screening', 'previous_success')",
                 name="ck_news_universe_source_state",
             ),
             sa.CheckConstraint("symbol_count >= 0", name="ck_news_universe_symbol_count"),

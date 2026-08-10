@@ -32,6 +32,18 @@ def test_fetch_request_and_page_are_immutable_contract_values() -> None:
     assert page.rejected == ()
 
 
+def test_news_fetch_page_normalizes_unique_covered_symbols() -> None:
+    page = NewsFetchPage(
+        items=(),
+        next_cursor=None,
+        request_count=0,
+        exhausted=True,
+        covered_symbols=("aapl", "BRK.B", "AAPL"),
+    )
+
+    assert page.covered_symbols == ("AAPL", "BRK-B")
+
+
 def test_event_and_analysis_contracts_validate_scores_versions_and_timestamps() -> None:
     event = NewsEventVersion(
         id="event-1",

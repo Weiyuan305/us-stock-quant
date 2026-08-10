@@ -119,6 +119,7 @@ def test_finnhub_selects_priority_symbols_then_rotating_group_with_exact_params(
     assert len(requested) == 20
     assert len(set(requested)) == 20
     assert page.request_count == 20
+    assert page.covered_symbols == tuple(requested)
     assert page.next_cursor == "group:3"
     assert page.exhausted is False
     assert client.calls[0] == (
@@ -148,6 +149,8 @@ def test_finnhub_cursor_rotates_remainder_and_empty_success_advances() -> None:
     assert set(first_symbols[3:]).isdisjoint(second_symbols[3:])
     assert first.next_cursor == "group:1"
     assert second.next_cursor == "group:2"
+    assert first.covered_symbols == tuple(first_symbols)
+    assert second.covered_symbols == tuple(second_symbols)
     assert first.items == second.items == ()
 
 

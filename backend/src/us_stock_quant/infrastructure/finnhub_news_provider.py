@@ -287,6 +287,7 @@ class FinnhubNewsProvider:
             request_count=len(payloads),
             exhausted=exhausted,
             rejected=tuple(rejected),
+            covered_symbols=tuple(symbol for symbol, _payload in payloads),
         )
 
     def _params(self, request: NewsFetchRequest, symbol: str) -> dict[str, object]:

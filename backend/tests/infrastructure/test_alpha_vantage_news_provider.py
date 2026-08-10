@@ -122,6 +122,7 @@ def test_alpha_vantage_caps_priority_batches_at_eight_daily_requests() -> None:
     assert all(len(batch) <= 50 for batch in batches)
     assert batches[0][:2] == ["AAPL", "NVDA"]
     assert len({symbol for batch in batches for symbol in batch}) == 400
+    assert page.covered_symbols == tuple(symbol for batch in batches for symbol in batch)
     assert page.next_cursor == "batch:8"
     assert page.exhausted is False
     assert client.calls[0] == (

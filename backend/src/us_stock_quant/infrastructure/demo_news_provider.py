@@ -215,7 +215,13 @@ class DemoNewsProvider:
 
     def fetch(self, request: NewsFetchRequest) -> NewsFetchPage:
         del request
-        return NewsFetchPage(self._items(), None, 0, True)
+        return NewsFetchPage(
+            self._items(),
+            None,
+            0,
+            True,
+            covered_symbols=("AAPL", "NVDA", "LLY", "MSFT", "AMZN", "META"),
+        )
 
     def probe(self) -> NewsProviderProbe:
         failure = False

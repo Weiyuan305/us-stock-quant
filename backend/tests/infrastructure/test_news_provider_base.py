@@ -645,6 +645,11 @@ def test_registry_preserves_order_and_enumeration_performs_no_probes() -> None:
     assert registry.get("alpaca") is alpaca
     assert registry.get("finnhub") is None
     assert registry.configured_providers() == (alpaca, sec)
+    assert registry.selected(("sec", "alpaca", "finnhub")) == (
+        ("sec", sec),
+        ("alpaca", alpaca),
+        ("finnhub", None),
+    )
     assert alpaca.probe_calls == sec.probe_calls == 0
 
 

@@ -54,6 +54,7 @@ def test_demo_provider_is_stable_and_covers_multiple_event_types() -> None:
     assert all(item.is_official is False for item in page.items)
     assert all(dict(item.metadata)["source_kind"] == "demo" for item in page.items)
     assert page.request_count == 0
+    assert page.covered_symbols == ("AAPL", "NVDA", "LLY", "MSFT", "AMZN", "META")
     assert page.exhausted is True
     assert page.next_cursor is None
     assert provider.name == "demo"

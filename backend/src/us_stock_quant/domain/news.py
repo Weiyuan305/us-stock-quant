@@ -498,6 +498,7 @@ class NewsFetchPage:
     request_count: int
     exhausted: bool
     rejected: tuple[RejectedProviderItem, ...] = ()
+    covered_symbols: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if isinstance(self.request_count, bool) or self.request_count < 0:
@@ -505,6 +506,11 @@ class NewsFetchPage:
         object.__setattr__(self, "items", tuple(self.items))
         object.__setattr__(self, "next_cursor", _optional_nonblank(self.next_cursor, "next_cursor"))
         object.__setattr__(self, "rejected", tuple(self.rejected))
+        object.__setattr__(
+            self,
+            "covered_symbols",
+            tuple(dict.fromkeys(_tickers(tuple(self.covered_symbols), "covered_symbol"))),
+        )
 
 
 @dataclass(frozen=True, slots=True)

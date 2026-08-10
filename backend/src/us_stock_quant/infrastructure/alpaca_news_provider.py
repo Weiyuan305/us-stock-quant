@@ -249,7 +249,15 @@ class AlpacaNewsProvider:
         if request.cursor is not None:
             params["page_token"] = request.cursor
         fetched_at = self._clock().astimezone(UTC)
-        return self._page(self._get_json(params), fetched_at)
+        page = self._page(self._get_json(params), fetched_at)
+        return NewsFetchPage(
+            items=page.items,
+            next_cursor=page.next_cursor,
+            request_count=page.request_count,
+            exhausted=page.exhausted,
+            rejected=page.rejected,
+            covered_symbols=symbols,
+        )
 
     def probe(self) -> NewsProviderProbe:
         if not self._configured:

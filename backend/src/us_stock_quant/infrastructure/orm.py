@@ -245,7 +245,7 @@ class NewsUniverseSnapshotORM(Base):
     __table_args__ = (
         CheckConstraint("mode IN ('demo', 'live')", name="ck_news_universe_mode"),
         CheckConstraint(
-            "source_state IN ('fresh', 'stale', 'blocked', 'partial')",
+            "source_state IN ('latest_screening', 'previous_success')",
             name="ck_news_universe_source_state",
         ),
         CheckConstraint("symbol_count >= 0", name="ck_news_universe_symbol_count"),
