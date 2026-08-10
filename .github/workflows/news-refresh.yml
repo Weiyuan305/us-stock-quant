@@ -1,0 +1,143 @@
+name: News refresh
+
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Fixed slot or incremental
+        required: true
+        default: incremental
+        type: choice
+        options:
+          - incremental
+          - "06:00"
+          - "07:30"
+          - "08:45"
+          - "09:45"
+          - "11:30"
+          - "14:00"
+          - "16:15"
+          - "20:00"
+          - non-trading-12:00
+  schedule:
+    - cron: "0 6 * * 1-5"
+      timezone: America/New_York
+    - cron: "30 7 * * 1-5"
+      timezone: America/New_York
+    - cron: "45 8 * * 1-5"
+      timezone: America/New_York
+    - cron: "45 9 * * 1-5"
+      timezone: America/New_York
+    - cron: "30 11 * * 1-5"
+      timezone: America/New_York
+    - cron: "0 14 * * 1-5"
+      timezone: America/New_York
+    - cron: "15 16 * * 1-5"
+      timezone: America/New_York
+    - cron: "0 20 * * 1-5"
+      timezone: America/New_York
+    - cron: "0 12 * * *"
+      timezone: America/New_York
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: northstar-news-refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+      ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+      FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+      MARKETAUX_API_TOKEN: ${{ secrets.MARKETAUX_API_TOKEN }}
+      ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
+      NEWS_AI_BASE_URL: ${{ secrets.NEWS_AI_BASE_URL }}
+      NEWS_AI_API_KEY: ${{ secrets.NEWS_AI_API_KEY }}
+      NEWS_AI_MODEL: ${{ secrets.NEWS_AI_MODEL }}
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install application
+        run: python -m pip install -e backend
+      - name: Resolve intended slot
+        id: slot
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            slot="${{ inputs.slot }}"
+          else
+            case "${{ github.event.schedule }}" in
+              "0 6 * * 1-5") slot="06:00" ;;
+              "30 7 * * 1-5") slot="07:30" ;;
+              "45 8 * * 1-5") slot="08:45" ;;
+              "45 9 * * 1-5") slot="09:45" ;;
+              "30 11 * * 1-5") slot="11:30" ;;
+              "0 14 * * 1-5") slot="14:00" ;;
+              "15 16 * * 1-5") slot="16:15" ;;
+              "0 20 * * 1-5") slot="20:00" ;;
+              "0 12 * * *") slot="non-trading-12:00" ;;
+              *) exit 64 ;;
+            esac
+          fi
+          phase="fixed"
+          if [[ "$slot" == "incremental" ]]; then phase="incremental"; fi
+          echo "slot=$slot" >> "$GITHUB_OUTPUT"
+          echo "phase=$phase" >> "$GITHUB_OUTPUT"
+      - name: Upgrade local schema
+        run: python -m us_stock_quant.cli --runtime runtime db-upgrade
+      - name: Restore latest sanitized state
+        run: >-
+          python scripts/restore_news_state.py
+          --repository "${{ github.repository }}"
+          --token-env GITHUB_TOKEN
+          --current-run-id "${{ github.run_id }}"
+          --output runtime
+      - name: Import previous state
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f runtime/news-state.jsonl.gz ]]; then
+            python -m us_stock_quant.cli --runtime runtime import-news-state --input runtime/news-state.jsonl.gz
+          fi
+      - name: Refresh news
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.slot.outputs.phase }}" == "incremental" ]]; then
+            python -m us_stock_quant.cli --runtime runtime refresh-news --mode live --phase incremental --bootstrap-live-universe > runtime/news-report.json
+          else
+            python -m us_stock_quant.cli --runtime runtime refresh-news --mode live --phase fixed --slot "${{ steps.slot.outputs.slot }}" --bootstrap-live-universe > runtime/news-report.json
+          fi
+      - name: Export sanitized state
+        run: >-
+          python -m us_stock_quant.cli --runtime runtime export-news-state
+          --output runtime/news-state.jsonl.gz --public
+      - name: Verify no secrets
+        run: node scripts/verify-no-secret.mjs
+      - name: Upload sanitized state
+        uses: actions/upload-artifact@v4
+        with:
+          name: northstar-news-state-${{ github.run_id }}
+          path: runtime/news-state.jsonl.gz
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload safe run report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: northstar-news-report-${{ github.run_id }}
+          path: runtime/news-report.json
+          if-no-files-found: ignore
+          retention-days: 30
