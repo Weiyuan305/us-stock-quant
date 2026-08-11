@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from us_stock_quant.application.alerts import RiskAlertService
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.market_data import (
     MarketSession,
     MonitoringPlan,
@@ -59,6 +60,7 @@ class QuoteHub:
         self._task: asyncio.Task[None] | None = None
         self._started = False
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._calendar = TradingCalendar()
 
     def set_monitoring_plan(self, plan: MonitoringPlan) -> None:
         normalized = MonitoringPlan(
@@ -81,8 +83,7 @@ class QuoteHub:
 
     def set_risk_context(self, context: Mapping[str, Mapping[str, float]]) -> None:
         self._risk_context = {
-            ticker.upper().replace(".", "-"): dict(values)
-            for ticker, values in context.items()
+            ticker.upper().replace(".", "-"): dict(values) for ticker, values in context.items()
         }
 
     def latest(self, tickers: list[str] | None = None) -> list[NormalizedQuote]:
@@ -187,15 +188,27 @@ class QuoteHub:
         for quote in quotes:
             await self._accept(quote)
 
+    def _needs_fallback(self, quote: NormalizedQuote | None, now: datetime) -> bool:
+        if quote is None:
+            return True
+        if (
+            quote.market_session is MarketSession.CLOSED
+            and quote.market_timestamp.date() >= self._calendar.latest_completed_session(now)
+        ):
+            return False
+        return quote.latency_state is not QuoteLatency.REALTIME
+
+    async def poll_fallback_once(self) -> None:
+        monitored = list(dict.fromkeys((*self.plan.polling, *self.plan.streaming)))
+        latest = {item.ticker: item for item in self.latest(monitored)}
+        now = self.clock()
+        await self._fallback_once(
+            [ticker for ticker in monitored if self._needs_fallback(latest.get(ticker), now)]
+        )
+
     async def _poll_fallback(self) -> None:
         while True:
-            latest = {item.ticker: item for item in self.latest(list(self.plan.streaming))}
-            symbols = list(self.plan.polling)
-            for ticker in self.plan.streaming:
-                quote = latest.get(ticker)
-                if quote is None or quote.latency_state is not QuoteLatency.REALTIME:
-                    symbols.append(ticker)
-            await self._fallback_once(symbols)
+            await self.poll_fallback_once()
             await asyncio.sleep(FALLBACK_POLL_SECONDS)
 
     async def run_cycle(self) -> None:

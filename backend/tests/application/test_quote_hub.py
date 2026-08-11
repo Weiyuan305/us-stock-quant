@@ -22,6 +22,7 @@ def quote(
     market_time: datetime,
     *,
     provider: str = "alpaca",
+    session: MarketSession = MarketSession.REGULAR,
 ) -> NormalizedQuote:
     return NormalizedQuote(
         ticker="AAPL",
@@ -33,10 +34,8 @@ def quote(
         received_at=NOW,
         provider=provider,
         feed="iex" if provider == "alpaca" else "rest-quote",
-        latency_state=(
-            QuoteLatency.REALTIME if market_time == NOW else QuoteLatency.STALE
-        ),
-        market_session=MarketSession.REGULAR,
+        latency_state=(QuoteLatency.REALTIME if market_time == NOW else QuoteLatency.STALE),
+        market_session=session,
     )
 
 
@@ -84,6 +83,36 @@ async def test_quote_hub_connects_once_and_falls_back_for_stale_symbol(tmp_path:
     assert latest[0].provider == "twelve-data"
     assert fallback.requests == [["AAPL"]]
     assert primary.connection_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_fallback_poll_keeps_current_closed_quote_and_only_fetches_missing_symbol(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = LatestQuoteRepository(database)
+    repository.upsert(
+        quote(
+            200,
+            datetime(2026, 8, 6, 20, 0, tzinfo=UTC),
+            provider="twelve-data",
+            session=MarketSession.CLOSED,
+        )
+    )
+    fallback = FakeFallback([])
+    hub = QuoteHub(
+        None,
+        fallback,
+        repository,
+        RiskAlertService(clock=lambda: NOW),
+        clock=lambda: datetime(2026, 8, 7, 12, 0, tzinfo=UTC),
+    )
+    hub.set_monitoring_plan(MonitoringPlan(("AAPL", "MSFT"), ()))
+
+    await hub.poll_fallback_once()
+
+    assert fallback.requests == [["MSFT"]]
 
 
 @pytest.mark.asyncio

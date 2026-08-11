@@ -47,6 +47,8 @@ def test_screening_enforces_eligibility_and_assigns_rank_statuses() -> None:
     assert all(row.status is ScreeningStatus.CANDIDATE for row in eligible[:20])
     assert all(row.status is ScreeningStatus.WATCH for row in eligible[20:40])
     assert all(row.status is ScreeningStatus.OUTSIDE for row in eligible[40:])
+    assert eligible[0].reference_price == 64.0
+    assert excluded["PENNY"].reference_price == 5.0
     assert {reason.code for reason in excluded["PENNY"].exclusion_reasons} == {
         "price_below_minimum"
     }

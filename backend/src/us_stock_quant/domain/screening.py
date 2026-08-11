@@ -14,6 +14,7 @@ from us_stock_quant.domain.models import ExclusionReason, ScreeningStatus
 class ScreeningRow:
     ticker: str
     sector: str
+    reference_price: float
     eligible: bool
     rank: int | None
     status: ScreeningStatus
@@ -140,6 +141,7 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
             ScreeningRow(
                 ticker=str(row["ticker"]),
                 sector=str(row["sector"]),
+                reference_price=round(float(row["price"]), 8),
                 eligible=True,
                 rank=rank,
                 status=status,
@@ -161,6 +163,7 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
             ScreeningRow(
                 ticker=str(row["ticker"]),
                 sector=str(row["sector"]),
+                reference_price=round(float(row["price"]), 8),
                 eligible=False,
                 rank=None,
                 status=ScreeningStatus.EXCLUDED,

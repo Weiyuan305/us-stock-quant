@@ -6,6 +6,7 @@ import { RealtimeMonitor } from "./RealtimeMonitor";
 const rows = Array.from({ length: 6 }, (_, index) => ({
   ticker: `S${index + 1}`,
   sector: "Technology",
+  reference_price: 100 + index,
   eligible: true,
   rank: index + 1,
   status: "candidate",

@@ -410,6 +410,7 @@ export interface ExclusionReason {
 export interface ScreeningRow {
   ticker: string;
   sector: string;
+  reference_price: number;
   eligible: boolean;
   rank: number | null;
   status: "candidate" | "watch" | "outside" | "excluded";

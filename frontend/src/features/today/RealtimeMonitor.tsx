@@ -75,7 +75,12 @@ export function RealtimeMonitor({
                   {tickerAlerts.length > 0 && (
                     <span className="monitor-alert">{tickerAlerts.length} 条观察提醒</span>
                   )}
-                  <LiveQuote quote={quotes[row.ticker] ?? null} compact />
+                  <LiveQuote
+                    quote={quotes[row.ticker] ?? null}
+                    referencePrice={row.reference_price}
+                    referenceSession={session}
+                    compact
+                  />
                 </article>
               );
             })}

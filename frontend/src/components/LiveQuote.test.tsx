@@ -29,4 +29,44 @@ describe("LiveQuote", () => {
     expect(screen.getByText(label)).toBeInTheDocument();
     expect(screen.getByText("+10.25%")).toBeInTheDocument();
   });
+
+  it("presents a current closed-session quote as the latest close", () => {
+    render(
+      <LiveQuote
+        quote={{
+          ...quote,
+          price: 308.26,
+          market_timestamp: "2026-08-10T20:00:00Z",
+          latency_state: "stale",
+          market_session: "closed",
+          provider: "twelve-data",
+        }}
+        referencePrice={313.33}
+        referenceSession="2026-08-07"
+      />,
+    );
+
+    expect(screen.getByText("$308.26")).toBeInTheDocument();
+    expect(screen.getByText("最近收盘")).toBeInTheDocument();
+    expect(screen.getByText("Twelve Data")).toBeInTheDocument();
+    expect(screen.queryByText("已过期")).not.toBeInTheDocument();
+    expect(screen.getByText("最近收盘").closest(".live-quote")).toHaveClass("quote-delayed");
+  });
+
+  it("uses the ranked daily close instead of showing an unavailable observation", () => {
+    render(
+      <LiveQuote
+        quote={null}
+        referencePrice={313.33}
+        referenceSession="2026-08-07"
+      />,
+    );
+
+    expect(screen.getByText("$313.33")).toBeInTheDocument();
+    expect(screen.getByText("排名收盘")).toBeInTheDocument();
+    expect(screen.getByText("Yahoo Finance")).toBeInTheDocument();
+    expect(screen.getByText("2026-08-07")).toBeInTheDocument();
+    expect(screen.queryByText("不可用")).not.toBeInTheDocument();
+    expect(screen.getByText("排名收盘").closest(".live-quote")).toHaveClass("quote-delayed");
+  });
 });
