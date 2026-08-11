@@ -10,6 +10,73 @@ from us_stock_quant.application.container import Container
 
 router = APIRouter(prefix="/api/v1/ai-research", tags=["ai-research"])
 
+AI_ANALYSTS = {"market", "social", "news", "fundamentals"}
+
+
+def _safe_run_error(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        return {
+            "code": "run_failed",
+            "message": "The background operation failed.",
+            "details": {},
+            "retryable": False,
+        }
+    code = value.get("code")
+    message = value.get("message")
+    retryable = value.get("retryable")
+    if type(code) is not str or not code or type(message) is not str or not message:
+        return {
+            "code": "run_failed",
+            "message": "The background operation failed.",
+            "details": {},
+            "retryable": False,
+        }
+    return {
+        "code": code,
+        "message": message,
+        "details": {},
+        "retryable": retryable if type(retryable) is bool else False,
+    }
+
+
+def _result_summary(container: Container, result_id: object) -> dict[str, object] | None:
+    if type(result_id) is not str:
+        return None
+    try:
+        payload = container.ai_research.result(result_id)
+    except (AiResearchResultError, OSError, TypeError, ValueError):
+        return None
+    ticker = payload.get("ticker")
+    analysis_date = payload.get("analysis_date")
+    depth = payload.get("depth")
+    analysts = payload.get("analysts")
+    signal = payload.get("signal")
+    if (
+        type(ticker) is not str
+        or not ticker
+        or type(analysis_date) is not str
+        or not analysis_date
+        or type(depth) is not int
+        or not 1 <= depth <= 3
+        or not isinstance(analysts, list)
+        or not analysts
+        or len(analysts) > len(AI_ANALYSTS)
+        or any(type(item) is not str or item not in AI_ANALYSTS for item in analysts)
+        or len(set(analysts)) != len(analysts)
+        or type(signal) is not str
+        or not signal
+    ):
+        return None
+    return {
+        "ticker": ticker,
+        "analysis_date": analysis_date,
+        "depth": depth,
+        "analysts": analysts,
+        "signal": signal,
+    }
+
 
 @router.get("/status")
 def status(container: Container = Depends(get_container)) -> dict[str, bool | str]:
@@ -19,14 +86,41 @@ def status(container: Container = Depends(get_container)) -> dict[str, bool | st
 @router.get("/runs")
 def recent_runs(
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    cursor: Annotated[str | None, Query(max_length=512)] = None,
     container: Container = Depends(get_container),
-) -> dict[str, list[dict[str, object]]]:
-    public_fields = ("id", "kind", "state", "progress", "result_id", "error")
+) -> dict[str, object]:
+    try:
+        runs, next_cursor = container.runs.list(
+            kind="ai_single_stock",
+            limit=limit,
+            cursor=cursor,
+        )
+    except ValueError:
+        raise ApiError(
+            422,
+            "invalid_ai_research_cursor",
+            "AI research history cursor is invalid.",
+        ) from None
     return {
         "items": [
-            {field: run[field] for field in public_fields}
-            for run in container.runs.list(kind="ai_single_stock", limit=limit)
-        ]
+            {
+                "id": run["id"],
+                "kind": run["kind"],
+                "state": run["state"],
+                "progress": run["progress"],
+                "result_id": run["result_id"],
+                "error": _safe_run_error(run["error"]),
+                "created_at": run["created_at"],
+                "updated_at": run["updated_at"],
+                "summary": (
+                    _result_summary(container, run["result_id"])
+                    if run["state"] == "succeeded"
+                    else None
+                ),
+            }
+            for run in runs
+        ],
+        "next_cursor": next_cursor,
     }
 
 

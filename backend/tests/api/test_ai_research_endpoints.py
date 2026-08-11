@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from us_stock_quant.api.app import create_app
 from us_stock_quant.application.ai_research import AiResearchResultError
+from us_stock_quant.infrastructure.orm import RunORM
 
 
 class FakeAiResearchService:
@@ -68,6 +71,40 @@ def make_client(tmp_path: Path, service: FakeAiResearchService) -> TestClient:
     return TestClient(app)
 
 
+def add_run(
+    client: TestClient,
+    *,
+    run_id: str,
+    kind: str = "ai_single_stock",
+    state: str = "failed",
+    result_id: str | None = None,
+    created_at: datetime,
+) -> None:
+    container = client.app.state.container
+    with container.database.session_factory.begin() as session:
+        session.add(
+            RunORM(
+                id=run_id,
+                kind=kind,
+                state=state,
+                progress=1.0 if state in {"succeeded", "failed"} else 0.1,
+                result_id=result_id,
+                error_json=(
+                    {
+                        "code": "run_failed",
+                        "message": "The background operation failed.",
+                        "details": {"api_key": "must-not-survive"},
+                        "retryable": False,
+                    }
+                    if state == "failed"
+                    else None
+                ),
+                created_at=created_at,
+                updated_at=created_at,
+            )
+        )
+
+
 def test_status_run_poll_and_result_form_one_truthful_flow(tmp_path: Path) -> None:
     service = FakeAiResearchService()
     with make_client(tmp_path, service) as client:
@@ -115,7 +152,8 @@ def test_recent_runs_restore_the_latest_ai_task_after_a_client_remount(tmp_path:
         response = client.get("/api/v1/ai-research/runs?limit=1")
 
     assert response.status_code == 200
-    assert response.json() == {
+    payload = response.json()
+    assert payload == {
         "items": [
             {
                 "id": created.json()["run_id"],
@@ -124,9 +162,108 @@ def test_recent_runs_restore_the_latest_ai_task_after_a_client_remount(tmp_path:
                 "progress": 1.0,
                 "result_id": service.result_id,
                 "error": None,
+                "created_at": payload["items"][0]["created_at"],
+                "updated_at": payload["items"][0]["updated_at"],
+                "summary": {
+                    "ticker": "NVDA",
+                    "analysis_date": "2026-08-06",
+                    "depth": 2,
+                    "analysts": ["market", "news"],
+                    "signal": "Overweight",
+                },
             }
-        ]
+        ],
+        "next_cursor": None,
     }
+    assert not {
+        "complete_report",
+        "sections",
+        "final_decision",
+        "api_key",
+        "raw_payload",
+    } & set(json.dumps(payload).lower().split('"'))
+
+
+def test_recent_runs_use_stable_keyset_pages_and_exclude_other_kinds(tmp_path: Path) -> None:
+    service = FakeAiResearchService()
+    base = datetime(2026, 8, 11, 3, 0, tzinfo=UTC)
+    expected: list[tuple[datetime, str]] = []
+    with make_client(tmp_path, service) as client:
+        for index in range(22):
+            created_at = base - timedelta(minutes=index // 2)
+            run_id = f"run-history-{index:02d}"
+            expected.append((created_at, run_id))
+            add_run(client, run_id=run_id, created_at=created_at)
+        add_run(client, run_id="run-backtest", kind="backtest", created_at=base + timedelta(days=1))
+
+        first_response = client.get("/api/v1/ai-research/runs?limit=20")
+        first = first_response.json()
+        second_response = client.get(
+            "/api/v1/ai-research/runs",
+            params={"limit": 20, "cursor": first["next_cursor"]},
+        )
+        second = second_response.json()
+
+    assert first_response.status_code == 200
+    assert second_response.status_code == 200
+    expected_ids = [run_id for _, run_id in sorted(expected, reverse=True)]
+    actual_ids = [item["id"] for item in first["items"] + second["items"]]
+    assert len(first["items"]) == 20
+    assert actual_ids == expected_ids
+    assert len(set(actual_ids)) == 22
+    assert all(item["kind"] == "ai_single_stock" for item in first["items"] + second["items"])
+    assert second["next_cursor"] is None
+    assert all(item["summary"] is None for item in first["items"] + second["items"])
+    assert "api_key" not in json.dumps(first)
+
+
+def test_recent_runs_reject_invalid_cursor_without_echoing_it(tmp_path: Path) -> None:
+    unsafe_cursor = "secret-token-not-a-cursor"
+    with make_client(tmp_path, FakeAiResearchService()) as client:
+        response = client.get(
+            "/api/v1/ai-research/runs",
+            params={"cursor": unsafe_cursor},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"] == {
+        "code": "invalid_ai_research_cursor",
+        "message": "AI research history cursor is invalid.",
+        "details": {},
+        "retryable": False,
+    }
+    assert unsafe_cursor not in response.text
+
+
+def test_recent_runs_keep_succeeded_task_when_report_summary_is_invalid(tmp_path: Path) -> None:
+    class MalformedSummaryService(FakeAiResearchService):
+        def result(self, result_id: str) -> dict[str, Any]:
+            payload = super().result(result_id)
+            return {**payload, "depth": True, "analysts": ["market", "market"]}
+
+    service = MalformedSummaryService()
+    with make_client(tmp_path, service) as client:
+        add_run(
+            client,
+            run_id="run-malformed-summary",
+            state="succeeded",
+            result_id=service.result_id,
+            created_at=datetime(2026, 8, 11, tzinfo=UTC),
+        )
+        response = client.get("/api/v1/ai-research/runs")
+
+    assert response.status_code == 200
+    assert response.json()["items"][0]["summary"] is None
+
+
+def test_recent_runs_validate_limit_bounds(tmp_path: Path) -> None:
+    with make_client(tmp_path, FakeAiResearchService()) as client:
+        responses = [
+            client.get("/api/v1/ai-research/runs?limit=0"),
+            client.get("/api/v1/ai-research/runs?limit=51"),
+        ]
+
+    assert all(response.status_code == 422 for response in responses)
 
 
 def test_run_rejects_a_missing_environment_before_queuing(tmp_path: Path) -> None:

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.infrastructure.database import Database
@@ -90,15 +93,66 @@ class RunManager:
                 return None
             return self._serialize(run)
 
-    def list(self, *, kind: str, limit: int = 20) -> list[dict[str, object]]:
+    def list(
+        self,
+        *,
+        kind: str,
+        limit: int = 20,
+        cursor: str | None = None,
+    ) -> tuple[list[dict[str, object]], str | None]:
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("invalid run limit")
+        cursor_key = self._decode_cursor(cursor) if cursor is not None else None
         with self.database.session_factory() as session:
+            statement = select(RunORM).where(RunORM.kind == kind)
+            if cursor_key is not None:
+                created_at, run_id = cursor_key
+                statement = statement.where(
+                    or_(
+                        RunORM.created_at < created_at,
+                        and_(RunORM.created_at == created_at, RunORM.id < run_id),
+                    )
+                )
             runs = session.scalars(
-                select(RunORM)
-                .where(RunORM.kind == kind)
-                .order_by(RunORM.created_at.desc(), RunORM.id.desc())
-                .limit(limit)
+                statement.order_by(RunORM.created_at.desc(), RunORM.id.desc()).limit(limit + 1)
             ).all()
-            return [self._serialize(run) for run in runs]
+            visible = runs[:limit]
+            next_cursor = (
+                self._encode_cursor(visible[-1]) if len(runs) > limit and visible else None
+            )
+            return [self._serialize(run) for run in visible], next_cursor
+
+    @staticmethod
+    def _encode_cursor(run: RunORM) -> str:
+        payload = json.dumps(
+            {"created_at": run.created_at.isoformat(), "id": run.id},
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_cursor(cursor: str) -> tuple[datetime, str]:
+        try:
+            if not cursor or len(cursor) > 512:
+                raise ValueError
+            padding = "=" * (-len(cursor) % 4)
+            decoded = base64.b64decode(
+                cursor + padding,
+                altchars=b"-_",
+                validate=True,
+            )
+            payload = json.loads(decoded.decode("utf-8"))
+            if not isinstance(payload, dict) or set(payload) != {"created_at", "id"}:
+                raise ValueError
+            created_at = datetime.fromisoformat(payload["created_at"])
+            run_id = payload["id"]
+            if type(run_id) is not str or not run_id or len(run_id) > 64:
+                raise ValueError
+            return created_at, run_id
+        except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+            raise ValueError("invalid run cursor") from None
 
     @staticmethod
     def _serialize(run: RunORM) -> dict[str, object]:
