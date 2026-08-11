@@ -293,6 +293,10 @@ describe("ApiClient", () => {
         upstream_version: "0.3.1",
         upstream_commit: "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
         message: "ready",
+        provider: "openai_compatible",
+        quick_model: "quick/model",
+        deep_model: "deep/model",
+        error_code: null,
         api_key: "must-not-survive",
       }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({
@@ -344,6 +348,17 @@ describe("ApiClient", () => {
     const result = await client.aiResearchResult("ai-11111111111111111111111111111111");
 
     expect(status).not.toHaveProperty("api_key");
+    expect(status).toEqual({
+      source_installed: true,
+      environment_ready: true,
+      upstream_version: "0.3.1",
+      upstream_commit: "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
+      message: "ready",
+      provider: "openai_compatible",
+      quick_model: "quick/model",
+      deep_model: "deep/model",
+      error_code: null,
+    });
     expect(runs).toEqual({
       items: [{
         id: "run-ai-1",

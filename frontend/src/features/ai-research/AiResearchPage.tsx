@@ -69,6 +69,21 @@ function historyStateLabel(item: AiResearchHistoryItem): string {
   return historyStateLabels[item.state];
 }
 
+const aiErrorLabels: Record<string, string> = {
+  ai_research_configuration_error: "模型配置错误",
+  ai_research_authentication_error: "模型认证失败",
+  ai_research_rate_limited: "模型限流或额度保护",
+  ai_research_provider_unavailable: "模型服务或网络不可用",
+  ai_research_data_error: "行情或新闻数据失败",
+  ai_research_model_error: "模型协议不兼容",
+  ai_research_timeout: "分析运行超时",
+  ai_research_failed: "TradingAgents 执行失败",
+};
+
+function aiErrorLabel(code: string): string {
+  return aiErrorLabels[code] ?? "分析执行失败";
+}
+
 function formatHistoryTime(value: string): string {
   return new Intl.DateTimeFormat("zh-CN", {
     month: "numeric",
@@ -344,6 +359,9 @@ export function AiResearchPage() {
           <p className="section-kicker">ENGINE STATUS</p>
           <h2 id="engine-status-heading">{status?.environment_ready ? "原生引擎可启动" : statusError ? "无法确认引擎状态" : "正在检查原生引擎"}</h2>
           <p>{status?.message ?? statusError ?? "正在读取 TradingAgents 独立环境…"}</p>
+          {status?.environment_ready && status.provider && status.quick_model && status.deep_model && (
+            <p className="ai-engine-configuration">{status.provider} · {status.quick_model} / {status.deep_model}</p>
+          )}
           {status && <small>TradingAgents {status.upstream_version} · {status.upstream_commit.slice(0, 8)}</small>}
         </div>
       </section>
@@ -419,6 +437,12 @@ export function AiResearchPage() {
                   {canOpen
                     ? <button type="button" onClick={() => void openHistoryReport(item)} aria-label={`查看 ${summary.ticker} 报告`}>查看报告</button>
                     : <span className="ai-history-no-action">—</span>}
+                  {item.state === "failed" && item.error && (
+                    <div className="ai-history-failure">
+                      <strong>{aiErrorLabel(item.error.code)}</strong>
+                      <span>{item.error.message}</span>
+                    </div>
+                  )}
                 </article>
               );
             })}

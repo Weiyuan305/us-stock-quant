@@ -18,13 +18,17 @@ class FakeAiResearchService:
         self.requests: list[dict[str, Any]] = []
         self.result_id = "ai-" + "1" * 32
 
-    def status(self) -> dict[str, bool | str]:
+    def status(self) -> dict[str, bool | str | None]:
         return {
             "source_installed": True,
             "environment_ready": self.ready,
             "upstream_version": "0.3.1",
             "upstream_commit": "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
             "message": "ready" if self.ready else "environment missing",
+            "provider": "openai_compatible" if self.ready else None,
+            "quick_model": "quick/model" if self.ready else None,
+            "deep_model": "deep/model" if self.ready else None,
+            "error_code": None if self.ready else "ai_research_configuration_error",
         }
 
     def analyze(
@@ -122,7 +126,17 @@ def test_status_run_poll_and_result_form_one_truthful_flow(tmp_path: Path) -> No
         result = client.get(f"/api/v1/ai-research/results/{run.json()['result_id']}")
 
     assert status.status_code == 200
-    assert status.json()["environment_ready"] is True
+    assert status.json() == {
+        "source_installed": True,
+        "environment_ready": True,
+        "upstream_version": "0.3.1",
+        "upstream_commit": "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
+        "message": "ready",
+        "provider": "openai_compatible",
+        "quick_model": "quick/model",
+        "deep_model": "deep/model",
+        "error_code": None,
+    }
     assert created.status_code == 202
     assert run.json()["state"] == "succeeded"
     assert result.status_code == 200

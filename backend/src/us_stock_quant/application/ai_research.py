@@ -9,11 +9,96 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from dotenv import dotenv_values
+
 from us_stock_quant.domain.errors import DomainError
 
 UPSTREAM_VERSION = "0.3.1"
 UPSTREAM_COMMIT = "a33fd4c0f134485a43553a2c23a63cb14adbd88f"
 RESULT_ID_PATTERN = re.compile(r"^ai-[0-9a-f]{32}$")
+PREFLIGHT_PREFIX = "NORTHSTAR_TRADINGAGENTS_PREFLIGHT="
+SAFE_CONFIGURATION_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$")
+CHILD_PROCESS_ENV_ALLOWLIST = frozenset(
+    {
+        "ALL_PROXY",
+        "CURL_CA_BUNDLE",
+        "HOME",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "NO_PROXY",
+        "PATH",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_DIR",
+        "SSL_CERT_FILE",
+        "SYSTEMROOT",
+        "TMPDIR",
+        "TZ",
+        "WINDIR",
+        "all_proxy",
+        "https_proxy",
+        "http_proxy",
+        "no_proxy",
+    }
+)
+
+TRADINGAGENTS_ENV_ALLOWLIST = frozenset(
+    {
+        "TRADINGAGENTS_LLM_PROVIDER",
+        "TRADINGAGENTS_DEEP_THINK_LLM",
+        "TRADINGAGENTS_QUICK_THINK_LLM",
+        "TRADINGAGENTS_LLM_BACKEND_URL",
+        "TRADINGAGENTS_OUTPUT_LANGUAGE",
+        "TRADINGAGENTS_MAX_DEBATE_ROUNDS",
+        "TRADINGAGENTS_MAX_RISK_ROUNDS",
+        "TRADINGAGENTS_CHECKPOINT_ENABLED",
+        "TRADINGAGENTS_BENCHMARK_TICKER",
+        "TRADINGAGENTS_TEMPERATURE",
+        "TRADINGAGENTS_LLM_MAX_RETRIES",
+        "TRADINGAGENTS_GOOGLE_THINKING_LEVEL",
+        "TRADINGAGENTS_OPENAI_REASONING_EFFORT",
+        "TRADINGAGENTS_ANTHROPIC_EFFORT",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "AZURE_OPENAI_DEPLOYMENT_NAME",
+        "OPENAI_API_VERSION",
+        "OPENAI_ORGANIZATION",
+        "OPENAI_PROJECT",
+        "XAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "DASHSCOPE_CN_API_KEY",
+        "ZHIPU_API_KEY",
+        "ZHIPU_CN_API_KEY",
+        "MINIMAX_API_KEY",
+        "MINIMAX_CN_API_KEY",
+        "OPENROUTER_API_KEY",
+        "MISTRAL_API_KEY",
+        "MOONSHOT_API_KEY",
+        "GROQ_API_KEY",
+        "NVIDIA_API_KEY",
+        "OPENAI_COMPATIBLE_API_KEY",
+        "OLLAMA_BASE_URL",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "AWS_PROFILE",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "ALPHA_VANTAGE_API_KEY",
+        "FRED_API_KEY",
+    }
+)
 
 
 class AiResearchUnavailableError(DomainError):
@@ -22,6 +107,39 @@ class AiResearchUnavailableError(DomainError):
 
 class AiResearchExecutionError(DomainError):
     code = "ai_research_failed"
+    retryable = False
+
+
+class AiResearchConfigurationError(AiResearchExecutionError):
+    code = "ai_research_configuration_error"
+
+
+class AiResearchAuthenticationError(AiResearchExecutionError):
+    code = "ai_research_authentication_error"
+
+
+class AiResearchRateLimitError(AiResearchExecutionError):
+    code = "ai_research_rate_limited"
+    retryable = True
+
+
+class AiResearchProviderUnavailableError(AiResearchExecutionError):
+    code = "ai_research_provider_unavailable"
+    retryable = True
+
+
+class AiResearchDataError(AiResearchExecutionError):
+    code = "ai_research_data_error"
+    retryable = True
+
+
+class AiResearchModelError(AiResearchExecutionError):
+    code = "ai_research_model_error"
+
+
+class AiResearchTimeoutError(AiResearchExecutionError):
+    code = "ai_research_timeout"
+    retryable = True
 
 
 class AiResearchResultError(DomainError):
@@ -62,10 +180,167 @@ class TradingAgentsService:
             else self.project_root / selected_python
         )
         self.bridge_script = self.project_root / "backend" / "scripts" / "tradingagents_bridge.py"
+        self.preflight_script = (
+            self.project_root / "backend" / "scripts" / "tradingagents_preflight.py"
+        )
         self.runner = runner
         self.timeout_seconds = timeout_seconds
 
-    def status(self) -> dict[str, bool | str]:
+    def _child_environment(self) -> dict[str, str]:
+        environment = {
+            key: value
+            for key, value in os.environ.items()
+            if key in CHILD_PROCESS_ENV_ALLOWLIST or key in TRADINGAGENTS_ENV_ALLOWLIST
+        }
+        env_file = self.project_root / ".env"
+        if not env_file.is_file():
+            return environment
+        try:
+            configured = dotenv_values(env_file, interpolate=False)
+        except (OSError, UnicodeError) as error:
+            raise AiResearchConfigurationError(
+                "TradingAgents 配置文件无法读取，请检查项目 .env 文件。",
+                details={"category": "configuration"},
+            ) from error
+        for key in TRADINGAGENTS_ENV_ALLOWLIST:
+            value = configured.get(key)
+            if key not in os.environ and isinstance(value, str) and value:
+                environment[key] = value
+        return environment
+
+    @staticmethod
+    def _preflight_payload(stdout: str) -> dict[str, str] | None:
+        candidates = [
+            line.removeprefix(PREFLIGHT_PREFIX)
+            for line in stdout.splitlines()
+            if line.startswith(PREFLIGHT_PREFIX)
+        ]
+        if len(candidates) != 1:
+            return None
+        try:
+            payload = json.loads(candidates[0])
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(payload, dict) or set(payload) != {
+            "provider",
+            "quick_model",
+            "deep_model",
+        }:
+            return None
+        if any(
+            type(payload[key]) is not str
+            or SAFE_CONFIGURATION_LABEL.fullmatch(payload[key]) is None
+            for key in ("provider", "quick_model", "deep_model")
+        ):
+            return None
+        return payload
+
+    @staticmethod
+    def _classify_failure(stderr: str, returncode: int) -> AiResearchExecutionError:
+        diagnostic = stderr[-65_536:].lower()
+        details = {"returncode": returncode}
+        if any(
+            marker in diagnostic
+            for marker in (
+                "api key for provider",
+                "requires a base_url",
+                "unsupported llm provider",
+                "unsupported provider",
+                "invalid value for tradingagents_",
+                "environment variable is not set",
+            )
+        ):
+            return AiResearchConfigurationError(
+                "TradingAgents 模型配置不完整，请检查模型供应商、模型名称、接口地址和密钥。",
+                details={"category": "configuration", **details},
+            )
+        if any(
+            marker in diagnostic
+            for marker in (
+                "401",
+                "unauthorized",
+                "authenticationerror",
+                "authentication error",
+                "invalid api key",
+                "incorrect api key",
+            )
+        ):
+            return AiResearchAuthenticationError(
+                "模型服务拒绝了认证，请检查 TradingAgents 使用的 API 密钥。",
+                details={"category": "authentication", **details},
+            )
+        if any(
+            marker in diagnostic
+            for marker in ("429", "rate limit", "ratelimit", "too many requests", "quota exceeded")
+        ):
+            return AiResearchRateLimitError(
+                "模型服务触发限流或额度保护，请稍后重试。",
+                details={"category": "rate_limit", **details},
+            )
+        if any(
+            marker in diagnostic
+            for marker in (
+                "connecterror",
+                "connection error",
+                "connection refused",
+                "name or service not known",
+                "temporary failure in name resolution",
+                "apitimeouterror",
+                "connecttimeout",
+                "readtimeout",
+                "timed out",
+                "service unavailable",
+                "bad gateway",
+                "gateway timeout",
+                "http 502",
+                "http 503",
+                "http 504",
+            )
+        ):
+            return AiResearchProviderUnavailableError(
+                "暂时无法连接模型服务，请检查网络或模型接口状态后重试。",
+                details={"category": "network", **details},
+            )
+        if any(
+            marker in diagnostic
+            for marker in (
+                "yfinance",
+                "yahoo",
+                "no price data",
+                "no data found",
+                "failed to fetch stock",
+                "alpha vantage",
+                "fred_api_key",
+            )
+        ):
+            return AiResearchDataError(
+                "TradingAgents 未能取得分析所需的行情或新闻数据，请检查股票代码和数据源。",
+                details={"category": "data_source", **details},
+            )
+        if any(
+            marker in diagnostic
+            for marker in (
+                "tool_call",
+                "tool calls",
+                "function call",
+                "structured output",
+                "invalid response format",
+                "jsondecodeerror",
+                "badrequesterror",
+                "unsupported model",
+                "model not found",
+            )
+        ):
+            return AiResearchModelError(
+                "当前模型返回格式与 TradingAgents 不兼容，请检查模型或工具调用能力。",
+                details={"category": "model_protocol", **details},
+            )
+        return AiResearchExecutionError(
+            "TradingAgents 执行失败，但未返回可安全识别的原因；请查看本机服务状态后重试。",
+            details={"category": "execution", **details},
+        )
+
+    def status(self) -> dict[str, bool | str | None]:
         source_installed = all(
             path.is_file()
             for path in (
@@ -73,28 +348,58 @@ class TradingAgentsService:
                 self.vendor_root / "pyproject.toml",
                 self.vendor_root / "tradingagents" / "__init__.py",
                 self.bridge_script,
+                self.preflight_script,
             )
         )
         environment_ready = False
+        provider: str | None = None
+        quick_model: str | None = None
+        deep_model: str | None = None
+        error_code: str | None = None
+        preflight_error: AiResearchExecutionError | None = None
         if source_installed and self.python_executable.is_file():
             try:
                 probe = self.runner(
-                    [str(self.python_executable), "-c", "import tradingagents"],
+                    [
+                        str(self.python_executable),
+                        str(self.preflight_script),
+                        "--vendor-root",
+                        str(self.vendor_root),
+                    ],
                     cwd=str(self.project_root),
                     capture_output=True,
                     text=True,
                     timeout=30,
                     check=False,
                     shell=False,
+                    env=self._child_environment(),
                 )
-                environment_ready = probe.returncode == 0
+                if probe.returncode == 0:
+                    payload = self._preflight_payload(probe.stdout)
+                    if payload is not None:
+                        environment_ready = True
+                        provider = payload["provider"]
+                        quick_model = payload["quick_model"]
+                        deep_model = payload["deep_model"]
+                    else:
+                        preflight_error = AiResearchExecutionError(
+                            "TradingAgents 配置预检没有返回有效结果。",
+                            details={"category": "execution"},
+                        )
+                else:
+                    preflight_error = self._classify_failure(probe.stderr, probe.returncode)
+            except AiResearchExecutionError as error:
+                preflight_error = error
             except (OSError, subprocess.SubprocessError):
                 environment_ready = False
 
         if not source_installed:
             message = "TradingAgents 固定源码不完整，无法启动 AI 投研。"
         elif environment_ready:
-            message = "TradingAgents 独立环境已就绪；模型与密钥由其原生环境配置管理。"
+            message = "TradingAgents 配置预检通过；实际模型连接将在任务启动时验证。"
+        elif preflight_error is not None:
+            message = preflight_error.message
+            error_code = preflight_error.code
         else:
             message = (
                 "TradingAgents 源码已接入，但独立环境尚未安装或不可导入。"
@@ -106,6 +411,10 @@ class TradingAgentsService:
             "upstream_version": UPSTREAM_VERSION,
             "upstream_commit": UPSTREAM_COMMIT,
             "message": message,
+            "provider": provider,
+            "quick_model": quick_model,
+            "deep_model": deep_model,
+            "error_code": error_code,
         }
 
     def analyze(
@@ -153,9 +462,10 @@ class TradingAgentsService:
                 timeout=self.timeout_seconds,
                 check=False,
                 shell=False,
+                env=self._child_environment(),
             )
         except subprocess.TimeoutExpired as error:
-            raise AiResearchExecutionError(
+            raise AiResearchTimeoutError(
                 f"TradingAgents 分析超过 {self.timeout_seconds} 秒，任务已停止。",
                 details={"timeout_seconds": self.timeout_seconds},
             ) from error
@@ -163,10 +473,7 @@ class TradingAgentsService:
             raise AiResearchExecutionError("TradingAgents 进程无法启动。") from error
 
         if process.returncode != 0:
-            raise AiResearchExecutionError(
-                "TradingAgents 分析失败；请在本机检查模型、数据源与网络配置。",
-                details={"returncode": process.returncode},
-            )
+            raise self._classify_failure(process.stderr, process.returncode)
         self.result(result_id)
         return result_id
 

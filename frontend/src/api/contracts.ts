@@ -108,6 +108,10 @@ export interface AiResearchStatus {
   upstream_version: string;
   upstream_commit: string;
   message: string;
+  provider: string | null;
+  quick_model: string | null;
+  deep_model: string | null;
+  error_code: string | null;
 }
 
 export interface AiResearchHistorySummary {

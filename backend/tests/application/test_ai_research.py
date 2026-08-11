@@ -7,7 +7,13 @@ from pathlib import Path
 import pytest
 
 from us_stock_quant.application.ai_research import (
+    AiResearchAuthenticationError,
+    AiResearchConfigurationError,
+    AiResearchDataError,
     AiResearchExecutionError,
+    AiResearchModelError,
+    AiResearchProviderUnavailableError,
+    AiResearchRateLimitError,
     AiResearchResultError,
     TradingAgentsService,
 )
@@ -25,6 +31,8 @@ def make_project(tmp_path: Path) -> tuple[Path, Path]:
     bridge = project_root / "backend" / "scripts" / "tradingagents_bridge.py"
     bridge.parent.mkdir(parents=True)
     bridge.write_text("# bridge", encoding="utf-8")
+    preflight = project_root / "backend" / "scripts" / "tradingagents_preflight.py"
+    preflight.write_text("# preflight", encoding="utf-8")
     interpreter = vendor_root / ".venv" / "bin" / "python"
     interpreter.parent.mkdir(parents=True)
     interpreter.write_text("", encoding="utf-8")
@@ -33,9 +41,20 @@ def make_project(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def completed(
-    command: list[str], returncode: int = 0, stderr: str = ""
+    command: list[str], returncode: int = 0, stderr: str = "", stdout: str = ""
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(command, returncode, stdout="", stderr=stderr)
+    return subprocess.CompletedProcess(command, returncode, stdout=stdout, stderr=stderr)
+
+
+def ready_probe(command: list[str]) -> subprocess.CompletedProcess[str]:
+    return completed(
+        command,
+        stdout=(
+            "NORTHSTAR_TRADINGAGENTS_PREFLIGHT="
+            '{"provider":"openai_compatible","quick_model":"quick/model",'
+            '"deep_model":"deep/model"}\n'
+        ),
+    )
 
 
 def test_status_reports_source_and_interpreter_truthfully(tmp_path: Path) -> None:
@@ -44,7 +63,7 @@ def test_status_reports_source_and_interpreter_truthfully(tmp_path: Path) -> Non
 
     def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
-        return completed(command)
+        return ready_probe(command)
 
     service = TradingAgentsService(project_root, runner=runner)
 
@@ -53,9 +72,20 @@ def test_status_reports_source_and_interpreter_truthfully(tmp_path: Path) -> Non
         "environment_ready": True,
         "upstream_version": "0.3.1",
         "upstream_commit": "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
-        "message": "TradingAgents 独立环境已就绪；模型与密钥由其原生环境配置管理。",
+        "message": "TradingAgents 配置预检通过；实际模型连接将在任务启动时验证。",
+        "provider": "openai_compatible",
+        "quick_model": "quick/model",
+        "deep_model": "deep/model",
+        "error_code": None,
     }
-    assert calls == [[str(interpreter), "-c", "import tradingagents"]]
+    assert calls == [
+        [
+            str(interpreter),
+            str(project_root / "backend/scripts/tradingagents_preflight.py"),
+            "--vendor-root",
+            str(project_root / "third_party/tradingagents"),
+        ]
+    ]
 
 
 def test_status_honors_interpreter_override_and_explains_missing_environment(
@@ -71,6 +101,86 @@ def test_status_honors_interpreter_override_and_explains_missing_environment(
     assert status["environment_ready"] is False
     assert str(override) in str(status["message"])
     assert "尚未安装" in str(status["message"])
+
+
+def test_status_fails_closed_when_model_configuration_is_invalid(tmp_path: Path) -> None:
+    project_root, _ = make_project(tmp_path)
+
+    def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return completed(
+            command,
+            returncode=2,
+            stderr="Provider 'openai_compatible' requires a base_url",
+        )
+
+    status = TradingAgentsService(project_root, runner=runner).status()
+
+    assert status["environment_ready"] is False
+    assert status["error_code"] == "ai_research_configuration_error"
+    assert status["message"] == (
+        "TradingAgents 模型配置不完整，请检查模型供应商、模型名称、接口地址和密钥。"
+    )
+    assert status["provider"] is None
+
+
+def test_service_loads_only_allowlisted_project_env_for_every_child_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, _ = make_project(tmp_path)
+    (project_root / ".env").write_text(
+        "\n".join(
+            (
+                "TRADINGAGENTS_LLM_PROVIDER=openai_compatible",
+                "TRADINGAGENTS_QUICK_THINK_LLM=quick/model",
+                "TRADINGAGENTS_DEEP_THINK_LLM=deep/model",
+                "TRADINGAGENTS_LLM_BACKEND_URL=https://llm.example/v1",
+                "OPENAI_COMPATIBLE_API_KEY=test-placeholder-key",
+                "ALPACA_SECRET_KEY=must-not-forward",
+                "UNRELATED_SECRET=must-not-forward",
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TRADINGAGENTS_LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "parent-must-not-forward")
+    monkeypatch.setenv("UNRELATED_SECRET", "parent-must-not-forward")
+    child_environments: list[dict[str, str]] = []
+
+    def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        environment = kwargs["env"]
+        assert isinstance(environment, dict)
+        child_environments.append(environment)
+        if command[1].endswith("tradingagents_preflight.py"):
+            return ready_probe(command)
+        output = Path(command[command.index("--output") + 1])
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(
+                {
+                    "result_id": output.parent.name,
+                    "ticker": "AAPL",
+                    "analysis_date": "2026-08-11",
+                    "signal": "Hold",
+                    "final_decision": "Hold",
+                    "sections": {},
+                    "complete_report": "# AAPL",
+                }
+            ),
+            encoding="utf-8",
+        )
+        return completed(command)
+
+    service = TradingAgentsService(project_root, runner=runner)
+    service.analyze("AAPL", "2026-08-11", depth=1, analysts=("market",))
+
+    assert len(child_environments) == 2
+    for environment in child_environments:
+        assert environment["TRADINGAGENTS_LLM_PROVIDER"] == "openai_compatible"
+        assert environment["TRADINGAGENTS_LLM_BACKEND_URL"] == "https://llm.example/v1"
+        assert environment["OPENAI_COMPATIBLE_API_KEY"] == "test-placeholder-key"
+        assert "ALPACA_SECRET_KEY" not in environment
+        assert "UNRELATED_SECRET" not in environment
 
 
 def test_default_interpreter_keeps_the_virtualenv_symlink_path(tmp_path: Path) -> None:
@@ -92,8 +202,8 @@ def test_analyze_uses_safe_argv_and_loads_the_persisted_result(tmp_path: Path) -
     def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
         assert kwargs["shell"] is False
-        if command[1] == "-c":
-            return completed(command)
+        if command[1].endswith("tradingagents_preflight.py"):
+            return ready_probe(command)
         output = Path(command[command.index("--output") + 1])
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
@@ -151,8 +261,8 @@ def test_analyze_records_process_failure_without_exposing_stderr(tmp_path: Path)
     project_root, _ = make_project(tmp_path)
 
     def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        if command[1] == "-c":
-            return completed(command)
+        if command[1].endswith("tradingagents_preflight.py"):
+            return ready_probe(command)
         return completed(command, returncode=2, stderr="OPENAI_API_KEY=secret-value request failed")
 
     service = TradingAgentsService(project_root, runner=runner)
@@ -161,15 +271,15 @@ def test_analyze_records_process_failure_without_exposing_stderr(tmp_path: Path)
         service.analyze("AAPL", "2026-08-06", depth=1, analysts=("market",))
 
     assert "secret-value" not in captured.value.message
-    assert captured.value.details == {"returncode": 2}
+    assert captured.value.details == {"category": "execution", "returncode": 2}
 
 
 def test_analyze_converts_subprocess_timeout_to_safe_domain_error(tmp_path: Path) -> None:
     project_root, _ = make_project(tmp_path)
 
     def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
-        if command[1] == "-c":
-            return completed(command)
+        if command[1].endswith("tradingagents_preflight.py"):
+            return ready_probe(command)
         raise subprocess.TimeoutExpired(command, timeout=15)
 
     service = TradingAgentsService(project_root, runner=runner, timeout_seconds=15)
@@ -178,3 +288,83 @@ def test_analyze_converts_subprocess_timeout_to_safe_domain_error(tmp_path: Path
         service.analyze("AAPL", "2026-08-06", depth=1, analysts=("market",))
 
     assert captured.value.details == {"timeout_seconds": 15}
+
+
+@pytest.mark.parametrize(
+    ("stderr", "error_type", "code", "category", "retryable", "message"),
+    (
+        (
+            "HTTP 401 invalid api key sk-test-must-not-survive",
+            AiResearchAuthenticationError,
+            "ai_research_authentication_error",
+            "authentication",
+            False,
+            "模型服务拒绝了认证，请检查 TradingAgents 使用的 API 密钥。",
+        ),
+        (
+            "HTTP 429 rate limit exceeded",
+            AiResearchRateLimitError,
+            "ai_research_rate_limited",
+            "rate_limit",
+            True,
+            "模型服务触发限流或额度保护，请稍后重试。",
+        ),
+        (
+            "httpx.ConnectError: connection refused",
+            AiResearchProviderUnavailableError,
+            "ai_research_provider_unavailable",
+            "network",
+            True,
+            "暂时无法连接模型服务，请检查网络或模型接口状态后重试。",
+        ),
+        (
+            "yfinance: no price data found for symbol",
+            AiResearchDataError,
+            "ai_research_data_error",
+            "data_source",
+            True,
+            "TradingAgents 未能取得分析所需的行情或新闻数据，请检查股票代码和数据源。",
+        ),
+        (
+            "BadRequestError: invalid tool_calls payload",
+            AiResearchModelError,
+            "ai_research_model_error",
+            "model_protocol",
+            False,
+            "当前模型返回格式与 TradingAgents 不兼容，请检查模型或工具调用能力。",
+        ),
+        (
+            "API key for provider openai is not set",
+            AiResearchConfigurationError,
+            "ai_research_configuration_error",
+            "configuration",
+            False,
+            "TradingAgents 模型配置不完整，请检查模型供应商、模型名称、接口地址和密钥。",
+        ),
+    ),
+)
+def test_analyze_classifies_child_failures_without_persisting_raw_stderr(
+    tmp_path: Path,
+    stderr: str,
+    error_type: type[AiResearchExecutionError],
+    code: str,
+    category: str,
+    retryable: bool,
+    message: str,
+) -> None:
+    project_root, _ = make_project(tmp_path)
+
+    def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if command[1].endswith("tradingagents_preflight.py"):
+            return ready_probe(command)
+        return completed(command, returncode=1, stderr=stderr)
+
+    service = TradingAgentsService(project_root, runner=runner)
+    with pytest.raises(error_type) as captured:
+        service.analyze("AAPL", "2026-08-11", depth=1, analysts=("market",))
+
+    assert captured.value.code == code
+    assert captured.value.retryable is retryable
+    assert captured.value.message == message
+    assert captured.value.details == {"category": category, "returncode": 1}
+    assert "must-not-survive" not in str(captured.value.__dict__)

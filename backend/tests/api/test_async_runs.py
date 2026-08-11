@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 from us_stock_quant.api.app import create_app
 from us_stock_quant.application.run_manager import RunManager
+from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.infrastructure.database import Database
 
 
@@ -36,6 +37,32 @@ def test_generic_run_catch_all_never_persists_exception_text(tmp_path) -> None: 
             "message": "The background operation failed.",
             "details": {},
             "retryable": False,
+        }
+    finally:
+        runs.shutdown()
+        database.engine.dispose()
+
+
+def test_domain_run_preserves_an_explicit_safe_retryable_contract(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    class RetryableFailure(DomainError):
+        code = "safe_retryable_failure"
+        retryable = True
+
+    database = Database.from_path(tmp_path / "retryable-runs.sqlite3")
+    database.initialize()
+    runs = RunManager(database, inline=True)
+
+    def fail() -> str:
+        raise RetryableFailure("请稍后重试", details={"category": "temporary"})
+
+    try:
+        result = runs.get(runs.submit("safe_failure", fail))
+        assert result is not None
+        assert result["error"] == {
+            "code": "safe_retryable_failure",
+            "message": "请稍后重试",
+            "details": {"category": "temporary"},
+            "retryable": True,
         }
     finally:
         runs.shutdown()

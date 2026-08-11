@@ -79,7 +79,7 @@ def _result_summary(container: Container, result_id: object) -> dict[str, object
 
 
 @router.get("/status")
-def status(container: Container = Depends(get_container)) -> dict[str, bool | str]:
+def status(container: Container = Depends(get_container)) -> dict[str, bool | str | None]:
     return container.ai_research.status()
 
 

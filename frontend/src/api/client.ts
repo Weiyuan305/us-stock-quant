@@ -713,6 +713,10 @@ function decodeAiResearchStatus(value: unknown): AiResearchStatus {
     upstream_version: requiredString(value.upstream_version, "AI research status.upstream_version"),
     upstream_commit: requiredString(value.upstream_commit, "AI research status.upstream_commit"),
     message: requiredString(value.message, "AI research status.message"),
+    provider: nullableString(value.provider, "AI research status.provider"),
+    quick_model: nullableString(value.quick_model, "AI research status.quick_model"),
+    deep_model: nullableString(value.deep_model, "AI research status.deep_model"),
+    error_code: nullableString(value.error_code, "AI research status.error_code"),
   };
 }
 

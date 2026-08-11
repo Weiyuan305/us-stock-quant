@@ -59,7 +59,7 @@ class RunManager:
                     "code": error.code,
                     "message": error.message,
                     "details": error.details,
-                    "retryable": False,
+                    "retryable": getattr(error, "retryable", False) is True,
                 },
             )
         except Exception:  # the boundary records a fixed safe failure for polling clients

@@ -12,6 +12,10 @@ const readyStatus = {
   upstream_version: "0.3.1",
   upstream_commit: "a33fd4c0f134485a43553a2c23a63cb14adbd88f",
   message: "TradingAgents 独立环境已就绪",
+  provider: "openai_compatible",
+  quick_model: "quick/model",
+  deep_model: "deep/model",
+  error_code: null,
 };
 
 const emptyHistory = { items: [], next_cursor: null };
@@ -72,6 +76,17 @@ it("shows the truthful unavailable state and never pretends analysis can run", a
   expect(await screen.findByText("独立环境尚未安装")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "开始 AI 分析" })).toBeDisabled();
   expect(screen.getByText(/模型与密钥由 TradingAgents 原生环境管理/)).toBeInTheDocument();
+});
+
+it("shows the exact configured provider and model pair after truthful preflight", async () => {
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns: async () => emptyHistory,
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  expect(await screen.findByText("openai_compatible · quick/model / deep/model")).toBeInTheDocument();
 });
 
 it("submits one stock then renders the portfolio decision before native reports", async () => {
@@ -290,6 +305,32 @@ it("keeps an unreadable succeeded task without offering a report action", async 
   const history = await screen.findByRole("region", { name: "投研历史" });
   expect(within(history).getByText("报告不可读取")).toBeInTheDocument();
   expect(within(history).queryByRole("button", { name: /查看.*报告/ })).not.toBeInTheDocument();
+});
+
+it("distinguishes a failed history item by safe error category and message", async () => {
+  const failed = historyItem({
+    id: "run-history-failed",
+    state: "failed",
+    progress: 1,
+    result_id: null,
+    summary: null,
+    error: {
+      code: "ai_research_authentication_error",
+      message: "模型服务拒绝了认证，请检查 TradingAgents 使用的 API 密钥。",
+      details: {},
+      retryable: false,
+    },
+  });
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns: async () => ({ items: [failed], next_cursor: null }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  expect(within(history).getByText("模型认证失败")).toBeInTheDocument();
+  expect(within(history).getByText("模型服务拒绝了认证，请检查 TradingAgents 使用的 API 密钥。")).toBeInTheDocument();
 });
 
 it("retries an initial history failure without disabling the research form", async () => {
