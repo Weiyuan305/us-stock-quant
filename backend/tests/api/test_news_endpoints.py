@@ -7,7 +7,8 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from us_stock_quant.api.schemas import NewsAiAnalysisRead, NewsRunRead
+from us_stock_quant.api.schemas import NewsAiAnalysisRead, NewsRefreshRequest, NewsRunRead
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunStatus
 
 
@@ -19,6 +20,20 @@ def test_news_list_filters_and_returns_opaque_cursor(client: TestClient) -> None
     assert body["snapshot"]["universe_source"] == "latest_screening"
     assert len(body["items"]) == 2
     assert body["next_cursor"] is None or isinstance(body["next_cursor"], str)
+
+
+def test_news_read_endpoints_default_to_live_mode(client: TestClient) -> None:
+    events = client.get("/api/v1/news/events?limit=1")
+    status = client.get("/api/v1/news/status")
+
+    assert events.status_code == 200
+    assert events.json()["snapshot"]["mode"] == "live"
+    assert status.status_code == 200
+    assert status.json()["mode"] == "live"
+
+
+def test_news_refresh_request_defaults_to_live_mode() -> None:
+    assert NewsRefreshRequest().mode is DataMode.LIVE
 
 
 def test_news_detail_exposes_public_fields_without_raw_payload(client: TestClient) -> None:

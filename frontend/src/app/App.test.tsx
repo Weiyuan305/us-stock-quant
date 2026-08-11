@@ -51,50 +51,26 @@ afterEach(() => {
 });
 
 describe("App data mode", () => {
-  it("defaults a new browser session to live data", () => {
+  it("exposes live data as the only product mode", () => {
     const { client } = renderApp("/more");
 
-    expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("live");
+    expect(screen.queryByRole("combobox", { name: "数据模式" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText("数据模式")).toHaveTextContent("真实数据");
+    expect(screen.queryByText("演示数据")).not.toBeInTheDocument();
     expect(client.getMode()).toBe("live");
   });
 
-  it("migrates the legacy demo default to live data", () => {
-    modeStorage.set("northstar-mode", "demo");
-
-    const { client } = renderApp("/more");
-
-    expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("live");
-    expect(client.getMode()).toBe("live");
-  });
-
-  it("keeps an explicit demo selection session-only", () => {
-    const first = renderApp("/more");
-
-    fireEvent.change(screen.getByRole("combobox", { name: "数据模式" }), {
-      target: { value: "demo" },
-    });
-
-    expect(first.client.getMode()).toBe("demo");
-    expect(modeStorage.has("northstar-data-mode-v2")).toBe(false);
-
-    first.unmount();
-    const second = renderApp("/more");
-    expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("live");
-    expect(second.client.getMode()).toBe("live");
-  });
-
-  it("falls back to demo when the initial live status is unavailable without persisting the fallback", async () => {
+  it("stays live and reports the outage when the initial live status is unavailable", async () => {
     const client = makeClient();
     vi.spyOn(client, "dataStatus").mockRejectedValue(new Error("live unavailable"));
+    const setMode = vi.spyOn(client, "setMode");
 
     renderApp("/more", client);
 
-    await waitFor(() => {
-      expect(screen.getByRole("combobox", { name: "数据模式" })).toHaveValue("demo");
-    });
-    expect(client.getMode()).toBe("demo");
-    expect(screen.getByRole("alert")).toHaveTextContent("免费源暂时不可用");
-    expect(modeStorage.has("northstar-data-mode-v2")).toBe(false);
+    await waitFor(() => expect(client.dataStatus).toHaveBeenCalledTimes(1));
+    expect(client.getMode()).toBe("live");
+    expect(setMode).not.toHaveBeenCalledWith("demo");
+    expect(screen.getByRole("alert")).toHaveTextContent("真实数据暂时不可用");
   });
 });
 

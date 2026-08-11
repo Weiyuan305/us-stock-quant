@@ -1,5 +1,20 @@
 from fastapi.testclient import TestClient
 
+from us_stock_quant.api.schemas import (
+    BacktestCreateRequest,
+    RefreshRequest,
+    ScreeningCreateRequest,
+    SignalCreateRequest,
+)
+from us_stock_quant.domain.models import DataMode
+
+
+def test_product_write_requests_default_to_live_mode() -> None:
+    assert RefreshRequest().mode is DataMode.LIVE
+    assert ScreeningCreateRequest().mode is DataMode.LIVE
+    assert BacktestCreateRequest().mode is DataMode.LIVE
+    assert SignalCreateRequest().mode is DataMode.LIVE
+
 
 def test_demo_system_market_screening_and_stock_endpoints(client: TestClient) -> None:
     status = client.get("/api/v1/data/status")

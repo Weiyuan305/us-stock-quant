@@ -7,7 +7,11 @@ from us_stock_quant.application.container import Container
 from us_stock_quant.application.news_ingestion import NewsRunResult
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase, NewsRunStatus
-from us_stock_quant.infrastructure.news_repositories import ProviderCursorRecord
+from us_stock_quant.infrastructure.news_repositories import (
+    NewsUniverseSnapshotRecord,
+    ProviderCursorRecord,
+    UniverseSymbolRecord,
+)
 
 
 def test_brief_candidates_are_point_in_time_and_read_only(tmp_path: Path) -> None:
@@ -68,6 +72,32 @@ def test_news_status_does_not_fabricate_upcoming_earnings_without_evidence(
             "items": [],
         }
         assert status["event_count"] == 0
+    finally:
+        container.close()
+
+
+def test_news_snapshot_reports_current_holding_count(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path, inline_runs=True)
+    try:
+        container.news_repository.add_universe_snapshot(
+            NewsUniverseSnapshotRecord(
+                id="live-universe-with-holdings",
+                screening_id=None,
+                market_snapshot_id=None,
+                mode=DataMode.LIVE,
+                source_state="latest_screening",
+                identities=(
+                    UniverseSymbolRecord("AAPL", "Apple Inc.", None, None, 1, True, True),
+                    UniverseSymbolRecord("MSFT", "Microsoft Corp.", None, None, 2, True, False),
+                ),
+                created_at=datetime(2026, 8, 10, 12, tzinfo=UTC),
+            )
+        )
+
+        snapshot = container.news.list_events(mode=DataMode.LIVE)["snapshot"]
+
+        assert snapshot["universe_count"] == 2
+        assert snapshot["holding_count"] == 1
     finally:
         container.close()
 

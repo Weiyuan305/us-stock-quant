@@ -142,7 +142,7 @@ button, input, select, textarea { font: inherit; }
   font-size: 11px;
 }
 
-.mode-failed select { border-color: var(--color-negative); }
+.mode-failed .mode-pill { border-color: var(--color-negative); }
 
 .header-data-controls { display: flex; justify-self: end; align-items: center; gap: 8px; }
 .provider-status-button {

@@ -1502,12 +1502,25 @@ class NewsRepository:
         if query.official_only:
             statement = statement.where(NewsEventORM.official.is_(True))
         if query.scope is NewsScope.HOLDINGS:
-            statement = statement.where(
-                NewsEventORM.id.in_(
-                    select(NewsEventSymbolORM.event_id).where(
-                        NewsEventSymbolORM.is_holding.is_(True)
+            holding_filter = NewsEventSymbolORM.is_holding.is_(True)
+            if query.mode is not None:
+                latest_universe_id = (
+                    select(NewsUniverseSnapshotORM.id)
+                    .where(NewsUniverseSnapshotORM.mode == DataMode(query.mode).value)
+                    .order_by(
+                        NewsUniverseSnapshotORM.created_at.desc(),
+                        NewsUniverseSnapshotORM.id.desc(),
                     )
+                    .limit(1)
+                    .scalar_subquery()
                 )
+                current_holdings = select(NewsUniverseSymbolORM.ticker).where(
+                    NewsUniverseSymbolORM.universe_id == latest_universe_id,
+                    NewsUniverseSymbolORM.is_holding.is_(True),
+                )
+                holding_filter = NewsEventSymbolORM.ticker.in_(current_holdings)
+            statement = statement.where(
+                NewsEventORM.id.in_(select(NewsEventSymbolORM.event_id).where(holding_filter))
             )
         elif query.scope is NewsScope.TOP30:
             statement = statement.where(
@@ -1546,7 +1559,15 @@ class NewsRepository:
             rows = session.scalars(statement).all()
             has_more = len(rows) > limit
             visible_rows = rows[:limit]
-            items = tuple(self._to_news_event(session, row) for row in visible_rows)
+            current_holdings = (
+                self._latest_holding_tickers(session, DataMode(query.mode))
+                if query.mode is not None
+                else None
+            )
+            items = tuple(
+                self._to_news_event(session, row, current_holdings=current_holdings)
+                for row in visible_rows
+            )
             next_cursor = (
                 _encode_cursor(visible_rows[-1].created_at, visible_rows[-1].id)
                 if has_more and visible_rows
@@ -1578,9 +1599,14 @@ class NewsRepository:
                 select(_cluster_mode_predicate(current.cluster_id, DataMode(mode)))
             ):
                 return None
+            current_holdings = (
+                self._latest_holding_tickers(session, DataMode(mode)) if mode is not None else None
+            )
             return NewsEventDetailRecord(
-                current=self._to_news_event(session, current),
-                versions=tuple(self._to_event(session, row) for row in rows),
+                current=self._to_news_event(session, current, current_holdings=current_holdings),
+                versions=tuple(
+                    self._to_event(session, row, current_holdings=current_holdings) for row in rows
+                ),
             )
 
     def ticker_timeline(
@@ -1831,7 +1857,13 @@ class NewsRepository:
         )
 
     @classmethod
-    def _to_event(cls, session: Session, row: NewsEventORM) -> EventVersionRecord:
+    def _to_event(
+        cls,
+        session: Session,
+        row: NewsEventORM,
+        *,
+        current_holdings: frozenset[str] | None = None,
+    ) -> EventVersionRecord:
         source_ids = tuple(
             session.scalars(
                 select(NewsEventSourceORM.source_item_id)
@@ -1844,7 +1876,11 @@ class NewsRepository:
                 ticker=symbol.ticker,
                 confidence=symbol.confidence,
                 match_basis=symbol.match_basis,
-                is_holding=symbol.is_holding,
+                is_holding=(
+                    symbol.ticker in current_holdings
+                    if current_holdings is not None
+                    else symbol.is_holding
+                ),
                 is_top30=symbol.is_top30,
             )
             for symbol in session.scalars(
@@ -1880,7 +1916,13 @@ class NewsRepository:
         )
 
     @classmethod
-    def _to_news_event(cls, session: Session, row: NewsEventORM) -> NewsEventRecord:
+    def _to_news_event(
+        cls,
+        session: Session,
+        row: NewsEventORM,
+        *,
+        current_holdings: frozenset[str] | None = None,
+    ) -> NewsEventRecord:
         sources = tuple(
             cls._to_source(source)
             for source in session.scalars(
@@ -1903,9 +1945,31 @@ class NewsRepository:
             .limit(1)
         )
         return NewsEventRecord(
-            event=cls._to_event(session, row),
+            event=cls._to_event(session, row, current_holdings=current_holdings),
             sources=sources,
             ai_analysis=cls._to_ai_analysis(analysis_row) if analysis_row is not None else None,
+        )
+
+    @staticmethod
+    def _latest_holding_tickers(session: Session, mode: DataMode) -> frozenset[str]:
+        universe_id = session.scalar(
+            select(NewsUniverseSnapshotORM.id)
+            .where(NewsUniverseSnapshotORM.mode == DataMode(mode).value)
+            .order_by(
+                NewsUniverseSnapshotORM.created_at.desc(),
+                NewsUniverseSnapshotORM.id.desc(),
+            )
+            .limit(1)
+        )
+        if universe_id is None:
+            return frozenset()
+        return frozenset(
+            session.scalars(
+                select(NewsUniverseSymbolORM.ticker).where(
+                    NewsUniverseSymbolORM.universe_id == universe_id,
+                    NewsUniverseSymbolORM.is_holding.is_(True),
+                )
+            ).all()
         )
 
     @staticmethod

@@ -139,6 +139,7 @@ const snapshot = {
   market_snapshot_id: "market-safe",
   created_at: "2026-08-07T12:00:00Z",
   universe_count: 120,
+  holding_count: 4,
 };
 
 const firstPage: NewsEventPage = {
@@ -501,7 +502,7 @@ describe("NewsPage rail, pagination, and refresh", () => {
     renderNews();
     expect(await screen.findByText("持仓受影响")).toBeVisible();
     expect(screen.getByText("1", { selector: ".news-rail-value" })).toBeVisible();
-    expect(screen.getByText(/当前已加载事件 · 1 只持仓股/)).toBeVisible();
+    expect(screen.getByText(/当前加载新闻涉及 1 只 · 已跟踪持仓 4 只/)).toBeVisible();
     expect(screen.getByText("Top 30 受影响")).toBeVisible();
     expect(screen.getByText(/当前已加载事件 · 3 只股票/)).toBeVisible();
     expect(screen.getByText("临近财报")).toBeVisible();

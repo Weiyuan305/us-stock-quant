@@ -23,7 +23,7 @@ router = APIRouter(prefix="/api/v1/news", tags=["news"])
 
 @router.get("/events", response_model=NewsEventListResponse)
 def list_events(
-    mode: DataMode = DataMode.DEMO,
+    mode: DataMode = DataMode.LIVE,
     symbol: str | None = None,
     importance: Annotated[list[NewsImportance] | None, Query()] = None,
     event_type: Annotated[list[NewsEventType] | None, Query()] = None,
@@ -50,7 +50,7 @@ def list_events(
 @router.get("/events/{event_id}", response_model=NewsEventDetail)
 def event_detail(
     event_id: str,
-    mode: DataMode = DataMode.DEMO,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     result = container.news.event_detail(event_id, mode=mode)
@@ -62,7 +62,7 @@ def event_detail(
 @router.get("/tickers/{symbol}", response_model=NewsEventListResponse)
 def ticker_timeline(
     symbol: str,
-    mode: DataMode = DataMode.DEMO,
+    mode: DataMode = DataMode.LIVE,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     cursor: str | None = None,
     container: Container = Depends(get_container),
@@ -72,7 +72,7 @@ def ticker_timeline(
 
 @router.get("/status", response_model=NewsStatusResponse)
 def status(
-    mode: DataMode = DataMode.DEMO,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     return container.news.status(mode)

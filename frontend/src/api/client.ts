@@ -304,6 +304,7 @@ function decodeNewsSnapshot(value: unknown): NewsSnapshotSummary {
     ),
     created_at: nullableString(value.created_at, "news snapshot.created_at"),
     universe_count: requiredInteger(value.universe_count, "news snapshot.universe_count"),
+    holding_count: requiredInteger(value.holding_count, "news snapshot.holding_count"),
   };
 }
 
@@ -827,7 +828,7 @@ function decodeAiResearchResult(value: unknown): AiResearchResult {
 }
 
 export class ApiClient {
-  private dataMode: DataMode = "demo";
+  private dataMode: DataMode = "live";
 
   constructor(
     private readonly baseUrl = "",
@@ -1054,7 +1055,7 @@ export class ApiClient {
   }
   portfolioAnalysis(id: string, signal?: AbortSignal) { return this.request<PortfolioAnalysis>(this.modePath(`/api/v1/portfolio/${id}/analysis`), { signal }); }
   run(id: string) { return this.request<Run>(`/api/v1/runs/${id}`); }
-  createBacktest(mode: DataMode = "demo") { return this.accepted("/api/v1/backtests", { mode }); }
+  createBacktest(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/backtests", { mode }); }
   backtests(signal?: AbortSignal) { return this.request<{ items: BacktestSummary[] }>("/api/v1/backtests", { signal }); }
   backtestEquity(id: string, signal?: AbortSignal) { return this.request<{ points: EquityPoint[] }>(`/api/v1/backtests/${id}/equity`, { signal }); }
   factorStudies(signal?: AbortSignal) { return this.request<{ items: FactorStudy[] }>("/api/v1/research/factors", { signal }); }
@@ -1064,7 +1065,7 @@ export class ApiClient {
   experimentNotes(id: string, signal?: AbortSignal) { return this.request<{ items: ResearchNote[] }>(`/api/v1/research/experiments/${id}/notes`, { signal }); }
   addExperimentNote(id: string, content: string) { return this.post<ResearchNote>(`/api/v1/research/experiments/${id}/notes`, { content }); }
   signals(signal?: AbortSignal) { return this.request<{ batches: SignalBatch[] }>("/api/v1/research/signals", { signal }); }
-  createSignals(mode: DataMode = "demo") { return this.accepted("/api/v1/research/signals", { mode }); }
+  createSignals(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/research/signals", { mode }); }
 }
 
 export const apiClient = new ApiClient();

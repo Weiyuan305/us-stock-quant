@@ -880,6 +880,46 @@ def test_event_queries_return_newest_version_and_compose_filters(
     assert news_repository.get_event("cluster-v1") is not None
 
 
+def test_live_holding_scope_and_payload_follow_the_latest_universe(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_universe_snapshot(
+        replace(
+            universe_record,
+            id="universe-before-holding",
+            identities=(replace(universe_record.identities[0], is_holding=False),),
+        )
+    )
+    news_repository.add_source_item(source_record)
+    news_repository.add_event_version(
+        replace(
+            event_record,
+            symbols=(replace(event_record.symbols[0], is_holding=False),),
+        )
+    )
+    news_repository.add_universe_snapshot(
+        replace(
+            universe_record,
+            id="universe-after-holding",
+            created_at=NOW + timedelta(minutes=5),
+        )
+    )
+
+    page = news_repository.list_events(
+        NewsEventQuery(mode=DataMode.LIVE, scope=NewsScope.HOLDINGS),
+        limit=10,
+    )
+    detail = news_repository.get_event_detail(event_record.id, mode=DataMode.LIVE)
+
+    assert [item.event.id for item in page.items] == [event_record.id]
+    assert page.items[0].event.symbols[0].is_holding is True
+    assert detail is not None
+    assert detail.current.event.symbols[0].is_holding is True
+
+
 def test_ai_analysis_requires_matching_event_version(
     news_repository: NewsRepository,
     source_record: SourceItemRecord,

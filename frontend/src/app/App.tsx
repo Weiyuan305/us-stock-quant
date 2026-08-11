@@ -1,5 +1,5 @@
 import { type MouseEvent, useEffect, useState, useSyncExternalStore } from "react";
-import type { DataMode, ProviderHealth } from "../api/contracts";
+import type { ProviderHealth } from "../api/contracts";
 import { ProviderHealthPanel } from "../components/ProviderHealthPanel";
 import { useApi } from "./ApiProvider";
 import { AiResearchPage } from "../features/ai-research/AiResearchPage";
@@ -116,40 +116,25 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
 export function App() {
   const api = useApi();
   const pathname = usePathname();
-  const [mode, setMode] = useState<DataMode>("live");
-  const [modeState, setModeState] = useState<"idle" | "refreshing" | "failed">("idle");
+  const [modeState, setModeState] = useState<"idle" | "failed">("idle");
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
   const [providerPanelOpen, setProviderPanelOpen] = useState(false);
-  api.setMode(mode);
+  api.setMode("live");
   const page = validRoutes.has(pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
   const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
-  const changeMode = async (next: DataMode) => {
-    if (next === mode) return;
-    if (next === "live") {
-      setModeState("refreshing");
-      try {
-        await api.refreshData("live");
-      } catch {
-        setModeState("failed");
-        return;
-      }
-    }
-    api.setMode(next);
-    setMode(next);
-    setModeState("idle");
-  };
 
   useEffect(() => {
-    if (mode !== "live") return;
     const controller = new AbortController();
-    api.dataStatus(controller.signal).catch(() => {
-      if (controller.signal.aborted) return;
-      api.setMode("demo");
-      setMode("demo");
-      setModeState("failed");
-    });
+    api.dataStatus(controller.signal).then(
+      () => {
+        if (!controller.signal.aborted) setModeState("idle");
+      },
+      () => {
+        if (!controller.signal.aborted) setModeState("failed");
+      },
+    );
     return () => controller.abort();
-  }, [api, mode]);
+  }, [api]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -177,15 +162,10 @@ export function App() {
           >
             <span aria-hidden="true" /> 数据源
           </button>
-          <label className={`mode-control mode-${modeState}`}>
-            <span className="sr-only">数据模式</span>
-            <select aria-label="数据模式" value={mode} disabled={modeState === "refreshing"} onChange={(event) => changeMode(event.target.value as DataMode)}>
-              <option value="demo">演示数据</option>
-              <option value="live">免费行情</option>
-            </select>
-            {modeState === "refreshing" && <small>首次刷新可能需要数分钟</small>}
-            {modeState === "failed" && <small role="alert">免费源暂时不可用，仍保留演示模式</small>}
-          </label>
+          <div className={`mode-control mode-${modeState}`}>
+            <span className="mode-pill" aria-label="数据模式">真实数据</span>
+            {modeState === "failed" && <small role="alert">真实数据暂时不可用，请检查数据源</small>}
+          </div>
         </div>
       </header>
 
@@ -195,14 +175,14 @@ export function App() {
         onClose={() => setProviderPanelOpen(false)}
       />
 
-      {page === "/today" && <TodayPage key={mode} />}
-      {page === "/screening" && <ScreeningPage key={mode} />}
-      {page === "/portfolio" && <PortfolioPage key={mode} />}
-      {page === "/research" && <ResearchPage key={mode} />}
-      {page === "/news" && <NewsPage key={mode} />}
+      {page === "/today" && <TodayPage />}
+      {page === "/screening" && <ScreeningPage />}
+      {page === "/portfolio" && <PortfolioPage />}
+      {page === "/research" && <ResearchPage />}
+      {page === "/news" && <NewsPage />}
       {page === "/ai-research" && <AiResearchPage />}
       {page === "/more" && <MorePage />}
-      {stockTicker && <StockDetailPage key={`${mode}-${stockTicker}`} ticker={stockTicker} />}
+      {stockTicker && <StockDetailPage key={stockTicker} ticker={stockTicker} />}
 
       <Navigation mobile />
     </div>

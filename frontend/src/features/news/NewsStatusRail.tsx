@@ -67,6 +67,7 @@ export function NewsStatusRail({
 }) {
   const holdings = uniqueAffected(events, "holding");
   const top30 = uniqueAffected(events, "top30");
+  const trackedHoldings = status?.last_successful_snapshot?.holding_count ?? 0;
   const [isMobile, setIsMobile] = useState(sourceHealthInitiallyMobile);
   const [sourceHealthOpen, setSourceHealthOpen] = useState(false);
 
@@ -100,7 +101,7 @@ export function NewsStatusRail({
     <aside className="news-decision-rail" aria-label="新闻决策信息">
       <section className="news-rail-group news-affected-group" aria-label="当前已加载事件影响">
         <div className="news-rail-row">
-          <div><h2>持仓受影响</h2><p>当前已加载事件 · {holdings.length} 只持仓股</p></div>
+          <div><h2>持仓受影响</h2><p>当前加载新闻涉及 {holdings.length} 只 · 已跟踪持仓 {trackedHoldings} 只</p></div>
           <strong className="news-rail-value">{holdings.length}</strong>
         </div>
         <div className="news-rail-row">

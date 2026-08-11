@@ -48,6 +48,7 @@ const snapshotJson = {
   market_snapshot_id: "snapshot-1",
   created_at: "2026-08-10T11:50:00Z",
   universe_count: 30,
+  holding_count: 4,
   secret: "must-not-survive",
 };
 
@@ -505,6 +506,7 @@ describe("ApiClient", () => {
         market_snapshot_id: "snapshot-1",
         created_at: "2026-08-10T11:50:00Z",
         universe_count: 30,
+        holding_count: 4,
       },
     });
     expect(detail.sources).toEqual([
@@ -779,10 +781,25 @@ describe("ApiClient", () => {
       await vi.runAllTimersAsync();
       await pending;
 
-      expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({ mode: "demo" });
+      expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({ mode: "live" });
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("uses live mode for every default product operation", () => {
+    const fetcher = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>(() => undefined));
+    const client = new ApiClient("", fetcher);
+
+    void client.createBacktest();
+    void client.createSignals();
+
+    expect(client.getMode()).toBe("live");
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls.map((call) => JSON.parse(String(call[1]?.body)))).toEqual([
+      { mode: "live" },
+      { mode: "live" },
+    ]);
   });
 
   it("sanitizes failed news refresh details before exposing ApiError", async () => {

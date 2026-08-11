@@ -9,11 +9,11 @@ from us_stock_quant.domain.models import DataMode
 
 
 class RefreshRequest(BaseModel):
-    mode: DataMode = DataMode.DEMO
+    mode: DataMode = DataMode.LIVE
 
 
 class ScreeningCreateRequest(BaseModel):
-    mode: DataMode = DataMode.DEMO
+    mode: DataMode = DataMode.LIVE
 
 
 class PositionInput(BaseModel):
@@ -34,7 +34,7 @@ class PortfolioImportRequest(BaseModel):
 
 
 class BacktestCreateRequest(BaseModel):
-    mode: DataMode = DataMode.DEMO
+    mode: DataMode = DataMode.LIVE
     cost_bps: float = Field(default=15.0, ge=0, le=100)
     target_size: int = Field(default=20, ge=5, le=50)
 
@@ -60,7 +60,7 @@ class ResearchNoteCreateRequest(BaseModel):
 
 
 class SignalCreateRequest(BaseModel):
-    mode: DataMode = DataMode.DEMO
+    mode: DataMode = DataMode.LIVE
 
 
 class AiResearchRunRequest(BaseModel):
@@ -216,6 +216,7 @@ class NewsSnapshotSummary(StrictApiModel):
     market_snapshot_id: str | None = None
     created_at: datetime | None = None
     universe_count: int
+    holding_count: int
 
 
 class NewsEventListResponse(StrictApiModel):
@@ -326,7 +327,7 @@ class NewsEventDetail(NewsEventSummary):
 
 
 class NewsRefreshRequest(StrictApiModel):
-    mode: DataMode = DataMode.DEMO
+    mode: DataMode = DataMode.LIVE
     providers: list[str] | None = None
 
 

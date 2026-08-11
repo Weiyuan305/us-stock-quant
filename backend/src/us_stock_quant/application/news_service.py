@@ -369,6 +369,7 @@ class NewsService:
                 "market_snapshot_id": None,
                 "created_at": None,
                 "universe_count": 0,
+                "holding_count": 0,
             }
         return {
             "mode": mode,
@@ -378,6 +379,7 @@ class NewsService:
             "market_snapshot_id": universe.market_snapshot_id,
             "created_at": universe.created_at,
             "universe_count": universe.symbol_count,
+            "holding_count": sum(item.is_holding for item in universe.identities),
         }
 
     @staticmethod

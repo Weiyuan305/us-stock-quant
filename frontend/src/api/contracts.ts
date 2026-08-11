@@ -241,6 +241,7 @@ export interface NewsSnapshotSummary {
   market_snapshot_id: string | null;
   created_at: string | null;
   universe_count: number;
+  holding_count: number;
 }
 
 export interface NewsEventPage {
