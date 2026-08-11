@@ -310,6 +310,13 @@ describe("ApiClient", () => {
           error: null,
           created_at: "2026-08-11T01:00:00Z",
           updated_at: "2026-08-11T01:15:00Z",
+          request: {
+            ticker: "NVDA",
+            analysis_date: "2026-08-06",
+            depth: 2,
+            analysts: ["market", "news"],
+            api_key: "must-not-survive",
+          },
           summary: {
             ticker: "NVDA",
             analysis_date: "2026-08-06",
@@ -370,6 +377,12 @@ describe("ApiClient", () => {
         error: null,
         created_at: "2026-08-11T01:00:00Z",
         updated_at: "2026-08-11T01:15:00Z",
+        request: {
+          ticker: "NVDA",
+          analysis_date: "2026-08-06",
+          depth: 2,
+          analysts: ["market", "news"],
+        },
         summary: {
           ticker: "NVDA",
           analysis_date: "2026-08-06",
@@ -421,6 +434,7 @@ describe("ApiClient", () => {
         error: null,
         created_at: "2026-08-11T01:00:00Z",
         updated_at: "2026-08-11T01:15:00Z",
+        request: null,
         summary: {
           ticker: "NVDA",
           analysis_date: "2026-08-06",

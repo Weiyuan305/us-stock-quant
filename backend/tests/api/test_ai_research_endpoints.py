@@ -8,7 +8,7 @@ from typing import Any
 from fastapi.testclient import TestClient
 
 from us_stock_quant.api.app import create_app
-from us_stock_quant.application.ai_research import AiResearchResultError
+from us_stock_quant.application.ai_research import AiResearchInterruptedError, AiResearchResultError
 from us_stock_quant.infrastructure.orm import RunORM
 
 
@@ -178,6 +178,12 @@ def test_recent_runs_restore_the_latest_ai_task_after_a_client_remount(tmp_path:
                 "error": None,
                 "created_at": payload["items"][0]["created_at"],
                 "updated_at": payload["items"][0]["updated_at"],
+                "request": {
+                    "ticker": "AAPL",
+                    "analysis_date": "2026-08-06",
+                    "depth": 1,
+                    "analysts": ["market"],
+                },
                 "summary": {
                     "ticker": "NVDA",
                     "analysis_date": "2026-08-06",
@@ -229,6 +235,83 @@ def test_recent_runs_use_stable_keyset_pages_and_exclude_other_kinds(tmp_path: P
     assert second["next_cursor"] is None
     assert all(item["summary"] is None for item in first["items"] + second["items"])
     assert "api_key" not in json.dumps(first)
+
+
+def test_failed_ai_history_keeps_safe_request_identity_and_interruption_reason(
+    tmp_path: Path,
+) -> None:
+    class InterruptedService(FakeAiResearchService):
+        def analyze(
+            self,
+            ticker: str,
+            analysis_date: str,
+            *,
+            depth: int,
+            analysts: tuple[str, ...],
+        ) -> str:
+            raise AiResearchInterruptedError(
+                "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。",
+                details={"category": "interrupted", "returncode": -2},
+            )
+
+    with make_client(tmp_path, InterruptedService()) as client:
+        created = client.post(
+            "/api/v1/ai-research/runs",
+            json={
+                "ticker": "AMZN",
+                "analysis_date": "2026-08-11",
+                "depth": 2,
+                "analysts": ["market", "news"],
+            },
+        )
+        response = client.get("/api/v1/ai-research/runs?limit=1")
+
+    assert created.status_code == 202
+    item = response.json()["items"][0]
+    assert item["state"] == "failed"
+    assert item["request"] == {
+        "ticker": "AMZN",
+        "analysis_date": "2026-08-11",
+        "depth": 2,
+        "analysts": ["market", "news"],
+    }
+    assert item["summary"] is None
+    assert item["error"] == {
+        "code": "ai_research_interrupted",
+        "message": "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。",
+        "details": {},
+        "retryable": True,
+    }
+
+
+def test_recent_runs_reclassify_legacy_negative_returncode_as_interrupted(
+    tmp_path: Path,
+) -> None:
+    with make_client(tmp_path, FakeAiResearchService()) as client:
+        add_run(
+            client,
+            run_id="run-legacy-interrupted",
+            created_at=datetime(2026, 8, 11, tzinfo=UTC),
+        )
+        container = client.app.state.container
+        with container.database.session_factory.begin() as session:
+            run = session.get(RunORM, "run-legacy-interrupted")
+            assert run is not None
+            run.error_json = {
+                "code": "ai_research_failed",
+                "message": "TradingAgents 执行失败，但未返回可安全识别的原因。",
+                "details": {"category": "execution", "returncode": -2},
+                "retryable": False,
+            }
+
+        response = client.get("/api/v1/ai-research/runs?limit=1")
+
+    assert response.json()["items"][0]["error"] == {
+        "code": "ai_research_interrupted",
+        "message": "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。",
+        "details": {},
+        "retryable": True,
+    }
 
 
 def test_recent_runs_reject_invalid_cursor_without_echoing_it(tmp_path: Path) -> None:

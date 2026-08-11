@@ -2,6 +2,7 @@ import type {
   AiResearchAnalyst,
   AiResearchHistoryItem,
   AiResearchHistoryPage,
+  AiResearchHistoryRequest,
   AiResearchHistorySummary,
   AiResearchRequest,
   AiResearchResult,
@@ -729,45 +730,51 @@ function requiredTimestamp(value: unknown, label: string): string {
   return timestamp;
 }
 
-function decodeAiResearchHistorySummary(value: unknown): AiResearchHistorySummary {
-  requiredObject(value, "AI research history summary");
-  const ticker = requiredString(value.ticker, "AI research history summary.ticker");
+function decodeAiResearchHistoryRequest(value: unknown): AiResearchHistoryRequest {
+  requiredObject(value, "AI research history request");
+  const ticker = requiredString(value.ticker, "AI research history request.ticker");
   const analysisDate = requiredString(
     value.analysis_date,
-    "AI research history summary.analysis_date",
+    "AI research history request.analysis_date",
   );
-  const depth = requiredInteger(value.depth, "AI research history summary.depth");
-  const analysts = requiredArray(value.analysts, "AI research history summary.analysts").map(
+  const depth = requiredInteger(value.depth, "AI research history request.depth");
+  const analysts = requiredArray(value.analysts, "AI research history request.analysts").map(
     (item) => {
       const analyst = requiredString(
         item,
-        "AI research history summary.analyst",
+        "AI research history request.analyst",
       ) as AiResearchAnalyst;
       if (!AI_ANALYSTS.has(analyst)) {
         throw new ApiError(
           500,
           "invalid_response",
-          "AI research history summary contains an unknown analyst.",
+          "AI research history request contains an unknown analyst.",
         );
       }
       return analyst;
     },
   );
   if (!ticker || !AI_RESEARCH_DATE.test(analysisDate) || depth < 1 || depth > 3) {
-    throw new ApiError(500, "invalid_response", "AI research history summary is invalid.");
+    throw new ApiError(500, "invalid_response", "AI research history request is invalid.");
   }
   if (analysts.length === 0 || new Set(analysts).size !== analysts.length) {
     throw new ApiError(
       500,
       "invalid_response",
-      "AI research history summary contains a duplicate analyst.",
+      "AI research history request contains a duplicate analyst.",
     );
   }
+  return { ticker, analysis_date: analysisDate, depth, analysts };
+}
+
+function decodeAiResearchHistorySummary(value: unknown): AiResearchHistorySummary {
+  const request = decodeAiResearchHistoryRequest(value);
+  requiredObject(value, "AI research history summary");
   const signal = requiredString(value.signal, "AI research history summary.signal");
   if (!signal) {
     throw new ApiError(500, "invalid_response", "AI research history summary.signal is blank.");
   }
-  return { ticker, analysis_date: analysisDate, depth, analysts, signal };
+  return { ...request, signal };
 }
 
 function decodeAiResearchHistoryItem(value: unknown): AiResearchHistoryItem {
@@ -781,6 +788,7 @@ function decodeAiResearchHistoryItem(value: unknown): AiResearchHistoryItem {
     kind: "ai_single_stock",
     created_at: requiredTimestamp(value.created_at, "AI research history item.created_at"),
     updated_at: requiredTimestamp(value.updated_at, "AI research history item.updated_at"),
+    request: value.request === null ? null : decodeAiResearchHistoryRequest(value.request),
     summary: value.summary === null ? null : decodeAiResearchHistorySummary(value.summary),
   };
 }

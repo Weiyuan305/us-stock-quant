@@ -11,6 +11,7 @@ from us_stock_quant.infrastructure.database import install_immutable_triggers
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 LEGACY_REVISION = "20260807_0003"
 COMPAT_REVISION = "20260810_0004"
+HEAD_REVISION = "20260811_0005"
 
 LEGACY_UNIVERSE_TABLE = """
 CREATE TABLE news_universe_snapshots (
@@ -123,7 +124,7 @@ def test_0004_migrates_marked_0003_legacy_schema_and_preserves_children(
     engine = create_engine(f"sqlite:///{path.resolve()}", future=True)
     with engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            COMPAT_REVISION
+            HEAD_REVISION
         )
         assert connection.execute(
             text("SELECT id, source_state FROM news_universe_snapshots ORDER BY id")
@@ -179,6 +180,6 @@ def test_0004_is_structural_noop_for_current_0003_schema(tmp_path: Path) -> None
     with engine.connect() as connection:
         assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            COMPAT_REVISION
+            HEAD_REVISION
         )
     engine.dispose()

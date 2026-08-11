@@ -77,6 +77,7 @@ const aiErrorLabels: Record<string, string> = {
   ai_research_data_error: "行情或新闻数据失败",
   ai_research_model_error: "模型协议不兼容",
   ai_research_timeout: "分析运行超时",
+  ai_research_interrupted: "任务被中断",
   ai_research_failed: "旧版失败 · 原因未记录",
 };
 
@@ -272,6 +273,12 @@ export function AiResearchPage() {
         error: null,
         created_at: now,
         updated_at: now,
+        request: {
+          ticker: ticker.trim().toUpperCase(),
+          analysis_date: analysisDate,
+          depth,
+          analysts: [...analysts],
+        },
         summary: null,
       }, ...current.filter((item) => item.id !== nextRun.id)]);
       await monitorRun(nextRun, controller.signal);
@@ -419,6 +426,7 @@ export function AiResearchPage() {
           <div className="ai-history-list" role="list">
             {historyItems.map((item) => {
               const summary = item.summary;
+              const identity = summary ?? item.request;
               const stateLabel = historyStateLabel(item);
               const canOpen = item.state === "succeeded" && summary !== null && Boolean(item.result_id);
               return (
@@ -426,16 +434,16 @@ export function AiResearchPage() {
                   key={item.id}
                   className={`ai-history-row${item.result_id === selectedResultId ? " is-selected" : ""}`}
                   role="listitem"
-                  aria-label={`${summary?.ticker ?? "未生成报告"} · ${stateLabel}`}
+                  aria-label={`${identity?.ticker ?? "未记录标的"} · ${stateLabel}`}
                   aria-current={item.result_id === selectedResultId ? "true" : undefined}
                 >
                   <div className="ai-history-identity">
-                    <strong>{summary?.ticker ?? "未生成报告"}</strong>
+                    <strong>{identity?.ticker ?? "未记录标的"}</strong>
                     <span>{summary?.signal ?? formatHistoryTime(item.created_at)}</span>
                   </div>
                   <div className="ai-history-meta">
-                    <span>{summary?.analysis_date ?? formatHistoryTime(item.created_at)}</span>
-                    {summary && <span>深度 {summary.depth}</span>}
+                    <span>{identity?.analysis_date ?? formatHistoryTime(item.created_at)}</span>
+                    {identity && <span>深度 {identity.depth}</span>}
                   </div>
                   <span className={`ai-history-state state-${item.state}`}>{stateLabel}</span>
                   {canOpen

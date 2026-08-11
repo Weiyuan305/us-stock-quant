@@ -69,6 +69,41 @@ def test_domain_run_preserves_an_explicit_safe_retryable_contract(tmp_path) -> N
         database.engine.dispose()
 
 
+def test_run_request_context_survives_a_new_manager_instance(tmp_path) -> None:
+    database = Database.from_path(tmp_path / "request-runs.sqlite3")
+    database.initialize()
+    first = RunManager(database, inline=True)
+
+    try:
+        run_id = first.submit(
+            "ai_single_stock",
+            lambda: "ai-" + "1" * 32,
+            request={
+                "ticker": "AMZN",
+                "analysis_date": "2026-08-11",
+                "depth": 2,
+                "analysts": ["market", "news"],
+            },
+        )
+        first.shutdown()
+        second = RunManager(database, inline=True)
+        items, cursor = second.list(kind="ai_single_stock")
+
+        assert cursor is None
+        assert items[0]["id"] == run_id
+        assert items[0]["request"] == {
+            "ticker": "AMZN",
+            "analysis_date": "2026-08-11",
+            "depth": 2,
+            "analysts": ["market", "news"],
+        }
+    finally:
+        first.shutdown()
+        if "second" in locals():
+            second.shutdown()
+        database.engine.dispose()
+
+
 def test_lifespan_start_failure_still_stops_started_resources(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
     calls: list[str] = []
 

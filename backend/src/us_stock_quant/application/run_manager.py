@@ -12,7 +12,7 @@ from sqlalchemy import and_, or_, select
 
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.orm import RunORM
+from us_stock_quant.infrastructure.orm import RunORM, RunRequestORM
 
 
 class RunManager:
@@ -23,7 +23,13 @@ class RunManager:
             None if inline else ThreadPoolExecutor(max_workers=2, thread_name_prefix="quant-run")
         )
 
-    def submit(self, kind: str, operation: Callable[[], str]) -> str:
+    def submit(
+        self,
+        kind: str,
+        operation: Callable[[], str],
+        *,
+        request: dict[str, object] | None = None,
+    ) -> str:
         run_id = f"run-{uuid4().hex}"
         now = datetime.now(UTC)
         with self.database.session_factory.begin() as session:
@@ -39,6 +45,8 @@ class RunManager:
                     updated_at=now,
                 )
             )
+            if request is not None:
+                session.add(RunRequestORM(run_id=run_id, request_json=dict(request)))
         if self.inline:
             self._execute(run_id, operation)
         else:
@@ -117,10 +125,23 @@ class RunManager:
                 statement.order_by(RunORM.created_at.desc(), RunORM.id.desc()).limit(limit + 1)
             ).all()
             visible = runs[:limit]
+            request_by_run = {
+                item.run_id: item.request_json
+                for item in session.scalars(
+                    select(RunRequestORM).where(
+                        RunRequestORM.run_id.in_([run.id for run in visible])
+                    )
+                ).all()
+            }
             next_cursor = (
                 self._encode_cursor(visible[-1]) if len(runs) > limit and visible else None
             )
-            return [self._serialize(run) for run in visible], next_cursor
+            serialized = []
+            for run in visible:
+                item = self._serialize(run)
+                item["request"] = request_by_run.get(run.id)
+                serialized.append(item)
+            return serialized, next_cursor
 
     @staticmethod
     def _encode_cursor(run: RunORM) -> str:

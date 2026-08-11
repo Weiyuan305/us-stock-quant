@@ -65,6 +65,12 @@ class RunORM(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class RunRequestORM(Base):
+    __tablename__ = "run_requests"
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True)
+    request_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
 class ScreeningORM(Base):
     __tablename__ = "screenings"
     __table_args__ = (

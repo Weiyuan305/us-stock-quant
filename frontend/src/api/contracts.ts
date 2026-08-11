@@ -122,10 +122,18 @@ export interface AiResearchHistorySummary {
   signal: string;
 }
 
+export interface AiResearchHistoryRequest {
+  ticker: string;
+  analysis_date: string;
+  depth: number;
+  analysts: AiResearchAnalyst[];
+}
+
 export interface AiResearchHistoryItem extends Run {
   kind: "ai_single_stock";
   created_at: string;
   updated_at: string;
+  request: AiResearchHistoryRequest | null;
   summary: AiResearchHistorySummary | null;
 }
 

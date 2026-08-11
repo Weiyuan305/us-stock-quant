@@ -26,6 +26,18 @@ def _safe_run_error(value: object) -> dict[str, object] | None:
     code = value.get("code")
     message = value.get("message")
     retryable = value.get("retryable")
+    details = value.get("details")
+    if (
+        code == "ai_research_failed"
+        and isinstance(details, dict)
+        and details.get("returncode") in {-2, -15}
+    ):
+        return {
+            "code": "ai_research_interrupted",
+            "message": "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。",
+            "details": {},
+            "retryable": True,
+        }
     if type(code) is not str or not code or type(message) is not str or not message:
         return {
             "code": "run_failed",
@@ -78,6 +90,19 @@ def _result_summary(container: Container, result_id: object) -> dict[str, object
     }
 
 
+def _safe_request(value: object) -> dict[str, object] | None:
+    try:
+        request = AiResearchRunRequest.model_validate(value)
+    except (TypeError, ValueError):
+        return None
+    return {
+        "ticker": request.ticker,
+        "analysis_date": request.analysis_date.isoformat(),
+        "depth": request.depth,
+        "analysts": list(request.analysts),
+    }
+
+
 @router.get("/status")
 def status(container: Container = Depends(get_container)) -> dict[str, bool | str | None]:
     return container.ai_research.status()
@@ -112,6 +137,7 @@ def recent_runs(
                 "error": _safe_run_error(run["error"]),
                 "created_at": run["created_at"],
                 "updated_at": run["updated_at"],
+                "request": _safe_request(run.get("request")),
                 "summary": (
                     _result_summary(container, run["result_id"])
                     if run["state"] == "succeeded"
@@ -145,6 +171,12 @@ def create_run(
             depth=request.depth,
             analysts=analysts,
         ),
+        request={
+            "ticker": request.ticker,
+            "analysis_date": request.analysis_date.isoformat(),
+            "depth": request.depth,
+            "analysts": list(analysts),
+        },
     )
     return RunAccepted(run_id=run_id)
 

@@ -142,6 +142,11 @@ class AiResearchTimeoutError(AiResearchExecutionError):
     retryable = True
 
 
+class AiResearchInterruptedError(AiResearchExecutionError):
+    code = "ai_research_interrupted"
+    retryable = True
+
+
 class AiResearchResultError(DomainError):
     code = "ai_research_result_error"
 
@@ -239,6 +244,11 @@ class TradingAgentsService:
     def _classify_failure(stderr: str, returncode: int) -> AiResearchExecutionError:
         diagnostic = stderr[-65_536:].lower()
         details = {"returncode": returncode}
+        if returncode in {-2, -15}:
+            return AiResearchInterruptedError(
+                "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。",
+                details={"category": "interrupted", **details},
+            )
         if any(
             marker in diagnostic
             for marker in (

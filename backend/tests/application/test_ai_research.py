@@ -11,6 +11,7 @@ from us_stock_quant.application.ai_research import (
     AiResearchConfigurationError,
     AiResearchDataError,
     AiResearchExecutionError,
+    AiResearchInterruptedError,
     AiResearchModelError,
     AiResearchProviderUnavailableError,
     AiResearchRateLimitError,
@@ -367,4 +368,34 @@ def test_analyze_classifies_child_failures_without_persisting_raw_stderr(
     assert captured.value.retryable is retryable
     assert captured.value.message == message
     assert captured.value.details == {"category": category, "returncode": 1}
+    assert "must-not-survive" not in str(captured.value.__dict__)
+
+
+@pytest.mark.parametrize("returncode", (-2, -15))
+def test_analyze_reports_service_or_process_interruption_explicitly(
+    tmp_path: Path,
+    returncode: int,
+) -> None:
+    project_root, _ = make_project(tmp_path)
+
+    def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if command[1].endswith("tradingagents_preflight.py"):
+            return ready_probe(command)
+        return completed(
+            command,
+            returncode=returncode,
+            stderr="KeyboardInterrupt OPENAI_API_KEY=must-not-survive",
+        )
+
+    service = TradingAgentsService(project_root, runner=runner)
+    with pytest.raises(AiResearchInterruptedError) as captured:
+        service.analyze("NVDA", "2026-08-11", depth=1, analysts=("market",))
+
+    assert captured.value.code == "ai_research_interrupted"
+    assert captured.value.retryable is True
+    assert captured.value.message == "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。"
+    assert captured.value.details == {
+        "category": "interrupted",
+        "returncode": returncode,
+    }
     assert "must-not-survive" not in str(captured.value.__dict__)

@@ -32,6 +32,12 @@ function historyItem(
     error: null,
     created_at: "2026-08-11T01:00:00Z",
     updated_at: "2026-08-11T01:15:00Z",
+    request: {
+      ticker: "AAPL",
+      analysis_date: "2026-08-10",
+      depth: 1,
+      analysts: ["market", "news"],
+    },
     summary: {
       ticker: "AAPL",
       analysis_date: "2026-08-10",
@@ -332,6 +338,41 @@ it("distinguishes a failed history item by safe error category and message", asy
   expect(within(history).getByText("模型认证失败")).toBeInTheDocument();
   expect(within(history).getByText("模型服务拒绝了认证，请检查 TradingAgents 使用的 API 密钥。")).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("shows the requested ticker and an explicit interruption reason for a failed task", async () => {
+  const failed = historyItem({
+    id: "run-history-interrupted",
+    state: "failed",
+    progress: 1,
+    result_id: null,
+    summary: null,
+    request: {
+      ticker: "AMZN",
+      analysis_date: "2026-08-11",
+      depth: 2,
+      analysts: ["market", "news"],
+    },
+    error: {
+      code: "ai_research_interrupted",
+      message: "AI 投研任务因本机服务停止或进程中断而终止，请重新运行。",
+      details: {},
+      retryable: true,
+    },
+  });
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns: async () => ({ items: [failed], next_cursor: null }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  expect(within(history).getByText("AMZN")).toBeInTheDocument();
+  expect(within(history).getByText("任务被中断")).toBeInTheDocument();
+  expect(within(history).getByText("2026-08-11")).toBeInTheDocument();
+  expect(within(history).getByText("深度 2")).toBeInTheDocument();
+  expect(within(history).queryByText("未生成报告")).not.toBeInTheDocument();
 });
 
 it("keeps a legacy generic failure in history without presenting it as a current failure", async () => {
