@@ -1,7 +1,8 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../../api/client";
+import type { AiResearchHistoryItem, AiResearchResult } from "../../api/contracts";
 import { ApiProvider } from "../../app/ApiProvider";
 import { AiResearchPage } from "./AiResearchPage";
 
@@ -13,6 +14,48 @@ const readyStatus = {
   message: "TradingAgents 独立环境已就绪",
 };
 
+const emptyHistory = { items: [], next_cursor: null };
+
+function historyItem(
+  overrides: Partial<AiResearchHistoryItem> = {},
+): AiResearchHistoryItem {
+  return {
+    id: "run-history-aapl",
+    kind: "ai_single_stock",
+    state: "succeeded",
+    progress: 1,
+    result_id: "ai-11111111111111111111111111111111",
+    error: null,
+    created_at: "2026-08-11T01:00:00Z",
+    updated_at: "2026-08-11T01:15:00Z",
+    summary: {
+      ticker: "AAPL",
+      analysis_date: "2026-08-10",
+      depth: 1,
+      analysts: ["market", "news"],
+      signal: "Underweight",
+    },
+    ...overrides,
+  };
+}
+
+function researchResult(
+  overrides: Partial<AiResearchResult> = {},
+): AiResearchResult {
+  return {
+    result_id: "ai-11111111111111111111111111111111",
+    ticker: "AAPL",
+    analysis_date: "2026-08-10",
+    depth: 1,
+    analysts: ["market", "news"],
+    signal: "Underweight",
+    final_decision: "Current AAPL decision",
+    sections: { market_report: "AAPL market evidence" },
+    complete_report: "# AAPL report",
+    ...overrides,
+  };
+}
+
 afterEach(() => {
   cleanup();
   window.history.replaceState({}, "", "/ai-research");
@@ -21,7 +64,7 @@ afterEach(() => {
 it("shows the truthful unavailable state and never pretends analysis can run", async () => {
   const client = {
     aiResearchStatus: async () => ({ ...readyStatus, environment_ready: false, message: "独立环境尚未安装" }),
-    aiResearchRuns: async () => ({ items: [] }),
+    aiResearchRuns: async () => emptyHistory,
   } as unknown as ApiClient;
 
   render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
@@ -36,7 +79,7 @@ it("submits one stock then renders the portfolio decision before native reports"
   const startAiResearch = vi.fn(async () => ({ run_id: "run-ai-1", state: "queued" as const }));
   const client = {
     aiResearchStatus: async () => readyStatus,
-    aiResearchRuns: async () => ({ items: [] }),
+    aiResearchRuns: async () => emptyHistory,
     startAiResearch,
     run: async () => ({ id: "run-ai-1", kind: "ai_single_stock", state: "succeeded" as const, progress: 1, result_id: "ai-11111111111111111111111111111111" }),
     aiResearchResult: async () => ({
@@ -81,6 +124,10 @@ it("submits one stock then renders the portfolio decision before native reports"
   expect(screen.getByText("News evidence")).toBeInTheDocument();
   expect(screen.getAllByText(/研究参考，不是交易指令/)).toHaveLength(2);
   expect(screen.getByText("原生完整报告")).toBeInTheDocument();
+  const history = screen.getByRole("region", { name: "投研历史" });
+  expect(within(history).getByText("NVDA")).toBeInTheDocument();
+  expect(within(history).getByText("已完成")).toBeInTheDocument();
+  expect(within(history).getByRole("listitem", { name: /NVDA/ })).toHaveAttribute("aria-current", "true");
 });
 
 it("restores the latest running task after remount and loads its completed report", async () => {
@@ -92,7 +139,11 @@ it("restores the latest running task after remount and loads its completed repor
       progress: 0.1,
       result_id: null,
       error: null,
+      created_at: "2026-08-11T01:00:00Z",
+      updated_at: "2026-08-11T01:01:00Z",
+      summary: null,
     }],
+    next_cursor: null,
   }));
   const run = vi.fn(async () => ({
     id: "run-restored",
@@ -127,12 +178,148 @@ it("restores the latest running task after remount and loads its completed repor
   expect(screen.queryByText("等待第一次分析")).not.toBeInTheDocument();
 });
 
+it("lists persisted research, loads another page, and opens an older report", async () => {
+  const user = userEvent.setup();
+  const aapl = historyItem();
+  const msft = historyItem({
+    id: "run-history-msft",
+    result_id: "ai-22222222222222222222222222222222",
+    created_at: "2026-08-10T01:00:00Z",
+    updated_at: "2026-08-10T01:15:00Z",
+    summary: {
+      ticker: "MSFT",
+      analysis_date: "2026-08-09",
+      depth: 2,
+      analysts: ["fundamentals"],
+      signal: "Overweight",
+    },
+  });
+  const aiResearchRuns = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [aapl], next_cursor: "page-2" })
+    .mockResolvedValueOnce({ items: [aapl, msft], next_cursor: null });
+  const aiResearchResult = vi.fn(async (resultId: string) => (
+    resultId === msft.result_id
+      ? researchResult({
+        result_id: msft.result_id,
+        ticker: "MSFT",
+        analysis_date: "2026-08-09",
+        depth: 2,
+        analysts: ["fundamentals"],
+        signal: "Overweight",
+        final_decision: "Historical MSFT decision",
+        complete_report: "# MSFT report",
+      })
+      : researchResult()
+  ));
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns,
+    aiResearchResult,
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  expect(within(history).getByText("AAPL")).toBeInTheDocument();
+  expect(within(history).getByText("Underweight")).toBeInTheDocument();
+  expect(within(history).getByText("深度 1")).toBeInTheDocument();
+  await user.click(within(history).getByRole("button", { name: "加载更多" }));
+  expect(await within(history).findByText("MSFT")).toBeInTheDocument();
+  expect(within(history).getAllByText("AAPL")).toHaveLength(1);
+  expect(aiResearchRuns).toHaveBeenNthCalledWith(2, 20, "page-2", expect.any(AbortSignal));
+  await user.click(within(history).getByRole("button", { name: "查看 MSFT 报告" }));
+
+  expect(await screen.findByText("Historical MSFT decision")).toBeInTheDocument();
+  expect(aiResearchResult).toHaveBeenCalledWith(
+    "ai-22222222222222222222222222222222",
+    expect.any(AbortSignal),
+  );
+  expect(
+    within(history).getByRole("listitem", { name: /MSFT/ }),
+  ).toHaveAttribute("aria-current", "true");
+  expect(within(history).queryByRole("button", { name: "加载更多" })).not.toBeInTheDocument();
+});
+
+it("keeps loaded history visible and retries the same cursor after pagination fails", async () => {
+  const user = userEvent.setup();
+  const aapl = historyItem();
+  const msft = historyItem({
+    id: "run-history-msft",
+    result_id: "ai-22222222222222222222222222222222",
+    summary: {
+      ticker: "MSFT",
+      analysis_date: "2026-08-09",
+      depth: 1,
+      analysts: ["market"],
+      signal: "Hold",
+    },
+  });
+  const aiResearchRuns = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [aapl], next_cursor: "page-2" })
+    .mockRejectedValueOnce(new Error("历史加载失败"))
+    .mockResolvedValueOnce({ items: [msft], next_cursor: null });
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns,
+    aiResearchResult: async () => researchResult(),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  await user.click(within(history).getByRole("button", { name: "加载更多" }));
+
+  expect(await within(history).findByRole("alert")).toHaveTextContent("历史加载失败");
+  expect(within(history).getByText("AAPL")).toBeInTheDocument();
+  await user.click(within(history).getByRole("button", { name: "重试加载" }));
+  expect(await within(history).findByText("MSFT")).toBeInTheDocument();
+  expect(aiResearchRuns).toHaveBeenNthCalledWith(3, 20, "page-2", expect.any(AbortSignal));
+});
+
+it("keeps an unreadable succeeded task without offering a report action", async () => {
+  const unreadable = historyItem({ summary: null });
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns: async () => ({ items: [unreadable], next_cursor: null }),
+    aiResearchResult: async () => { throw new Error("报告无法读取"); },
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  expect(within(history).getByText("报告不可读取")).toBeInTheDocument();
+  expect(within(history).queryByRole("button", { name: /查看.*报告/ })).not.toBeInTheDocument();
+});
+
+it("retries an initial history failure without disabling the research form", async () => {
+  const user = userEvent.setup();
+  const aiResearchRuns = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("暂时无法读取历史"))
+    .mockResolvedValueOnce({ items: [historyItem()], next_cursor: null });
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns,
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  expect(await within(history).findByRole("alert")).toHaveTextContent("暂时无法读取历史");
+  expect(screen.getByRole("button", { name: "开始 AI 分析" })).toBeEnabled();
+  await user.click(within(history).getByRole("button", { name: "重试历史" }));
+
+  expect(await within(history).findByText("AAPL")).toBeInTheDocument();
+  expect(aiResearchRuns).toHaveBeenNthCalledWith(2, 20, undefined, expect.any(AbortSignal));
+});
+
 describe("news event symbol handoff", () => {
   it("initializes a trimmed valid mixed-case symbol without starting analysis", async () => {
     const startAiResearch = vi.fn();
     const client = {
       aiResearchStatus: async () => readyStatus,
-      aiResearchRuns: async () => ({ items: [] }),
+      aiResearchRuns: async () => emptyHistory,
       startAiResearch,
     } as unknown as ApiClient;
     window.history.replaceState({}, "", "/ai-research?symbol=%20brk.b%20");
@@ -151,7 +338,7 @@ describe("news event symbol handoff", () => {
       const startAiResearch = vi.fn();
       const client = {
         aiResearchStatus: async () => readyStatus,
-        aiResearchRuns: async () => ({ items: [] }),
+        aiResearchRuns: async () => emptyHistory,
         startAiResearch,
       } as unknown as ApiClient;
       window.history.replaceState({}, "", symbol ? `/ai-research?symbol=${symbol}` : "/ai-research");

@@ -1,6 +1,7 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import type {
   AiResearchAnalyst,
+  AiResearchHistoryItem,
   AiResearchResult,
   AiResearchStatus,
   Run,
@@ -56,6 +57,46 @@ function waitForNextPoll(signal?: AbortSignal): Promise<boolean> {
   });
 }
 
+const historyStateLabels: Record<AiResearchHistoryItem["state"], string> = {
+  queued: "等待执行",
+  running: "分析中",
+  succeeded: "已完成",
+  failed: "失败",
+};
+
+function historyStateLabel(item: AiResearchHistoryItem): string {
+  if (item.state === "succeeded" && item.summary === null) return "报告不可读取";
+  return historyStateLabels[item.state];
+}
+
+function formatHistoryTime(value: string): string {
+  return new Intl.DateTimeFormat("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(value));
+}
+
+function mergeHistory(
+  current: AiResearchHistoryItem[],
+  incoming: AiResearchHistoryItem[],
+): AiResearchHistoryItem[] {
+  const merged = new Map(current.map((item) => [item.id, item]));
+  for (const item of incoming) merged.set(item.id, item);
+  return [...merged.values()];
+}
+
+function resultSummary(result: AiResearchResult): AiResearchHistoryItem["summary"] {
+  return {
+    ticker: result.ticker,
+    analysis_date: result.analysis_date,
+    depth: result.depth,
+    analysts: result.analysts,
+    signal: result.signal,
+  };
+}
+
 export function AiResearchPage() {
   const api = useApi();
   const [today] = useState(todayInputValue);
@@ -68,29 +109,59 @@ export function AiResearchPage() {
   const [run, setRun] = useState<Run | null>(null);
   const [result, setResult] = useState<AiResearchResult | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  const [historyItems, setHistoryItems] = useState<AiResearchHistoryItem[]>([]);
+  const [historyLoading, setHistoryLoading] = useState(true);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [nextHistoryCursor, setNextHistoryCursor] = useState<string | null>(null);
+  const [selectedResultId, setSelectedResultId] = useState<string | null>(null);
+  const [reportError, setReportError] = useState<string | null>(null);
   const activeMonitor = useRef<AbortController | null>(null);
+  const historyRequest = useRef<AbortController | null>(null);
+  const reportRequest = useRef<AbortController | null>(null);
   const working = run?.state === "queued" || run?.state === "running";
+
+  const updateHistoryRun = useCallback((nextRun: Run, loaded?: AiResearchResult) => {
+    setHistoryItems((current) => current.map((item) => item.id === nextRun.id
+      ? {
+        ...item,
+        state: nextRun.state,
+        progress: nextRun.progress,
+        result_id: nextRun.result_id ?? null,
+        error: nextRun.error ?? null,
+        summary: loaded ? resultSummary(loaded) : item.summary,
+        updated_at: new Date().toISOString(),
+      }
+      : item));
+  }, []);
 
   const monitorRun = useCallback(async (initialRun: Run, signal?: AbortSignal) => {
     let nextRun = initialRun;
     setRun(nextRun);
+    updateHistoryRun(nextRun);
     for (;;) {
       if (signal?.aborted) return;
       if (nextRun.state === "failed") return;
       if (nextRun.state === "succeeded") {
         if (!nextRun.result_id) throw new Error("分析完成但没有生成报告编号");
         const loaded = await api.aiResearchResult(nextRun.result_id, signal);
-        if (!signal?.aborted) setResult(loaded);
+        if (!signal?.aborted) {
+          setResult(loaded);
+          setSelectedResultId(loaded.result_id);
+          setReportError(null);
+          updateHistoryRun(nextRun, loaded);
+        }
         return;
       }
       nextRun = await api.run(initialRun.id);
       if (signal?.aborted) return;
       setRun(nextRun);
+      updateHistoryRun(nextRun);
       if (nextRun.state === "queued" || nextRun.state === "running") {
         if (!(await waitForNextPoll(signal))) return;
       }
     }
-  }, [api]);
+  }, [api, updateHistoryRun]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -102,28 +173,48 @@ export function AiResearchPage() {
 
   useEffect(() => {
     const controller = new AbortController();
-    activeMonitor.current = controller;
-    api.aiResearchRuns(20, undefined, controller.signal).then(({ items }) => {
+    historyRequest.current = controller;
+    setHistoryLoading(true);
+    api.aiResearchRuns(20, undefined, controller.signal).then(({ items, next_cursor }) => {
+      if (controller.signal.aborted) return;
+      setHistoryItems(items);
+      setNextHistoryCursor(next_cursor);
+      setHistoryError(null);
+      setHistoryLoading(false);
       const latest = items[0];
-      if (!latest || controller.signal.aborted) return;
+      if (!latest) return;
       setRunError(null);
-      void monitorRun(latest, controller.signal).catch((error: unknown) => {
-        if (!controller.signal.aborted) {
+      if (latest.state === "succeeded" && latest.summary === null) {
+        setRun(latest);
+        return;
+      }
+      const monitorController = new AbortController();
+      activeMonitor.current?.abort();
+      activeMonitor.current = monitorController;
+      void monitorRun(latest, monitorController.signal).catch((error: unknown) => {
+        if (!monitorController.signal.aborted) {
           setRunError(error instanceof Error ? error.message : "无法恢复最近的 AI 投研任务");
         }
+      }).finally(() => {
+        if (activeMonitor.current === monitorController) activeMonitor.current = null;
       });
     }, (error: unknown) => {
       if (!controller.signal.aborted) {
-        setRunError(error instanceof Error ? error.message : "无法恢复最近的 AI 投研任务");
+        setHistoryError(error instanceof Error ? error.message : "无法读取投研历史");
+        setHistoryLoading(false);
       }
     });
     return () => {
       controller.abort();
-      if (activeMonitor.current === controller) activeMonitor.current = null;
+      if (historyRequest.current === controller) historyRequest.current = null;
     };
   }, [api, monitorRun]);
 
-  useEffect(() => () => activeMonitor.current?.abort(), []);
+  useEffect(() => () => {
+    activeMonitor.current?.abort();
+    historyRequest.current?.abort();
+    reportRequest.current?.abort();
+  }, []);
 
   const toggleAnalyst = (analyst: AiResearchAnalyst) => {
     setAnalysts((current) => current.includes(analyst)
@@ -136,6 +227,8 @@ export function AiResearchPage() {
     if (!status?.environment_ready || working || analysts.length === 0) return;
     setRunError(null);
     setResult(null);
+    setSelectedResultId(null);
+    setReportError(null);
     activeMonitor.current?.abort();
     const controller = new AbortController();
     activeMonitor.current = controller;
@@ -152,6 +245,16 @@ export function AiResearchPage() {
         state: "queued",
         progress: 0,
       };
+      const now = new Date().toISOString();
+      setHistoryItems((current) => [{
+        ...nextRun,
+        kind: "ai_single_stock",
+        result_id: null,
+        error: null,
+        created_at: now,
+        updated_at: now,
+        summary: null,
+      }, ...current.filter((item) => item.id !== nextRun.id)]);
       await monitorRun(nextRun, controller.signal);
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -159,6 +262,69 @@ export function AiResearchPage() {
       }
     } finally {
       if (activeMonitor.current === controller) activeMonitor.current = null;
+    }
+  };
+
+  const loadMoreHistory = async () => {
+    if (!nextHistoryCursor || historyLoadingMore) return;
+    historyRequest.current?.abort();
+    const controller = new AbortController();
+    historyRequest.current = controller;
+    setHistoryLoadingMore(true);
+    setHistoryError(null);
+    try {
+      const page = await api.aiResearchRuns(20, nextHistoryCursor, controller.signal);
+      if (controller.signal.aborted) return;
+      setHistoryItems((current) => mergeHistory(current, page.items));
+      setNextHistoryCursor(page.next_cursor);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setHistoryError(error instanceof Error ? error.message : "无法加载更多投研历史");
+      }
+    } finally {
+      if (!controller.signal.aborted) setHistoryLoadingMore(false);
+      if (historyRequest.current === controller) historyRequest.current = null;
+    }
+  };
+
+  const retryHistory = () => {
+    historyRequest.current?.abort();
+    const controller = new AbortController();
+    historyRequest.current = controller;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    void api.aiResearchRuns(20, undefined, controller.signal).then((page) => {
+      if (controller.signal.aborted) return;
+      setHistoryItems(page.items);
+      setNextHistoryCursor(page.next_cursor);
+      setHistoryLoading(false);
+    }, (error: unknown) => {
+      if (!controller.signal.aborted) {
+        setHistoryError(error instanceof Error ? error.message : "无法读取投研历史");
+        setHistoryLoading(false);
+      }
+    }).finally(() => {
+      if (historyRequest.current === controller) historyRequest.current = null;
+    });
+  };
+
+  const openHistoryReport = async (item: AiResearchHistoryItem) => {
+    if (item.state !== "succeeded" || item.summary === null || !item.result_id) return;
+    reportRequest.current?.abort();
+    const controller = new AbortController();
+    reportRequest.current = controller;
+    setReportError(null);
+    try {
+      const loaded = await api.aiResearchResult(item.result_id, controller.signal);
+      if (controller.signal.aborted) return;
+      setResult(loaded);
+      setSelectedResultId(loaded.result_id);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setReportError(error instanceof Error ? error.message : "无法读取这份投研报告");
+      }
+    } finally {
+      if (reportRequest.current === controller) reportRequest.current = null;
     }
   };
 
@@ -214,6 +380,66 @@ export function AiResearchPage() {
         </div>
       </section>
 
+      <section className="ai-history" aria-labelledby="ai-history-heading">
+        <header className="ai-history-heading">
+          <div>
+            <p className="section-kicker">02 · RESEARCH HISTORY</p>
+            <h2 id="ai-history-heading">投研历史</h2>
+          </div>
+          <p>报告保存在本机，列表默认读取最近 20 条。</p>
+        </header>
+
+        {historyLoading && historyItems.length === 0 && <p className="ai-history-empty">正在读取投研历史…</p>}
+        {!historyLoading && historyItems.length === 0 && !historyError && (
+          <div className="ai-history-empty"><strong>还没有投研记录</strong><p>运行第一次分析后，报告会出现在这里。</p></div>
+        )}
+        {historyItems.length > 0 && (
+          <div className="ai-history-list" role="list">
+            {historyItems.map((item) => {
+              const summary = item.summary;
+              const stateLabel = historyStateLabel(item);
+              const canOpen = item.state === "succeeded" && summary !== null && Boolean(item.result_id);
+              return (
+                <article
+                  key={item.id}
+                  className={`ai-history-row${item.result_id === selectedResultId ? " is-selected" : ""}`}
+                  role="listitem"
+                  aria-label={`${summary?.ticker ?? "未生成报告"} · ${stateLabel}`}
+                  aria-current={item.result_id === selectedResultId ? "true" : undefined}
+                >
+                  <div className="ai-history-identity">
+                    <strong>{summary?.ticker ?? "未生成报告"}</strong>
+                    <span>{summary?.signal ?? formatHistoryTime(item.created_at)}</span>
+                  </div>
+                  <div className="ai-history-meta">
+                    <span>{summary?.analysis_date ?? formatHistoryTime(item.created_at)}</span>
+                    {summary && <span>深度 {summary.depth}</span>}
+                  </div>
+                  <span className={`ai-history-state state-${item.state}`}>{stateLabel}</span>
+                  {canOpen
+                    ? <button type="button" onClick={() => void openHistoryReport(item)} aria-label={`查看 ${summary.ticker} 报告`}>查看报告</button>
+                    : <span className="ai-history-no-action">—</span>}
+                </article>
+              );
+            })}
+          </div>
+        )}
+
+        {historyError && <p className="ai-history-error" role="alert">{historyError}</p>}
+        {nextHistoryCursor && (
+          <button className="ai-history-more" type="button" disabled={historyLoadingMore} onClick={() => void loadMoreHistory()}>
+            {historyLoadingMore ? "正在加载…" : historyError ? "重试加载" : "加载更多"}
+          </button>
+        )}
+        {!nextHistoryCursor && historyError && historyItems.length === 0 && (
+          <button className="ai-history-more" type="button" disabled={historyLoading} onClick={retryHistory}>
+            {historyLoading ? "正在重试…" : "重试历史"}
+          </button>
+        )}
+      </section>
+
+      {reportError && <div className="ai-report-load-error" role="alert"><strong>报告读取失败</strong><p>{reportError}</p></div>}
+
       {result && <AiResearchReport result={result} />}
     </main>
   );
@@ -223,7 +449,7 @@ function AiResearchReport({ result }: { result: AiResearchResult }) {
   return (
     <section className="ai-report" aria-labelledby="ai-report-heading">
       <header>
-        <div><p className="section-kicker">02 · PORTFOLIO DECISION</p><h2 id="ai-report-heading">组合经理结论</h2><p>{result.ticker} · {result.analysis_date} · 深度 {result.depth}</p></div>
+        <div><p className="section-kicker">03 · PORTFOLIO DECISION</p><h2 id="ai-report-heading">组合经理结论</h2><p>{result.ticker} · {result.analysis_date} · 深度 {result.depth}</p></div>
         <span className="ai-signal">{result.signal}</span>
       </header>
       <pre className="ai-final-decision">{result.final_decision}</pre>
