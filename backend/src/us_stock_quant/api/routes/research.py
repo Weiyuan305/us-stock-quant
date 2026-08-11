@@ -10,13 +10,17 @@ from us_stock_quant.api.schemas import (
     SignalCreateRequest,
 )
 from us_stock_quant.application.container import Container
+from us_stock_quant.domain.models import DataMode
 
 router = APIRouter(prefix="/api/v1/research", tags=["research"])
 
 
 @router.get("/factors")
-def factors(container: Container = Depends(get_container)) -> dict[str, object]:
-    return {"items": container.research.factor_studies()}
+def factors(
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return {"items": container.research.factor_studies(mode)}
 
 
 @router.post("/factors", status_code=202, response_model=RunAccepted)
@@ -26,14 +30,18 @@ def create_factor(
 ) -> RunAccepted:
     return RunAccepted(
         run_id=container.runs.submit(
-            "factor_study", lambda: container.research.create_factor_study(request.factor)
+            "factor_study",
+            lambda: container.research.create_factor_study(request.factor, mode=request.mode),
         )
     )
 
 
 @router.get("/experiments")
-def experiments(container: Container = Depends(get_container)) -> dict[str, object]:
-    return {"items": container.research.experiments()}
+def experiments(
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return {"items": container.research.experiments(mode)}
 
 
 @router.post("/experiments", status_code=202, response_model=RunAccepted)
@@ -43,7 +51,8 @@ def create_experiment(
 ) -> RunAccepted:
     return RunAccepted(
         run_id=container.runs.submit(
-            "experiment", lambda: container.research.create_experiment(request.name)
+            "experiment",
+            lambda: container.research.create_experiment(request.name, mode=request.mode),
         )
     )
 
@@ -72,8 +81,11 @@ def add_experiment_note(
 
 
 @router.get("/signals")
-def signals(container: Container = Depends(get_container)) -> dict[str, object]:
-    return {"batches": container.research.signals()}
+def signals(
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return {"batches": container.research.signals(mode)}
 
 
 @router.post("/signals", status_code=202, response_model=RunAccepted)

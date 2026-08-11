@@ -10,8 +10,11 @@ router = APIRouter(prefix="/api/v1/portfolio", tags=["portfolio"])
 
 
 @router.get("/default")
-def default(container: Container = Depends(get_container)) -> dict[str, object]:
-    return {"portfolio": container.portfolios.default()}
+def default(
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return {"portfolio": container.portfolios.default(mode)}
 
 
 @router.post("/import", status_code=201)

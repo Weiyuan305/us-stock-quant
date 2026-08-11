@@ -58,6 +58,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.container = container
+    app.state.auto_seed_demo = auto_seed
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
@@ -72,7 +73,7 @@ def create_app(
     return app
 
 
-app = create_app(auto_seed=True)
+app = create_app(auto_seed=False)
 
 
 def run() -> None:

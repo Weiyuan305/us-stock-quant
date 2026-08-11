@@ -45,7 +45,7 @@ def _parser() -> argparse.ArgumentParser:
     refresh.add_argument("--years", type=int, default=10)
     for name in ("screen", "backtest"):
         action = commands.add_parser(name)
-        action.add_argument("--mode", choices=[item.value for item in DataMode], default="demo")
+        action.add_argument("--mode", choices=[item.value for item in DataMode], default="live")
     serve = commands.add_parser("serve", help="run the API server")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -97,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "serve":
         uvicorn.run(
-            create_app(runtime_path=runtime, auto_seed=True), host=args.host, port=args.port
+            create_app(runtime_path=runtime, auto_seed=False), host=args.host, port=args.port
         )
         return 0
 

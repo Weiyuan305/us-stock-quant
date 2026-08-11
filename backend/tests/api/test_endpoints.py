@@ -2,6 +2,9 @@ from fastapi.testclient import TestClient
 
 from us_stock_quant.api.schemas import (
     BacktestCreateRequest,
+    ExperimentCreateRequest,
+    FactorStudyCreateRequest,
+    PortfolioImportRequest,
     RefreshRequest,
     ScreeningCreateRequest,
     SignalCreateRequest,
@@ -13,7 +16,16 @@ def test_product_write_requests_default_to_live_mode() -> None:
     assert RefreshRequest().mode is DataMode.LIVE
     assert ScreeningCreateRequest().mode is DataMode.LIVE
     assert BacktestCreateRequest().mode is DataMode.LIVE
+    assert FactorStudyCreateRequest().mode is DataMode.LIVE
+    assert ExperimentCreateRequest().mode is DataMode.LIVE
     assert SignalCreateRequest().mode is DataMode.LIVE
+    assert (
+        PortfolioImportRequest(
+            name="Live Portfolio",
+            positions=[{"ticker": "AAPL", "shares": 1}],
+        ).mode
+        is DataMode.LIVE
+    )
 
 
 def test_demo_system_market_screening_and_stock_endpoints(client: TestClient) -> None:
@@ -47,6 +59,7 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
         "/api/v1/portfolio/import",
         json={
             "name": "My Research Portfolio",
+            "mode": "demo",
             "positions": [
                 {"ticker": "AAPL", "shares": 10, "cost_basis": 150},
                 {"ticker": "MSFT", "shares": 8, "cost_basis": 300},
@@ -57,6 +70,10 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     assert imported.status_code == 201
     portfolio_id = imported.json()["id"]
     assert imported.json()["invalid_tickers"] == ["INVALID"]
+    assert client.get("/api/v1/portfolio/default").json()["portfolio"] is None
+    assert (
+        client.get("/api/v1/portfolio/default?mode=demo").json()["portfolio"]["id"] == portfolio_id
+    )
 
     analysis = client.get(f"/api/v1/portfolio/{portfolio_id}/analysis")
     assert analysis.status_code == 200
@@ -76,8 +93,12 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     assert client.get(f"/api/v1/backtests/{backtest_id}/equity").json()["points"]
     assert client.get(f"/api/v1/backtests/{backtest_id}/trades").json()["trades"]
 
-    factor_run = client.post("/api/v1/research/factors", json={"factor": "momentum"})
-    experiment_run = client.post("/api/v1/research/experiments", json={"name": "Baseline Review"})
+    factor_run = client.post(
+        "/api/v1/research/factors", json={"factor": "momentum", "mode": "demo"}
+    )
+    experiment_run = client.post(
+        "/api/v1/research/experiments", json={"name": "Baseline Review", "mode": "demo"}
+    )
     signal_run = client.post("/api/v1/research/signals", json={"mode": "demo"})
     for response in (factor_run, experiment_run, signal_run):
         assert response.status_code == 202
@@ -85,8 +106,12 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
             client.get(f"/api/v1/runs/{response.json()['run_id']}").json()["state"] == "succeeded"
         )
 
-    assert client.get("/api/v1/research/factors").json()["items"]
-    experiments = client.get("/api/v1/research/experiments").json()["items"]
+    assert client.get("/api/v1/backtests").json()["items"] == []
+    assert client.get("/api/v1/backtests?mode=demo").json()["items"]
+    assert client.get("/api/v1/research/factors").json()["items"] == []
+    assert client.get("/api/v1/research/factors?mode=demo").json()["items"]
+    assert client.get("/api/v1/research/experiments").json()["items"] == []
+    experiments = client.get("/api/v1/research/experiments?mode=demo").json()["items"]
     assert experiments
     experiment_id = experiments[0]["id"]
     note = client.post(
@@ -96,7 +121,8 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     assert note.status_code == 201
     notes = client.get(f"/api/v1/research/experiments/{experiment_id}/notes")
     assert notes.json()["items"][0]["content"].startswith("Review holdout")
-    assert client.get("/api/v1/research/signals").json()["batches"]
+    assert client.get("/api/v1/research/signals").json()["batches"] == []
+    assert client.get("/api/v1/research/signals?mode=demo").json()["batches"]
 
 
 def test_openapi_exposes_every_required_route(client: TestClient) -> None:

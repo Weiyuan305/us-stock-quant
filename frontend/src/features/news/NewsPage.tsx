@@ -3,6 +3,7 @@ import type {
   NewsEventDetail as NewsEventDetailData,
   NewsEventPage,
   NewsEventSummary,
+  NewsSnapshotSummary,
   NewsStatus,
 } from "../../api/contracts";
 import { useApi } from "../../app/ApiProvider";
@@ -164,6 +165,7 @@ export function NewsPage() {
   const [paginationLoading, setPaginationLoading] = useState(false);
   const [paginationError, setPaginationError] = useState<string | null>(null);
   const [status, setStatus] = useState<NewsStatus | null>(null);
+  const [snapshot, setSnapshot] = useState<NewsSnapshotSummary | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
   const [statusError, setStatusError] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -224,6 +226,7 @@ export function NewsPage() {
       const page = await api.newsEvents(filtersFor(filter), controller.signal);
       if (!controller.signal.aborted && sequence === listSequenceRef.current && mountedRef.current) {
         setEvents(sortEvents(page.items));
+        setSnapshot(page.snapshot);
         setNextCursor(page.next_cursor);
         setLoadedFilter(filter);
         setHasListSuccess(true);
@@ -276,6 +279,7 @@ export function NewsPage() {
       }, controller.signal);
       if (!controller.signal.aborted && sequence === listSequenceRef.current && mountedRef.current) {
         setEvents((current) => appendUnique(current, page.items));
+        setSnapshot(page.snapshot);
         setNextCursor(page.next_cursor);
       }
     } catch (error) {
@@ -397,7 +401,12 @@ export function NewsPage() {
             {paginationError ? <p className="news-inline-error" role="alert">{paginationError}</p> : null}
           </section>
 
-          <NewsStatusRail events={events} status={status} statusUnavailable={statusError} />
+          <NewsStatusRail
+            events={events}
+            snapshot={snapshot}
+            status={status}
+            statusUnavailable={statusError}
+          />
         </div>
       )}
 

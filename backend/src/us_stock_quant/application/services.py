@@ -109,7 +109,7 @@ class DataService:
         return self.live_coordinator.refresh(years=years)
 
     def active_snapshot(self, mode: DataMode | None = None) -> SnapshotRef:
-        modes = [mode] if mode else [DataMode.DEMO, DataMode.LIVE]
+        modes = [mode] if mode else [DataMode.LIVE, DataMode.DEMO]
         with UnitOfWork(self.database) as unit:
             for candidate in modes:
                 snapshot = unit.snapshots.get_active(candidate)
@@ -471,11 +471,12 @@ class PortfolioService:
             "invalid_tickers": invalid,
         }
 
-    def default(self) -> dict[str, Any] | None:
+    def default(self, mode: DataMode | None = None) -> dict[str, Any] | None:
         with self.database.session_factory() as session:
-            portfolio = session.scalar(
-                select(PortfolioORM).order_by(PortfolioORM.updated_at.desc()).limit(1)
-            )
+            statement = select(PortfolioORM)
+            if mode is not None:
+                statement = statement.where(PortfolioORM.mode == mode.value)
+            portfolio = session.scalar(statement.order_by(PortfolioORM.updated_at.desc()).limit(1))
             if portfolio is None:
                 return None
             positions = session.scalars(
@@ -671,11 +672,12 @@ class BacktestService:
                 "created_at": row.created_at,
             }
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, mode: DataMode | None = None) -> list[dict[str, Any]]:
         with self.database.session_factory() as session:
-            rows = session.scalars(
-                select(BacktestORM).order_by(BacktestORM.created_at.desc())
-            ).all()
+            statement = select(BacktestORM)
+            if mode is not None:
+                statement = statement.where(BacktestORM.mode == mode.value)
+            rows = session.scalars(statement.order_by(BacktestORM.created_at.desc())).all()
             return [self.get(row.id) for row in rows if self.get(row.id) is not None]  # type: ignore[misc]
 
     def equity(self, backtest_id: str) -> list[dict[str, Any]] | None:
@@ -732,8 +734,13 @@ class ResearchService:
         self.screenings = screenings
         self.backtests = backtests
 
-    def create_factor_study(self, factor: str = "momentum") -> str:
-        snapshot = self.data.active_snapshot()
+    def create_factor_study(
+        self,
+        factor: str = "momentum",
+        *,
+        mode: DataMode | None = None,
+    ) -> str:
+        snapshot = self.data.active_snapshot(mode)
         bars = self.data.read_frame("bars", snapshot.mode)
         pivot = bars.pivot(index="session", columns="ticker", values="adjusted_close").sort_index()
         month_ends = pivot.groupby(pd.to_datetime(pivot.index).to_period("M")).tail(1).index
@@ -789,11 +796,12 @@ class ResearchService:
             )
         return study_id
 
-    def factor_studies(self) -> list[dict[str, Any]]:
+    def factor_studies(self, mode: DataMode | None = None) -> list[dict[str, Any]]:
         with self.database.session_factory() as session:
-            rows = session.scalars(
-                select(FactorStudyORM).order_by(FactorStudyORM.created_at.desc())
-            ).all()
+            statement = select(FactorStudyORM)
+            if mode is not None:
+                statement = statement.where(FactorStudyORM.mode == mode.value)
+            rows = session.scalars(statement.order_by(FactorStudyORM.created_at.desc())).all()
             return [
                 {
                     "id": row.id,
@@ -807,9 +815,9 @@ class ResearchService:
                 for row in rows
             ]
 
-    def create_experiment(self, name: str) -> str:
-        snapshot = self.data.active_snapshot()
-        backtests = self.backtests.list()
+    def create_experiment(self, name: str, *, mode: DataMode | None = None) -> str:
+        snapshot = self.data.active_snapshot(mode)
+        backtests = self.backtests.list(snapshot.mode)
         backtest_id = backtests[0]["id"] if backtests else self.backtests.create(snapshot.mode)
         backtest = self.backtests.get(str(backtest_id))
         assert backtest is not None
@@ -829,11 +837,12 @@ class ResearchService:
             unit.commit()
         return experiment_id
 
-    def experiments(self) -> list[dict[str, Any]]:
+    def experiments(self, mode: DataMode | None = None) -> list[dict[str, Any]]:
         with self.database.session_factory() as session:
-            rows = session.scalars(
-                select(ExperimentORM).order_by(ExperimentORM.created_at.desc())
-            ).all()
+            statement = select(ExperimentORM)
+            if mode is not None:
+                statement = statement.where(ExperimentORM.mode == mode.value)
+            rows = session.scalars(statement.order_by(ExperimentORM.created_at.desc())).all()
             return [
                 {
                     "id": row.id,
@@ -935,11 +944,12 @@ class ResearchService:
             )
         return batch_id
 
-    def signals(self) -> list[dict[str, Any]]:
+    def signals(self, mode: DataMode | None = None) -> list[dict[str, Any]]:
         with self.database.session_factory() as session:
-            batches = session.scalars(
-                select(SignalBatchORM).order_by(SignalBatchORM.created_at.desc())
-            ).all()
+            statement = select(SignalBatchORM)
+            if mode is not None:
+                statement = statement.where(SignalBatchORM.mode == mode.value)
+            batches = session.scalars(statement.order_by(SignalBatchORM.created_at.desc())).all()
             result = []
             for batch in batches:
                 signals = session.scalars(

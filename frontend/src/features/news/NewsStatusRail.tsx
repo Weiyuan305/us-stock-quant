@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type {
   NewsEventSummary,
   NewsProviderState,
+  NewsSnapshotSummary,
   NewsSourceStateSummary,
   NewsStatus,
 } from "../../api/contracts";
@@ -58,16 +59,20 @@ function sourceHealthInitiallyMobile(): boolean {
 
 export function NewsStatusRail({
   events,
+  snapshot,
   status,
   statusUnavailable = false,
 }: {
   events: NewsEventSummary[];
+  snapshot: NewsSnapshotSummary | null;
   status: NewsStatus | null;
   statusUnavailable?: boolean;
 }) {
   const holdings = uniqueAffected(events, "holding");
   const top30 = uniqueAffected(events, "top30");
-  const trackedHoldings = status?.last_successful_snapshot?.holding_count ?? 0;
+  const trackedHoldings = snapshot?.holding_count
+    ?? status?.last_successful_snapshot?.holding_count
+    ?? 0;
   const [isMobile, setIsMobile] = useState(sourceHealthInitiallyMobile);
   const [sourceHealthOpen, setSourceHealthOpen] = useState(false);
 

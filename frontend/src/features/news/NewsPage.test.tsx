@@ -513,6 +513,18 @@ describe("NewsPage rail, pagination, and refresh", () => {
     expect(screen.getByText("marketaux")).toBeVisible();
   });
 
+  it("shows the current list snapshot holding count instead of an older status snapshot", async () => {
+    renderNews(makeClient({
+      newsStatus: vi.fn(async () => ({
+        ...healthyStatus,
+        last_successful_snapshot: { ...snapshot, holding_count: 1 },
+      })),
+    } as Partial<ApiClient>));
+
+    expect(await screen.findByText(/已跟踪持仓 4 只/)).toBeVisible();
+    expect(screen.queryByText(/已跟踪持仓 1 只/)).not.toBeInTheDocument();
+  });
+
   it("labels all configured unavailable providers as unavailable", async () => {
     const view = renderNews(makeClient({
       newsStatus: vi.fn(async () => ({

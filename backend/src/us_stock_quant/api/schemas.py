@@ -30,7 +30,7 @@ class PositionInput(BaseModel):
 class PortfolioImportRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     positions: list[PositionInput] = Field(min_length=1, max_length=200)
-    mode: DataMode | None = None
+    mode: DataMode = DataMode.LIVE
 
 
 class BacktestCreateRequest(BaseModel):
@@ -41,10 +41,12 @@ class BacktestCreateRequest(BaseModel):
 
 class FactorStudyCreateRequest(BaseModel):
     factor: str = Field(default="momentum", min_length=1, max_length=80)
+    mode: DataMode = DataMode.LIVE
 
 
 class ExperimentCreateRequest(BaseModel):
     name: str = Field(default="Price Baseline", min_length=1, max_length=120)
+    mode: DataMode = DataMode.LIVE
 
 
 class ResearchNoteCreateRequest(BaseModel):

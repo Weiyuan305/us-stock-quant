@@ -792,13 +792,36 @@ describe("ApiClient", () => {
     const client = new ApiClient("", fetcher);
 
     void client.createBacktest();
+    void client.createFactorStudy();
+    void client.createExperiment("Live Review");
     void client.createSignals();
 
     expect(client.getMode()).toBe("live");
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(4);
     expect(fetcher.mock.calls.map((call) => JSON.parse(String(call[1]?.body)))).toEqual([
       { mode: "live" },
+      { factor: "momentum", mode: "live" },
+      { name: "Live Review", mode: "live" },
       { mode: "live" },
+    ]);
+  });
+
+  it("uses live mode for every research and portfolio history read", () => {
+    const fetcher = vi.fn((_input: RequestInfo | URL, _init?: RequestInit) => new Promise<Response>(() => undefined));
+    const client = new ApiClient("", fetcher);
+
+    void client.defaultPortfolio();
+    void client.backtests();
+    void client.factorStudies();
+    void client.experiments();
+    void client.signals();
+
+    expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
+      "/api/v1/portfolio/default?mode=live",
+      "/api/v1/backtests?mode=live",
+      "/api/v1/research/factors?mode=live",
+      "/api/v1/research/experiments?mode=live",
+      "/api/v1/research/signals?mode=live",
     ]);
   });
 

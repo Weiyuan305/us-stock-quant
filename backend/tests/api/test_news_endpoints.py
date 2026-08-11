@@ -25,11 +25,14 @@ def test_news_list_filters_and_returns_opaque_cursor(client: TestClient) -> None
 def test_news_read_endpoints_default_to_live_mode(client: TestClient) -> None:
     events = client.get("/api/v1/news/events?limit=1")
     status = client.get("/api/v1/news/status")
+    runs = client.get("/api/v1/news/runs")
 
     assert events.status_code == 200
     assert events.json()["snapshot"]["mode"] == "live"
     assert status.status_code == 200
     assert status.json()["mode"] == "live"
+    assert runs.status_code == 200
+    assert all(item["mode"] == "live" for item in runs.json()["items"])
 
 
 def test_news_refresh_request_defaults_to_live_mode() -> None:

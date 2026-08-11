@@ -1049,22 +1049,22 @@ export class ApiClient {
     );
   }
   stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(this.modePath(`/api/v1/stocks/${ticker}/factors`), { signal }); }
-  defaultPortfolio(signal?: AbortSignal) { return this.request<{ portfolio: PortfolioInput | null }>("/api/v1/portfolio/default", { signal }); }
+  defaultPortfolio(signal?: AbortSignal) { return this.request<{ portfolio: PortfolioInput | null }>(this.modePath("/api/v1/portfolio/default"), { signal }); }
   importPortfolio(input: PortfolioInput) {
     return this.post<{ id: string; name: string; mode: DataMode; invalid_tickers: string[] }>("/api/v1/portfolio/import", { ...input, mode: this.dataMode });
   }
   portfolioAnalysis(id: string, signal?: AbortSignal) { return this.request<PortfolioAnalysis>(this.modePath(`/api/v1/portfolio/${id}/analysis`), { signal }); }
   run(id: string) { return this.request<Run>(`/api/v1/runs/${id}`); }
   createBacktest(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/backtests", { mode }); }
-  backtests(signal?: AbortSignal) { return this.request<{ items: BacktestSummary[] }>("/api/v1/backtests", { signal }); }
+  backtests(signal?: AbortSignal) { return this.request<{ items: BacktestSummary[] }>(this.modePath("/api/v1/backtests"), { signal }); }
   backtestEquity(id: string, signal?: AbortSignal) { return this.request<{ points: EquityPoint[] }>(`/api/v1/backtests/${id}/equity`, { signal }); }
-  factorStudies(signal?: AbortSignal) { return this.request<{ items: FactorStudy[] }>("/api/v1/research/factors", { signal }); }
-  createFactorStudy(factor = "momentum") { return this.accepted("/api/v1/research/factors", { factor }); }
-  experiments(signal?: AbortSignal) { return this.request<{ items: Experiment[] }>("/api/v1/research/experiments", { signal }); }
-  createExperiment(name: string) { return this.accepted("/api/v1/research/experiments", { name }); }
+  factorStudies(signal?: AbortSignal) { return this.request<{ items: FactorStudy[] }>(this.modePath("/api/v1/research/factors"), { signal }); }
+  createFactorStudy(factor = "momentum") { return this.accepted("/api/v1/research/factors", { factor, mode: this.dataMode }); }
+  experiments(signal?: AbortSignal) { return this.request<{ items: Experiment[] }>(this.modePath("/api/v1/research/experiments"), { signal }); }
+  createExperiment(name: string) { return this.accepted("/api/v1/research/experiments", { name, mode: this.dataMode }); }
   experimentNotes(id: string, signal?: AbortSignal) { return this.request<{ items: ResearchNote[] }>(`/api/v1/research/experiments/${id}/notes`, { signal }); }
   addExperimentNote(id: string, content: string) { return this.post<ResearchNote>(`/api/v1/research/experiments/${id}/notes`, { content }); }
-  signals(signal?: AbortSignal) { return this.request<{ batches: SignalBatch[] }>("/api/v1/research/signals", { signal }); }
+  signals(signal?: AbortSignal) { return this.request<{ batches: SignalBatch[] }>(this.modePath("/api/v1/research/signals"), { signal }); }
   createSignals(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/research/signals", { mode }); }
 }
 

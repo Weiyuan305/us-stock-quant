@@ -4,6 +4,7 @@ from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import BacktestCreateRequest, RunAccepted
 from us_stock_quant.application.container import Container
+from us_stock_quant.domain.models import DataMode
 
 router = APIRouter(prefix="/api/v1/backtests", tags=["backtests"])
 
@@ -24,8 +25,11 @@ def create(
 
 
 @router.get("")
-def list_backtests(container: Container = Depends(get_container)) -> dict[str, object]:
-    return {"items": container.backtests.list()}
+def list_backtests(
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    return {"items": container.backtests.list(mode)}
 
 
 @router.get("/{backtest_id}")

@@ -12,22 +12,27 @@ export function ResearchPage() {
     const [signals, experiments, factors, backtests] = await Promise.all([
       api.signals(signal), api.experiments(signal), api.factorStudies(signal), api.backtests(signal),
     ]);
-    const backtest = backtests.items[0];
+    const mode = api.getMode();
+    const liveSignals = signals.batches.filter((item) => item.mode === mode);
+    const liveExperiments = experiments.items.filter((item) => item.mode === mode);
+    const liveFactors = factors.items.filter((item) => item.mode === mode);
+    const liveBacktests = backtests.items.filter((item) => item.mode === mode);
+    const backtest = liveBacktests[0];
     const [equity, notes] = await Promise.all([
       backtest ? api.backtestEquity(backtest.id, signal).then((response) => response.points) : Promise.resolve([]),
-      experiments.items[0] ? api.experimentNotes(experiments.items[0].id, signal).then((response) => response.items) : Promise.resolve([]),
+      liveExperiments[0] ? api.experimentNotes(liveExperiments[0].id, signal).then((response) => response.items) : Promise.resolve([]),
     ]);
-    return { signals: signals.batches, experiments: experiments.items, factors: factors.items, backtest, equity, notes };
+    return { signals: liveSignals, experiments: liveExperiments, factors: liveFactors, backtest, equity, notes };
   }, [api]);
   const remote = useRemote(load, [load]);
   const [working, setWorking] = useState<string | null>(null);
   const run = async (kind: "signals" | "experiment" | "factor" | "backtest") => {
     setWorking(kind);
     try {
-      if (kind === "signals") await api.createSignals("demo");
+      if (kind === "signals") await api.createSignals();
       if (kind === "experiment") await api.createExperiment("Price Baseline Review");
       if (kind === "factor") await api.createFactorStudy("momentum");
-      if (kind === "backtest") await api.createBacktest("demo");
+      if (kind === "backtest") await api.createBacktest();
       remote.reload();
     } finally { setWorking(null); }
   };

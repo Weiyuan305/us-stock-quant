@@ -80,7 +80,7 @@ def status(
 
 @router.get("/runs", response_model=NewsRunListResponse)
 def runs(
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:

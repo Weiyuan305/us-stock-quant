@@ -32,7 +32,7 @@ export function FactorLab({ studies, backtest, equity }: { studies: FactorStudy[
         <div className="section-heading"><div><p className="section-kicker">PRICE-ONLY BASELINE</p><h3>回测可信度</h3></div><span className="status-chip">月末信号 · 次日开盘</span></div>
         <EquityCurve points={equity} />
         <div className="backtest-metrics"><span><small>策略 CAGR</small><strong>{pct(full.cagr)}</strong></span><span><small>基准 CAGR</small><strong>{pct(benchmark.cagr)}</strong></span><span><small>Sharpe</small><strong>{metric(full.sharpe)}</strong></span><span><small>最大回撤</small><strong>{pct(full.maximum_drawdown)}</strong></span><span><small>交易成本</small><strong>{pct(full.costs)}</strong></span><span><small>换手</small><strong>{pct(full.turnover)}</strong></span></div>
-        <div className="credibility-grid"><p><strong>基准</strong>SPY 总收益路径</p><p><strong>成交假设</strong>信号后下一交易日开盘</p><p><strong>费用</strong>{String(backtest?.parameters.cost_bps ?? 15)} bps 单边</p><p><strong>股票池覆盖</strong>演示池 60 只高流动性美股</p><p className="negative"><strong>退市历史缺失</strong>当前免费源不含完整退市证券，可能产生幸存者偏差。</p><p><strong>分段</strong>开发集与样本外独立展示</p></div>
+        <div className="credibility-grid"><p><strong>基准</strong>SPY 总收益路径</p><p><strong>成交假设</strong>信号后下一交易日开盘</p><p><strong>费用</strong>{String(backtest?.parameters.cost_bps ?? 15)} bps 单边</p><p><strong>股票池覆盖</strong>当前真实数据快照</p><p className="negative"><strong>退市历史缺失</strong>当前免费源不含完整退市证券，可能产生幸存者偏差。</p><p><strong>分段</strong>开发集与样本外独立展示</p></div>
       </article>
     </section>
   );
