@@ -23,7 +23,7 @@ def not_found(ticker: str) -> ApiError:
 @router.get("/{ticker}")
 def detail(
     ticker: str,
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     try:
@@ -36,7 +36,7 @@ def detail(
 def bars(
     ticker: str,
     range_name: Literal["1m", "3m", "6m", "1y", "5y", "max"] = Query("1y", alias="range"),
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     try:
@@ -48,7 +48,7 @@ def bars(
 @router.get("/{ticker}/factors")
 def factors(
     ticker: str,
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     try:

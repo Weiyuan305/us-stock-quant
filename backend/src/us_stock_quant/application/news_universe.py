@@ -281,7 +281,7 @@ class NewsUniverseService:
 
         holdings: set[str] = set()
         if self.portfolio is not None:
-            portfolio = self.portfolio.default()
+            portfolio = self.portfolio.default(mode)
             if isinstance(portfolio, dict) and portfolio.get("mode") == mode.value:
                 positions = portfolio.get("positions")
                 if isinstance(positions, list):

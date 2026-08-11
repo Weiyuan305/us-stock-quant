@@ -35,7 +35,7 @@ def import_portfolio(
 @router.get("/{portfolio_id}/analysis")
 def analysis(
     portfolio_id: str,
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     result = container.portfolios.analysis(portfolio_id, mode=mode)

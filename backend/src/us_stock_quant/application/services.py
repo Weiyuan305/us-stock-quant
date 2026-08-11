@@ -109,7 +109,7 @@ class DataService:
         return self.live_coordinator.refresh(years=years)
 
     def active_snapshot(self, mode: DataMode | None = None) -> SnapshotRef:
-        modes = [mode] if mode else [DataMode.LIVE, DataMode.DEMO]
+        modes = [mode or DataMode.LIVE]
         with UnitOfWork(self.database) as unit:
             for candidate in modes:
                 snapshot = unit.snapshots.get_active(candidate)

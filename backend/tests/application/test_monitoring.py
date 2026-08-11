@@ -1,8 +1,10 @@
 from us_stock_quant.application.monitoring import MonitoringUniverseService
+from us_stock_quant.domain.models import DataMode
 
 
 class FakePortfolios:
-    def default(self):  # type: ignore[no-untyped-def]
+    def default(self, mode):  # type: ignore[no-untyped-def]
+        assert mode is DataMode.LIVE
         return {
             "positions": [
                 {"ticker": "AAPL", "shares": 10, "cost_basis": 200},
@@ -12,7 +14,8 @@ class FakePortfolios:
 
 
 class FakeScreenings:
-    def latest(self):  # type: ignore[no-untyped-def]
+    def latest(self, mode):  # type: ignore[no-untyped-def]
+        assert mode is DataMode.LIVE
         return {
             "rows": [
                 {"ticker": "MSFT", "rank": 1, "eligible": True},

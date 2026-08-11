@@ -11,7 +11,7 @@ router = APIRouter(prefix="/api/v1/screenings", tags=["screenings"])
 
 @router.get("/latest")
 def latest(
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     return container.screenings.latest(mode)

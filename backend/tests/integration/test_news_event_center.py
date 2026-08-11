@@ -148,11 +148,14 @@ def test_offline_demo_exposes_six_filterable_events_and_auditable_detail(
 
         assert result.status is NewsRunStatus.SUCCEEDED
         assert len(all_events["items"]) == 6
-        assert container.news.list_events(
-            mode=DataMode.DEMO,
-            official_only=True,
-            limit=50,
-        )["items"] == []
+        assert (
+            container.news.list_events(
+                mode=DataMode.DEMO,
+                official_only=True,
+                limit=50,
+            )["items"]
+            == []
+        )
 
         aapl = next(
             event
@@ -272,8 +275,9 @@ def test_news_refresh_cannot_mutate_quant_research_portfolio_signals_or_orders(
         portfolio = container.portfolios.import_portfolio(
             "Acceptance Portfolio",
             [{"ticker": "AAPL", "shares": 10.0, "cost_basis": 180.0}],
+            mode=DataMode.DEMO,
         )
-        container.research.create_factor_study("momentum")
+        container.research.create_factor_study("momentum", mode=DataMode.DEMO)
         container.research.create_signals(DataMode.DEMO)
         ticker = screening["rows"][0]["ticker"]
         before = {

@@ -29,25 +29,25 @@ def test_product_write_requests_default_to_live_mode() -> None:
 
 
 def test_demo_system_market_screening_and_stock_endpoints(client: TestClient) -> None:
-    status = client.get("/api/v1/data/status")
+    status = client.get("/api/v1/data/status?mode=demo")
     assert status.status_code == 200
     assert status.json()["mode"] == "demo"
     assert status.json()["state"] == "fresh"
 
-    market = client.get("/api/v1/market/overview")
+    market = client.get("/api/v1/market/overview?mode=demo")
     assert market.status_code == 200
     assert 0 <= market.json()["regime"]["score"] <= 100
 
-    screening = client.get("/api/v1/screenings/latest")
+    screening = client.get("/api/v1/screenings/latest?mode=demo")
     assert screening.status_code == 200
     payload = screening.json()
     assert payload["eligible_count"] >= 40
     assert sum(row["status"] == "candidate" for row in payload["rows"]) == 20
 
     ticker = next(row["ticker"] for row in payload["rows"] if row["eligible"])
-    detail = client.get(f"/api/v1/stocks/{ticker}")
-    bars = client.get(f"/api/v1/stocks/{ticker}/bars?range=1y")
-    factors = client.get(f"/api/v1/stocks/{ticker}/factors")
+    detail = client.get(f"/api/v1/stocks/{ticker}?mode=demo")
+    bars = client.get(f"/api/v1/stocks/{ticker}/bars?range=1y&mode=demo")
+    factors = client.get(f"/api/v1/stocks/{ticker}/factors?mode=demo")
     assert detail.status_code == bars.status_code == factors.status_code == 200
     assert detail.json()["ticker"] == ticker
     assert len(bars.json()["bars"]) >= 200
@@ -75,7 +75,7 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
         client.get("/api/v1/portfolio/default?mode=demo").json()["portfolio"]["id"] == portfolio_id
     )
 
-    analysis = client.get(f"/api/v1/portfolio/{portfolio_id}/analysis")
+    analysis = client.get(f"/api/v1/portfolio/{portfolio_id}/analysis?mode=demo")
     assert analysis.status_code == 200
     assert analysis.json()["volatility"] >= 0
     assert analysis.json()["actions"]
@@ -157,3 +157,21 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/research/experiments/{experiment_id}/notes",
         "/api/v1/research/signals",
     }
+
+
+def test_public_product_read_modes_default_to_live(client: TestClient) -> None:
+    schema = client.get("/openapi.json").json()
+    operations = (
+        ("/api/v1/data/status", "get"),
+        ("/api/v1/market/overview", "get"),
+        ("/api/v1/screenings/latest", "get"),
+        ("/api/v1/stocks/{ticker}", "get"),
+        ("/api/v1/stocks/{ticker}/bars", "get"),
+        ("/api/v1/stocks/{ticker}/factors", "get"),
+        ("/api/v1/portfolio/{portfolio_id}/analysis", "get"),
+    )
+
+    for path, method in operations:
+        parameters = schema["paths"][path][method]["parameters"]
+        mode = next(item for item in parameters if item["name"] == "mode")
+        assert mode["schema"]["default"] == "live"

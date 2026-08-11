@@ -16,7 +16,7 @@ def health() -> dict[str, str]:
 
 @router.get("/data/status")
 def data_status(
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     return container.data.status(mode)

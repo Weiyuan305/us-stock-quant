@@ -143,6 +143,7 @@ def test_existing_portfolio_can_be_analyzed_with_the_selected_live_snapshot(
         imported = container.portfolios.import_portfolio(
             "Existing Portfolio",
             [{"ticker": "AAPL", "shares": 1.0, "cost_basis": 300.0}],
+            mode=DataMode.DEMO,
         )
         assert imported["mode"] == "demo"
 

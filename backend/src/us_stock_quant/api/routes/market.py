@@ -9,7 +9,7 @@ router = APIRouter(prefix="/api/v1/market", tags=["market"])
 
 @router.get("/overview")
 def overview(
-    mode: DataMode | None = None,
+    mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     return container.market.overview(mode)

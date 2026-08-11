@@ -113,15 +113,19 @@ def _universe_frame(count: int = 60) -> pd.DataFrame:
 
 def test_universe_uses_every_latest_screening_row_not_only_top30() -> None:
     repository = _Repository()
+    portfolio_modes: list[DataMode] = []
     service = NewsUniverseService(
         _Screenings(_screening_payload()),
         _Data(_universe_frame()),
         repository,
         portfolio=SimpleNamespace(
-            default=lambda: {
-                "mode": "live",
-                "positions": [{"ticker": "T001"}, {"ticker": "T060"}],
-            }
+            default=lambda mode: (
+                portfolio_modes.append(mode)
+                or {
+                    "mode": "live",
+                    "positions": [{"ticker": "T001"}, {"ticker": "T060"}],
+                }
+            )
         ),
         cik_by_ticker={"T060": "999"},
         clock=lambda: NOW,
@@ -130,6 +134,7 @@ def test_universe_uses_every_latest_screening_row_not_only_top30() -> None:
     universe = service.resolve(DataMode.LIVE)
 
     assert len(universe.identities) == 60
+    assert portfolio_modes == [DataMode.LIVE]
     assert sum(item.is_top30 for item in universe.identities) == 30
     assert universe.source_state == "latest_screening"
     assert universe.screening_id == "screen-live-1"
@@ -182,7 +187,7 @@ def test_universe_ignores_default_portfolio_from_the_wrong_mode() -> None:
         _Data(_universe_frame(2)),
         _Repository(),
         portfolio=SimpleNamespace(
-            default=lambda: {"mode": "demo", "positions": [{"ticker": "T001"}]}
+            default=lambda _mode: {"mode": "demo", "positions": [{"ticker": "T001"}]}
         ),
         clock=lambda: NOW,
     )
@@ -228,7 +233,7 @@ def test_universe_does_not_fallback_for_non_source_failures(failure_boundary: st
         identities=(UniverseSymbolRecord("AAPL", "Apple Inc.", "Technology", None, 1, True, True),),
         created_at=NOW - timedelta(days=1),
     )
-    portfolio = SimpleNamespace(default=lambda: {"mode": "live", "positions": []})
+    portfolio = SimpleNamespace(default=lambda _mode: {"mode": "live", "positions": []})
 
     def healthy_clock() -> datetime:
         return NOW
@@ -237,7 +242,7 @@ def test_universe_does_not_fallback_for_non_source_failures(failure_boundary: st
     repository = _Repository(previous)
     if failure_boundary == "portfolio":
         portfolio = SimpleNamespace(
-            default=lambda: (_ for _ in ()).throw(RuntimeError("portfolio"))
+            default=lambda _mode: (_ for _ in ()).throw(RuntimeError("portfolio"))
         )
     elif failure_boundary == "clock":
 

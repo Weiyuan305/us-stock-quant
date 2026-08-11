@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from us_stock_quant.domain.market_data import MonitoringPlan, select_monitoring_symbols
+from us_stock_quant.domain.models import DataMode
 
 
 class MonitoringUniverseService:
@@ -23,7 +24,7 @@ class MonitoringUniverseService:
     def current_plan(self) -> MonitoringPlan:
         if self.fixed_plan is not None:
             return self.fixed_plan
-        portfolio = self.portfolios.default() or {}
+        portfolio = self.portfolios.default(DataMode.LIVE) or {}
         position_weights: dict[str, float] = {}
         for position in portfolio.get("positions", []):
             shares = max(float(position.get("shares") or 0), 0)
@@ -31,12 +32,10 @@ class MonitoringUniverseService:
             position_weights[str(position["ticker"])] = shares * basis
         total = sum(position_weights.values())
         if total > 0:
-            position_weights = {
-                ticker: value / total for ticker, value in position_weights.items()
-            }
+            position_weights = {ticker: value / total for ticker, value in position_weights.items()}
 
         try:
-            screening = self.screenings.latest()
+            screening = self.screenings.latest(DataMode.LIVE)
         except KeyError:
             screening = {"rows": []}
         ranked = [

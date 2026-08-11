@@ -25,6 +25,7 @@ def _seed_news(container: Container) -> None:
     container.portfolios.import_portfolio(
         "Holding",
         [{"ticker": "AAPL", "shares": 1.0, "cost_basis": 100.0}],
+        mode=DataMode.DEMO,
     )
     container.screenings.create(DataMode.DEMO)
     container.news.refresh(mode=DataMode.DEMO, providers=("demo",))
