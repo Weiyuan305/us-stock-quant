@@ -401,10 +401,10 @@ export interface ScreeningRow {
   rank: number | null;
   status: "candidate" | "watch" | "outside" | "excluded";
   total_score: number;
-  momentum_score: number;
-  quality_score: number;
-  value_score: number;
-  risk_score: number;
+  momentum_score: number | null;
+  quality_score: number | null;
+  value_score: number | null;
+  risk_score: number | null;
   factor_coverage: number;
   positive_drivers: string[];
   risk_driver: string;

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -17,10 +18,10 @@ class ScreeningRow:
     rank: int | None
     status: ScreeningStatus
     total_score: float
-    momentum_score: float
-    quality_score: float
-    value_score: float
-    risk_score: float
+    momentum_score: float | None
+    quality_score: float | None
+    value_score: float | None
+    risk_score: float | None
     factor_coverage: float
     positive_drivers: tuple[str, ...]
     risk_driver: str
@@ -76,12 +77,24 @@ def _eligibility_reasons(row: pd.Series) -> tuple[ExclusionReason, ...]:
     return tuple(reasons)
 
 
-def _driver_labels(scores: dict[str, float]) -> tuple[tuple[str, ...], str]:
+def _optional_score(value: Any) -> float | None:
+    if pd.isna(value):
+        return None
+    score = float(value)
+    return score if math.isfinite(score) else None
+
+
+def _rounded_optional_score(value: float | None) -> float | None:
+    return None if value is None else round(value, 8)
+
+
+def _driver_labels(scores: dict[str, float | None]) -> tuple[tuple[str, ...], str]:
     names = {"momentum": "动量", "quality": "质量", "value": "估值", "risk": "风险"}
-    ordered = sorted(scores, key=lambda key: (-scores[key], key))
-    positive = tuple(f"{names[key]} {scores[key]:.0f}" for key in ordered[:2])
-    weakest = min(scores, key=lambda key: (scores[key], key))
-    return positive, f"{names[weakest]} {scores[weakest]:.0f}"
+    available = {key: value for key, value in scores.items() if value is not None}
+    ordered = sorted(available, key=lambda key: (-available[key], key))
+    positive = tuple(f"{names[key]} {available[key]:.0f}" for key in ordered[:2])
+    weakest = min(available, key=lambda key: (available[key], key))
+    return positive, f"{names[weakest]} {available[weakest]:.0f}"
 
 
 def run_screening(frame: pd.DataFrame) -> ScreeningRun:
@@ -119,7 +132,7 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
             else ScreeningStatus.OUTSIDE
         )
         group_scores = {
-            group: float(row[f"{group}_score"])
+            group: _optional_score(row[f"{group}_score"])
             for group in ("momentum", "quality", "value", "risk")
         }
         positive, risk_driver = _driver_labels(group_scores)
@@ -131,10 +144,10 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
                 rank=rank,
                 status=status,
                 total_score=round(float(row["total_score"]), 8),
-                momentum_score=round(group_scores["momentum"], 8),
-                quality_score=round(group_scores["quality"], 8),
-                value_score=round(group_scores["value"], 8),
-                risk_score=round(group_scores["risk"], 8),
+                momentum_score=_rounded_optional_score(group_scores["momentum"]),
+                quality_score=_rounded_optional_score(group_scores["quality"]),
+                value_score=_rounded_optional_score(group_scores["value"]),
+                risk_score=_rounded_optional_score(group_scores["risk"]),
                 factor_coverage=round(float(row["factor_coverage"]), 8),
                 positive_drivers=positive,
                 risk_driver=risk_driver,

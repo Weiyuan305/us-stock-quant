@@ -1,3 +1,5 @@
+import json
+
 import pandas as pd
 
 from us_stock_quant.domain.models import ScreeningStatus
@@ -71,3 +73,25 @@ def test_screening_is_stable_across_input_order_and_explains_drivers() -> None:
     assert len(first.positive_drivers) == 2
     assert first.risk_driver
     assert 0 <= first.total_score <= 100
+
+
+def test_screening_keeps_eligible_rows_with_an_explicit_missing_factor_group() -> None:
+    rows = [make_row(index) for index in range(12)]
+    rows[0] = {
+        **rows[0],
+        "ticker": "AEP",
+        "roe": None,
+        "net_margin": None,
+        "fcf_margin": None,
+        "debt_to_equity": None,
+    }
+
+    result = run_screening(pd.DataFrame(rows))
+    aep = next(row for row in result.rows if row.ticker == "AEP")
+
+    assert aep.eligible is True
+    assert aep.factor_coverage == 0.75
+    assert aep.quality_score is None
+    assert all(not driver.startswith("质量") for driver in aep.positive_drivers)
+    assert not aep.risk_driver.startswith("质量")
+    assert '"quality_score": null' in json.dumps(aep.to_dict(), allow_nan=False)
