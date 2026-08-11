@@ -2,7 +2,8 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ApiProvider } from "../../app/ApiProvider";
 import type { ApiClient } from "../../api/client";
-import { PortfolioPage } from "./PortfolioPage";
+import type { RealtimeQuote } from "../../api/contracts";
+import { deriveRealtimePortfolio, PortfolioPage } from "./PortfolioPage";
 
 const analysis = {
   portfolio_id: "portfolio-1",
@@ -59,4 +60,77 @@ it("imports editable positions and explains portfolio risk without trading contr
   }
   expect(screen.getByText(/集中度偏高/)).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /交易|下单|买入|卖出/ })).not.toBeInTheDocument();
+});
+
+const closedQuote: RealtimeQuote = {
+  ticker: "AAPL",
+  price: 308.26,
+  bid: null,
+  ask: null,
+  last_size: null,
+  market_timestamp: "2026-08-10T20:00:00Z",
+  received_at: "2026-08-11T03:37:42Z",
+  provider: "twelve-data",
+  feed: "rest-quote",
+  latency_state: "stale",
+  market_session: "closed",
+};
+
+it("uses a newer closed-session quote instead of an older daily reference", () => {
+  const result = deriveRealtimePortfolio(
+    [{ ticker: "AAPL", shares: 1, cost_basis: 333.37, reference_price: 313.33 }],
+    { AAPL: closedQuote },
+    { AAPL: 1 },
+    "2026-08-07",
+  );
+
+  expect(result.rows[0]).toMatchObject({
+    price: 308.26,
+    marketValue: 308.26,
+    source: "latest-close",
+  });
+});
+
+it("shows the latest closed quote and its real provider on the portfolio page", async () => {
+  const liveAnalysis = {
+    ...analysis,
+    session: "2026-08-07",
+    positions: [
+      { ticker: "AAPL", shares: 1, cost_basis: 333.37, reference_price: 313.33 },
+    ],
+    weights: { AAPL: 1 },
+  };
+  const client = {
+    defaultPortfolio: async () => ({
+      portfolio: {
+        id: "portfolio-1",
+        name: "我的组合",
+        mode: "demo",
+        positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
+      },
+    }),
+    portfolioAnalysis: async () => liveAnalysis,
+    providerStatus: async () => ({
+      usage_tier: "personal_research",
+      generated_at: "now",
+      providers: [{
+        provider: "alpaca",
+        role: "realtime_quotes",
+        configured: false,
+        state: "unconfigured",
+        last_success_at: null,
+        message: null,
+        usage: {},
+      }],
+    }),
+    quotes: async () => ({ quotes: [closedQuote], generated_at: "now" }),
+    alerts: async () => ({ alerts: [] }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><PortfolioPage /></ApiProvider>);
+
+  expect(await screen.findByText("$308.26")).toBeInTheDocument();
+  expect(screen.getByText("最新收盘 · Twelve Data")).toBeInTheDocument();
+  expect(screen.getByText(/估值来源：最新收盘 1\/1/)).toBeInTheDocument();
+  expect(screen.queryByText(/报价缺失或已过期/)).not.toBeInTheDocument();
 });

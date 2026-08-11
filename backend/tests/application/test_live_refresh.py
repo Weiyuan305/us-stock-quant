@@ -40,9 +40,7 @@ class FakeUniverseProvider:
         self.symbols = symbols
 
     def current(self):  # type: ignore[no-untyped-def]
-        return pd.DataFrame(
-            [{"ticker": item["ticker"], "active": True} for item in self.symbols]
-        )
+        return pd.DataFrame([{"ticker": item["ticker"], "active": True} for item in self.symbols])
 
 
 class FakeFundamentalProvider:
@@ -82,8 +80,7 @@ class FakeCloseValidator:
         return {}
 
 
-def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) -> None:
-    container = Container.for_demo(tmp_path)
+def _install_live_coordinator(container: Container) -> None:
     seed = container.data.demo_provider
     container.data.live_coordinator = DailySnapshotCoordinator(
         container.database,
@@ -95,6 +92,11 @@ def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) 
         FakeTreasuryProvider(),
         FakeCloseValidator(),
     )
+
+
+def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    _install_live_coordinator(container)
     try:
         snapshot = container.data.refresh_live(years=2)
         status = container.data.status(DataMode.LIVE)
@@ -107,5 +109,55 @@ def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) 
         assert len(bars["ticker"].unique()) == 60
         assert fundamentals["free_cash_flow_margin"].notna().all()
         assert container.screenings.create(DataMode.LIVE)["eligible_count"] >= 40
+    finally:
+        container.close()
+
+
+def test_portfolio_import_persists_the_explicit_live_mode(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    _install_live_coordinator(container)
+    try:
+        container.data.ensure_demo()
+        container.data.refresh_live(years=2)
+
+        imported = container.portfolios.import_portfolio(
+            "Live Portfolio",
+            [{"ticker": "AAPL", "shares": 1.0, "cost_basis": 300.0}],
+            mode=DataMode.LIVE,
+        )
+
+        assert imported["mode"] == "live"
+        assert container.portfolios.default()["mode"] == "live"
+    finally:
+        container.close()
+
+
+def test_existing_portfolio_can_be_analyzed_with_the_selected_live_snapshot(
+    tmp_path: Path,
+) -> None:
+    container = Container.for_demo(tmp_path)
+    _install_live_coordinator(container)
+    try:
+        container.data.ensure_demo()
+        container.screenings.create(DataMode.DEMO)
+        imported = container.portfolios.import_portfolio(
+            "Existing Portfolio",
+            [{"ticker": "AAPL", "shares": 1.0, "cost_basis": 300.0}],
+        )
+        assert imported["mode"] == "demo"
+
+        live_snapshot = container.data.refresh_live(years=2)
+        container.screenings.create(DataMode.LIVE)
+        analysis = container.portfolios.analysis(imported["id"], mode=DataMode.LIVE)
+
+        assert analysis is not None
+        assert analysis["session"] == live_snapshot.latest_session.isoformat()
+        live_bars = container.data.read_frame("bars", DataMode.LIVE)
+        expected = float(
+            live_bars[live_bars["ticker"] == "AAPL"]
+            .sort_values("session")
+            .iloc[-1]["adjusted_close"]
+        )
+        assert analysis["positions"][0]["reference_price"] == expected
     finally:
         container.close()

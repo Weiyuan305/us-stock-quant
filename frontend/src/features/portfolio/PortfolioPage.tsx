@@ -15,14 +15,37 @@ import { PortfolioImportPanel } from "./PortfolioImportPanel";
 
 function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
 
+const quoteProviderLabels: Record<string, string> = {
+  alpaca: "Alpaca IEX",
+  "twelve-data": "Twelve Data",
+};
+
+function quoteSource(quote: RealtimeQuote | undefined, referenceSession: string) {
+  if (!quote || !Number.isFinite(quote.price) || quote.price <= 0) return "daily-reference";
+  if (quote.latency_state === "realtime" || quote.latency_state === "delayed") {
+    return "live-quote";
+  }
+  const quoteSession = quote.market_timestamp.slice(0, 10);
+  if (
+    quote.latency_state === "stale" &&
+    quote.market_session === "closed" &&
+    quoteSession >= referenceSession
+  ) {
+    return "latest-close";
+  }
+  return "daily-reference";
+}
+
 export function deriveRealtimePortfolio(
   positions: PositionDetail[],
   quotes: Record<string, RealtimeQuote>,
   referenceWeights: Record<string, number>,
+  referenceSession: string,
 ) {
   const rows = positions.map((position) => {
     const quote = quotes[position.ticker];
-    const usable = quote && quote.latency_state !== "stale" && quote.latency_state !== "unavailable";
+    const source = quoteSource(quote, referenceSession);
+    const usable = source !== "daily-reference";
     const price = usable ? quote.price : position.reference_price;
     const marketValue = position.shares * price;
     return {
@@ -31,7 +54,9 @@ export function deriveRealtimePortfolio(
       marketValue,
       referencePnl: position.shares * (price - position.reference_price),
       costPnl: position.cost_basis === null ? null : position.shares * (price - position.cost_basis),
-      source: usable ? quote.provider : "daily-reference",
+      source,
+      provider: usable ? quote.provider : null,
+      marketTimestamp: usable ? quote.market_timestamp : null,
     };
   });
   const total = rows.reduce((sum, row) => sum + row.marketValue, 0);
@@ -102,7 +127,7 @@ export function PortfolioPage() {
         onSubmit={submit}
       />
 
-      {analysis ? <PortfolioDiagnostics analysis={analysis} quotes={realtime.quotes} connectionState={realtime.connectionState} /> : <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>}
+      {analysis ? <PortfolioDiagnostics analysis={analysis} quotes={realtime.quotes} /> : <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>}
     </main>
   );
 }
@@ -110,14 +135,19 @@ export function PortfolioPage() {
 function PortfolioDiagnostics({
   analysis,
   quotes,
-  connectionState,
 }: {
   analysis: PortfolioAnalysis;
   quotes: Record<string, RealtimeQuote>;
-  connectionState: string;
 }) {
   const concentrationHigh = analysis.position_concentration > 0.25 || Object.values(analysis.sector_weights).some((value) => value > 0.4);
-  const live = deriveRealtimePortfolio(analysis.positions, quotes, analysis.weights);
+  const live = deriveRealtimePortfolio(analysis.positions, quotes, analysis.weights, analysis.session);
+  const liveQuoteCount = live.rows.filter((row) => row.source === "live-quote").length;
+  const latestCloseCount = live.rows.filter((row) => row.source === "latest-close").length;
+  const valuationSource = liveQuoteCount
+    ? `盘中行情 ${liveQuoteCount}/${live.rows.length}`
+    : latestCloseCount
+      ? `最新收盘 ${latestCloseCount}/${live.rows.length}`
+      : `日线参考 0/${live.rows.length}`;
   return <>
     <section className="priority-section" aria-labelledby="risk-heading">
       <div className="section-heading"><div><p className="section-kicker">02 · DIAGNOSE</p><h2 id="risk-heading">风险总览</h2></div><p>截至 {analysis.session}</p></div>
@@ -131,9 +161,9 @@ function PortfolioDiagnostics({
     </section>
 
     <section className="priority-section live-portfolio-section" aria-labelledby="live-portfolio-heading">
-      <div className="section-heading"><div><p className="section-kicker">INTRADAY · OBSERVE</p><h2 id="live-portfolio-heading">盘中估值</h2></div><p>连接状态：{connectionState === "connected" ? "已连接" : "使用日线参考"} · 集中度 {percentage(live.concentration)}（较收盘 {percentage(live.concentration - analysis.position_concentration)}）</p></div>
+      <div className="section-heading"><div><p className="section-kicker">INTRADAY · OBSERVE</p><h2 id="live-portfolio-heading">盘中估值</h2></div><p>估值来源：{valuationSource} · 集中度 {percentage(live.concentration)}（较收盘 {percentage(live.concentration - analysis.position_concentration)}）</p></div>
       <div className="live-portfolio-list">
-        {live.rows.map((row) => <article key={row.ticker}><div><strong>{row.ticker}</strong><small>{row.source === "daily-reference" ? "日线参考（报价缺失或已过期）" : "盘中观察价"}</small></div><span><small>观察价格</small><strong>${row.price.toFixed(2)}</strong></span><span><small>当前市值</small><strong>${row.marketValue.toLocaleString("en-US", { maximumFractionDigits: 0 })}</strong></span><span><small>较收盘</small><strong className={row.referencePnl < 0 ? "negative" : "positive"}>{row.referencePnl >= 0 ? "+" : ""}${row.referencePnl.toFixed(0)}</strong></span><span><small>实时权重 / 漂移</small><strong>{percentage(row.liveWeight)} · {row.weightDrift >= 0 ? "+" : ""}{percentage(row.weightDrift)}</strong></span></article>)}
+        {live.rows.map((row) => <article key={row.ticker}><div><strong>{row.ticker}</strong><small>{row.source === "latest-close" ? `最新收盘 · ${quoteProviderLabels[row.provider ?? ""] ?? row.provider}` : row.source === "live-quote" ? `盘中观察价 · ${quoteProviderLabels[row.provider ?? ""] ?? row.provider}` : `日线参考 · ${analysis.session}`}</small></div><span><small>观察价格</small><strong>${row.price.toFixed(2)}</strong></span><span><small>当前市值</small><strong>${row.marketValue.toLocaleString("en-US", { maximumFractionDigits: 0 })}</strong></span><span><small>较收盘</small><strong className={row.referencePnl < 0 ? "negative" : "positive"}>{row.referencePnl >= 0 ? "+" : ""}${row.referencePnl.toFixed(0)}</strong></span><span><small>实时权重 / 漂移</small><strong>{percentage(row.liveWeight)} · {row.weightDrift >= 0 ? "+" : ""}{percentage(row.weightDrift)}</strong></span></article>)}
       </div>
     </section>
 

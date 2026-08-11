@@ -1050,9 +1050,9 @@ export class ApiClient {
   stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(this.modePath(`/api/v1/stocks/${ticker}/factors`), { signal }); }
   defaultPortfolio(signal?: AbortSignal) { return this.request<{ portfolio: PortfolioInput | null }>("/api/v1/portfolio/default", { signal }); }
   importPortfolio(input: PortfolioInput) {
-    return this.post<{ id: string; name: string; mode: DataMode; invalid_tickers: string[] }>("/api/v1/portfolio/import", input);
+    return this.post<{ id: string; name: string; mode: DataMode; invalid_tickers: string[] }>("/api/v1/portfolio/import", { ...input, mode: this.dataMode });
   }
-  portfolioAnalysis(id: string, signal?: AbortSignal) { return this.request<PortfolioAnalysis>(`/api/v1/portfolio/${id}/analysis`, { signal }); }
+  portfolioAnalysis(id: string, signal?: AbortSignal) { return this.request<PortfolioAnalysis>(this.modePath(`/api/v1/portfolio/${id}/analysis`), { signal }); }
   run(id: string) { return this.request<Run>(`/api/v1/runs/${id}`); }
   createBacktest(mode: DataMode = "demo") { return this.accepted("/api/v1/backtests", { mode }); }
   backtests(signal?: AbortSignal) { return this.request<{ items: BacktestSummary[] }>("/api/v1/backtests", { signal }); }

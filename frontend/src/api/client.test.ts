@@ -897,4 +897,36 @@ describe("ApiClient", () => {
       code: "invalid_response",
     });
   });
+
+  it("sends the selected data mode through portfolio import and analysis", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: "portfolio-live",
+          name: "我的组合",
+          mode: "live",
+          invalid_tickers: [],
+        }, 201),
+      )
+      .mockResolvedValueOnce(jsonResponse({ portfolio_id: "portfolio-live" }));
+    const client = new ApiClient("", fetcher);
+    client.setMode("live");
+
+    await client.importPortfolio({
+      name: "我的组合",
+      positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
+    });
+    await client.portfolioAnalysis("portfolio-live");
+
+    expect(fetcher.mock.calls[0][0]).toBe("/api/v1/portfolio/import");
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({
+      mode: "live",
+      name: "我的组合",
+      positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
+    });
+    expect(fetcher.mock.calls[1][0]).toBe(
+      "/api/v1/portfolio/portfolio-live/analysis?mode=live",
+    );
+  });
 });

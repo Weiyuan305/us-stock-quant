@@ -30,6 +30,7 @@ class PositionInput(BaseModel):
 class PortfolioImportRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     positions: list[PositionInput] = Field(min_length=1, max_length=200)
+    mode: DataMode | None = None
 
 
 class BacktestCreateRequest(BaseModel):

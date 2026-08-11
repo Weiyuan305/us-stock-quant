@@ -426,8 +426,14 @@ class PortfolioService:
         self.data = data
         self.screenings = screenings
 
-    def import_portfolio(self, name: str, positions: list[dict[str, Any]]) -> dict[str, Any]:
-        snapshot = self.data.active_snapshot()
+    def import_portfolio(
+        self,
+        name: str,
+        positions: list[dict[str, Any]],
+        *,
+        mode: DataMode | None = None,
+    ) -> dict[str, Any]:
+        snapshot = self.data.active_snapshot(mode)
         universe = set(self.data.read_frame("universe", snapshot.mode)["ticker"].astype(str))
         valid = [item for item in positions if item["ticker"].upper() in universe]
         invalid = sorted(
@@ -485,7 +491,7 @@ class PortfolioService:
                 ],
             }
 
-    def analysis(self, portfolio_id: str) -> dict[str, Any] | None:
+    def analysis(self, portfolio_id: str, *, mode: DataMode | None = None) -> dict[str, Any] | None:
         with self.database.session_factory() as session:
             portfolio = session.get(PortfolioORM, portfolio_id)
             if portfolio is None:
@@ -493,8 +499,8 @@ class PortfolioService:
             positions = session.scalars(
                 select(PositionORM).where(PositionORM.portfolio_id == portfolio_id)
             ).all()
-        mode = DataMode(portfolio.mode)
-        bars = self.data.read_frame("bars", mode)
+        analysis_mode = mode or DataMode(portfolio.mode)
+        bars = self.data.read_frame("bars", analysis_mode)
         histories = {
             ticker: group.sort_values("session") for ticker, group in bars.groupby("ticker")
         }
@@ -518,7 +524,7 @@ class PortfolioService:
             .dropna()
             .iloc[-252:]
         )
-        market = self.data.read_frame("market", mode)
+        market = self.data.read_frame("market", analysis_mode)
         benchmark = (
             market[market["series"] == "SPY"]
             .sort_values("session")
@@ -527,9 +533,9 @@ class PortfolioService:
             .pct_change(fill_method=None)
             .reindex(returns.index)
         )
-        universe = self.data.read_frame("universe", mode).set_index("ticker")
+        universe = self.data.read_frame("universe", analysis_mode).set_index("ticker")
         sectors = {ticker: str(universe.loc[ticker, "sector"]) for ticker in weights}
-        screening = self.screenings.latest(mode)
+        screening = self.screenings.latest(analysis_mode)
         candidates = [
             PortfolioCandidate(row["ticker"], row["sector"], row["rank"], row["total_score"])
             for row in screening["rows"]
@@ -548,9 +554,7 @@ class PortfolioService:
                     "ticker": position.ticker,
                     "shares": position.shares,
                     "cost_basis": position.cost_basis,
-                    "reference_price": float(
-                        histories[position.ticker].iloc[-1]["adjusted_close"]
-                    ),
+                    "reference_price": float(histories[position.ticker].iloc[-1]["adjusted_close"]),
                 }
                 for position in positions
             ],
