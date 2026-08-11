@@ -110,6 +110,26 @@ export interface AiResearchStatus {
   message: string;
 }
 
+export interface AiResearchHistorySummary {
+  ticker: string;
+  analysis_date: string;
+  depth: number;
+  analysts: AiResearchAnalyst[];
+  signal: string;
+}
+
+export interface AiResearchHistoryItem extends Run {
+  kind: "ai_single_stock";
+  created_at: string;
+  updated_at: string;
+  summary: AiResearchHistorySummary | null;
+}
+
+export interface AiResearchHistoryPage {
+  items: AiResearchHistoryItem[];
+  next_cursor: string | null;
+}
+
 export interface AiResearchRequest {
   ticker: string;
   analysis_date: string;

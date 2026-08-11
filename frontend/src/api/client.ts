@@ -1,5 +1,8 @@
 import type {
   AiResearchAnalyst,
+  AiResearchHistoryItem,
+  AiResearchHistoryPage,
+  AiResearchHistorySummary,
   AiResearchRequest,
   AiResearchResult,
   AiResearchStatus,
@@ -687,6 +690,7 @@ function decodeAlert(value: unknown): MarketAlert {
 }
 
 const AI_ANALYSTS = new Set<AiResearchAnalyst>(["market", "social", "news", "fundamentals"]);
+const AI_RESEARCH_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const AI_SECTION_KEYS = new Set([
   "market_report",
   "sentiment_report",
@@ -709,6 +713,84 @@ function decodeAiResearchStatus(value: unknown): AiResearchStatus {
     upstream_version: requiredString(value.upstream_version, "AI research status.upstream_version"),
     upstream_commit: requiredString(value.upstream_commit, "AI research status.upstream_commit"),
     message: requiredString(value.message, "AI research status.message"),
+  };
+}
+
+function requiredTimestamp(value: unknown, label: string): string {
+  const timestamp = requiredString(value, label);
+  if (!timestamp || Number.isNaN(Date.parse(timestamp))) {
+    throw new ApiError(500, "invalid_response", `${label} is not a valid timestamp.`);
+  }
+  return timestamp;
+}
+
+function decodeAiResearchHistorySummary(value: unknown): AiResearchHistorySummary {
+  requiredObject(value, "AI research history summary");
+  const ticker = requiredString(value.ticker, "AI research history summary.ticker");
+  const analysisDate = requiredString(
+    value.analysis_date,
+    "AI research history summary.analysis_date",
+  );
+  const depth = requiredInteger(value.depth, "AI research history summary.depth");
+  const analysts = requiredArray(value.analysts, "AI research history summary.analysts").map(
+    (item) => {
+      const analyst = requiredString(
+        item,
+        "AI research history summary.analyst",
+      ) as AiResearchAnalyst;
+      if (!AI_ANALYSTS.has(analyst)) {
+        throw new ApiError(
+          500,
+          "invalid_response",
+          "AI research history summary contains an unknown analyst.",
+        );
+      }
+      return analyst;
+    },
+  );
+  if (!ticker || !AI_RESEARCH_DATE.test(analysisDate) || depth < 1 || depth > 3) {
+    throw new ApiError(500, "invalid_response", "AI research history summary is invalid.");
+  }
+  if (analysts.length === 0 || new Set(analysts).size !== analysts.length) {
+    throw new ApiError(
+      500,
+      "invalid_response",
+      "AI research history summary contains a duplicate analyst.",
+    );
+  }
+  const signal = requiredString(value.signal, "AI research history summary.signal");
+  if (!signal) {
+    throw new ApiError(500, "invalid_response", "AI research history summary.signal is blank.");
+  }
+  return { ticker, analysis_date: analysisDate, depth, analysts, signal };
+}
+
+function decodeAiResearchHistoryItem(value: unknown): AiResearchHistoryItem {
+  requiredObject(value, "AI research history item");
+  const run = decodeGenericRun(value);
+  if (run.kind !== "ai_single_stock") {
+    throw new ApiError(500, "invalid_response", "AI research history item kind is invalid.");
+  }
+  return {
+    ...run,
+    kind: "ai_single_stock",
+    created_at: requiredTimestamp(value.created_at, "AI research history item.created_at"),
+    updated_at: requiredTimestamp(value.updated_at, "AI research history item.updated_at"),
+    summary: value.summary === null ? null : decodeAiResearchHistorySummary(value.summary),
+  };
+}
+
+function decodeAiResearchHistoryPage(value: unknown): AiResearchHistoryPage {
+  requiredObject(value, "AI research history");
+  const nextCursor = nullableString(value.next_cursor, "AI research history.next_cursor");
+  if (nextCursor !== null && !nextCursor) {
+    throw new ApiError(500, "invalid_response", "AI research history.next_cursor is blank.");
+  }
+  return {
+    items: requiredArray(value.items, "AI research history.items").map(
+      decodeAiResearchHistoryItem,
+    ),
+    next_cursor: nextCursor,
   };
 }
 
@@ -822,15 +904,23 @@ export class ApiClient {
   async aiResearchStatus(signal?: AbortSignal): Promise<AiResearchStatus> {
     return decodeAiResearchStatus(await this.request<unknown>("/api/v1/ai-research/status", { signal }));
   }
-  async aiResearchRuns(limit = 20, signal?: AbortSignal): Promise<{ items: Run[] }> {
+  async aiResearchRuns(
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<AiResearchHistoryPage> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
       throw new ApiError(400, "invalid_request", "AI research run limit must be between 1 and 50.");
     }
-    const payload = await this.request<unknown>(`/api/v1/ai-research/runs?limit=${limit}`, { signal });
-    requiredObject(payload, "AI research runs");
-    return {
-      items: requiredArray(payload.items, "AI research runs.items").map(decodeGenericRun),
-    };
+    if (cursor !== undefined && cursor.trim() === "") {
+      throw new ApiError(400, "invalid_request", "AI research history cursor cannot be blank.");
+    }
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    return decodeAiResearchHistoryPage(await this.request<unknown>(
+      `/api/v1/ai-research/runs?${query.toString()}`,
+      { signal },
+    ));
   }
   async startAiResearch(input: AiResearchRequest): Promise<{ run_id: string; state: "queued" }> {
     const payload = await this.post<unknown>("/api/v1/ai-research/runs", input);

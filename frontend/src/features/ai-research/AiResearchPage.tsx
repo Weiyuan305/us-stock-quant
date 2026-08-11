@@ -103,7 +103,7 @@ export function AiResearchPage() {
   useEffect(() => {
     const controller = new AbortController();
     activeMonitor.current = controller;
-    api.aiResearchRuns(20, controller.signal).then(({ items }) => {
+    api.aiResearchRuns(20, undefined, controller.signal).then(({ items }) => {
       const latest = items[0];
       if (!latest || controller.signal.aborted) return;
       setRunError(null);

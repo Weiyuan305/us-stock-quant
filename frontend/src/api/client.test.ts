@@ -299,12 +299,23 @@ describe("ApiClient", () => {
         items: [{
           id: "run-ai-1",
           kind: "ai_single_stock",
-          state: "running",
-          progress: 0.1,
-          result_id: null,
+          state: "succeeded",
+          progress: 1,
+          result_id: "ai-11111111111111111111111111111111",
           error: null,
+          created_at: "2026-08-11T01:00:00Z",
+          updated_at: "2026-08-11T01:15:00Z",
+          summary: {
+            ticker: "NVDA",
+            analysis_date: "2026-08-06",
+            depth: 2,
+            analysts: ["market", "news"],
+            signal: "Overweight",
+            complete_report: "must-not-survive",
+          },
           raw_payload: { secret: "must-not-survive" },
         }],
+        next_cursor: "opaque-page-2",
         api_key: "must-not-survive",
       }), { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ run_id: "run-ai-1", state: "queued" }), { status: 202 }))
@@ -337,13 +348,23 @@ describe("ApiClient", () => {
       items: [{
         id: "run-ai-1",
         kind: "ai_single_stock",
-        state: "running",
-        progress: 0.1,
-        result_id: null,
+        state: "succeeded",
+        progress: 1,
+        result_id: "ai-11111111111111111111111111111111",
         error: null,
+        created_at: "2026-08-11T01:00:00Z",
+        updated_at: "2026-08-11T01:15:00Z",
+        summary: {
+          ticker: "NVDA",
+          analysis_date: "2026-08-06",
+          depth: 2,
+          analysts: ["market", "news"],
+          signal: "Overweight",
+        },
       }],
+      next_cursor: "opaque-page-2",
     });
-    expect(JSON.stringify(runs)).not.toMatch(/raw_payload|secret|api_key/i);
+    expect(JSON.stringify(runs)).not.toMatch(/raw_payload|secret|api_key|complete_report/i);
     expect(accepted).toEqual({ run_id: "run-ai-1", state: "queued" });
     expect(result).not.toHaveProperty("secret_key");
     expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
@@ -352,6 +373,59 @@ describe("ApiClient", () => {
       "/api/v1/ai-research/runs",
       "/api/v1/ai-research/results/ai-11111111111111111111111111111111",
     ]);
+  });
+
+  it("requests an opaque AI history cursor without interpreting it", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ items: [], next_cursor: null }));
+    const client = new ApiClient("", fetcher);
+    const requestHistory = client.aiResearchRuns as unknown as (
+      limit: number,
+      cursor?: string,
+    ) => Promise<unknown>;
+
+    await requestHistory.call(client, 20, "opaque page/2");
+
+    expect(fetcher.mock.calls[0]?.[0]).toBe(
+      "/api/v1/ai-research/runs?limit=20&cursor=opaque+page%2F2",
+    );
+  });
+
+  it.each([
+    ["unknown analyst", { analysts: ["market", "unknown"] }, "unknown analyst"],
+    ["duplicate analyst", { analysts: ["market", "market"] }, "duplicate analyst"],
+    ["boolean depth", { depth: true }, "depth"],
+  ])("rejects AI history with %s", async (_label, summaryPatch, expectedMessage) => {
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({
+      items: [{
+        id: "run-ai-invalid",
+        kind: "ai_single_stock",
+        state: "succeeded",
+        progress: 1,
+        result_id: "ai-11111111111111111111111111111111",
+        error: null,
+        created_at: "2026-08-11T01:00:00Z",
+        updated_at: "2026-08-11T01:15:00Z",
+        summary: {
+          ticker: "NVDA",
+          analysis_date: "2026-08-06",
+          depth: 2,
+          analysts: ["market", "news"],
+          signal: "Overweight",
+          ...summaryPatch,
+        },
+      }],
+      next_cursor: null,
+    }));
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.aiResearchRuns()).rejects.toThrow(expectedMessage);
+  });
+
+  it("rejects a non-string next AI history cursor", async () => {
+    const fetcher = vi.fn().mockResolvedValueOnce(jsonResponse({ items: [], next_cursor: 42 }));
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.aiResearchRuns()).rejects.toThrow("next_cursor");
   });
 
   it("recursively decodes complete news responses into exact safe objects", async () => {
