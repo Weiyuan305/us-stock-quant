@@ -4,6 +4,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+async function selectDemoMode(page: Page): Promise<void> {
+  const mode = page.getByRole("combobox", { name: "数据模式" });
+  await expect(mode).toBeVisible();
+  await mode.selectOption("demo");
+  await expect(mode).toHaveValue("demo");
+}
+
 async function refreshNewsAndWaitForSuccess(page: Page): Promise<string> {
   const refresh = page.getByRole("button", { name: "手动刷新" });
   const acceptedResponsePromise = page.waitForResponse((response) =>
@@ -57,6 +64,7 @@ async function refreshNewsAndWaitForSuccess(page: Page): Promise<string> {
 
 test("@desktop demo supports decisions screening stock portfolio and research", async ({ page }) => {
   await page.goto("/today");
+  await selectDemoMode(page);
   await expect(page.getByRole("heading", { name: "市场环境" })).toBeVisible();
   await expect(page.getByText("数据已就绪")).toBeVisible();
 
@@ -91,6 +99,7 @@ test("@desktop demo supports decisions screening stock portfolio and research", 
 
 test("@iphone layout keeps primary navigation usable without horizontal page overflow", async ({ page }) => {
   await page.goto("/today");
+  await selectDemoMode(page);
   const mobileNavigation = page.getByRole("navigation", { name: "移动主导航" });
   await expect(mobileNavigation).toBeVisible();
   await mobileNavigation.getByRole("link", { name: "筛选" }).click();
@@ -109,6 +118,7 @@ test("@iphone layout keeps primary navigation usable without horizontal page ove
 
 test("@desktop News and Event Center refresh leaves screening factors and ranking unchanged", async ({ page }) => {
   await page.goto("/screening");
+  await selectDemoMode(page);
   await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
   const screeningRows = page.locator(".screening-table tbody tr");
   await expect(screeningRows).toHaveCount(60);
@@ -135,6 +145,7 @@ test("@desktop News and Event Center refresh leaves screening factors and rankin
 
 test("@desktop News and Event Center refresh guard rejects a non-202 response", async ({ page }) => {
   await page.goto("/news");
+  await selectDemoMode(page);
   await page.route("**/api/v1/news/refresh", async (route) => {
     await route.fulfill({
       status: 503,
@@ -151,5 +162,5 @@ test("@desktop News and Event Center refresh guard rejects a non-202 response", 
   });
 
   await expect(refreshNewsAndWaitForSuccess(page)).rejects.toThrow(/202/);
-  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(page.locator(".news-page").getByRole("alert")).toHaveText("Injected acceptance fault.");
 });

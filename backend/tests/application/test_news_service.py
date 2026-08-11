@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from us_stock_quant.application.container import Container
@@ -13,23 +13,27 @@ from us_stock_quant.infrastructure.news_repositories import ProviderCursorRecord
 def test_brief_candidates_are_point_in_time_and_read_only(tmp_path: Path) -> None:
     container = Container.for_demo(tmp_path, inline_runs=True)
     try:
+        seen_at = datetime(2026, 8, 10, 12, tzinfo=UTC)
+        before_seen_at = seen_at - timedelta(microseconds=1)
+        container.news.clock = lambda: seen_at
+        container.news.coordinator.clock = lambda: seen_at
         container.data.ensure_demo()
         container.screenings.create(DataMode.DEMO)
         container.news.refresh(mode=DataMode.DEMO, providers=("demo",))
 
         before = container.news.brief_candidates(
             DataMode.DEMO,
-            as_of=datetime(2026, 8, 9, tzinfo=UTC),
+            as_of=before_seen_at,
             limit=20,
         )
         after = container.news.brief_candidates(
             DataMode.DEMO,
-            as_of=datetime(2026, 8, 11, tzinfo=UTC),
+            as_of=seen_at,
             limit=20,
         )
 
         assert before == ()
-        assert all(item.first_seen_at <= datetime(2026, 8, 11, tzinfo=UTC) for item in after)
+        assert all(item.first_seen_at <= seen_at for item in after)
         assert after
     finally:
         container.close()
