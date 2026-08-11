@@ -323,6 +323,23 @@ def test_repeated_window_is_idempotent(repository: NewsRepository) -> None:
     assert repository.status_summary(DataMode.LIVE).visible_event_count == first.event_count
 
 
+def test_provider_metadata_lists_survive_normalization_and_internal_replacement(
+    repository: NewsRepository,
+) -> None:
+    item = replace(
+        _item("marketaux", "marketaux-list-metadata"),
+        metadata={"entities": ["AAPL"]},
+    )
+
+    result = _coordinator(repository, _Provider("marketaux", [_page(item)])).run(
+        _request("marketaux")
+    )
+
+    assert result.status is NewsRunStatus.SUCCEEDED
+    assert result.source_count == 1
+    assert result.event_count == 1
+
+
 def test_zero_article_check_counts_coverage_and_pending(repository: NewsRepository) -> None:
     provider = _Provider("yahoo", [_page(covered=("AAPL", "MSFT"), requests=2)])
 
@@ -428,12 +445,12 @@ def test_provider_rejection_preserves_only_pre_sanitized_audit_fields(
         row = session.scalar(select(NewsQuarantineItemORM))
         assert row is not None
         assert row.reason == "provider_rejected"
-        assert row.safe_payload_json == {
-            "provider_item_id": "safe-id",
-            "title_hash": title_hash,
-            "url_host": "news.example",
-            "validation_fields": ["url", "published_at"],
-        }
+    assert row.safe_payload_json == {
+        "provider_item_id": "safe-id",
+        "title_hash": title_hash,
+        "url_host": "news.example",
+        "validation_fields": ["url", "published_at"],
+    }
 
 
 def test_unsafe_vendor_id_is_not_persisted(repository: NewsRepository) -> None:
@@ -472,6 +489,42 @@ def test_hostile_provider_error_is_reduced_to_fixed_safe_scalars(
         "retryable": False,
     }
     assert "private-value" not in repr(summary.provider_results[0])
+
+
+def test_material_source_id_collision_quarantines_only_the_conflicting_item(
+    repository: NewsRepository,
+) -> None:
+    original = _item("yahoo", "reused-id", title="Original Yahoo story")
+    first = _coordinator(repository, _Provider("yahoo", [_page(original)])).run(
+        _request("yahoo", slot="original")
+    )
+    assert first.status is NewsRunStatus.SUCCEEDED
+
+    conflicting = replace(
+        original,
+        title="Different Yahoo story using the same vendor ID",
+        published_at=original.published_at + timedelta(minutes=5),
+        fetched_at=original.fetched_at + timedelta(minutes=10),
+    )
+    good = _item("yahoo", "new-id", title="Independent Yahoo story")
+
+    second = _coordinator(
+        repository,
+        _Provider("yahoo", [_page(conflicting, good)]),
+    ).run(_request("yahoo", slot="collision"))
+
+    assert second.status is NewsRunStatus.SUCCEEDED
+    assert second.source_count == 1
+    assert second.event_count == 1
+    assert repository.status_summary(DataMode.LIVE).visible_event_count == 2
+    with repository.database.session_factory() as session:
+        rows = session.scalars(select(NewsQuarantineItemORM)).all()
+        assert len(rows) == 1
+        assert rows[0].reason == "source_idempotency_collision"
+        assert rows[0].safe_payload_json == {
+            "provider_item_id": "reused-id",
+            "reason_code": "material_payload_changed",
+        }
 
 
 def test_unconfigured_provider_is_recorded_and_success_can_coexist(

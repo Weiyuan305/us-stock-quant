@@ -31,7 +31,7 @@ DEFAULT_FEDERAL_RESERVE_FEEDS = (
     ("speeches", "https://www.federalreserve.gov/feeds/speeches.xml"),
     ("testimony", "https://www.federalreserve.gov/feeds/testimony.xml"),
     ("enforcement", "https://www.federalreserve.gov/feeds/press_enforcement.xml"),
-    ("statistical_releases", "https://www.federalreserve.gov/feeds/press_statistics.xml"),
+    ("statistical_releases", "https://www.federalreserve.gov/feeds/datadownload.xml"),
 )
 _CATEGORY = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _SENSITIVE_VALUE = re.compile(r"key|secret|token|authorization|bearer(?:\s|$)", re.IGNORECASE)
@@ -39,6 +39,8 @@ _TAG = re.compile(r"<[^>]*>")
 _MAX_CURSOR_BYTES = 16_384
 _MAX_VENDOR_TEXT = 200
 _MAX_FEED_ENTRIES = 500
+_MAX_STATISTICAL_ARCHIVE_ENTRIES = 2_000
+_OFFICIAL_HTML_ENTITIES = {"&mdash;": "—", "&ndash;": "–"}
 
 
 class FederalReserveNewsProvider:
@@ -231,6 +233,20 @@ class FederalReserveNewsProvider:
             raise ValueError("provider ID is invalid")
         return normalized
 
+    @classmethod
+    def _element_provider_id(cls, element: ET.Element) -> str:
+        value = cls._child_text(element, "guid", "id")
+        if value is None:
+            value = next(
+                (
+                    attribute
+                    for key, attribute in element.attrib.items()
+                    if cls._local_name(key) == "about"
+                ),
+                None,
+            )
+        return cls._provider_id(value)
+
     @staticmethod
     def _timestamp(value: object) -> datetime:
         parsed: datetime | None = None
@@ -262,7 +278,7 @@ class FederalReserveNewsProvider:
                 pass
         if (
             parsed is None
-            or parsed.scheme.lower() != "https"
+            or parsed.scheme.lower() not in {"http", "https"}
             or parsed.hostname not in {"federalreserve.gov", "www.federalreserve.gov"}
             or parsed.username is not None
             or parsed.password is not None
@@ -274,10 +290,12 @@ class FederalReserveNewsProvider:
     def _item(
         self, element: ET.Element, *, category: str, fetched_at: datetime
     ) -> ProviderNewsItem:
-        provider_id = self._provider_id(self._child_text(element, "guid", "id"))
+        provider_id = self._element_provider_id(element)
         title = self._bounded_text(self._child_text(element, "title"), required=True)
         assert title is not None
-        published_at = self._timestamp(self._child_text(element, "pubdate", "published", "updated"))
+        published_at = self._timestamp(
+            self._child_text(element, "pubdate", "published", "updated", "date")
+        )
         link_element = self._child(element, "link")
         link: str | None = None
         if link_element is not None:
@@ -317,17 +335,28 @@ class FederalReserveNewsProvider:
         category: str,
         fetched_at: datetime,
         seen_ids: set[str],
+        since: datetime,
+        until: datetime,
+        entry_limit: int,
     ) -> tuple[list[ProviderNewsItem], list[RejectedProviderItem]]:
         rows: list[ET.Element] = []
         invalid = False
         try:
-            root = ET.fromstring(text)
-            if self._local_name(root.tag) not in {"rss", "feed"}:
+            normalized_text = text
+            for entity, replacement in _OFFICIAL_HTML_ENTITIES.items():
+                normalized_text = normalized_text.replace(entity, replacement)
+            root = ET.fromstring(normalized_text)
+            if self._local_name(root.tag) not in {"rss", "feed", "rdf"}:
                 raise ValueError
+            scan_limit = (
+                _MAX_STATISTICAL_ARCHIVE_ENTRIES
+                if category == "statistical_releases"
+                else _MAX_FEED_ENTRIES
+            )
             for element in root.iter():
                 if self._local_name(element.tag) not in {"item", "entry"}:
                     continue
-                if len(rows) >= _MAX_FEED_ENTRIES:
+                if len(rows) >= scan_limit:
                     invalid = True
                     break
                 rows.append(element)
@@ -344,7 +373,7 @@ class FederalReserveNewsProvider:
         for element in rows:
             raw_id: str | None = None
             try:
-                raw_id = self._provider_id(self._child_text(element, "guid", "id"))
+                raw_id = self._element_provider_id(element)
                 item = self._item(element, category=category, fetched_at=fetched_at)
             except Exception:
                 safe_fields = {"provider_item_id": raw_id} if raw_id is not None else {}
@@ -357,11 +386,15 @@ class FederalReserveNewsProvider:
                     )
                 )
                 continue
+            if item.published_at < since or item.published_at > until:
+                continue
             assert item.provider_item_id is not None
             if item.provider_item_id in seen_ids:
                 continue
             seen_ids.add(item.provider_item_id)
             items.append(item)
+            if len(items) >= entry_limit:
+                break
         return items, rejected
 
     def _fetch_feeds(
@@ -374,6 +407,8 @@ class FederalReserveNewsProvider:
         items: list[ProviderNewsItem] = []
         rejected: list[RejectedProviderItem] = []
         seen_ids: set[str] = set()
+        failures: list[ProviderError] = []
+        completed_feeds = 0
         for category, url in feeds:
             previous = validators[category]
             headers: dict[str, str] = {}
@@ -381,7 +416,39 @@ class FederalReserveNewsProvider:
                 headers["If-None-Match"] = previous["etag"]
             if previous["last_modified"] is not None:
                 headers["If-Modified-Since"] = previous["last_modified"]
-            response = self._get_text_response(url, headers)
+            try:
+                response = self._get_text_response(url, headers)
+            except ProviderError as error:
+                failures.append(error)
+                safe_category = (
+                    error.category
+                    if error.category
+                    in {
+                        "authentication",
+                        "invalid_response",
+                        "rate_limited",
+                        "schema_changed",
+                        "unavailable",
+                    }
+                    else "provider_error"
+                )
+                safe_fields: dict[str, str | int] = {"reason_code": safe_category}
+                if (
+                    isinstance(error.status_code, int)
+                    and not isinstance(error.status_code, bool)
+                    and 100 <= error.status_code <= 599
+                ):
+                    safe_fields["status_code"] = error.status_code
+                rejected.append(
+                    RejectedProviderItem(
+                        provider=self.name,
+                        provider_item_id=category,
+                        reason="provider_subset_unavailable",
+                        safe_fields=safe_fields,
+                    )
+                )
+                continue
+            completed_feeds += 1
             if response.status_code == 304:
                 continue
             validators[category] = {
@@ -393,9 +460,22 @@ class FederalReserveNewsProvider:
                 category=category,
                 fetched_at=fetched_at,
                 seen_ids=seen_ids,
+                since=request.since,
+                until=request.until,
+                entry_limit=min(request.limit, _MAX_FEED_ENTRIES),
             )
             items.extend(mapped)
             rejected.extend(quarantined)
+        if completed_feeds == 0 and failures:
+            error = failures[0]
+            raise ProviderError(
+                "Federal Reserve News request failed.",
+                category=error.category,
+                retryable=error.retryable,
+                status_code=error.status_code,
+                retry_after_seconds=error.retry_after_seconds,
+                consumed_requests=len(feeds),
+            ) from None
         return NewsFetchPage(
             tuple(items),
             self._encode_cursor(request.until, validators),

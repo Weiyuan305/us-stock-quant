@@ -285,6 +285,47 @@ def test_provider_page_commit_is_atomic_and_idempotent(
         assert session.scalar(select(func.count()).select_from(NewsQuarantineItemORM)) == 1
 
 
+def test_provider_page_duplicate_allows_a_later_observation_time(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+) -> None:
+    first_cursor = ProviderCursorRecord(
+        provider="yahoo",
+        scope="market",
+        cursor="page-1",
+        last_success_at=NOW,
+        budget_date=NOW.date(),
+        requests_used=1,
+        consecutive_failures=0,
+        circuit_open_until=None,
+        updated_at=NOW,
+    )
+    first = news_repository.commit_provider_page(
+        ProviderPageCommit((source_record,), (), (), first_cursor)
+    )
+    observed_again = replace(
+        source_record, fetched_at=source_record.fetched_at + timedelta(hours=1)
+    )
+    second_cursor = replace(
+        first_cursor,
+        cursor="page-2",
+        last_success_at=NOW + timedelta(hours=1),
+        requests_used=2,
+        updated_at=NOW + timedelta(hours=1),
+    )
+
+    second = news_repository.commit_provider_page(
+        ProviderPageCommit((observed_again,), (), (), second_cursor)
+    )
+
+    assert (first.source_count, second.source_count) == (1, 0)
+    assert news_repository.get_cursor("yahoo", "market") == second_cursor
+    with news_repository.database.session_factory() as session:
+        stored = session.scalar(select(NewsSourceItemORM))
+        assert stored is not None
+        assert stored.fetched_at == source_record.fetched_at.replace(tzinfo=None)
+
+
 def test_provider_page_idempotency_collision_rolls_back_cursor(
     news_repository: NewsRepository,
     universe_record: NewsUniverseSnapshotRecord,
@@ -1073,6 +1114,89 @@ def test_status_summary_is_empty_for_new_database(news_repository: NewsRepositor
     assert summary.latest_universe is None
     assert summary.provider_results == ()
     assert summary.visible_event_count == 0
+
+
+def test_status_summary_keeps_last_meaningful_provider_result_after_circuit_skip(
+    news_repository: NewsRepository,
+    universe_record: NewsUniverseSnapshotRecord,
+) -> None:
+    news_repository.add_universe_snapshot(universe_record)
+    for run_id, started_at, run_status, provider_status, error in (
+        (
+            "run-failed",
+            NOW,
+            NewsRunStatus.FAILED,
+            "failed",
+            {"category": "validation", "retryable": False},
+        ),
+        (
+            "run-circuit-skip",
+            NOW + timedelta(minutes=1),
+            NewsRunStatus.PARTIAL,
+            "skipped",
+            {"reason_code": "circuit_open"},
+        ),
+    ):
+        news_repository.create_run(
+            NewsRunRecord(
+                id=run_id,
+                generic_run_id=None,
+                phase=NewsRunPhase.INCREMENTAL,
+                mode=DataMode.LIVE,
+                slot=run_id,
+                scheduled_for=started_at,
+                started_at=started_at,
+                completed_at=None,
+                status=NewsRunStatus.RUNNING,
+                universe_id=universe_record.id,
+                requested_providers=("yahoo",),
+                source_count=0,
+                event_count=0,
+                symbol_count=1,
+                unmatched_count=0,
+                report_id=None,
+                error_summary=None,
+            )
+        )
+        news_repository.add_provider_run(
+            ProviderRunRecord(
+                run_id=run_id,
+                provider="yahoo",
+                status=provider_status,
+                requests_used=0,
+                items_received=0,
+                items_added=0,
+                symbols_polled=0,
+                symbols_pending=1,
+                cursor_before=None,
+                cursor_after=None,
+                last_success_at=None,
+                retry_after=NOW + timedelta(minutes=15),
+                error=error,
+            )
+        )
+        news_repository.finish_run(
+            run_id,
+            NewsRunResult(
+                status=run_status,
+                completed_at=started_at + timedelta(seconds=1),
+                source_count=0,
+                event_count=0,
+                symbol_count=1,
+                unmatched_count=0,
+                report_id=None,
+                error_summary=None,
+            ),
+        )
+
+    summary = news_repository.status_summary(DataMode.LIVE)
+
+    assert len(summary.provider_results) == 1
+    assert summary.provider_results[0].status == "failed"
+    assert summary.provider_results[0].error == {
+        "category": "validation",
+        "retryable": False,
+    }
 
 
 def test_provider_run_preserves_empty_safe_error() -> None:

@@ -557,6 +557,25 @@ describe("NewsPage rail, pagination, and refresh", () => {
     expect(view.container.querySelector(".news-source-overall")).toHaveTextContent("部分可用");
   });
 
+  it("shows the precise safe source failure and its automatic retry time", async () => {
+    renderNews(makeClient({
+      newsStatus: vi.fn(async () => ({
+        ...healthyStatus,
+        sources: [
+          {
+            ...healthyStatus.sources[0],
+            state: "degraded" as const,
+            message: "来源触发限流，系统将自动重试。",
+            retry_after: "2026-08-07T13:05:00Z",
+          },
+        ],
+      })),
+    } as Partial<ApiClient>));
+
+    expect(await screen.findByText("来源触发限流，系统将自动重试。")).toBeVisible();
+    expect(screen.getByText(/下次重试.*2026/)).toBeVisible();
+  });
+
   it("passes cursor, appends unique events, re-sorts, and preserves data on pagination failure", async () => {
     const user = userEvent.setup();
     const newsEvents = vi.fn()

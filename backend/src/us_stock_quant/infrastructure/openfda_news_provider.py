@@ -65,6 +65,8 @@ class OpenFdaNewsProvider:
             failure = self._safe_client_error(error)
         assert failure is not None
         category, retryable, status_code, retry_after = failure
+        if category == "invalid_response" and status_code == 404:
+            return {"results": []}
         raise ProviderError(
             "openFDA News request failed.",
             category=category,

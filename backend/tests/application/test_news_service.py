@@ -8,9 +8,14 @@ from us_stock_quant.application.news_ingestion import NewsRunResult
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase, NewsRunStatus
 from us_stock_quant.infrastructure.news_repositories import (
+    NewsRunRecord,
     NewsUniverseSnapshotRecord,
     ProviderCursorRecord,
+    ProviderRunRecord,
     UniverseSymbolRecord,
+)
+from us_stock_quant.infrastructure.news_repositories import (
+    NewsRunResult as RepositoryNewsRunResult,
 )
 
 
@@ -72,6 +77,178 @@ def test_news_status_does_not_fabricate_upcoming_earnings_without_evidence(
             "items": [],
         }
         assert status["event_count"] == 0
+    finally:
+        container.close()
+
+
+def test_news_status_explains_real_failure_categories_and_circuit_retry(
+    tmp_path: Path,
+) -> None:
+    container = Container.for_demo(tmp_path, inline_runs=True)
+    now = datetime(2026, 8, 11, 7, 30, tzinfo=UTC)
+    retry_at = now + timedelta(minutes=15)
+    providers = (
+        (
+            "yahoo",
+            "failed",
+            {"category": "validation", "retryable": False},
+            "unavailable",
+            "数据已获取，但内部校验或入库失败。",
+        ),
+        (
+            "gdelt",
+            "rate_limited",
+            {"category": "rate_limited", "retryable": True, "status_code": 200},
+            "degraded",
+            "来源触发限流，系统将自动重试。",
+        ),
+        (
+            "federal_reserve",
+            "failed",
+            {"category": "invalid_response", "retryable": False, "status_code": 404},
+            "unavailable",
+            "来源接口返回 HTTP 404。",
+        ),
+    )
+    try:
+        container.news.clock = lambda: now + timedelta(minutes=2)
+        container.news_repository.add_universe_snapshot(
+            NewsUniverseSnapshotRecord(
+                id="live-status-universe",
+                screening_id=None,
+                market_snapshot_id=None,
+                mode=DataMode.LIVE,
+                source_state="latest_screening",
+                identities=(UniverseSymbolRecord("AAPL", "Apple Inc.", None, None, 1, True, True),),
+                created_at=now - timedelta(minutes=1),
+            )
+        )
+        failed_run = NewsRunRecord(
+            id="live-provider-failures",
+            generic_run_id=None,
+            phase=NewsRunPhase.INCREMENTAL,
+            mode=DataMode.LIVE,
+            slot="provider-failures",
+            scheduled_for=now,
+            started_at=now,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id="live-status-universe",
+            requested_providers=tuple(item[0] for item in providers),
+            source_count=0,
+            event_count=0,
+            symbol_count=1,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        )
+        container.news_repository.create_run(failed_run)
+        for provider, provider_status, error, _state, _message in providers:
+            container.news_repository.add_provider_run(
+                ProviderRunRecord(
+                    run_id=failed_run.id,
+                    provider=provider,
+                    status=provider_status,
+                    requests_used=1,
+                    items_received=0,
+                    items_added=0,
+                    symbols_polled=0,
+                    symbols_pending=1,
+                    cursor_before=None,
+                    cursor_after=None,
+                    last_success_at=None,
+                    retry_after=retry_at,
+                    error=error,
+                )
+            )
+            container.news_repository.upsert_cursor(
+                ProviderCursorRecord(
+                    provider=provider,
+                    scope="market",
+                    cursor=None,
+                    last_success_at=None,
+                    budget_date=now.date(),
+                    requests_used=1,
+                    consecutive_failures=3,
+                    circuit_open_until=retry_at,
+                    updated_at=now,
+                )
+            )
+        container.news_repository.finish_run(
+            failed_run.id,
+            RepositoryNewsRunResult(
+                status=NewsRunStatus.PARTIAL,
+                completed_at=now + timedelta(seconds=1),
+                source_count=0,
+                event_count=0,
+                symbol_count=1,
+                unmatched_count=0,
+                report_id=None,
+                error_summary=None,
+            ),
+        )
+
+        skipped_at = now + timedelta(minutes=1)
+        skipped_run = NewsRunRecord(
+            id="live-provider-circuit-skip",
+            generic_run_id=None,
+            phase=NewsRunPhase.INCREMENTAL,
+            mode=DataMode.LIVE,
+            slot="provider-circuit-skip",
+            scheduled_for=skipped_at,
+            started_at=skipped_at,
+            completed_at=None,
+            status=NewsRunStatus.RUNNING,
+            universe_id="live-status-universe",
+            requested_providers=tuple(item[0] for item in providers),
+            source_count=0,
+            event_count=0,
+            symbol_count=1,
+            unmatched_count=0,
+            report_id=None,
+            error_summary=None,
+        )
+        container.news_repository.create_run(skipped_run)
+        for provider, *_rest in providers:
+            container.news_repository.add_provider_run(
+                ProviderRunRecord(
+                    run_id=skipped_run.id,
+                    provider=provider,
+                    status="skipped",
+                    requests_used=0,
+                    items_received=0,
+                    items_added=0,
+                    symbols_polled=0,
+                    symbols_pending=1,
+                    cursor_before=None,
+                    cursor_after=None,
+                    last_success_at=None,
+                    retry_after=retry_at,
+                    error={"reason_code": "circuit_open"},
+                )
+            )
+        container.news_repository.finish_run(
+            skipped_run.id,
+            RepositoryNewsRunResult(
+                status=NewsRunStatus.PARTIAL,
+                completed_at=skipped_at + timedelta(seconds=1),
+                source_count=0,
+                event_count=0,
+                symbol_count=1,
+                unmatched_count=0,
+                report_id=None,
+                error_summary=None,
+            ),
+        )
+
+        sources = {
+            item["provider"]: item for item in container.news.status(DataMode.LIVE)["sources"]
+        }
+
+        for provider, _provider_status, _error, state, message in providers:
+            assert sources[provider]["state"] == state
+            assert sources[provider]["message"] == message
+            assert sources[provider]["retry_after"] == retry_at
     finally:
         container.close()
 

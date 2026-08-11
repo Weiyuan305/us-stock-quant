@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from us_stock_quant.domain.news import (
@@ -26,6 +28,7 @@ _SAFE_QUERY_TEXT = re.compile(r"[^A-Za-z0-9 .&-]+")
 _QUERY_OPERATOR = re.compile(r"\b(?:AND|OR|NOT)\b", re.IGNORECASE)
 _SENSITIVE_VALUE = re.compile(r"key|secret|token|authorization|bearer(?:\s|$)", re.IGNORECASE)
 _MAX_VENDOR_TEXT = 200
+_MIN_REQUEST_INTERVAL_SECONDS = 6.0
 
 
 class GdeltNewsProvider:
@@ -38,9 +41,15 @@ class GdeltNewsProvider:
         *,
         client: NewsHttpClient | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        monotonic: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         self._client = client or NewsHttpClient(self.name)
         self._clock = clock
+        self._monotonic = monotonic
+        self._sleeper = sleeper
+        self._last_request_started_at: float | None = None
+        self._request_lock = Lock()
 
     def __repr__(self) -> str:
         return "GdeltNewsProvider(configured=True)"
@@ -58,12 +67,26 @@ class GdeltNewsProvider:
 
     def _get_json(self, params: Mapping[str, object]) -> object:
         failure: tuple[str, bool, int | None, float | None] | None = None
-        try:
-            return self._client.get_json(self.url, params=params)
-        except Exception as error:
-            failure = self._safe_client_error(error)
+        with self._request_lock:
+            started_at = self._monotonic()
+            if self._last_request_started_at is not None:
+                remaining = _MIN_REQUEST_INTERVAL_SECONDS - (
+                    started_at - self._last_request_started_at
+                )
+                if remaining > 0:
+                    self._sleeper(remaining)
+                    started_at = self._monotonic()
+            self._last_request_started_at = started_at
+            try:
+                return self._client.get_json(self.url, params=params)
+            except Exception as error:
+                failure = self._safe_client_error(error)
         assert failure is not None
         category, retryable, status_code, retry_after = failure
+        if category == "invalid_response" and status_code == 200:
+            category = "rate_limited"
+            retryable = True
+            retry_after = max(_MIN_REQUEST_INTERVAL_SECONDS, retry_after or 0.0)
         raise ProviderError(
             "GDELT News request failed.",
             category=category,
@@ -241,8 +264,11 @@ class GdeltNewsProvider:
         seen_ids: set[str] = set()
         calls = 0
         for query in self._queries(request):
-            payload = self._get_json(self._params(request, query))
             calls += 1
+            try:
+                payload = self._get_json(self._params(request, query))
+            except ProviderError as error:
+                raise error.with_consumed_requests(calls) from None
             for raw in self._root_rows(payload):
                 try:
                     item = self._item(raw, fetched_at=fetched_at)

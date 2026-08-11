@@ -118,8 +118,8 @@ def test_marketaux_batches_symbols_and_stops_at_remaining_daily_budget() -> None
         {
             "api_token": "marketaux-test-secret",
             "symbols": ",".join(batches[0]),
-            "published_after": "2026-08-01T03:04:05+00:00",
-            "published_before": "2026-08-08T04:05:06+00:00",
+            "published_after": "2026-08-01T03:04",
+            "published_before": "2026-08-08T04:05",
             "language": "en",
             "limit": 3,
         },

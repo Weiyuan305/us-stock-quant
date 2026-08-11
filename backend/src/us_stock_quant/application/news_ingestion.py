@@ -23,6 +23,7 @@ from us_stock_quant.application.news_processing import (
     TickerResolver,
     classify_event_type,
     normalize_source_item,
+    replace_normalized_source_item,
 )
 from us_stock_quant.application.news_universe import (
     EffectiveNewsUniverse,
@@ -64,6 +65,7 @@ from us_stock_quant.infrastructure.news_repositories import (
     QuarantineRecord,
     SourceItemRecord,
     StreamRunCommit,
+    source_payload_equivalent,
 )
 from us_stock_quant.infrastructure.news_repositories import (
     NewsRunResult as RepositoryNewsRunResult,
@@ -1109,16 +1111,40 @@ class NewsRunCoordinator:
                 )
                 continue
             normalized = normalize_source_item(item)
-            normalized = replace(
+            normalized = replace_normalized_source_item(
                 normalized,
                 provider_item_id=_safe_provider_item_id(normalized.provider_item_id),
             )
             symbols = self.resolver.resolve(normalized, universe.identities)
-            normalized = replace(
+            normalized = replace_normalized_source_item(
                 normalized,
                 symbols=tuple(symbol.ticker for symbol in symbols),
             )
-            valid.append((normalized, _source_record(normalized), symbols))
+            source_record = _source_record(normalized)
+            stored_source = self.repository.get_source_by_idempotency_key(
+                source_record.idempotency_key
+            )
+            if stored_source is not None and not source_payload_equivalent(
+                stored_source, source_record
+            ):
+                safe_payload: dict[str, object] = {"reason_code": "material_payload_changed"}
+                if source_record.provider_item_id is not None:
+                    safe_payload["provider_item_id"] = source_record.provider_item_id
+                digest = sha256(
+                    f"{run_id}\n{provider_name}\n{page_number}\n{item_index}".encode()
+                ).hexdigest()
+                quarantines.append(
+                    QuarantineRecord(
+                        id=f"news-quarantine-{digest[:24]}",
+                        run_id=run_id,
+                        provider=provider_name,
+                        reason="source_idempotency_collision",
+                        safe_payload=safe_payload,
+                        created_at=now,
+                    )
+                )
+                continue
+            valid.append((normalized, source_record, symbols))
 
         candidates = self.repository.latest_event_candidates(
             since=since - timedelta(hours=36),
@@ -1137,7 +1163,7 @@ class NewsRunCoordinator:
             cluster_candidates = tuple(
                 ClusterCandidate(
                     candidate.event.cluster_id,
-                    replace(
+                    replace_normalized_source_item(
                         _normalized_from_record(source),
                         symbols=tuple(symbol.ticker for symbol in candidate.event.symbols),
                     ),
@@ -1167,7 +1193,7 @@ class NewsRunCoordinator:
             )
             current_symbols = tuple(symbol.ticker for symbol in resolved)
             all_sources = tuple(
-                replace(
+                replace_normalized_source_item(
                     _normalized_from_record(source),
                     symbols=(
                         current_symbols if source.id == source_record.id else previous_symbols

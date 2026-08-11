@@ -557,6 +557,34 @@ class NewsService:
             raise InvalidTickerError()
         return normalized
 
+    @staticmethod
+    def _provider_status_message(state: str, result: ProviderRunRecord | None) -> str:
+        if result is not None:
+            error = result.error or {}
+            category = error.get("category")
+            status_code = error.get("status_code")
+            if result.status == "rate_limited" or category == "rate_limited":
+                return "来源触发限流，系统将自动重试。"
+            if category == "validation":
+                return "数据已获取，但内部校验或入库失败。"
+            if category == "authentication":
+                return "来源认证失败，请检查 API 凭据。"
+            if category == "schema_changed":
+                return "来源响应格式发生变化，等待适配修复。"
+            if category == "invalid_response":
+                if isinstance(status_code, int) and not isinstance(status_code, bool):
+                    return f"来源接口返回 HTTP {status_code}。"
+                return "来源返回了无法识别的响应。"
+            if category == "unavailable":
+                return "来源暂时不可访问，系统将自动重试。"
+        return {
+            "healthy": "最近一次采集成功。",
+            "degraded": "最近一次采集部分可用，系统将自动重试。",
+            "unavailable": "最近一次采集不可用。",
+            "pending": "尚无已完成的采集记录。",
+            "unconfigured": "未配置 API 凭据。",
+        }[state]
+
     def status(self, mode: DataMode) -> dict[str, Any]:
         normalized_mode = DataMode(mode)
         now = self._now()
@@ -583,13 +611,6 @@ class NewsService:
             "unavailable": NewsProviderState.UNAVAILABLE.value,
             "skipped": NewsProviderState.PENDING.value,
             "unconfigured": NewsProviderState.UNCONFIGURED.value,
-        }
-        messages = {
-            "healthy": "Last collection succeeded.",
-            "degraded": "The latest collection was degraded.",
-            "unavailable": "The latest collection was unavailable.",
-            "pending": "No completed collection is recorded.",
-            "unconfigured": "Provider is not configured.",
         }
         for provider in self.registry.names():
             configured = self.registry.get(provider) is not None
@@ -618,7 +639,7 @@ class NewsService:
                     "state": state,
                     "last_success_at": last_success,
                     "retry_after": retry_after,
-                    "message": messages[state],
+                    "message": self._provider_status_message(state, result),
                 }
             )
         upcoming = self.repository.reliable_future_events(mode=normalized_mode, now=now)

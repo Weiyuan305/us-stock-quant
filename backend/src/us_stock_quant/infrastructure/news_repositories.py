@@ -7,12 +7,12 @@ import math
 import re
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, func, literal, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session, aliased
 
@@ -317,6 +317,12 @@ class SourceItemRecord:
                 field_name="metadata",
             ),
         )
+
+
+def source_payload_equivalent(left: SourceItemRecord, right: SourceItemRecord) -> bool:
+    """Compare immutable source evidence while allowing a later observation time."""
+
+    return replace(left, fetched_at=right.fetched_at) == right
 
 
 @dataclass(frozen=True, slots=True)
@@ -730,31 +736,27 @@ def _decode_cursor(cursor: str) -> tuple[datetime, str]:
 
 
 def _cluster_mode_predicate(cluster_id: Any, mode: DataMode) -> Any:
-    mode_event = aliased(NewsEventORM)
-    demo_source = (
-        select(NewsEventSourceORM.id)
-        .join(mode_event, mode_event.id == NewsEventSourceORM.event_id)
+    cluster_value = literal(cluster_id) if isinstance(cluster_id, str) else cluster_id
+    demo_event = aliased(NewsEventORM)
+    live_event = aliased(NewsEventORM)
+    demo_clusters = (
+        select(demo_event.cluster_id)
+        .join(NewsEventSourceORM, NewsEventSourceORM.event_id == demo_event.id)
         .join(NewsSourceItemORM, NewsSourceItemORM.id == NewsEventSourceORM.source_item_id)
-        .where(
-            mode_event.cluster_id == cluster_id,
-            NewsSourceItemORM.provider == "demo",
-        )
-        .exists()
+        .where(NewsSourceItemORM.provider == "demo")
+        .distinct()
     )
-    live_source = (
-        select(NewsEventSourceORM.id)
-        .join(mode_event, mode_event.id == NewsEventSourceORM.event_id)
+    live_clusters = (
+        select(live_event.cluster_id)
+        .join(NewsEventSourceORM, NewsEventSourceORM.event_id == live_event.id)
         .join(NewsSourceItemORM, NewsSourceItemORM.id == NewsEventSourceORM.source_item_id)
-        .where(
-            mode_event.cluster_id == cluster_id,
-            NewsSourceItemORM.provider != "demo",
-        )
-        .exists()
+        .where(NewsSourceItemORM.provider != "demo")
+        .distinct()
     )
     return (
-        and_(demo_source, ~live_source)
+        and_(cluster_value.in_(demo_clusters), cluster_value.not_in(live_clusters))
         if mode is DataMode.DEMO
-        else and_(live_source, ~demo_source)
+        else and_(cluster_value.in_(live_clusters), cluster_value.not_in(demo_clusters))
     )
 
 
@@ -811,6 +813,15 @@ class NewsRepository:
         with self.database.session_factory() as session:
             row = session.get(NewsUniverseSnapshotORM, universe_id)
             return self._to_universe(session, row) if row is not None else None
+
+    def get_source_by_idempotency_key(self, idempotency_key: str) -> SourceItemRecord | None:
+        with self.database.session_factory() as session:
+            row = session.scalar(
+                select(NewsSourceItemORM).where(
+                    NewsSourceItemORM.idempotency_key == idempotency_key
+                )
+            )
+            return self._to_source(row) if row is not None else None
 
     def add_source_item(self, item: SourceItemRecord) -> str:
         values = {
@@ -1121,7 +1132,10 @@ class NewsRepository:
                             NewsSourceItemORM.idempotency_key == item.idempotency_key
                         )
                     )
-                    if stored_source is None or self._to_source(stored_source) != item:
+                    stored_record = (
+                        self._to_source(stored_source) if stored_source is not None else None
+                    )
+                    if stored_record is None or not source_payload_equivalent(stored_record, item):
                         raise ValueError("source idempotency key resolved to a different payload")
 
             for item in commit.quarantines:
@@ -1765,9 +1779,17 @@ class NewsRepository:
                 )
             ).all()
             provider_rows_by_name: dict[str, NewsProviderRunItemORM] = {}
+            skipped_rows_by_name: dict[str, NewsProviderRunItemORM] = {}
             for provider_row, _started_at in provider_candidates:
-                provider_rows_by_name.setdefault(provider_row.provider, provider_row)
-            provider_rows = [provider_rows_by_name[name] for name in sorted(provider_rows_by_name)]
+                if provider_row.status == "skipped":
+                    skipped_rows_by_name.setdefault(provider_row.provider, provider_row)
+                else:
+                    provider_rows_by_name.setdefault(provider_row.provider, provider_row)
+            provider_names = sorted(provider_rows_by_name.keys() | skipped_rows_by_name.keys())
+            provider_rows = [
+                provider_rows_by_name.get(name) or skipped_rows_by_name[name]
+                for name in provider_names
+            ]
             universe_row = session.scalar(
                 select(NewsUniverseSnapshotORM)
                 .where(NewsUniverseSnapshotORM.mode == normalized_mode.value)

@@ -307,8 +307,8 @@ class MarketauxNewsProvider:
     def _params(self, request: NewsFetchRequest, symbols: tuple[str, ...]) -> dict[str, object]:
         params: dict[str, object] = {
             "api_token": self._api_key.get_secret_value(),
-            "published_after": request.since.astimezone(UTC).isoformat(),
-            "published_before": request.until.astimezone(UTC).isoformat(),
+            "published_after": request.since.astimezone(UTC).strftime("%Y-%m-%dT%H:%M"),
+            "published_before": request.until.astimezone(UTC).strftime("%Y-%m-%dT%H:%M"),
             "language": "en",
             "limit": 3,
         }

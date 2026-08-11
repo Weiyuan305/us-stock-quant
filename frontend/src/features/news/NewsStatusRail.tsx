@@ -27,6 +27,9 @@ function SourceList({ sources }: { sources: NewsSourceStateSummary[] }) {
             <span>{source.configured ? sourceStateLabels[source.state] : "未配置"}</span>
             <p>{source.message}</p>
             <small>{source.last_success_at ? `最近成功 ${formatNewsDateTime(source.last_success_at)}` : "暂无成功记录"}</small>
+            {source.retry_after ? (
+              <time dateTime={source.retry_after}>下次重试 {formatNewsDateTime(source.retry_after)}</time>
+            ) : null}
           </div>
         </div>
       ))}

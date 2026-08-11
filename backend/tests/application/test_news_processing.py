@@ -54,6 +54,14 @@ def test_normalizer_removes_tracking_parameters_and_builds_stable_hash() -> None
     assert normalize_source_item(left).content_hash == normalize_source_item(right).content_hash
 
 
+def test_normalizer_accepts_provider_metadata_lists_after_domain_freezing() -> None:
+    item = item_factory(metadata={"entities": ["AAPL", "NVDA"]})
+
+    normalized = normalize_source_item(item)
+
+    assert dict(normalized.metadata) == {"entities": ("AAPL", "NVDA")}
+
+
 def test_resolver_prefers_explicit_symbol_then_cik_and_quarantines_weak_name() -> None:
     universe = (
         NewsUniverseIdentity("AAPL", "Apple Inc.", ("APPLE COMPUTER",), "0000320193"),
@@ -91,9 +99,12 @@ def test_clusterer_merges_cross_source_reprints_by_shared_symbol() -> None:
         )
     )
 
-    assert EventClusterer(similarity_threshold=0.92, window_hours=36).same_event(
-        first, second, symbols=("NVDA",)
-    ) is True
+    assert (
+        EventClusterer(similarity_threshold=0.92, window_hours=36).same_event(
+            first, second, symbols=("NVDA",)
+        )
+        is True
+    )
 
 
 def test_importance_exposes_each_rule_without_touching_factor_scores() -> None:

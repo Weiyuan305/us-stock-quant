@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from hashlib import sha256
@@ -12,6 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from us_stock_quant.domain.news import (
     ImportanceContribution,
+    JsonValue,
     NewsEventType,
     NewsEventVersion,
     NewsImportance,
@@ -120,12 +121,28 @@ def _collapsed(value: str) -> str:
     return _WHITESPACE.sub(" ", value).strip()
 
 
+def _thaw_json(value: JsonValue) -> JsonValue:
+    if isinstance(value, Mapping):
+        return {key: _thaw_json(nested) for key, nested in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_json(nested) for nested in value]
+    return value
+
+
+def replace_normalized_source_item(
+    item: NormalizedSourceItem, **changes: object
+) -> NormalizedSourceItem:
+    return replace(
+        item,
+        metadata={key: _thaw_json(value) for key, value in item.metadata.items()},
+        **changes,
+    )
+
+
 def _canonical_url(url: str) -> str:
     parts = urlsplit(url)
     credentials, separator, host = parts.netloc.rpartition("@")
-    normalized_netloc = (
-        f"{credentials}@{host.casefold()}" if separator else parts.netloc.casefold()
-    )
+    normalized_netloc = f"{credentials}@{host.casefold()}" if separator else parts.netloc.casefold()
     retained = [
         (key, value)
         for key, value in parse_qsl(parts.query, keep_blank_values=True)
@@ -154,7 +171,7 @@ def normalize_source_item(item: ProviderNewsItem) -> NormalizedSourceItem:
         content_hash=content_hash,
         symbols=item.symbols,
         is_official=item.is_official,
-        metadata=item.metadata,
+        metadata={key: _thaw_json(value) for key, value in item.metadata.items()},
         event_at=item.event_at,
     )
 
@@ -198,10 +215,7 @@ def classify_event_type(item: ProviderNewsItem | NormalizedSourceItem) -> NewsEv
         return NewsEventType.MANAGEMENT
     if _has(text, "launch", "launches", "launched", "product"):
         return NewsEventType.PRODUCT
-    if (
-        _has(text, "fed", "rates", "cpi", "economy")
-        or "monetary policy" in feed_category
-    ):
+    if _has(text, "fed", "rates", "cpi", "economy") or "monetary policy" in feed_category:
         return NewsEventType.MACRO
     if _has(text, "rally", "selloff", "market-wide", "marketwide"):
         return NewsEventType.MARKET
@@ -412,9 +426,7 @@ class EventClusterer:
         published_at = min(source.published_at for source in source_items)
         last_seen_at = max(source.fetched_at for source in source_items)
         future_event_times = [
-            source.event_at
-            for source in source_items
-            if source.event_at and source.event_at > now
+            source.event_at for source in source_items if source.event_at and source.event_at > now
         ]
         event_at = min(future_event_times) if future_event_times else None
         low_confidence = importance.importance is NewsImportance.LOW_CONFIDENCE

@@ -234,6 +234,58 @@ def test_gdelt_chunks_sanitized_deterministic_terms_caps_calls_and_never_claims_
     assert all(item.symbols == () for item in page.items)
 
 
+def test_gdelt_spaces_requests_with_a_safe_margin_over_the_public_five_second_limit() -> None:
+    elapsed = 0.0
+    sleeps: list[float] = []
+
+    def monotonic() -> float:
+        return elapsed
+
+    def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        sleeps.append(seconds)
+        elapsed += seconds
+
+    universe = tuple(
+        NewsUniverseIdentity(f"T{index:02d}", f"Company {index}") for index in range(13)
+    )
+    provider = GdeltNewsProvider(
+        client=_JsonClient(default={"articles": []}),
+        clock=lambda: NOW,
+        monotonic=monotonic,
+        sleeper=sleep,
+    )
+
+    page = provider.fetch(_request(universe=universe))
+
+    assert page.request_count == 2
+    assert sleeps == [6.0]
+
+
+def test_gdelt_maps_http_200_rate_limit_body_failure_to_retryable_limit() -> None:
+    provider = GdeltNewsProvider(
+        client=_JsonClient(
+            ProviderError(
+                "invalid JSON",
+                category="invalid_response",
+                retryable=False,
+                status_code=200,
+            )
+        ),
+        clock=lambda: NOW,
+        sleeper=lambda _seconds: None,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        provider.fetch(_request(universe=()))
+
+    assert captured.value.category == "rate_limited"
+    assert captured.value.retryable is True
+    assert captured.value.status_code == 200
+    assert captured.value.retry_after_seconds == 6.0
+    assert captured.value.consumed_requests == 1
+
+
 def test_gdelt_empty_universe_is_one_generic_query_and_deduplicates_first_seen_id() -> None:
     payload = _json_fixture("gdelt_articles.json")
     assert isinstance(payload, dict)
@@ -480,6 +532,9 @@ def test_federal_reserve_default_allowlist_is_official_deterministic_and_bounded
         "statistical_releases",
     ]
     assert len(DEFAULT_FEDERAL_RESERVE_FEEDS) <= 12
+    assert dict(DEFAULT_FEDERAL_RESERVE_FEEDS)["statistical_releases"] == (
+        "https://www.federalreserve.gov/feeds/datadownload.xml"
+    )
     assert all(
         url.startswith("https://www.federalreserve.gov/feeds/")
         for _, url in DEFAULT_FEDERAL_RESERVE_FEEDS
@@ -494,6 +549,38 @@ def test_federal_reserve_default_allowlist_is_official_deterministic_and_bounded
                 ("same", "https://www.federalreserve.gov/feeds/b.xml"),
             )
         )
+
+
+def test_federal_reserve_keeps_healthy_feeds_when_one_feed_fails() -> None:
+    client = _TextClient(
+        NewsTextResponse(200, "<rss><channel /></rss>", '"working"', None),
+        ProviderError(
+            "missing feed",
+            category="invalid_response",
+            retryable=False,
+            status_code=404,
+        ),
+    )
+    provider = FederalReserveNewsProvider(
+        feeds=(
+            ("press_releases", "https://www.federalreserve.gov/feeds/press_all.xml"),
+            ("statistical_releases", "https://www.federalreserve.gov/feeds/missing.xml"),
+        ),
+        client=client,
+        clock=lambda: NOW,
+    )
+
+    page = provider.fetch(_request(universe=()))
+
+    assert page.request_count == 2
+    assert page.items == ()
+    assert len(page.rejected) == 1
+    assert page.rejected[0].provider_item_id == "statistical_releases"
+    assert page.rejected[0].reason == "provider_subset_unavailable"
+    assert dict(page.rejected[0].safe_fields) == {
+        "reason_code": "invalid_response",
+        "status_code": 404,
+    }
 
 
 def test_federal_reserve_304_roundtrip_retains_validators_and_advances_as_of() -> None:
@@ -655,6 +742,39 @@ def test_federal_reserve_rejects_more_than_500_entries_as_fixed_schema_error() -
     _assert_fixed_schema_error(captured)
 
 
+def test_federal_reserve_caps_the_large_official_statistical_archive() -> None:
+    items = "".join(
+        f"""<item rdf:about="https://www.federalreserve.gov/feeds/data/{index}">
+        <title>Statistical update {index}</title>
+        <link>https://www.federalreserve.gov/feeds/data/{index}</link>
+        <dc:date>2026-08-07T15:00:00Z</dc:date>
+        </item>"""
+        for index in range(501)
+    )
+    text = (
+        '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+        'xmlns="http://purl.org/rss/1.0/" '
+        'xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        f"{items}</rdf:RDF>"
+    )
+    provider = FederalReserveNewsProvider(
+        feeds=(
+            (
+                "statistical_releases",
+                "https://www.federalreserve.gov/feeds/datadownload.xml",
+            ),
+        ),
+        client=_TextClient(NewsTextResponse(200, text, None, None)),
+        clock=lambda: NOW,
+    )
+
+    page = provider.fetch(_request(universe=()))
+
+    assert len(page.items) == 100
+    assert page.items[0].provider_item_id == "https://www.federalreserve.gov/feeds/data/0"
+    assert page.items[-1].provider_item_id == "https://www.federalreserve.gov/feeds/data/99"
+
+
 @pytest.mark.parametrize(
     "cursor",
     [
@@ -716,6 +836,45 @@ def test_federal_reserve_maps_rss_and_atom_quarantines_bad_items() -> None:
     )
 
 
+def test_federal_reserve_maps_the_official_rss_one_rdf_feed() -> None:
+    rss_one = """<?xml version="1.0" encoding="utf-8"?>
+    <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+      xmlns="http://purl.org/rss/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <channel rdf:about="http://www.federalreserve.gov/feeds/">
+        <title>FRB: Data Download Program</title>
+      </channel>
+      <item rdf:about="http://www.federalreserve.gov/feeds/DataDownload.html#old">
+        <title>Old statistical release</title>
+        <link>http://www.federalreserve.gov/feeds/DataDownload.html#old</link>
+        <dc:date>2019-10-17T09:15:00-04:00</dc:date>
+      </item>
+      <item rdf:about="http://www.federalreserve.gov/feeds/DataDownload.html#3939">
+        <title>Official &mdash; statistical release update</title>
+        <link>http://www.federalreserve.gov/feeds/DataDownload.html#3939</link>
+        <description>Short official update.</description>
+        <dc:date>2026-08-07T15:00:00-04:00</dc:date>
+      </item>
+    </rdf:RDF>"""
+    provider = FederalReserveNewsProvider(
+        feeds=(
+            (
+                "statistical_releases",
+                "https://www.federalreserve.gov/feeds/datadownload.xml",
+            ),
+        ),
+        client=_TextClient(NewsTextResponse(200, rss_one, None, None)),
+        clock=lambda: NOW,
+    )
+
+    page = provider.fetch(_request(universe=()))
+
+    assert len(page.items) == 1
+    assert page.items[0].title == "Official — statistical release update"
+    assert page.items[0].provider_item_id.endswith("#3939")
+    assert page.items[0].published_at == datetime(2026, 8, 7, 19, tzinfo=UTC)
+    assert page.items[0].url == "https://www.federalreserve.gov/feeds/DataDownload.html"
+
+
 def test_openfda_once_per_day_cursor_params_and_dataset_timestamp_separation() -> None:
     payload = _json_fixture("openfda_enforcement.json")
     client = _JsonClient(payload, {"meta": {"last_updated": "2026-08-06"}, "results": []})
@@ -742,6 +901,26 @@ def test_openfda_once_per_day_cursor_params_and_dataset_timestamp_separation() -
     assert second.request_count == 0
     assert second.items == ()
     assert client.calls == []
+
+
+def test_openfda_treats_official_no_matches_404_as_successful_empty_day() -> None:
+    no_matches = ProviderError(
+        "No matches found",
+        category="invalid_response",
+        retryable=False,
+        status_code=404,
+    )
+    client = _JsonClient(no_matches, no_matches)
+
+    page = OpenFdaNewsProvider(client=client, clock=lambda: NOW).fetch(_request(universe=()))
+
+    assert page.items == ()
+    assert page.rejected == ()
+    assert page.request_count == 2
+    assert _decode_cursor(page.next_cursor or "") == {
+        "device": "2026-08-08",
+        "drug": "2026-08-08",
+    }
 
 
 def test_openfda_rejects_more_than_requested_results_as_fixed_schema_error() -> None:
