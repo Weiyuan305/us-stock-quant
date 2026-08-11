@@ -28,6 +28,13 @@ class EmptyQuotes:
         return []
 
 
+class LiveSnapshotWithCloseValidation(ExistingSnapshotWithoutOptionalData):
+    def status(self, _mode):  # type: ignore[no-untyped-def]
+        status = super().status(_mode)
+        status["providers"]["close_check"] = "massive+twelve-data"
+        return status
+
+
 def test_configured_optional_providers_without_data_are_pending_not_failed() -> None:
     settings = ProviderSettings(
         alpaca_api_key=SecretStr("alpaca-key"),
@@ -56,10 +63,52 @@ def test_configured_optional_providers_without_data_are_pending_not_failed() -> 
         "usage": {},
     }
     assert providers["alpaca"]["state"] == "pending"
-    assert providers["alpaca"]["message"] == (
-        "Credentials configured; no IEX quote recorded yet"
-    )
+    assert providers["alpaca"]["message"] == ("Credentials configured; no IEX quote recorded yet")
     assert providers["twelve-data"]["state"] == "pending"
     assert providers["twelve-data"]["message"] == (
         "Credential configured; no fallback quote recorded yet"
     )
+    assert providers["twelve-data"]["usage"] == {"polling_symbols": 1}
+
+
+def test_quote_coverage_health_exposes_finnhub_and_massive_roles() -> None:
+    settings = ProviderSettings(
+        finnhub_api_key=SecretStr("finnhub-key"),
+        massive_api_key=SecretStr("massive-key"),
+    )
+    quote_hub = SimpleNamespace(
+        plan=MonitoringPlan(tuple(f"S{index:02d}" for index in range(30)), ("AAPL",)),
+        provider_assignments=lambda: {
+            "alpaca": (),
+            "finnhub": tuple(f"S{index:02d}" for index in range(30)) + ("AAPL",),
+            "twelve-data": (),
+        },
+    )
+    service = ProviderHealthService(
+        settings,
+        LiveSnapshotWithCloseValidation(),
+        EmptyQuotes(),
+        quote_hub,
+        clock=lambda: NOW,
+    )
+
+    providers = {item["provider"]: item for item in service.status()["providers"]}
+
+    assert providers["finnhub"] == {
+        "provider": "finnhub",
+        "role": "realtime_quote_overflow",
+        "configured": True,
+        "state": "pending",
+        "last_success_at": None,
+        "message": "Credential configured; no Finnhub quote recorded yet",
+        "usage": {"streaming_symbols": 31, "streaming_limit": 50},
+    }
+    assert providers["massive"] == {
+        "provider": "massive",
+        "role": "daily_close_validation",
+        "configured": True,
+        "state": "healthy",
+        "last_success_at": NOW,
+        "message": "Massive close validation is active in the live snapshot",
+        "usage": {},
+    }

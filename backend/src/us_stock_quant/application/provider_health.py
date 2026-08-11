@@ -43,15 +43,25 @@ class ProviderHealthService:
 
         sec_configured = self.settings.sec_user_agent is not None
         twelve_configured = self.settings.twelve_data_api_key is not None
+        finnhub_configured = self.settings.finnhub_api_key is not None
+        massive_configured = self.settings.massive_api_key is not None
         alpaca_configured = (
             self.realtime_configured
             if self.realtime_configured is not None
             else bool(self.settings.alpaca_api_key and self.settings.alpaca_secret_key)
         )
+        assignments = (
+            self.quote_hub.provider_assignments()
+            if callable(getattr(self.quote_hub, "provider_assignments", None))
+            else {
+                "alpaca": tuple(self.quote_hub.plan.streaming),
+                "finnhub": (),
+                "twelve-data": tuple(self.quote_hub.plan.polling),
+            }
+        )
+        close_providers = set(str(live_providers.get("close_check", "")).split("+"))
 
-        def daily(
-            provider: str, role: str, metadata_key: str, expected: str
-        ) -> dict[str, Any]:
+        def daily(provider: str, role: str, metadata_key: str, expected: str) -> dict[str, Any]:
             healthy = live_providers.get(metadata_key) == expected
             return {
                 "provider": provider,
@@ -114,8 +124,32 @@ class ProviderHealthService:
                     else "Credentials configured; no IEX quote recorded yet"
                 ),
                 "usage": {
-                    "streaming_symbols": len(self.quote_hub.plan.streaming),
+                    "streaming_symbols": len(assignments["alpaca"]),
                     "streaming_limit": 30,
+                },
+            },
+            {
+                "provider": "finnhub",
+                "role": "realtime_quote_overflow",
+                "configured": finnhub_configured,
+                "state": (
+                    "healthy"
+                    if "finnhub" in quote_times
+                    else "unconfigured"
+                    if not finnhub_configured
+                    else "pending"
+                ),
+                "last_success_at": quote_times.get("finnhub"),
+                "message": (
+                    "Finnhub realtime quote received"
+                    if "finnhub" in quote_times
+                    else "Add a Finnhub credential to enable overflow realtime quotes"
+                    if not finnhub_configured
+                    else "Credential configured; no Finnhub quote recorded yet"
+                ),
+                "usage": {
+                    "streaming_symbols": len(assignments["finnhub"]),
+                    "streaming_limit": 50,
                 },
             },
             {
@@ -137,7 +171,32 @@ class ProviderHealthService:
                     if not twelve_configured
                     else "Credential configured; no fallback quote recorded yet"
                 ),
-                "usage": {"polling_symbols": len(self.quote_hub.plan.polling)},
+                "usage": {
+                    "polling_symbols": len(
+                        set(self.quote_hub.plan.streaming) | set(self.quote_hub.plan.polling)
+                    )
+                },
+            },
+            {
+                "provider": "massive",
+                "role": "daily_close_validation",
+                "configured": massive_configured,
+                "state": (
+                    "healthy"
+                    if "massive" in close_providers
+                    else "unconfigured"
+                    if not massive_configured
+                    else "pending"
+                ),
+                "last_success_at": live_at if "massive" in close_providers else None,
+                "message": (
+                    "Massive close validation is active in the live snapshot"
+                    if "massive" in close_providers
+                    else "Add a Massive credential to enable grouped close validation"
+                    if not massive_configured
+                    else "Credential configured; no Massive close validation recorded yet"
+                ),
+                "usage": {},
             },
         ]
         return {

@@ -38,17 +38,21 @@ class MonitoringUniverseService:
             screening = self.screenings.latest(DataMode.LIVE)
         except KeyError:
             screening = {"rows": []}
+        rows = screening.get("rows", [])
         ranked = [
             str(row["ticker"])
             for row in sorted(
-                (
-                    row
-                    for row in screening.get("rows", [])
-                    if row.get("eligible") and row.get("rank") is not None
-                ),
+                (row for row in rows if row.get("rank") is not None),
                 key=lambda row: (int(row["rank"]), str(row["ticker"])),
-            )[:20]
+            )
         ]
+        ranked.extend(
+            str(row["ticker"])
+            for row in sorted(
+                (row for row in rows if row.get("rank") is None),
+                key=lambda row: str(row["ticker"]),
+            )
+        )
         return select_monitoring_symbols(position_weights, ranked, stream_limit=30)
 
     def refresh(self) -> MonitoringPlan:

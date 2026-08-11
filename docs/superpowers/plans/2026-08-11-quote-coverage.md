@@ -209,18 +209,22 @@ Expected: collection fails because both modules are absent.
 ```python
 class CloseValidatorCascade:
     def latest_closes(self, tickers: list[str]) -> dict[str, float]:
+        remaining = list(tickers)
+        closes = {}
         for name, provider in self.providers:
             try:
-                values = provider.latest_closes(tickers)
+                values = provider.latest_closes(remaining)
             except ProviderError:
                 continue
             if values:
-                self.last_provider = name
-                return values
-        return {}
+                closes.update(values)
+                remaining = [ticker for ticker in remaining if ticker not in values]
+            if not remaining:
+                break
+        return closes
 ```
 
-The production implementation must retain safe per-provider failure categories for health reporting without persisting raw exceptions. Massive is first when configured; Twelve Data is second. `DailySnapshotCoordinator` records the actual successful provider and uses `unavailable` only when neither returns any close.
+The production implementation must retain safe per-provider failure categories for health reporting without persisting raw exceptions. Massive is first when configured; Twelve Data receives only the still-missing symbols. `DailySnapshotCoordinator` records every successful validator name and uses `unavailable` only when neither returns any close.
 
 - [ ] **Step 4: Verify GREEN and coordinator regression**
 

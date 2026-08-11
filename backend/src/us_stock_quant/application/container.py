@@ -5,6 +5,7 @@ from pathlib import Path
 
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
+from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.monitoring import MonitoringUniverseService
 from us_stock_quant.application.news_ai import (
@@ -38,8 +39,10 @@ from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.e2e_quote_provider import E2EQuoteProvider
 from us_stock_quant.infrastructure.federal_reserve_news_provider import FederalReserveNewsProvider
 from us_stock_quant.infrastructure.finnhub_news_provider import FinnhubNewsProvider
+from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuoteProvider
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
+from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
@@ -128,11 +131,17 @@ class Container:
             if settings.sec_user_agent is not None
             else None
         )
-        close_validator = (
+        twelve_data = (
             TwelveDataProvider(settings.twelve_data_api_key)
             if settings.twelve_data_api_key is not None
             else None
         )
+        close_providers: list[tuple[str, object]] = []
+        if settings.massive_api_key is not None:
+            close_providers.append(("massive", MassiveEodProvider(settings.massive_api_key)))
+        if twelve_data is not None:
+            close_providers.append(("twelve-data", twelve_data))
+        close_validator = CloseValidatorCascade(*close_providers) if close_providers else None
         live_coordinator = DailySnapshotCoordinator(
             database,
             store,
@@ -161,11 +170,17 @@ class Container:
             alpaca = AlpacaQuoteProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
         else:
             alpaca = None
+        finnhub_quotes = (
+            FinnhubQuoteProvider(settings.finnhub_api_key)
+            if settings.finnhub_api_key is not None
+            else None
+        )
         quote_hub = QuoteHub(
             alpaca,
-            close_validator,
+            twelve_data,
             latest_quotes,
             RiskAlertService(alert_repository),
+            secondary=finnhub_quotes,
         )
         monitoring = MonitoringUniverseService(
             portfolios,
@@ -266,7 +281,7 @@ class Container:
             provider_health=provider_health,
             monitoring=monitoring,
             alert_repository=alert_repository,
-            realtime_enabled=alpaca is not None,
+            realtime_enabled=alpaca is not None or finnhub_quotes is not None,
             news=news,
             news_scheduler=news_scheduler,
             news_repository=news_repository,

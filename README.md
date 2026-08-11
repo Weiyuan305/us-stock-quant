@@ -12,8 +12,8 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 - 独立接入 TradingAgents 0.3.1 的“AI 投研”单股多智能体分析，原生报告不会改写量化评分或持仓决策；
 - 新闻与事件中心覆盖完整筛股股票池，聚合九类免费来源并保留来源、版本、覆盖、隔离和重要性审计；
 - 交易日八个美东固定时点、非交易日一次快照，以及 API 在线时按游标运行的有界增量采集；
-- 确定性的离线演示数据，以及 Yahoo Finance、Nasdaq Trader、SEC EDGAR、美国财政部、Alpaca IEX 与 Twelve Data 组成的可审计免费数据链路；
-- 最多 30 只股票的免费实时监控、来源健康状态、降级行情和风险提醒，榜单分数仍只由已确认的日线快照决定。
+- 确定性的离线演示数据，以及 Yahoo Finance、Nasdaq Trader、SEC EDGAR、美国财政部、Alpaca IEX、Finnhub、Twelve Data 与 Massive 组成的可审计免费数据链路；
+- 完整筛选股票池的分层行情监控、来源健康状态、降级行情和风险提醒，榜单分数仍只由已确认的日线快照决定。
 
 系统不连接券商，不自动下单，也不承诺收益。当前免费数据配置仅面向个人研究，不能等同于全市场 SIP 行情；当前基本面不能用于历史回测。历史成分股参考仍可能缺少已退市证券的完整价格历史，报告会明确显示覆盖率。用于客户展示、私募或其他商业用途前，必须重新确认并采购相应的数据展示、再分发和专业使用授权。
 
@@ -43,9 +43,9 @@ make web
 
 然后打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。完整离线演示模式不依赖购买 API。
 
-右上角可从“演示数据”切换到“免费行情”，并打开“数据源”查看每个来源的配置、时间和降级状态。首次刷新会下载多年日线、上市名单、利率和可选 SEC 基本面，可能需要数分钟；失败时不会删除上一份有效快照。命令行也可执行 `make live`。
+网页默认读取真实免费行情，并可打开“数据源”查看每个来源的配置、时间和降级状态。首次刷新会下载多年日线、上市名单、利率和可选 SEC 基本面，可能需要数分钟；失败时不会删除上一份有效快照。命令行也可执行 `make live`。演示数据只作为显式选择的离线兜底。
 
-完全零密钥时仍可使用演示数据以及 Yahoo、Nasdaq Trader、美国财政部日线链路。注册免费的 [Alpaca Basic](https://alpaca.markets/) 和 [Twelve Data Basic](https://twelvedata.com/) 后，把密钥只写入本地 `.env`，即可启用 IEX 实时行情和备用报价；SEC 只要求在 `SEC_USER_AGENT` 中填写“应用名 联系邮箱”。详细配置和限流恢复见 [运行与维护](docs/operations.md)。
+完全零密钥时仍可使用 Yahoo、Nasdaq Trader、美国财政部构成的真实日线链路，离线演示需显式启用。Alpaca IEX 负责前 30 只，Finnhub 补充其余实时观察，Twelve Data 只补缺失报价，Massive 批量校验最近收盘；所有密钥只写入本地 `.env`。SEC 只要求在 `SEC_USER_AGENT` 中填写“应用名 联系邮箱”。详细配置和限流恢复见 [运行与维护](docs/operations.md)。
 
 新闻中心的离线演示固定生成 6 条可追溯事件。live 模式可组合 Alpaca News、SEC、Finnhub、Marketaux、Alpha Vantage、GDELT、Yahoo News、Federal Reserve RSS 与 openFDA；前五个需配置（SEC 只需可联系的 User-Agent，其余四个需要免费 key/凭据），后四个无需 key。九源用途、环境变量、内部请求预算、固定/增量时间表、GitHub Actions 30 天脱敏状态和恢复步骤见 [新闻与事件中心配置](docs/operations.md#新闻与事件中心配置)，处理与许可边界见 [新闻数据方法](docs/data-methodology.md#新闻数据方法)。
 

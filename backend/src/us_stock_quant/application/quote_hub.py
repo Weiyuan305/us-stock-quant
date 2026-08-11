@@ -45,10 +45,12 @@ class QuoteHub:
         quote_repository: LatestQuoteRepository,
         alert_service: RiskAlertService,
         *,
+        secondary: Any | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         queue_size: int = 100,
     ) -> None:
         self.primary = primary
+        self.secondary = secondary
         self.fallback = fallback
         self.quote_repository = quote_repository
         self.alert_service = alert_service
@@ -61,6 +63,19 @@ class QuoteHub:
         self._started = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._calendar = TradingCalendar()
+
+    def provider_assignments(self) -> dict[str, tuple[str, ...]]:
+        ordered = tuple(dict.fromkeys((*self.plan.streaming, *self.plan.polling)))
+        primary_count = min(30, len(ordered)) if self.primary is not None else 0
+        primary = ordered[:primary_count]
+        remaining = ordered[primary_count:]
+        secondary_count = min(50, len(remaining)) if self.secondary is not None else 0
+        secondary = remaining[:secondary_count]
+        return {
+            "alpaca": primary,
+            "finnhub": secondary,
+            "twelve-data": remaining[secondary_count:],
+        }
 
     def set_monitoring_plan(self, plan: MonitoringPlan) -> None:
         normalized = MonitoringPlan(
@@ -208,49 +223,58 @@ class QuoteHub:
 
     async def _poll_fallback(self) -> None:
         while True:
-            await self.poll_fallback_once()
+            try:
+                await self.poll_fallback_once()
+            except asyncio.CancelledError:
+                raise
+            except ProviderError as error:
+                await self._broadcast(
+                    {
+                        "type": "provider_status",
+                        "provider": "twelve-data",
+                        "state": error.category,
+                        "message": str(error),
+                    }
+                )
+                if not error.retryable:
+                    return
             await asyncio.sleep(FALLBACK_POLL_SECONDS)
 
+    async def _run_stream_once(self, provider: Any, symbols: tuple[str, ...]) -> None:
+        if provider is None or not symbols:
+            return
+        async for quote in provider.stream(symbols):
+            await self._accept(quote)
+
     async def run_cycle(self) -> None:
-        fallback_symbols = list(self.plan.polling)
-        polling_task = (
-            asyncio.create_task(self._poll_fallback()) if self.fallback is not None else None
+        assignments = self.provider_assignments()
+        await asyncio.gather(
+            self._run_stream_once(self.primary, assignments["alpaca"]),
+            self._run_stream_once(self.secondary, assignments["finnhub"]),
         )
-        try:
-            if self.primary is not None and self.plan.streaming:
-                async for quote in self.primary.stream(self.plan.streaming):
-                    await self._accept(quote)
-                    if (
-                        quote.market_session is MarketSession.REGULAR
-                        and quote.latency_state is not QuoteLatency.REALTIME
-                        and quote.ticker not in fallback_symbols
-                    ):
-                        fallback_symbols.append(quote.ticker)
-        finally:
-            if polling_task is not None:
-                polling_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await polling_task
+        monitored = list(dict.fromkeys((*self.plan.streaming, *self.plan.polling)))
+        latest = {item.ticker: item for item in self.latest(monitored)}
+        now = self.clock()
+        fallback_symbols = [
+            ticker for ticker in monitored if self._needs_fallback(latest.get(ticker), now)
+        ]
         await self._fallback_once(fallback_symbols)
 
-    async def _supervise(self) -> None:
+    async def _supervise_stream(
+        self,
+        name: str,
+        provider: Any,
+        symbols: tuple[str, ...],
+    ) -> None:
         attempt = 0
         while self._started:
             try:
                 await self._broadcast(
-                    {
-                        "type": "provider_status",
-                        "provider": "alpaca",
-                        "state": "connecting",
-                    }
+                    {"type": "provider_status", "provider": name, "state": "connecting"}
                 )
-                await self.run_cycle()
+                await self._run_stream_once(provider, symbols)
                 await self._broadcast(
-                    {
-                        "type": "provider_status",
-                        "provider": "alpaca",
-                        "state": "disconnected",
-                    }
+                    {"type": "provider_status", "provider": name, "state": "disconnected"}
                 )
                 delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)]
                 attempt += 1
@@ -260,7 +284,7 @@ class QuoteHub:
                 await self._broadcast(
                     {
                         "type": "provider_status",
-                        "provider": "alpaca",
+                        "provider": name,
                         "state": error.category,
                         "message": str(error),
                     }
@@ -270,3 +294,30 @@ class QuoteHub:
                 delay = RECONNECT_DELAYS[min(attempt, len(RECONNECT_DELAYS) - 1)]
                 attempt += 1
             await asyncio.sleep(delay)
+
+    async def _supervise(self) -> None:
+        assignments = self.provider_assignments()
+        tasks: list[asyncio.Task[None]] = []
+        if assignments["alpaca"]:
+            tasks.append(
+                asyncio.create_task(
+                    self._supervise_stream("alpaca", self.primary, assignments["alpaca"])
+                )
+            )
+        if assignments["finnhub"]:
+            tasks.append(
+                asyncio.create_task(
+                    self._supervise_stream("finnhub", self.secondary, assignments["finnhub"])
+                )
+            )
+        if self.fallback is not None:
+            tasks.append(asyncio.create_task(self._poll_fallback()))
+        if not tasks:
+            await asyncio.Future()
+            return
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)

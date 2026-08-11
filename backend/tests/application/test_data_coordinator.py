@@ -44,9 +44,7 @@ class FakeUniverse:
         self.symbols = symbols
 
     def current(self):  # type: ignore[no-untyped-def]
-        return pd.DataFrame(
-            [{"ticker": item["ticker"], "active": True} for item in self.symbols]
-        )
+        return pd.DataFrame([{"ticker": item["ticker"], "active": True} for item in self.symbols])
 
 
 class FakeFundamentals:
@@ -82,8 +80,14 @@ class FakeTreasury:
 
 
 class FakeCloses:
+    provider_name = "massive"
+
+    def __init__(self, *, complete: bool = True) -> None:
+        self.complete = complete
+
     def latest_closes(self, tickers):  # type: ignore[no-untyped-def]
-        return {}
+        selected = tickers if self.complete else tickers[:1]
+        return {ticker: 130.9 for ticker in selected}
 
 
 def make_coordinator(
@@ -122,8 +126,29 @@ def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> N
     assert snapshot.state is DataState.FRESH
     assert manifest is not None
     assert manifest["metadata"]["providers"]["fundamentals"] == "sec-edgar"
-    assert manifest["metadata"]["crosscheck_status"] == "not_run"
+    assert manifest["metadata"]["crosscheck_status"] == "passed"
+    assert manifest["metadata"]["crosscheck_coverage"] == 1.0
+    assert manifest["metadata"]["providers"]["close_check"] == "massive"
     assert bars.fundamentals_called is False
+
+
+def test_incomplete_close_crosscheck_marks_snapshot_partial_and_records_missing(
+    tmp_path: Path,
+) -> None:
+    coordinator, _ = make_coordinator(
+        tmp_path,
+        fundamentals=FakeFundamentals(),
+        closes=FakeCloses(complete=False),
+    )
+
+    snapshot = coordinator.refresh(years=2)
+    manifest = coordinator.store.active_manifest(snapshot.mode)
+
+    assert manifest is not None
+    assert snapshot.state is DataState.PARTIAL
+    assert manifest["metadata"]["crosscheck_status"] == "partial"
+    assert 0 < manifest["metadata"]["crosscheck_coverage"] < 1
+    assert len(manifest["metadata"]["crosscheck_missing_symbols"]) == 59
 
 
 def test_missing_optional_credentials_create_partial_snapshot(tmp_path: Path) -> None:

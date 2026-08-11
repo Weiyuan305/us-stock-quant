@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from us_stock_quant.domain.market_data import (
     QuoteLatency,
 )
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.repositories import LatestQuoteRepository
 
 NOW = datetime(2026, 8, 7, 14, 30, tzinfo=UTC)
@@ -48,6 +50,30 @@ class DisconnectingPrimary:
         self.connection_attempts += 1
         for item in self.quotes:
             yield item
+
+
+class FailingStream:
+    async def stream(self, _tickers):  # type: ignore[no-untyped-def]
+        if False:
+            yield
+        raise ProviderError(
+            "fixed authentication failure",
+            category="authentication",
+            retryable=False,
+        )
+
+
+class WaitingStream:
+    def __init__(self, item: NormalizedQuote) -> None:
+        self.item = item
+        self.cancelled = False
+
+    async def stream(self, _tickers):  # type: ignore[no-untyped-def]
+        try:
+            yield self.item
+            await asyncio.Future()
+        finally:
+            self.cancelled = True
 
 
 class FakeFallback:
@@ -137,3 +163,94 @@ async def test_subscriber_receives_snapshot_before_later_quotes(tmp_path: Path) 
     assert initial == {"type": "snapshot", "quotes": []}
     assert update["type"] == "quote"
     assert update["quote"]["ticker"] == "AAPL"
+
+
+def test_quote_hub_assigns_sixty_symbols_without_overlap(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    hub = QuoteHub(
+        DisconnectingPrimary([]),
+        FakeFallback([]),
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        secondary=DisconnectingPrimary([]),
+        clock=lambda: NOW,
+    )
+    symbols = tuple(f"S{index:02d}" for index in range(60))
+    hub.set_monitoring_plan(MonitoringPlan(symbols[:30], symbols[30:]))
+
+    assignments = hub.provider_assignments()
+
+    assert assignments["alpaca"] == symbols[:30]
+    assert assignments["finnhub"] == symbols[30:]
+    assert assignments["twelve-data"] == ()
+    assert set(assignments["alpaca"]).isdisjoint(assignments["finnhub"])
+
+
+@pytest.mark.parametrize(
+    ("primary", "secondary", "expected_primary", "expected_secondary", "expected_rest"),
+    [
+        (None, DisconnectingPrimary([]), 0, 50, 10),
+        (DisconnectingPrimary([]), None, 30, 0, 30),
+        (None, None, 0, 0, 60),
+    ],
+)
+def test_quote_hub_allocates_overflow_to_rest_fallback(
+    tmp_path: Path,
+    primary,  # type: ignore[no-untyped-def]
+    secondary,  # type: ignore[no-untyped-def]
+    expected_primary: int,
+    expected_secondary: int,
+    expected_rest: int,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    hub = QuoteHub(
+        primary,
+        FakeFallback([]),
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        secondary=secondary,
+        clock=lambda: NOW,
+    )
+    symbols = tuple(f"S{index:02d}" for index in range(60))
+    hub.set_monitoring_plan(MonitoringPlan(symbols[:30], symbols[30:]))
+
+    assignments = hub.provider_assignments()
+
+    assert len(assignments["alpaca"]) == expected_primary
+    assert len(assignments["finnhub"]) == expected_secondary
+    assert len(assignments["twelve-data"]) == expected_rest
+
+
+@pytest.mark.asyncio
+async def test_primary_failure_does_not_stop_secondary_stream(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    secondary = WaitingStream(quote(205, NOW, provider="finnhub"))
+    hub = QuoteHub(
+        FailingStream(),
+        None,
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        secondary=secondary,
+        clock=lambda: NOW,
+    )
+    primary_symbols = tuple(f"S{index:02d}" for index in range(30))
+    hub.set_monitoring_plan(MonitoringPlan(primary_symbols, ("AAPL",)))
+    subscription = hub.subscribe()
+    await anext(subscription)
+
+    await hub.start()
+    event = None
+    for _ in range(5):
+        candidate = await asyncio.wait_for(anext(subscription), timeout=1)
+        if candidate["type"] == "quote":
+            event = candidate
+            break
+    await hub.stop()
+    await subscription.aclose()
+
+    assert event is not None
+    assert event["quote"]["provider"] == "finnhub"
+    assert secondary.cancelled is True

@@ -69,4 +69,13 @@ describe("LiveQuote", () => {
     expect(screen.queryByText("不可用")).not.toBeInTheDocument();
     expect(screen.getByText("排名收盘").closest(".live-quote")).toHaveClass("quote-delayed");
   });
+
+  it.each([
+    ["finnhub", "Finnhub"],
+    ["massive", "Massive"],
+  ])("labels %s quotes with the provider name", (provider, label) => {
+    render(<LiveQuote quote={{ ...quote, provider }} referencePrice={200} />);
+
+    expect(screen.getByText(label)).toBeInTheDocument();
+  });
 });

@@ -80,11 +80,37 @@ export function useQuotes(
         if (controller.signal.aborted) return;
         setQuotes(quoteMap(snapshot.quotes));
         setAlerts(alertResponse.alerts);
-        const alpaca = status.providers.find((item) => item.provider === "alpaca");
-        if (!alpaca?.configured) {
+        const realtimeProviders = status.providers.filter(
+          (item) =>
+            item.configured
+            && (item.role === "realtime_quotes" || item.role === "realtime_quote_overflow"),
+        );
+        if (realtimeProviders.length === 0) {
           setConnectionState("unconfigured");
           return;
         }
+        const providerStates = new Map(
+          realtimeProviders.map((item) => [
+            item.provider,
+            item.state === "healthy" ? "connected" : item.state,
+          ]),
+        );
+        const updateConnectionState = () => {
+          const states = realtimeProviders.map(
+            (provider) => providerStates.get(provider.provider) ?? "pending",
+          );
+          if (states.includes("connected")) {
+            setConnectionState("connected");
+          } else if (states.includes("connecting")) {
+            setConnectionState("connecting");
+          } else if (states.every((state) => state === "authentication" || state === "license")) {
+            setConnectionState("error");
+          } else if (states.some((state) => state === "disconnected" || state === "network")) {
+            setConnectionState("reconnecting");
+          } else {
+            setConnectionState("connected");
+          }
+        };
         stream = streamFactory();
         unsubscribe = stream.subscribe((event: QuoteEvent) => {
           if (event.type === "snapshot") {
@@ -92,6 +118,7 @@ export function useQuotes(
             setConnectionState("connected");
           } else if (event.type === "quote") {
             setQuotes((current) => ({ ...current, [event.quote.ticker]: event.quote }));
+            providerStates.set(event.quote.provider, "connected");
             setConnectionState("connected");
           } else if (event.type === "alert") {
             setAlerts((current) => [
@@ -99,15 +126,8 @@ export function useQuotes(
               ...current.filter((item) => item.id !== event.alert.id),
             ]);
           } else if (event.type === "provider_status") {
-            setConnectionState(
-              event.state === "connecting"
-                ? "connecting"
-                : event.state === "disconnected" || event.state === "network"
-                  ? "reconnecting"
-                  : event.state === "authentication" || event.state === "license"
-                    ? "error"
-                    : "connected",
-            );
+            providerStates.set(event.provider, event.state);
+            updateConnectionState();
           }
         });
         stream.connect();

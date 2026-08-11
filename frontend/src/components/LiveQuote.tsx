@@ -9,6 +9,8 @@ const stateLabels: Record<QuoteLatency, string> = {
 
 const providerLabels: Record<string, string> = {
   alpaca: "Alpaca IEX",
+  finnhub: "Finnhub",
+  massive: "Massive",
   "twelve-data": "Twelve Data",
 };
 

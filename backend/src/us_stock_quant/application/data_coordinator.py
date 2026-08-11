@@ -85,21 +85,17 @@ class DailySnapshotCoordinator:
     ) -> pd.DataFrame:
         if self.fundamental_provider is None:
             return self._placeholder_fundamentals(tickers, decision_time)
-        frame = self.fundamental_provider.fundamentals(
-            tickers, decision_time, latest_prices
-        ).copy()
+        frame = self.fundamental_provider.fundamentals(tickers, decision_time, latest_prices).copy()
         if frame.empty:
             return self._placeholder_fundamentals(tickers, decision_time)
         frame = frame.set_index("ticker").reindex(tickers).reset_index()
         frame["provider"] = frame["provider"].fillna("unavailable")
-        frame["factor_coverage"] = pd.to_numeric(
-            frame["factor_coverage"], errors="coerce"
-        ).fillna(0.0)
+        frame["factor_coverage"] = pd.to_numeric(frame["factor_coverage"], errors="coerce").fillna(
+            0.0
+        )
         return frame
 
-    def _market(
-        self, start: date, end: date, latest_session: date
-    ) -> tuple[pd.DataFrame, date]:
+    def _market(self, start: date, end: date, latest_session: date) -> tuple[pd.DataFrame, date]:
         market_prices = self.bars_provider.prices(["SPY", "QQQ", "^VIX"], start, end)
         if market_prices.empty:
             raise ProviderError("market reference series are empty", retryable=True)
@@ -113,9 +109,9 @@ class DailySnapshotCoordinator:
         if rates.empty:
             raise ProviderError("Treasury returned no rates", retryable=True)
         rates["series"] = rates["term"].map({"3M": "3M", "10Y": "TNX"})
-        rates = rates.dropna(subset=["series"]).rename(
-            columns={"observation_date": "session"}
-        )[["session", "series", "value"]]
+        rates = rates.dropna(subset=["series"]).rename(columns={"observation_date": "session"})[
+            ["session", "series", "value"]
+        ]
         macro_latest = pd.to_datetime(rates["session"]).max().date()
         market["session"] = pd.to_datetime(market["session"]).dt.date
         rates["session"] = pd.to_datetime(rates["session"]).dt.date
@@ -128,9 +124,7 @@ class DailySnapshotCoordinator:
         required = {"SPY", "QQQ", "VIX", "TNX", "3M"}
         missing = sorted(required.difference(combined["series"].unique()))
         if missing:
-            raise ProviderError(
-                f"market series are missing: {', '.join(missing)}", retryable=True
-            )
+            raise ProviderError(f"market series are missing: {', '.join(missing)}", retryable=True)
         return combined, macro_latest
 
     def refresh(self, *, years: int = 10) -> SnapshotRef:
@@ -142,9 +136,7 @@ class DailySnapshotCoordinator:
         symbols, sectors, names = self._seed()
         requested = [str(item["ticker"]) for item in symbols]
         listing_frame = self.universe_provider.current()
-        active = set(
-            listing_frame.loc[listing_frame["active"].astype(bool), "ticker"].astype(str)
-        )
+        active = set(listing_frame.loc[listing_frame["active"].astype(bool), "ticker"].astype(str))
         tickers = [ticker for ticker in requested if ticker in active]
         exclusions: list[dict[str, str]] = [
             {
@@ -196,16 +188,22 @@ class DailySnapshotCoordinator:
         fundamental_coverage = float(fundamentals["factor_coverage"].mean())
         market, macro_latest = self._market(start, end, latest_session)
 
-        crosscheck_status = "unconfigured" if self.close_validator is None else "not_run"
+        crosscheck_status = "unconfigured" if self.close_validator is None else "unavailable"
+        close_check_provider = "unavailable"
+        crosscheck_missing_symbols = list(usable)
         if self.close_validator is not None:
             secondary = self.close_validator.latest_closes(usable)
+            close_check_provider = str(
+                getattr(self.close_validator, "provider_name", "twelve-data")
+            )
             checks = {
                 ticker: reconcile_close(latest_prices[ticker], value)
                 for ticker, value in secondary.items()
                 if ticker in latest_prices
             }
+            crosscheck_missing_symbols = sorted(set(usable).difference(checks))
             if checks:
-                crosscheck_status = "passed"
+                crosscheck_status = "partial" if crosscheck_missing_symbols else "passed"
                 for ticker, check in checks.items():
                     if not check.accepted:
                         crosscheck_status = "pending_review"
@@ -240,19 +238,17 @@ class DailySnapshotCoordinator:
         }
         providers = {
             "bars": "yahoo-finance-free",
-            "fundamentals": "sec-edgar"
-            if self.fundamental_provider is not None
-            else "unavailable",
+            "fundamentals": "sec-edgar" if self.fundamental_provider is not None else "unavailable",
             "macro": "us-treasury",
             "universe": "nasdaq-trader",
-            "close_check": "twelve-data"
-            if self.close_validator is not None
-            else "unavailable",
+            "close_check": close_check_provider,
         }
         source_timestamp = listing_frame.attrs.get("source_timestamps")
         stable_metadata = {
             "providers": providers,
             "crosscheck_status": crosscheck_status,
+            "crosscheck_coverage": ((len(usable) - len(crosscheck_missing_symbols)) / len(usable)),
+            "crosscheck_missing_symbols": crosscheck_missing_symbols,
             "fundamental_coverage": fundamental_coverage,
             "macro_latest_date": macro_latest,
             "universe_source_timestamp": source_timestamp,
@@ -279,7 +275,7 @@ class DailySnapshotCoordinator:
         partial = (
             bool(exclusions)
             or self.fundamental_provider is None
-            or self.close_validator is None
+            or crosscheck_status != "passed"
             or fundamental_coverage < 0.8
         )
         if state is DataState.FRESH and partial:

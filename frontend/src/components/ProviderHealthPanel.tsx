@@ -3,6 +3,8 @@ import type { ProviderHealth } from "../api/contracts";
 
 const providerLinks: Record<string, string> = {
   alpaca: "https://alpaca.markets/",
+  finnhub: "https://finnhub.io/",
+  massive: "https://massive.com/",
   "twelve-data": "https://twelvedata.com/",
   "sec-edgar": "https://www.sec.gov/edgar/sec-api-documentation",
   "nasdaq-trader": "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs",
@@ -12,6 +14,8 @@ const providerLinks: Record<string, string> = {
 
 const providerNames: Record<string, string> = {
   alpaca: "Alpaca",
+  finnhub: "Finnhub",
+  massive: "Massive",
   "twelve-data": "Twelve Data",
   "sec-edgar": "SEC EDGAR",
   "nasdaq-trader": "Nasdaq Trader",
@@ -21,7 +25,9 @@ const providerNames: Record<string, string> = {
 
 const roleLabels: Record<string, string> = {
   realtime_quotes: "盘中实时报价",
+  realtime_quote_overflow: "溢出实时行情",
   quote_fallback: "报价校验与回退",
+  daily_close_validation: "收盘价批量校验",
   fundamentals: "公司基本面",
   universe: "股票上市状态",
   daily_bars: "日线价格",
@@ -54,10 +60,21 @@ const messageLabels: Record<string, string> = {
   "Live IEX quote received": "已收到 Alpaca IEX 行情",
   "Credentials configured; no IEX quote recorded yet":
     "Alpaca 凭证已配置，尚未记录 IEX 行情",
+  "Finnhub realtime quote received": "已收到 Finnhub 实时行情",
+  "Add a Finnhub credential to enable overflow realtime quotes":
+    "配置 Finnhub 后启用溢出实时行情",
+  "Credential configured; no Finnhub quote recorded yet":
+    "Finnhub 密钥已配置，尚未记录实时行情",
   "Fallback quote received within REST budget":
     "已在免费额度内收到 Twelve Data 备用报价",
   "Credential configured; no fallback quote recorded yet":
     "Twelve Data 密钥已配置，尚未记录备用报价",
+  "Massive close validation is active in the live snapshot":
+    "当前实时快照已使用 Massive 收盘校验",
+  "Add a Massive credential to enable grouped close validation":
+    "配置 Massive 后启用批量收盘校验",
+  "Credential configured; no Massive close validation recorded yet":
+    "Massive 密钥已配置，尚未记录收盘校验",
 };
 
 function messageText(message: string | null): string {

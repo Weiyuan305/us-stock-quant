@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 from types import TracebackType
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import and_, case, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -77,10 +77,30 @@ class LatestQuoteRepository:
             "market_session": quote.market_session.value,
         }
         statement = sqlite_insert(LatestQuoteORM).values(**values)
+        incoming_priority = case(
+            (statement.excluded.provider == "alpaca", 4),
+            (statement.excluded.provider == "finnhub", 3),
+            (statement.excluded.provider == "twelve-data", 2),
+            (statement.excluded.provider == "massive", 1),
+            else_=0,
+        )
+        stored_priority = case(
+            (LatestQuoteORM.provider == "alpaca", 4),
+            (LatestQuoteORM.provider == "finnhub", 3),
+            (LatestQuoteORM.provider == "twelve-data", 2),
+            (LatestQuoteORM.provider == "massive", 1),
+            else_=0,
+        )
         statement = statement.on_conflict_do_update(
             index_elements=[LatestQuoteORM.ticker],
             set_={key: getattr(statement.excluded, key) for key in values if key != "ticker"},
-            where=statement.excluded.market_timestamp > LatestQuoteORM.market_timestamp,
+            where=or_(
+                statement.excluded.market_timestamp > LatestQuoteORM.market_timestamp,
+                and_(
+                    statement.excluded.market_timestamp == LatestQuoteORM.market_timestamp,
+                    incoming_priority > stored_priority,
+                ),
+            ),
         )
         with self.database.session_factory() as session:
             session.execute(statement)

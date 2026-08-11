@@ -19,7 +19,8 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
                  │
  ┌──────────── daily snapshot ────────────┐  ┌── intraday ──┐
  Yahoo bars · Nasdaq listings · SEC facts   Alpaca IEX stream
- US Treasury rates · Twelve close check     Twelve REST fallback
+ US Treasury · Massive/Twelve close check   Alpaca IEX · Finnhub streams
+                                             Twelve REST fallback
 
  fixed slots / online incremental ──> nine news adapters
                  │
@@ -42,9 +43,9 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
 
 ## 两条数据时间线
 
-`DailySnapshotCoordinator` 负责可复现的研究快照。Yahoo 提供复权日线，Nasdaq Trader 提供当前上市名单，SEC 提供带申报时间的可选基本面，美国财政部提供官方利率，Twelve Data 在配置后用于独立收盘价抽查。只要关键日线失败，本次候选快照就不会提升；可选来源失败会记录为 `partial`，不会伪装为成功。
+`DailySnapshotCoordinator` 负责可复现的研究快照。Yahoo 提供复权日线，Nasdaq Trader 提供当前上市名单，SEC 提供带申报时间的可选基本面，美国财政部提供官方利率；Massive 优先批量校验最近完成交易日收盘，缺失部分再由 Twelve Data 补齐。只要关键日线失败，本次候选快照就不会提升；可选来源失败会记录为 `partial`，不会伪装为成功。
 
-`QuoteHub` 负责易失的盘中观察。配置 Alpaca 后，它订阅免费 IEX WebSocket；断线按有界退避重连，并用 Twelve Data REST 报价补位。最新报价与风险提醒写入 SQLite，WebSocket 将同一标准合同推给网页和未来客户端。盘中行情不会写回日线因子或改动已发布排名，避免把不同可得时点的数据混为一谈。
+`QuoteHub` 负责易失的盘中观察。Alpaca 订阅优先的前 30 只，Finnhub 独立订阅其余最多 50 只；任一流断线不会取消另一条流，Twelve Data 只补没有可用流报价的代码。最新报价与风险提醒写入 SQLite，WebSocket 将同一标准合同推给网页和未来客户端。盘中行情不会写回日线因子或改动已发布排名，避免把不同可得时点的数据混为一谈。
 
 `GET /api/v1/providers/status` 是唯一的数据源健康合同，只返回配置布尔值、状态、来源时间和安全说明，不返回密钥。`NORTHSTAR_E2E_QUOTES=1` 只用于自动化测试，正式容器在未显式设置时永远不会选择测试行情源。
 

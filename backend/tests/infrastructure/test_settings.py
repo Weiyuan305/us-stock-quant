@@ -3,6 +3,7 @@ from pathlib import Path
 from traceback import format_exception
 
 import pytest
+from pydantic import SecretStr
 
 from us_stock_quant.infrastructure.settings import ProviderSettings, ProviderSettingsError
 
@@ -33,6 +34,8 @@ def test_settings_report_configuration_without_exposing_secret_values(tmp_path: 
         "usage_tier": "personal_research",
         "alpaca": True,
         "twelve_data": False,
+        "finnhub_quotes": False,
+        "massive": False,
         "sec": True,
     }
     assert "key-value" not in repr(settings)
@@ -55,8 +58,28 @@ def test_blank_optional_credentials_are_unconfigured(tmp_path: Path) -> None:
         "usage_tier": "personal_research",
         "alpaca": False,
         "twelve_data": False,
+        "finnhub_quotes": False,
+        "massive": False,
         "sec": False,
     }
+
+
+def test_quote_provider_settings_are_boolean_and_secret_safe() -> None:
+    settings = ProviderSettings(
+        finnhub_api_key=SecretStr("test-finnhub"),
+        massive_api_key=SecretStr("test-massive"),
+    )
+
+    assert settings.configuration_status() == {
+        "usage_tier": "personal_research",
+        "alpaca": False,
+        "twelve_data": False,
+        "finnhub_quotes": True,
+        "massive": True,
+        "sec": False,
+    }
+    assert "test-finnhub" not in repr(settings)
+    assert "test-massive" not in repr(settings)
 
 
 def test_news_settings_never_expose_tokens(tmp_path: Path) -> None:

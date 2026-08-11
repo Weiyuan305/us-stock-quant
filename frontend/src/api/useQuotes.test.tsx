@@ -94,6 +94,89 @@ describe("useQuotes", () => {
     expect(stream.connect).not.toHaveBeenCalled();
   });
 
+  it("opens the shared quote socket when Finnhub is configured without Alpaca", async () => {
+    const stream = new FakeStream();
+    const client = fakeClient(false);
+    vi.mocked(client.providerStatus).mockResolvedValue({
+      usage_tier: "personal_research",
+      generated_at: "2026-08-07T14:30:00Z",
+      providers: [
+        {
+          provider: "alpaca",
+          role: "realtime_quotes",
+          configured: false,
+          state: "unconfigured",
+          last_success_at: null,
+          message: null,
+          usage: {},
+        },
+        {
+          provider: "finnhub",
+          role: "realtime_quote_overflow",
+          configured: true,
+          state: "pending",
+          last_success_at: null,
+          message: null,
+          usage: { streaming_symbols: 1, streaming_limit: 50 },
+        },
+      ],
+    });
+    const streamFactory = () => stream;
+
+    const { result } = renderHook(() =>
+      useQuotes(["AAPL"], { client, streamFactory }),
+    );
+
+    await waitFor(() => expect(result.current.connectionState).toBe("connected"));
+    expect(stream.connect).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the connection usable when one realtime provider fails", async () => {
+    const stream = new FakeStream();
+    const client = fakeClient();
+    vi.mocked(client.providerStatus).mockResolvedValue({
+      usage_tier: "personal_research",
+      generated_at: "2026-08-07T14:30:00Z",
+      providers: [
+        {
+          provider: "alpaca",
+          role: "realtime_quotes",
+          configured: true,
+          state: "pending",
+          last_success_at: null,
+          message: null,
+          usage: {},
+        },
+        {
+          provider: "finnhub",
+          role: "realtime_quote_overflow",
+          configured: true,
+          state: "healthy",
+          last_success_at: "2026-08-07T14:30:00Z",
+          message: null,
+          usage: {},
+        },
+      ],
+    });
+    const streamFactory = () => stream;
+    const { result } = renderHook(() =>
+      useQuotes(["AAPL"], { client, streamFactory }),
+    );
+    await waitFor(() => expect(result.current.connectionState).toBe("connected"));
+
+    act(() => {
+      stream.emit({ type: "quote", quote: { ...AAPL, provider: "finnhub" } });
+      stream.emit({
+        type: "provider_status",
+        provider: "alpaca",
+        state: "authentication",
+      });
+    });
+
+    expect(result.current.connectionState).toBe("connected");
+    expect(result.current.quotes.AAPL.provider).toBe("finnhub");
+  });
+
   it("marks browser disconnects as reconnecting without dropping the latest quote", async () => {
     const stream = new FakeStream();
     const client = fakeClient();

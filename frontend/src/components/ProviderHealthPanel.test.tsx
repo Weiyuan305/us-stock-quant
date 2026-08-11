@@ -83,3 +83,43 @@ it("describes configured providers without data as pending instead of failed", (
   expect(screen.queryByText("暂不可用")).not.toBeInTheDocument();
   expect(screen.queryByText("IEX 实时行情已连接")).not.toBeInTheDocument();
 });
+
+it("explains Finnhub overflow and Massive close validation", () => {
+  const coverageProviders: ProviderHealth[] = [
+    {
+      provider: "finnhub",
+      role: "realtime_quote_overflow",
+      configured: true,
+      state: "healthy",
+      last_success_at: "2026-08-07T14:30:00Z",
+      message: "Finnhub realtime quote received",
+      usage: { streaming_symbols: 30, streaming_limit: 50 },
+    },
+    {
+      provider: "massive",
+      role: "daily_close_validation",
+      configured: true,
+      state: "healthy",
+      last_success_at: "2026-08-07T21:00:00Z",
+      message: "Massive close validation is active in the live snapshot",
+      usage: {},
+    },
+  ];
+
+  render(
+    <ProviderHealthPanel open providers={coverageProviders} onClose={() => undefined} />,
+  );
+
+  expect(screen.getByRole("link", { name: /Finnhub/ })).toHaveAttribute(
+    "href",
+    "https://finnhub.io/",
+  );
+  expect(screen.getByRole("link", { name: /Massive/ })).toHaveAttribute(
+    "href",
+    "https://massive.com/",
+  );
+  expect(screen.getByText("溢出实时行情")).toBeInTheDocument();
+  expect(screen.getByText("收盘价批量校验")).toBeInTheDocument();
+  expect(screen.getByText("已收到 Finnhub 实时行情")).toBeInTheDocument();
+  expect(screen.getByText("当前实时快照已使用 Massive 收盘校验")).toBeInTheDocument();
+});

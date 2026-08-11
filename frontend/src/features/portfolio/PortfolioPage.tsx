@@ -17,6 +17,8 @@ function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
 
 const quoteProviderLabels: Record<string, string> = {
   alpaca: "Alpaca IEX",
+  finnhub: "Finnhub",
+  massive: "Massive",
   "twelve-data": "Twelve Data",
 };
 

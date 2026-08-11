@@ -27,14 +27,16 @@ make api
 make web
 ```
 
-访问 `http://127.0.0.1:5173`。默认演示数据无需网络。网页右上角切换到“免费行情”时，会运行多来源日线刷新并在完成后自动生成筛选。
+访问 `http://127.0.0.1:5173`。网页默认进入真实免费行情；首次没有 LIVE 快照时先执行 `make live`。演示数据只用于显式选择的离线兜底，不会冒充真实行情。
 
 ## 免费数据源配置
 
-1. 在 [Alpaca](https://app.alpaca.markets/signup) 注册账号并创建 Market Data API key。Basic 免费行情只覆盖 IEX，当前实现最多订阅 30 个股票；把 key 写入本地 `.env` 的 `ALPACA_API_KEY` 与 `ALPACA_SECRET_KEY`。
-2. 在 [Twelve Data](https://twelvedata.com/register) 注册 Basic key，写入 `TWELVE_DATA_API_KEY`。客户端预算为每分钟 8、每日 800 credits，主要用于收盘价交叉验证和断线备用，不作为全宇宙高频轮询器。
-3. SEC 无需 API key，但自动访问必须可识别。在 `SEC_USER_AGENT` 填写 `Northstar your-email@example.com` 一类的“应用名 联系邮箱”，不要伪造浏览器 User-Agent。
-4. Nasdaq Trader、Yahoo 日线和美国财政部 XML 当前无需密钥。免费服务的可用性和条款可能变化，使用前仍需复核供应商当前条款。
+1. 在 [Alpaca](https://app.alpaca.markets/signup) 注册账号并创建 Market Data API key。Basic 免费行情只覆盖 IEX，当前实现给它分配优先的前 30 只股票；把 key 写入本地 `.env` 的 `ALPACA_API_KEY` 与 `ALPACA_SECRET_KEY`。
+2. 在 [Finnhub](https://finnhub.io/) 创建免费 key，写入 `FINNHUB_API_KEY`。同一密钥同时服务个股新闻与报价；报价层启动时先取得 REST 快照，再为 Alpaca 未覆盖的股票建立独立 WebSocket，最多 50 个代码。
+3. 在 [Twelve Data](https://twelvedata.com/register) 注册 Basic key，写入 `TWELVE_DATA_API_KEY`。客户端预算为每分钟 8、每日 800 credits，只查询 Alpaca/Finnhub 缺失或失去时效的代码，并作为收盘校验补充，不作全宇宙高频轮询。
+4. 在 [Massive](https://massive.com/) 创建免费 Stocks key，写入 `MASSIVE_API_KEY`。它只按最近完成的 XNYS 交易日批量获取 EOD 数据并校验收盘，绝不标记为实时。
+5. SEC 无需 API key，但自动访问必须可识别。在 `SEC_USER_AGENT` 填写 `Northstar your-email@example.com` 一类的“应用名 联系邮箱”，不要伪造浏览器 User-Agent。
+6. Nasdaq Trader、Yahoo 日线和美国财政部 XML 当前无需密钥。免费服务的可用性、额度和条款可能变化，使用前仍需复核供应商当前条款。
 
 `.env` 已被 Git 忽略；不要把密钥写进源码、截图、日志或前端 `VITE_*` 变量。检查配置状态时访问：
 
@@ -43,7 +45,7 @@ curl -s http://127.0.0.1:8000/api/v1/providers/status
 node scripts/verify-no-secret.mjs
 ```
 
-状态接口只显示 `configured`、健康状态、更新时间和说明。要关闭实时源，停止 API、清空 `.env` 中两项 Alpaca key 后重新启动；不需要删除数据库或快照。仅在测试时可以设置 `NORTHSTAR_E2E_QUOTES=1`，生产和个人研究运行都不应设置它。
+状态接口只显示 `configured`、健康状态、更新时间、分配数量和说明。要关闭某个实时源，停止 API、清空对应 Alpaca 或 Finnhub key 后重新启动；不需要删除数据库或快照。仅在测试时可以设置 `NORTHSTAR_E2E_QUOTES=1`，生产和个人研究运行都不应设置它。
 
 完成配置后的推荐顺序：
 
@@ -168,12 +170,12 @@ npm --prefix frontend audit
 ### 限流、断线和来源异常
 
 - 429 或信用预算耗尽：不要删除 `runtime/`，也不要立即高频重试。等待供应商分钟/日窗口恢复后再运行 `make live`；上一份已提升快照和最后有效报价仍可读。
-- Alpaca 断线：QuoteHub 以 1/2/4/8/16/30 秒上限退避重连；若已配置 Twelve Data，监控值会降级为 REST 延迟报价。网页保留价格并明确显示“延迟/已过期”，不隐藏内容。
+- Alpaca/Finnhub 断线：两条流分别按 1/2/4/8/16/30 秒上限退避重连，单源失败不会停止另一源；若已配置 Twelve Data，只对缺失代码做 REST 补位。没有合格盘中报价时，网页使用带快照交易日和 Yahoo 来源的日线参考价，不显示空价格或把旧值伪装成实时。
 - SEC 403/429：检查 User-Agent 是否包含真实联系邮箱，停止并发抓取，等待访问恢复。SEC 官方总上限是每秒 10 次，本项目节奏更保守。
 - schema_changed：停止把新响应提升为有效快照，查看 `GET /api/v1/providers/status` 后升级映射与测试；不要靠跳过校验强行写库。
 - 新闻来源的 `schema_changed` 或单条异常数据：原响应不会直接进入可见事件，安全字段进入隔离记录；其余来源继续，运行按真实结果标记 `partial` 或 `failed`。
 
-免费行情刷新失败时，网页会继续保留演示模式；旧的有效 live 快照也不会被半成品覆盖。若端口占用，先检查 8000 和 5173 的既有进程。运行数据可整体备份 `runtime/`，其中 SQLite 保存元数据和最新报价，`snapshots/` 保存 Parquet 和校验清单。
+免费行情刷新失败时，网页保留上一份有效 LIVE 快照和最后有效报价，不会自动切换到演示数据，也不会让半成品覆盖成功快照。若端口占用，先检查 8000 和 5173 的既有进程。运行数据可整体备份 `runtime/`，其中 SQLite 保存元数据和最新报价，`snapshots/` 保存 Parquet 和校验清单。
 
 ## 真实供应商冒烟测试与使用边界
 

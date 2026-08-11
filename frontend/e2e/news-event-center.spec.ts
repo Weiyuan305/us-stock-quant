@@ -1,17 +1,9 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
 const filterLabels = ["需要关注", "持仓", "候选股", "官方公告", "财报", "全部事件"];
 
-async function selectDemoMode(page: Page): Promise<void> {
-  const mode = page.getByRole("combobox", { name: "数据模式" });
-  await expect(mode).toBeVisible();
-  await mode.selectOption("demo");
-  await expect(mode).toHaveValue("demo");
-}
-
 test("@desktop News and Event Center supports offline filters detail and AI handoff", async ({ page }) => {
   await page.goto("/news");
-  await selectDemoMode(page);
   await expect(page.getByRole("heading", { name: "新闻与事件" })).toBeVisible();
 
   const filters = page.getByRole("group", { name: "新闻筛选" });
@@ -48,7 +40,6 @@ test("@desktop News and Event Center supports offline filters detail and AI hand
 
 test("@iphone News and Event Center keeps exact More navigation and responsive order", async ({ page }) => {
   await page.goto("/today");
-  await selectDemoMode(page);
   const mobileNavigation = page.getByRole("navigation", { name: "移动主导航" });
   const mobileLinks = mobileNavigation.getByRole("link");
   await expect(mobileLinks).toHaveCount(5);
