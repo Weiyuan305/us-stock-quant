@@ -77,7 +77,7 @@ const aiErrorLabels: Record<string, string> = {
   ai_research_data_error: "行情或新闻数据失败",
   ai_research_model_error: "模型协议不兼容",
   ai_research_timeout: "分析运行超时",
-  ai_research_failed: "TradingAgents 执行失败",
+  ai_research_failed: "旧版失败 · 原因未记录",
 };
 
 function aiErrorLabel(code: string): string {
@@ -199,6 +199,10 @@ export function AiResearchPage() {
       const latest = items[0];
       if (!latest) return;
       setRunError(null);
+      if (latest.state === "failed") {
+        setRun(null);
+        return;
+      }
       if (latest.state === "succeeded" && latest.summary === null) {
         setRun(latest);
         return;

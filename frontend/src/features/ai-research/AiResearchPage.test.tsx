@@ -331,6 +331,33 @@ it("distinguishes a failed history item by safe error category and message", asy
   const history = await screen.findByRole("region", { name: "投研历史" });
   expect(within(history).getByText("模型认证失败")).toBeInTheDocument();
   expect(within(history).getByText("模型服务拒绝了认证，请检查 TradingAgents 使用的 API 密钥。")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("keeps a legacy generic failure in history without presenting it as a current failure", async () => {
+  const failed = historyItem({
+    id: "run-history-legacy-failed",
+    state: "failed",
+    progress: 1,
+    result_id: null,
+    summary: null,
+    error: {
+      code: "ai_research_failed",
+      message: "TradingAgents 分析失败；请在本机检查模型、数据源与网络配置。",
+      details: {},
+      retryable: false,
+    },
+  });
+  const client = {
+    aiResearchStatus: async () => readyStatus,
+    aiResearchRuns: async () => ({ items: [failed], next_cursor: null }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><AiResearchPage /></ApiProvider>);
+
+  const history = await screen.findByRole("region", { name: "投研历史" });
+  expect(within(history).getByText("旧版失败 · 原因未记录")).toBeInTheDocument();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
 it("retries an initial history failure without disabling the research form", async () => {
