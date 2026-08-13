@@ -155,9 +155,21 @@ class DailySnapshotCoordinator:
         bars = self.bars_provider.prices(tickers, start, end)
         if bars.empty:
             raise ProviderError("Yahoo returned no price history", retryable=True)
+        required_adjusted = {
+            "adjustment_factor",
+            "adjusted_open",
+            "adjusted_high",
+            "adjusted_low",
+            "adjusted_close",
+        }
+        missing_adjusted = sorted(required_adjusted.difference(bars.columns))
+        if missing_adjusted:
+            raise ProviderError(
+                f"Yahoo normalized bars are missing: {', '.join(missing_adjusted)}",
+                retryable=False,
+            )
         bars = bars[bars["ticker"].isin(tickers)].copy()
         bars["sector"] = bars["ticker"].map(sectors)
-        bars["adjusted_open"] = bars["open"]
         usable: list[str] = []
         for ticker in tickers:
             count = int((bars["ticker"] == ticker).sum())

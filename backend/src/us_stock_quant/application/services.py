@@ -241,7 +241,7 @@ class ScreeningService:
                     "sector": str(history.iloc[-1]["sector"]),
                     "price": float(closes.iloc[-1]),
                     "median_dollar_volume_20d": float(
-                        (history["adjusted_close"].astype(float) * history["volume"].astype(float))
+                        (history["close"].astype(float) * history["volume"].astype(float))
                         .iloc[-20:]
                         .median()
                     ),

@@ -62,3 +62,28 @@ def test_service_rejects_mode_mismatch(tmp_path: Path) -> None:
 
     with pytest.raises(ModeMismatchError):
         container.data.read_frame("bars", DataMode.LIVE)
+
+
+def test_screening_liquidity_uses_observed_raw_close_not_adjusted_close(
+    tmp_path: Path,
+) -> None:
+    container = Container.for_demo(tmp_path)
+    container.data.ensure_demo()
+    bars = container.data.read_frame("bars", DataMode.DEMO).copy()
+    ticker = str(bars.iloc[0]["ticker"])
+    ticker_index = bars.index[bars["ticker"] == ticker]
+    last_twenty = ticker_index[-20:]
+    bars.loc[last_twenty, "close"] = 100.0
+    bars.loc[last_twenty, "adjusted_close"] = 25.0
+    bars.loc[last_twenty, "volume"] = 1_000_000
+    original = container.data.read_frame
+
+    def read_frame(name: str, mode: DataMode):
+        return bars if name == "bars" else original(name, mode)
+
+    container.data.read_frame = read_frame  # type: ignore[method-assign]
+
+    frame = container.screenings._build_frame(DataMode.DEMO)
+    row = frame.loc[frame["ticker"] == ticker].iloc[0]
+
+    assert row["median_dollar_volume_20d"] == pytest.approx(100_000_000.0)

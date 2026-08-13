@@ -1,6 +1,7 @@
 from datetime import date
 
 import pandas as pd
+import pytest
 
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
@@ -40,6 +41,10 @@ def test_yahoo_history_mapping_normalizes_columns_dates_and_duplicates() -> None
         "high",
         "low",
         "close",
+        "adjustment_factor",
+        "adjusted_open",
+        "adjusted_high",
+        "adjusted_low",
         "adjusted_close",
         "volume",
     ]
@@ -68,6 +73,50 @@ def test_yahoo_history_mapping_accepts_single_ticker_multiindex_columns() -> Non
     assert mapped.loc[0, "open"] == 99.0
     assert mapped.loc[0, "adjusted_close"] == 100.5
     assert mapped.loc[0, "ticker"] == "AAPL"
+
+
+def test_yahoo_mapping_applies_one_factor_to_every_adjusted_ohlc_column() -> None:
+    raw = pd.DataFrame(
+        {
+            "Open": [96.0],
+            "High": [104.0],
+            "Low": [92.0],
+            "Close": [100.0],
+            "Adj Close": [25.0],
+            "Volume": [1_000],
+        },
+        index=pd.to_datetime(["2020-08-28"]),
+    )
+
+    mapped = YahooProvider.map_history("AAPL", raw)
+
+    assert mapped.loc[0, "adjustment_factor"] == pytest.approx(0.25)
+    assert mapped.loc[0, "adjusted_open"] == pytest.approx(24.0)
+    assert mapped.loc[0, "adjusted_high"] == pytest.approx(26.0)
+    assert mapped.loc[0, "adjusted_low"] == pytest.approx(23.0)
+    assert mapped.loc[0, "adjusted_close"] == pytest.approx(25.0)
+
+
+@pytest.mark.parametrize(
+    ("close", "adjusted"),
+    [(0.0, 25.0), (-1.0, 25.0), (100.0, 0.0), (100.0, float("inf"))],
+)
+def test_yahoo_mapping_drops_invalid_adjustment_factors(
+    close: float, adjusted: float
+) -> None:
+    raw = pd.DataFrame(
+        {
+            "Open": [96.0],
+            "High": [104.0],
+            "Low": [92.0],
+            "Close": [close],
+            "Adj Close": [adjusted],
+            "Volume": [1_000],
+        },
+        index=pd.to_datetime(["2020-08-28"]),
+    )
+
+    assert YahooProvider.map_history("AAPL", raw).empty
 
 
 def test_sp500_mapping_handles_wikipedia_and_historical_shapes() -> None:

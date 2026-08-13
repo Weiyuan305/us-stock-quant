@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.domain.calendar import TradingCalendar
@@ -26,6 +27,10 @@ class FakeBars:
                     "high": 102 + index / 10,
                     "low": 99 + index / 10,
                     "close": 101 + index / 10,
+                    "adjustment_factor": 0.5,
+                    "adjusted_open": 50 + index / 20,
+                    "adjusted_high": 51 + index / 20,
+                    "adjusted_low": 49.5 + index / 20,
                     "adjusted_close": 101 + index / 10,
                     "volume": 2_000_000,
                 }
@@ -130,6 +135,10 @@ def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> N
     assert manifest["metadata"]["crosscheck_coverage"] == 1.0
     assert manifest["metadata"]["providers"]["close_check"] == "massive"
     assert bars.fundamentals_called is False
+
+    stored_bars = coordinator.store.read_frame(manifest, "bars")
+    assert stored_bars.iloc[0]["adjusted_open"] == pytest.approx(50.0)
+    assert stored_bars.iloc[0]["adjusted_open"] != stored_bars.iloc[0]["open"]
 
 
 def test_incomplete_close_crosscheck_marks_snapshot_partial_and_records_missing(
