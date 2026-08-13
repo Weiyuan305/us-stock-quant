@@ -53,6 +53,7 @@ import type {
   ScreeningRow,
   SignalBatch,
   StockDetail,
+  StrategyEvidence,
 } from "./contracts";
 
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -73,6 +74,17 @@ export class ApiError extends Error {
 function requiredObject(value: unknown, label: string): asserts value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new ApiError(500, "invalid_response", `${label} response is not an object.`);
+  }
+}
+
+function requiredExactObject(
+  value: unknown,
+  label: string,
+  allowedKeys: ReadonlySet<string>,
+): asserts value is Record<string, unknown> {
+  requiredObject(value, label);
+  if (Object.keys(value).some((key) => !allowedKeys.has(key))) {
+    throw new ApiError(500, "invalid_response", `${label} contains an unknown field.`);
   }
 }
 
@@ -606,6 +618,21 @@ function validateNewsFilters(filters: NewsEventFilters) {
 }
 
 const RUN_STATES = new Set<Run["state"]>(["queued", "running", "succeeded", "failed"]);
+const EVIDENCE_STRATEGIES = new Set<StrategyEvidence["strategy"]>([
+  "price-baseline-v2",
+  "current-multifactor-v2",
+]);
+const EVIDENCE_STATUSES = new Set<StrategyEvidence["status"]>([
+  "blocked",
+  "unvalidated",
+  "research_only",
+  "paper_ready",
+]);
+const EVIDENCE_CHECK_STATES = new Set<StrategyEvidence["checks"][number]["state"]>([
+  "passed",
+  "failed",
+  "limited",
+]);
 
 function decodeGenericRun(value: unknown): Run {
   requiredObject(value, "run");
@@ -728,6 +755,59 @@ function requiredTimestamp(value: unknown, label: string): string {
     throw new ApiError(500, "invalid_response", `${label} is not a valid timestamp.`);
   }
   return timestamp;
+}
+
+function requiredNonblankString(value: unknown, label: string): string {
+  const text = requiredString(value, label);
+  if (!text.trim()) {
+    throw new ApiError(500, "invalid_response", `${label} is blank.`);
+  }
+  return text;
+}
+
+function decodeStrategyEvidence(value: unknown): StrategyEvidence {
+  requiredExactObject(
+    value,
+    "strategy evidence",
+    new Set([
+      "strategy",
+      "mode",
+      "status",
+      "backtest_id",
+      "snapshot_id",
+      "checks",
+      "limitations",
+      "created_at",
+    ]),
+  );
+  const checks = requiredArray(value.checks, "strategy evidence.checks");
+  if (checks.length > 50) {
+    throw new ApiError(500, "invalid_response", "strategy evidence.checks contains too many items.");
+  }
+  return {
+    strategy: requiredEnum(value.strategy, "strategy evidence.strategy", EVIDENCE_STRATEGIES),
+    mode: decodeDataMode(value.mode, "strategy evidence.mode"),
+    status: requiredEnum(value.status, "strategy evidence.status", EVIDENCE_STATUSES),
+    backtest_id:
+      value.backtest_id === null
+        ? null
+        : requiredNonblankString(value.backtest_id, "strategy evidence.backtest_id"),
+    snapshot_id: requiredNonblankString(value.snapshot_id, "strategy evidence.snapshot_id"),
+    checks: checks.map((check, index) => {
+      const label = `strategy evidence.checks[${index}]`;
+      requiredExactObject(check, label, new Set(["code", "state", "message"]));
+      return {
+        code: requiredNonblankString(check.code, `${label}.code`),
+        state: requiredEnum(check.state, `${label}.state`, EVIDENCE_CHECK_STATES),
+        message: requiredNonblankString(check.message, `${label}.message`),
+      };
+    }),
+    limitations: decodeNonblankStrings(value.limitations, "strategy evidence.limitations", 50),
+    created_at:
+      value.created_at === null
+        ? null
+        : requiredTimestamp(value.created_at, "strategy evidence.created_at"),
+  };
 }
 
 function decodeAiResearchHistoryRequest(value: unknown): AiResearchHistoryRequest {
@@ -1066,6 +1146,11 @@ export class ApiClient {
   createBacktest(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/backtests", { mode }); }
   backtests(signal?: AbortSignal) { return this.request<{ items: BacktestSummary[] }>(this.modePath("/api/v1/backtests"), { signal }); }
   backtestEquity(id: string, signal?: AbortSignal) { return this.request<{ points: EquityPoint[] }>(`/api/v1/backtests/${id}/equity`, { signal }); }
+  async strategyEvidence(signal?: AbortSignal): Promise<StrategyEvidence> {
+    return decodeStrategyEvidence(
+      await this.request<unknown>(this.modePath("/api/v1/research/strategy-evidence"), { signal }),
+    );
+  }
   factorStudies(signal?: AbortSignal) { return this.request<{ items: FactorStudy[] }>(this.modePath("/api/v1/research/factors"), { signal }); }
   createFactorStudy(factor = "momentum") { return this.accepted("/api/v1/research/factors", { factor, mode: this.dataMode }); }
   experiments(signal?: AbortSignal) { return this.request<{ items: Experiment[] }>(this.modePath("/api/v1/research/experiments"), { signal }); }

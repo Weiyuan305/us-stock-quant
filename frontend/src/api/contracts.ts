@@ -505,6 +505,20 @@ export interface EquityPoint {
   drawdown: number;
 }
 
+export type EvidenceStatus = "blocked" | "unvalidated" | "research_only" | "paper_ready";
+export type EvidenceCheckState = "passed" | "failed" | "limited";
+
+export interface StrategyEvidence {
+  strategy: "price-baseline-v2" | "current-multifactor-v2";
+  mode: DataMode;
+  status: EvidenceStatus;
+  backtest_id: string | null;
+  snapshot_id: string;
+  checks: Array<{ code: string; state: EvidenceCheckState; message: string }>;
+  limitations: string[];
+  created_at: string | null;
+}
+
 export interface FactorStudy {
   id: string;
   snapshot_id: string;

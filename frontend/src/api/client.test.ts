@@ -177,6 +177,50 @@ function jsonResponse(payload: unknown, status = 200) {
 }
 
 describe("ApiClient", () => {
+  it("strictly decodes strategy evidence without retaining extra fields", async () => {
+    const payload = {
+      strategy: "price-baseline-v2",
+      mode: "live",
+      status: "research_only",
+      backtest_id: "backtest-1",
+      snapshot_id: "live-snapshot-1",
+      checks: [{ code: "universe_coverage", state: "limited", message: "覆盖不足。" }],
+      limitations: ["覆盖不足。"],
+      created_at: "2026-08-13T08:00:00Z",
+    };
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+    await expect(client.strategyEvidence()).resolves.toEqual(payload);
+  });
+
+  it.each([
+    ["unknown status", { status: "verified" }],
+    ["unknown check state", { checks: [{ code: "coverage", state: "warning", message: "x" }] }],
+    ["top-level secret", { api_key: "must-not-survive" }],
+    [
+      "nested raw payload",
+      { checks: [{ code: "coverage", state: "limited", message: "x", raw_payload: "secret" }] },
+    ],
+  ])("rejects strategy evidence with %s", async (_name, mutation) => {
+    const payload = {
+      strategy: "price-baseline-v2",
+      mode: "live",
+      status: "research_only",
+      backtest_id: "backtest-1",
+      snapshot_id: "live-snapshot-1",
+      checks: [{ code: "universe_coverage", state: "limited", message: "覆盖不足。" }],
+      limitations: ["覆盖不足。"],
+      created_at: "2026-08-13T08:00:00Z",
+      ...mutation,
+    };
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+    await expect(client.strategyEvidence()).rejects.toMatchObject({
+      status: 500,
+      code: "invalid_response",
+    });
+  });
+
   it("decodes provider status and quotes without retaining secret-like fields", async () => {
     const fetcher = vi
       .fn()
@@ -826,6 +870,7 @@ describe("ApiClient", () => {
 
     void client.defaultPortfolio();
     void client.backtests();
+    void client.strategyEvidence();
     void client.factorStudies();
     void client.experiments();
     void client.signals();
@@ -833,6 +878,7 @@ describe("ApiClient", () => {
     expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
       "/api/v1/portfolio/default?mode=live",
       "/api/v1/backtests?mode=live",
+      "/api/v1/research/strategy-evidence?mode=live",
       "/api/v1/research/factors?mode=live",
       "/api/v1/research/experiments?mode=live",
       "/api/v1/research/signals?mode=live",
