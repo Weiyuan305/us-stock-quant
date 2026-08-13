@@ -265,6 +265,7 @@ class SignalOutcomeORM(Base):
     horizon: Mapped[int] = mapped_column(Integer)
     outcome_session: Mapped[date] = mapped_column(Date)
     return_value: Mapped[float] = mapped_column(Float)
+    reference_price: Mapped[float | None] = mapped_column(Float, nullable=True)
     benchmark_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     snapshot_id: Mapped[str | None] = mapped_column(
         ForeignKey("data_snapshots.id", ondelete="RESTRICT"), nullable=True

@@ -26,7 +26,7 @@ export function SignalJournal({ batches }: { batches: SignalBatch[] }) {
               <div className="journal-rank"><small>RANK</small><strong>{String(signal.rank).padStart(2, "0")}</strong></div>
               <div className="journal-security"><AppLink to={`/stocks/${signal.ticker}`}>{signal.ticker}</AppLink><span className={`action-tag action-${signal.action}`}>{actionCopy[signal.action]}</span><p>{signal.reasons.join(" · ")}</p></div>
               <div className="outcome-grid" aria-label={`${signal.ticker} 后续收益`}>
-                {[1, 5, 20].map((horizon) => {
+                {([1, 5, 20] as const).map((horizon) => {
                   const outcome = outcomes.get(horizon);
                   const excess = outcome?.benchmark_return === null || outcome === undefined
                     ? undefined

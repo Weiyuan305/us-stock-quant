@@ -306,6 +306,11 @@ class DailySnapshotCoordinator:
         with UnitOfWork(self.database) as unit:
             existing = unit.snapshots.get(snapshot_id)
         if existing is not None:
+            manifest = self.store.manifest_for(DataMode.LIVE, snapshot_id)
+            with UnitOfWork(self.database) as unit:
+                unit.snapshots.activate(DataMode.LIVE, snapshot_id)
+                unit.commit()
+            self.store.activate(manifest)
             return existing
 
         expected = TradingCalendar().latest_completed_session(now)

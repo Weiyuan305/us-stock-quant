@@ -24,6 +24,16 @@ class TradingCalendar:
     def next_session(self, session: date) -> date:
         return self._calendar.next_session(self._timestamp(session)).date()
 
+    def future_sessions(self, session: date, count: int) -> tuple[date, ...]:
+        if count <= 0:
+            raise ValueError("session count must be positive")
+        result: list[date] = []
+        candidate = session
+        for _ in range(count):
+            candidate = self.next_session(candidate)
+            result.append(candidate)
+        return tuple(result)
+
     def is_session(self, session: date) -> bool:
         return bool(self._calendar.is_session(self._timestamp(session)))
 

@@ -152,6 +152,18 @@ def price_baseline_candidates(
     ranked = _rank_at_close(histories, benchmark, session, universe)
     if not ranked:
         return ()
+    closes = (
+        history[history["session"] == session]
+        .drop_duplicates("ticker", keep="last")
+        .set_index("ticker")["adjusted_close"]
+    )
+    ranked = [
+        item
+        for item in ranked
+        if item.ticker in closes
+        and np.isfinite(float(closes[item.ticker]))
+        and float(closes[item.ticker]) > 0
+    ]
     plan = build_target_portfolio(
         ranked,
         set(),
@@ -159,18 +171,9 @@ def price_baseline_candidates(
         position_weight=1.0 / target_size,
     )
     ranked_by_ticker = {item.ticker: item for item in ranked}
-    closes = (
-        history[history["session"] == session]
-        .drop_duplicates("ticker", keep="last")
-        .set_index("ticker")["adjusted_close"]
-    )
     result: list[PriceSignalCandidate] = []
     for position in plan.positions:
-        if position.ticker not in closes:
-            continue
         reference_price = float(closes[position.ticker])
-        if not np.isfinite(reference_price) or reference_price <= 0:
-            continue
         ranked_item = ranked_by_ticker[position.ticker]
         result.append(
             PriceSignalCandidate(

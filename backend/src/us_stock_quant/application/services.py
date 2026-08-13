@@ -75,8 +75,9 @@ class DataService:
     def ensure_demo(self) -> SnapshotRef:
         with UnitOfWork(self.database) as unit:
             active = unit.snapshots.get_active(DataMode.DEMO)
-        manifest = self.store.active_manifest(DataMode.DEMO)
-        if active is not None and manifest is not None and manifest["snapshot_id"] == active.id:
+        if active is not None:
+            manifest = self.store.manifest_for(DataMode.DEMO, active.id)
+            self.store.activate(manifest)
             return active
 
         payload = self.demo_provider.seed_payload
@@ -114,6 +115,27 @@ class DataService:
     def refresh_live(self, *, years: int = 10) -> SnapshotRef:
         return self.live_coordinator.refresh(years=years)
 
+    def restore_active(
+        self,
+        mode: DataMode,
+        snapshot: SnapshotRef | None,
+        manifest: dict[str, Any] | None,
+    ) -> None:
+        if (snapshot is None) != (manifest is None):
+            raise ValueError("snapshot and manifest must either both exist or both be absent")
+        if snapshot is not None:
+            identity_mismatch = (
+                snapshot.mode is not mode
+                or manifest is None
+                or manifest.get("snapshot_id") != snapshot.id
+            )
+            if identity_mismatch:
+                raise ModeMismatchError("restored snapshot identity does not match its manifest")
+        with UnitOfWork(self.database) as unit:
+            unit.snapshots.activate(mode, snapshot.id if snapshot is not None else None)
+            unit.commit()
+        self.store.activate(manifest, mode=mode)
+
     def active_snapshot(self, mode: DataMode | None = None) -> SnapshotRef:
         modes = [mode or DataMode.LIVE]
         with UnitOfWork(self.database) as unit:
@@ -124,27 +146,30 @@ class DataService:
         raise KeyError("active_snapshot")
 
     def manifest(self, mode: DataMode) -> dict[str, Any]:
-        manifest = self.store.active_manifest(mode)
-        if manifest is None:
-            raise KeyError(f"{mode.value}_manifest")
-        return manifest
+        snapshot = self.active_snapshot(mode)
+        return self.store.manifest_for(mode, snapshot.id)
 
     def read_frame(self, name: str, mode: DataMode) -> pd.DataFrame:
-        manifest = self.store.active_manifest(mode)
-        if manifest is None:
+        try:
+            snapshot = self.active_snapshot(mode)
+        except KeyError:
             other = DataMode.LIVE if mode is DataMode.DEMO else DataMode.DEMO
-            other_manifest = self.store.active_manifest(other)
-            if other_manifest is not None:
+            try:
+                other_snapshot = self.active_snapshot(other)
+            except KeyError:
+                other_snapshot = None
+            if other_snapshot is not None:
                 raise ModeMismatchError(
                     f"{mode.value} data requested while only {other.value} snapshot is active",
                     details={
                         "refs": [
-                            {"id": other_manifest["snapshot_id"], "mode": other.value},
+                            {"id": other_snapshot.id, "mode": other.value},
                             {"id": "requested", "mode": mode.value},
                         ]
                     },
-                )
-            raise KeyError(name)
+                ) from None
+            raise KeyError(name) from None
+        manifest = self.store.manifest_for(mode, snapshot.id)
         return self.store.read_frame(manifest, name)
 
     def status(self, mode: DataMode | None = None) -> dict[str, Any]:
@@ -601,12 +626,18 @@ class BacktestService:
                     func.count(SignalOutcomeORM.id).label("outcome_count"),
                 )
                 .join(SignalOutcomeORM, SignalOutcomeORM.signal_id == SignalORM.id)
-                .where(SignalOutcomeORM.horizon == 20)
+                .where(
+                    SignalOutcomeORM.horizon == 20,
+                    SignalORM.reference_price.is_not(None),
+                    SignalOutcomeORM.reference_price.is_not(None),
+                    SignalOutcomeORM.benchmark_return.is_not(None),
+                    SignalOutcomeORM.snapshot_id.is_not(None),
+                )
                 .group_by(SignalORM.batch_id)
                 .subquery()
             )
             statement = (
-                select(func.count(SignalBatchORM.id))
+                select(func.count(func.distinct(SignalBatchORM.session)))
                 .join(signal_counts, signal_counts.c.batch_id == SignalBatchORM.id)
                 .join(outcome_counts, outcome_counts.c.batch_id == SignalBatchORM.id)
                 .where(
@@ -1299,6 +1330,7 @@ class ResearchService:
                             "horizon": outcome.horizon,
                             "outcome_session": outcome.outcome_session,
                             "return_value": outcome.return_value,
+                            "reference_price": outcome.reference_price,
                             "benchmark_return": outcome.benchmark_return,
                             "snapshot_id": outcome.snapshot_id,
                         }

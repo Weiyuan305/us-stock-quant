@@ -39,3 +39,17 @@ def test_failed_validation_preserves_previous_active_snapshot(tmp_path: Path) ->
         store.stage("snapshot-2", DataMode.LIVE, {"bars": pd.DataFrame()}, {"provider": "fixture"})
 
     assert store.active_manifest(DataMode.LIVE) == active
+
+
+def test_active_pointer_is_a_rebuildable_cache(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    manifest = store.promote(
+        store.stage("snapshot-1", DataMode.LIVE, sample_frames(), {"provider": "fixture"})
+    )
+
+    store.activate(None, mode=DataMode.LIVE)
+    assert store.active_manifest(DataMode.LIVE) is None
+    assert store.manifest_for(DataMode.LIVE, "snapshot-1") == manifest
+
+    store.activate(manifest)
+    assert store.active_manifest(DataMode.LIVE) == manifest

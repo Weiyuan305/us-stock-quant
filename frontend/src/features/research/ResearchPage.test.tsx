@@ -33,9 +33,9 @@ const client = {
     id: "signals-1", key: "batch-checksum", strategy: "price-baseline-v2", session: "2026-08-05",
     snapshot_id: "live-snapshot-1", mode: "live", parameters_checksum: "parameters-checksum", created_at: "2026-08-06T00:00:00Z",
     signals: [{ id: "signal-1", ticker: "AAPL", rank: 1, score: 92, action: "add", reasons: ["动量 95", "质量 91"], reference_price: 200, outcomes: [
-      { horizon: 1, outcome_session: "2026-08-06", return_value: 0.01, benchmark_return: 0.005, snapshot_id: "live-snapshot-2" },
-      { horizon: 5, outcome_session: "2026-08-12", return_value: 0.03, benchmark_return: 0.01, snapshot_id: "live-snapshot-3" },
-      { horizon: 20, outcome_session: "2026-09-03", return_value: 0.08, benchmark_return: 0.04, snapshot_id: "live-snapshot-4" },
+      { horizon: 1, outcome_session: "2026-08-06", return_value: 0.01, reference_price: 200, benchmark_return: 0.005, snapshot_id: "live-snapshot-2" },
+      { horizon: 5, outcome_session: "2026-08-12", return_value: 0.03, reference_price: 200, benchmark_return: 0.01, snapshot_id: "live-snapshot-3" },
+      { horizon: 20, outcome_session: "2026-09-03", return_value: 0.08, reference_price: 200, benchmark_return: 0.04, snapshot_id: "live-snapshot-4" },
     ] }],
   }] }),
   experiments: async () => ({ items: [{ id: "experiment-1", name: "Price Baseline", git_commit: "abc1234", snapshot_id: "live-snapshot-1", mode: "live", parameters: { cost_bps: 15, target_size: 20 }, metrics, checksum: "experiment-checksum", created_at: "2026-08-06T00:00:00Z" }] }),

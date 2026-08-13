@@ -120,3 +120,25 @@ def test_price_baseline_candidates_use_only_as_of_prices_and_exact_reference_clo
             "adjusted_close",
         ].iloc[0]
         assert candidate.reference_price == pytest.approx(expected)
+
+
+def test_missing_top_reference_close_is_replaced_by_next_valid_candidate() -> None:
+    bars = make_bars()
+    c_rows = bars[bars["ticker"] == "B"].copy()
+    c_rows["ticker"] = "C"
+    c_rows["sector"] = "Utilities"
+    c_rows["adjusted_close"] *= 0.99
+    bars = pd.concat([bars, c_rows], ignore_index=True)
+    signal_session = max(bars["session"])
+    bars = bars[~((bars["ticker"] == "A") & (bars["session"] == signal_session))]
+
+    candidates = price_baseline_candidates(
+        bars,
+        make_benchmark(bars),
+        universe={"A", "B", "C"},
+        session=signal_session,
+        target_size=2,
+    )
+
+    assert len(candidates) == 2
+    assert {candidate.ticker for candidate in candidates} == {"B", "C"}

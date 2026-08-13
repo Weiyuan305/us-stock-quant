@@ -158,10 +158,13 @@ class SignalOutcome:
     return_value: float
     benchmark_return: float | None = None
     snapshot_id: str | None = None
+    reference_price: float | None = None
 
     def __post_init__(self) -> None:
         if self.horizon <= 0:
             raise DomainValidationError("outcome horizon must be after the signal session")
-        values = (self.return_value, self.benchmark_return)
+        values = (self.return_value, self.benchmark_return, self.reference_price)
         if any(value is not None and not math.isfinite(value) for value in values):
             raise DomainValidationError("outcome returns must be finite")
+        if self.reference_price is not None and self.reference_price <= 0:
+            raise DomainValidationError("outcome reference price must be positive")

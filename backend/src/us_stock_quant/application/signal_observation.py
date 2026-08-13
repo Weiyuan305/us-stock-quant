@@ -6,11 +6,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
 from us_stock_quant.domain.backtest import price_baseline_candidates
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.models import DataMode, DataState, PortfolioAction
-from us_stock_quant.domain.signals import canonical_checksum, signal_batch_key
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import membership_by_session
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import SignalBatchORM, SignalORM, SignalOutcomeORM
@@ -36,7 +38,13 @@ class SignalObservationService:
         self.data = data
         self.target_size = target_size
 
-    def generate(self, mode: DataMode) -> str | None:
+    def generate(self, mode: DataMode, *, session: Session | None = None) -> str | None:
+        if session is None:
+            with self.database.session_factory.begin() as owned_session:
+                return self._generate(mode, owned_session)
+        return self._generate(mode, session)
+
+    def _generate(self, mode: DataMode, session: Session) -> str | None:
         snapshot = self.data.active_snapshot(mode)
         if snapshot.state not in {DataState.FRESH, DataState.PARTIAL}:
             return None
@@ -49,21 +57,29 @@ class SignalObservationService:
             spy["value"].astype(float).to_numpy(),
             index=pd.to_datetime(spy["session"]).dt.date,
         )
+        benchmark = benchmark[~benchmark.index.duplicated(keep="last")]
+        if snapshot.latest_session not in benchmark.index:
+            return None
+        benchmark_base = float(benchmark.loc[snapshot.latest_session])
+        if not np.isfinite(benchmark_base) or benchmark_base <= 0:
+            return None
         history = membership_by_session(self.data.read_frame("universe_history", mode))
         universe = _universe_on(history, snapshot.latest_session)
         parameters = {"target_size": self.target_size}
-        batch_key = signal_batch_key(
-            _STRATEGY,
-            snapshot.latest_session,
-            snapshot.id,
-            parameters,
+        parameters_checksum = canonical_checksum(parameters)
+        batch_key = canonical_checksum(
+            {
+                "strategy": _STRATEGY,
+                "mode": mode.value,
+                "session": snapshot.latest_session,
+                "parameters_checksum": parameters_checksum,
+            }
         )
-        with self.database.session_factory() as session:
-            existing = session.scalar(
-                select(SignalBatchORM).where(SignalBatchORM.batch_key == batch_key)
-            )
-            if existing is not None:
-                return existing.id
+        existing = session.scalar(
+            select(SignalBatchORM).where(SignalBatchORM.batch_key == batch_key)
+        )
+        if existing is not None:
+            return existing.id
         candidates = price_baseline_candidates(
             bars,
             benchmark,
@@ -75,38 +91,54 @@ class SignalObservationService:
             return None
         batch_id = f"signals-{batch_key[:16]}"
         created_at = datetime.now(UTC)
-        with self.database.session_factory.begin() as session:
-            session.add(
-                SignalBatchORM(
-                    id=batch_id,
-                    batch_key=batch_key,
-                    strategy=_STRATEGY,
-                    session=snapshot.latest_session,
-                    snapshot_id=snapshot.id,
-                    mode=mode.value,
-                    parameters_checksum=canonical_checksum(parameters),
-                    created_at=created_at,
-                )
+        batch_insert = sqlite_insert(SignalBatchORM).values(
+            id=batch_id,
+            batch_key=batch_key,
+            strategy=_STRATEGY,
+            session=snapshot.latest_session,
+            snapshot_id=snapshot.id,
+            mode=mode.value,
+            parameters_checksum=parameters_checksum,
+            created_at=created_at,
+        )
+        inserted = session.execute(
+            batch_insert.on_conflict_do_nothing(index_elements=["batch_key"])
+        ).rowcount
+        if inserted == 0:
+            existing = session.scalar(
+                select(SignalBatchORM).where(SignalBatchORM.batch_key == batch_key)
             )
-            session.add_all(
-                SignalORM(
-                    id=f"signal-{batch_key[:10]}-{candidate.ticker}",
-                    batch_id=batch_id,
-                    ticker=candidate.ticker,
-                    rank=candidate.rank,
-                    score=candidate.score,
-                    action=PortfolioAction.ADD.value,
-                    reasons_json=[
+            if existing is None:
+                raise RuntimeError("signal batch conflict could not be reconciled")
+            return existing.id
+        session.execute(
+            sqlite_insert(SignalORM),
+            [
+                {
+                    "id": f"signal-{batch_key[:10]}-{candidate.ticker}",
+                    "batch_id": batch_id,
+                    "ticker": candidate.ticker,
+                    "rank": candidate.rank,
+                    "score": candidate.score,
+                    "action": PortfolioAction.ADD.value,
+                    "reasons_json": [
                         "价格策略 V2 月末研究候选",
                         f"目标权重 {candidate.target_weight:.2%}",
                     ],
-                    reference_price=candidate.reference_price,
-                )
+                    "reference_price": candidate.reference_price,
+                }
                 for candidate in candidates
-            )
+            ],
+        )
         return batch_id
 
-    def settle_due(self, mode: DataMode) -> int:
+    def settle_due(self, mode: DataMode, *, session: Session | None = None) -> int:
+        if session is None:
+            with self.database.session_factory.begin() as owned_session:
+                return self._settle_due(mode, owned_session)
+        return self._settle_due(mode, session)
+
+    def _settle_due(self, mode: DataMode, session: Session) -> int:
         snapshot = self.data.active_snapshot(mode)
         if snapshot.state not in {DataState.FRESH, DataState.PARTIAL}:
             return 0
@@ -120,30 +152,26 @@ class SignalObservationService:
             .set_index("session")["value"]
             .astype(float)
         )
-        with self.database.session_factory() as session:
-            batches = session.scalars(
-                select(SignalBatchORM).where(
-                    SignalBatchORM.mode == mode.value,
-                    SignalBatchORM.strategy == _STRATEGY,
-                    SignalBatchORM.session < snapshot.latest_session,
-                )
-            ).all()
-            existing = {
-                (item.signal_id, item.horizon)
-                for item in session.scalars(select(SignalOutcomeORM)).all()
-            }
-            signal_rows = {
-                batch.id: session.scalars(
-                    select(SignalORM).where(SignalORM.batch_id == batch.id)
-                ).all()
-                for batch in batches
-            }
-        pending: list[SignalOutcomeORM] = []
-        now = datetime.now(UTC)
-        for batch in batches:
-            sessions = sorted(
-                set(bars.loc[bars["session"] > batch.session, "session"]).intersection(spy.index)
+        batches = session.scalars(
+            select(SignalBatchORM).where(
+                SignalBatchORM.mode == mode.value,
+                SignalBatchORM.strategy == _STRATEGY,
+                SignalBatchORM.session < snapshot.latest_session,
             )
+        ).all()
+        existing = {
+            (item.signal_id, item.horizon)
+            for item in session.scalars(select(SignalOutcomeORM)).all()
+        }
+        signal_rows = {
+            batch.id: session.scalars(select(SignalORM).where(SignalORM.batch_id == batch.id)).all()
+            for batch in batches
+        }
+        pending: list[dict[str, object]] = []
+        now = datetime.now(UTC)
+        calendar = TradingCalendar()
+        for batch in batches:
+            target_sessions = calendar.future_sessions(batch.session, max(_HORIZONS))
             if batch.session not in spy.index:
                 continue
             benchmark_base = float(spy.loc[batch.session])
@@ -157,11 +185,20 @@ class SignalObservationService:
                     .drop_duplicates("session", keep="last")
                     .set_index("session")["adjusted_close"]
                 )
+                if batch.session not in ticker_bars.index:
+                    continue
+                settlement_reference = float(ticker_bars.loc[batch.session])
+                if not np.isfinite(settlement_reference) or settlement_reference <= 0:
+                    continue
                 for horizon in _HORIZONS:
-                    if (signal.id, horizon) in existing or len(sessions) < horizon:
+                    if (signal.id, horizon) in existing:
                         continue
-                    outcome_session = sessions[horizon - 1]
-                    if outcome_session not in ticker_bars.index:
+                    outcome_session = target_sessions[horizon - 1]
+                    if (
+                        outcome_session > snapshot.latest_session
+                        or outcome_session not in ticker_bars.index
+                        or outcome_session not in spy.index
+                    ):
                         continue
                     price = float(ticker_bars.loc[outcome_session])
                     benchmark_price = float(spy.loc[outcome_session])
@@ -170,22 +207,25 @@ class SignalObservationService:
                         continue
                     outcome_key = canonical_checksum({"signal": signal.id, "horizon": horizon})
                     pending.append(
-                        SignalOutcomeORM(
-                            id=f"outcome-{outcome_key[:16]}",
-                            signal_id=signal.id,
-                            horizon=horizon,
-                            outcome_session=outcome_session,
-                            return_value=price / signal.reference_price - 1.0,
-                            benchmark_return=benchmark_price / benchmark_base - 1.0,
-                            snapshot_id=snapshot.id,
-                            created_at=now,
-                        )
+                        {
+                            "id": f"outcome-{outcome_key[:16]}",
+                            "signal_id": signal.id,
+                            "horizon": horizon,
+                            "outcome_session": outcome_session,
+                            "return_value": price / settlement_reference - 1.0,
+                            "reference_price": settlement_reference,
+                            "benchmark_return": benchmark_price / benchmark_base - 1.0,
+                            "snapshot_id": snapshot.id,
+                            "created_at": now,
+                        }
                     )
         if not pending:
             return 0
-        with self.database.session_factory.begin() as session:
-            session.add_all(pending)
-        return len(pending)
+        statement = sqlite_insert(SignalOutcomeORM).values(pending)
+        result = session.execute(
+            statement.on_conflict_do_nothing(index_elements=["signal_id", "horizon"])
+        )
+        return max(0, result.rowcount or 0)
 
 
 class LiveResearchRefreshService:
@@ -195,8 +235,19 @@ class LiveResearchRefreshService:
         self.observations = observations
 
     def run(self, *, years: int = 10):  # type: ignore[no-untyped-def]
-        snapshot = self.data.refresh_live(years=years)
-        self.screenings.create(DataMode.LIVE)
-        self.observations.settle_due(DataMode.LIVE)
-        self.observations.generate(DataMode.LIVE)
-        return snapshot
+        try:
+            previous = self.data.active_snapshot(DataMode.LIVE)
+            previous_manifest = self.data.manifest(DataMode.LIVE)
+        except KeyError:
+            previous = None
+            previous_manifest = None
+        try:
+            snapshot = self.data.refresh_live(years=years)
+            self.screenings.create(DataMode.LIVE)
+            with self.observations.database.session_factory.begin() as session:
+                self.observations.generate(DataMode.LIVE, session=session)
+                self.observations.settle_due(DataMode.LIVE, session=session)
+            return snapshot
+        except Exception:
+            self.data.restore_active(DataMode.LIVE, previous, previous_manifest)
+            raise

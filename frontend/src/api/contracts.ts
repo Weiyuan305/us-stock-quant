@@ -551,7 +551,7 @@ export interface ResearchNote {
 export interface SignalBatch {
   id: string;
   key: string;
-  strategy: string;
+  strategy: "price-baseline-v2" | "current-multifactor-v1";
   session: string;
   snapshot_id: string;
   mode: DataMode;
@@ -562,13 +562,14 @@ export interface SignalBatch {
     ticker: string;
     rank: number;
     score: number;
-    action: string;
+    action: "add" | "retain" | "review" | "cash";
     reasons: string[];
     reference_price: number | null;
     outcomes: Array<{
-      horizon: number;
+      horizon: 1 | 5 | 20;
       outcome_session: string;
       return_value: number;
+      reference_price: number | null;
       benchmark_return: number | null;
       snapshot_id: string | null;
     }>;

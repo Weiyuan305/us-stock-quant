@@ -28,6 +28,11 @@ def upgrade() -> None:
             "signal_outcomes",
             sa.Column("benchmark_return", sa.Float(), nullable=True),
         )
+    if "reference_price" not in outcome_columns:
+        op.add_column(
+            "signal_outcomes",
+            sa.Column("reference_price", sa.Float(), nullable=True),
+        )
     outcome_columns = {
         column["name"] for column in sa.inspect(op.get_bind()).get_columns("signal_outcomes")
     }
@@ -50,6 +55,8 @@ def downgrade() -> None:
     outcome_columns = {column["name"] for column in inspector.get_columns("signal_outcomes")}
     if "benchmark_return" in outcome_columns:
         op.drop_column("signal_outcomes", "benchmark_return")
+    if "reference_price" in outcome_columns:
+        op.drop_column("signal_outcomes", "reference_price")
     if "snapshot_id" in outcome_columns:
         with op.batch_alter_table("signal_outcomes") as batch:
             batch.drop_column("snapshot_id")

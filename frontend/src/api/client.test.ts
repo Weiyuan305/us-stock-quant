@@ -244,6 +244,7 @@ describe("ApiClient", () => {
             horizon: 20,
             outcome_session: "2026-08-28",
             return_value: 0.08,
+            reference_price: 200,
             benchmark_return: 0.04,
             snapshot_id: "snapshot-august",
           }],

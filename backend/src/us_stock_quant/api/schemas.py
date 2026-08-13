@@ -192,6 +192,7 @@ class SignalOutcomeRead(StrictApiModel):
     horizon: Literal[1, 5, 20]
     outcome_session: date
     return_value: float
+    reference_price: float | None = Field(default=None, gt=0)
     benchmark_return: float | None
     snapshot_id: str | None
 

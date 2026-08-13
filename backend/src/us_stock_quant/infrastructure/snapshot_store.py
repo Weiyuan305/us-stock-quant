@@ -89,14 +89,31 @@ class SnapshotStore:
         if final.exists():
             raise SnapshotValidationError(f"snapshot {final.name} already exists")
         os.replace(staged.path, final)
+        self.activate(staged.manifest)
+        return staged.manifest
+
+    def activate(self, manifest: dict[str, Any] | None, *, mode: DataMode | None = None) -> None:
+        resolved_mode = DataMode(manifest["mode"]) if manifest is not None else mode
+        if resolved_mode is None:
+            raise ValueError("mode is required when clearing an active snapshot")
+        mode_root = self.root / resolved_mode.value
+        mode_root.mkdir(parents=True, exist_ok=True)
         pointer = mode_root / "active.json"
+        if manifest is None:
+            pointer.unlink(missing_ok=True)
+            return
         temporary = mode_root / f".active-{uuid.uuid4().hex}.json"
         temporary.write_text(
-            json.dumps(staged.manifest, ensure_ascii=False, sort_keys=True, indent=2, default=str),
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2, default=str),
             encoding="utf-8",
         )
         os.replace(temporary, pointer)
-        return staged.manifest
+
+    def manifest_for(self, mode: DataMode, snapshot_id: str) -> dict[str, Any]:
+        path = self.root / mode.value / snapshot_id / "manifest.json"
+        if not path.exists():
+            raise SnapshotValidationError(f"snapshot {snapshot_id} is missing its manifest")
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def active_manifest(self, mode: DataMode) -> dict[str, Any] | None:
         pointer = self.root / mode.value / "active.json"

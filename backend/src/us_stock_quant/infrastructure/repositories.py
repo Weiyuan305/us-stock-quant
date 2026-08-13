@@ -243,6 +243,17 @@ class SnapshotRepository:
         )
         return self._to_domain(row) if row else None
 
+    def activate(self, mode: DataMode, snapshot_id: str | None) -> None:
+        self.session.execute(
+            update(DataSnapshotORM).where(DataSnapshotORM.mode == mode.value).values(active=False)
+        )
+        if snapshot_id is None:
+            return
+        row = self.session.get(DataSnapshotORM, snapshot_id)
+        if row is None or row.mode != mode.value:
+            raise KeyError(snapshot_id)
+        row.active = True
+
     @staticmethod
     def _to_domain(row: DataSnapshotORM) -> SnapshotRef:
         return SnapshotRef(row.id, DataMode(row.mode), row.latest_session, DataState(row.state))

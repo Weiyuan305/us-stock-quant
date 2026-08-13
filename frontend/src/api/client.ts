@@ -834,7 +834,11 @@ function decodeSignalBatches(value: unknown): { batches: SignalBatch[] } {
       return {
         id: requiredNonblankString(batch.id, `${batchLabel}.id`),
         key: requiredNonblankString(batch.key, `${batchLabel}.key`),
-        strategy: requiredEnum(batch.strategy, `${batchLabel}.strategy`, SIGNAL_STRATEGIES),
+        strategy: requiredEnum(
+          batch.strategy,
+          `${batchLabel}.strategy`,
+          SIGNAL_STRATEGIES,
+        ) as SignalBatch["strategy"],
         session: requiredNonblankString(batch.session, `${batchLabel}.session`),
         snapshot_id: requiredNonblankString(batch.snapshot_id, `${batchLabel}.snapshot_id`),
         mode: decodeDataMode(batch.mode, `${batchLabel}.mode`),
@@ -866,25 +870,42 @@ function decodeSignalBatches(value: unknown): { batches: SignalBatch[] } {
             ticker: requiredNonblankString(signal.ticker, `${signalLabel}.ticker`),
             rank,
             score: requiredNumber(signal.score, `${signalLabel}.score`),
-            action: requiredEnum(signal.action, `${signalLabel}.action`, SIGNAL_ACTIONS),
+            action: requiredEnum(
+              signal.action,
+              `${signalLabel}.action`,
+              SIGNAL_ACTIONS,
+            ) as SignalBatch["signals"][number]["action"],
             reasons: decodeNonblankStrings(signal.reasons, `${signalLabel}.reasons`, 50),
             reference_price: referencePrice,
             outcomes: outcomes.map((outcome, outcomeIndex) => {
               const outcomeLabel = `${signalLabel}.outcomes[${outcomeIndex}]`;
               requiredExactObject(outcome, outcomeLabel, new Set([
-                "horizon", "outcome_session", "return_value", "benchmark_return", "snapshot_id",
+                "horizon", "outcome_session", "return_value", "reference_price",
+                "benchmark_return", "snapshot_id",
               ]));
               const horizon = requiredInteger(outcome.horizon, `${outcomeLabel}.horizon`);
               if (!SIGNAL_HORIZONS.has(horizon)) {
                 throw new ApiError(500, "invalid_response", `${outcomeLabel}.horizon is invalid.`);
               }
+              const referencePrice = nullableNumber(
+                outcome.reference_price,
+                `${outcomeLabel}.reference_price`,
+              );
+              if (referencePrice !== null && referencePrice <= 0) {
+                throw new ApiError(
+                  500,
+                  "invalid_response",
+                  `${outcomeLabel}.reference_price is invalid.`,
+                );
+              }
               return {
-                horizon,
+                horizon: horizon as 1 | 5 | 20,
                 outcome_session: requiredNonblankString(
                   outcome.outcome_session,
                   `${outcomeLabel}.outcome_session`,
                 ),
                 return_value: requiredNumber(outcome.return_value, `${outcomeLabel}.return_value`),
+                reference_price: referencePrice,
                 benchmark_return: nullableNumber(
                   outcome.benchmark_return,
                   `${outcomeLabel}.benchmark_return`,
