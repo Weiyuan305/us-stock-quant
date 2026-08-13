@@ -115,6 +115,9 @@ class DataService:
     def refresh_live(self, *, years: int = 10) -> SnapshotRef:
         return self.live_coordinator.refresh(years=years)
 
+    def live_refresh_lock(self):  # type: ignore[no-untyped-def]
+        return self.store.live_refresh_lock()
+
     def restore_active(
         self,
         mode: DataMode,

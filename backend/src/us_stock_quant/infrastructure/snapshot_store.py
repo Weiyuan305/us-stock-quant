@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,6 +21,16 @@ from us_stock_quant.domain.signals import canonical_checksum
 
 class SnapshotValidationError(ValueError):
     pass
+
+
+_LIVE_REFRESH_THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_LIVE_REFRESH_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _live_refresh_thread_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _LIVE_REFRESH_THREAD_LOCKS_GUARD:
+        return _LIVE_REFRESH_THREAD_LOCKS.setdefault(resolved, threading.Lock())
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,10 +100,32 @@ class SnapshotStore:
         mode_root = self.root / mode.value
         final = mode_root / str(staged.manifest["snapshot_id"])
         if final.exists():
-            raise SnapshotValidationError(f"snapshot {final.name} already exists")
+            existing = json.loads((final / "manifest.json").read_text(encoding="utf-8"))
+            identity_keys = ("snapshot_id", "mode", "metadata", "files")
+            existing_identity = {key: existing[key] for key in identity_keys}
+            staged_identity = {key: staged.manifest[key] for key in identity_keys}
+            if existing_identity != staged_identity:
+                shutil.rmtree(staged.path, ignore_errors=True)
+                raise SnapshotValidationError(
+                    f"snapshot {final.name} already exists with conflicts"
+                )
+            shutil.rmtree(staged.path)
+            self.activate(existing)
+            return existing
         os.replace(staged.path, final)
         self.activate(staged.manifest)
         return staged.manifest
+
+    @contextmanager
+    def live_refresh_lock(self):  # type: ignore[no-untyped-def]
+        lock_path = self.root / ".live-refresh.lock"
+        with _live_refresh_thread_lock(lock_path):
+            with lock_path.open("a+b") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
     def activate(self, manifest: dict[str, Any] | None, *, mode: DataMode | None = None) -> None:
         resolved_mode = DataMode(manifest["mode"]) if manifest is not None else mode

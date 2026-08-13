@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -346,6 +349,11 @@ def test_live_refresh_runs_screening_settlement_then_signal_generation() -> None
     snapshot = SnapshotRef("snapshot", DataMode.LIVE, date(2026, 8, 31), DataState.FRESH)
 
     class Data:
+        @contextmanager
+        def live_refresh_lock(self):  # type: ignore[no-untyped-def]
+            calls.append("lock")
+            yield
+
         def active_snapshot(self, mode: DataMode) -> SnapshotRef:
             assert mode is DataMode.LIVE
             return snapshot
@@ -386,7 +394,7 @@ def test_live_refresh_runs_screening_settlement_then_signal_generation() -> None
     service = LiveResearchRefreshService(Data(), Screenings(), Observations())
 
     assert service.run(years=2) == snapshot
-    assert calls == ["refresh:2", "screen:live", "generate:live", "settle:live"]
+    assert calls == ["lock", "refresh:2", "screen:live", "generate:live", "settle:live"]
 
 
 class _Transaction:
@@ -408,6 +416,10 @@ def test_live_refresh_failure_restores_previous_snapshot_without_settlement() ->
     calls: list[str] = []
 
     class Data:
+        @contextmanager
+        def live_refresh_lock(self):  # type: ignore[no-untyped-def]
+            yield
+
         def active_snapshot(self, _mode: DataMode) -> SnapshotRef:
             return previous
 
@@ -447,6 +459,90 @@ def test_live_refresh_failure_restores_previous_snapshot_without_settlement() ->
     with pytest.raises(RuntimeError, match="injected"):
         service.run(years=2)
     assert calls == ["refresh:2", "screen", "generate", "restore:live:previous"]
+
+
+def test_concurrent_failed_refresh_cannot_restore_over_a_successful_refresh(
+    tmp_path: Path,
+) -> None:
+    previous = SnapshotRef("previous", DataMode.LIVE, date(2026, 7, 31), DataState.FRESH)
+    successful = SnapshotRef("successful", DataMode.LIVE, date(2026, 8, 12), DataState.FRESH)
+    failing = SnapshotRef("failing", DataMode.LIVE, date(2026, 8, 13), DataState.FRESH)
+    store = SnapshotStore(tmp_path / "snapshots")
+    first_refresh_entered = threading.Event()
+    allow_first_refresh = threading.Event()
+    second_refresh_entered = threading.Event()
+    first_run_completed = threading.Event()
+
+    class Data:
+        active = previous
+        refresh_count = 0
+        count_lock = threading.Lock()
+
+        def live_refresh_lock(self):  # type: ignore[no-untyped-def]
+            return store.live_refresh_lock()
+
+        def active_snapshot(self, _mode: DataMode) -> SnapshotRef:
+            return self.active
+
+        def manifest(self, _mode: DataMode) -> dict[str, str]:
+            return {"snapshot_id": self.active.id}
+
+        def refresh_live(self, *, years: int) -> SnapshotRef:
+            assert years == 2
+            with self.count_lock:
+                self.refresh_count += 1
+                current_call = self.refresh_count
+            if current_call == 1:
+                first_refresh_entered.set()
+                assert allow_first_refresh.wait(timeout=2)
+                self.active = successful
+                return successful
+            second_refresh_entered.set()
+            assert first_run_completed.wait(timeout=2)
+            self.active = failing
+            return failing
+
+        def restore_active(
+            self,
+            _mode: DataMode,
+            snapshot: SnapshotRef | None,
+            _manifest: dict[str, str] | None,
+        ) -> None:
+            assert snapshot is not None
+            self.active = snapshot
+
+    data = Data()
+
+    class Screenings:
+        def create(self, _mode: DataMode) -> None:
+            return None
+
+    class Observations:
+        database = SimpleNamespace(session_factory=_SessionFactory())
+
+        def generate(self, _mode: DataMode, *, session: object | None = None) -> str:
+            assert session is not None
+            if data.active is failing:
+                raise RuntimeError("injected second refresh failure")
+            return "signals"
+
+        def settle_due(self, _mode: DataMode, *, session: object | None = None) -> int:
+            assert session is not None
+            return 0
+
+    service = LiveResearchRefreshService(data, Screenings(), Observations())
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(service.run, years=2)
+        assert first_refresh_entered.wait(timeout=2)
+        second = executor.submit(service.run, years=2)
+        assert not second_refresh_entered.wait(timeout=0.1)
+        allow_first_refresh.set()
+        assert first.result(timeout=2) == successful
+        first_run_completed.set()
+        with pytest.raises(RuntimeError, match="second refresh"):
+            second.result(timeout=2)
+
+    assert data.active == successful
 
 
 def test_live_refresh_rolls_back_signal_outcomes_and_restores_real_active_snapshot(

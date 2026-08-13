@@ -30,6 +30,37 @@ def test_snapshot_is_invisible_until_atomic_promotion(tmp_path: Path) -> None:
     assert store.read_frame(manifest, "bars").iloc[0]["ticker"] == "AAPL"
 
 
+def test_identical_snapshot_promotion_is_idempotent_after_a_late_failure(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    first = store.promote(
+        store.stage("snapshot-1", DataMode.LIVE, sample_frames(), {"provider": "fixture"})
+    )
+    retry = store.stage("snapshot-1", DataMode.LIVE, sample_frames(), {"provider": "fixture"})
+
+    promoted = store.promote(retry)
+
+    assert promoted == first
+    assert not retry.path.exists()
+    assert store.active_manifest(DataMode.LIVE) == first
+
+
+def test_conflicting_snapshot_retry_is_rejected_without_replacing_original(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    original = store.promote(
+        store.stage("snapshot-1", DataMode.LIVE, sample_frames(), {"provider": "fixture"})
+    )
+    changed = sample_frames()
+    changed["bars"].loc[0, "adjusted_close"] = 101.0
+    retry = store.stage("snapshot-1", DataMode.LIVE, changed, {"provider": "fixture"})
+
+    with pytest.raises(SnapshotValidationError, match="conflicts"):
+        store.promote(retry)
+
+    assert not retry.path.exists()
+    assert store.active_manifest(DataMode.LIVE) == original
+    assert store.read_frame(original, "bars").iloc[0]["adjusted_close"] == 100.0
+
+
 def test_failed_validation_preserves_previous_active_snapshot(tmp_path: Path) -> None:
     store = SnapshotStore(tmp_path)
     first = store.stage("snapshot-1", DataMode.LIVE, sample_frames(), {"provider": "fixture"})

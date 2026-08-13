@@ -235,6 +235,10 @@ class LiveResearchRefreshService:
         self.observations = observations
 
     def run(self, *, years: int = 10):  # type: ignore[no-untyped-def]
+        with self.data.live_refresh_lock():
+            return self._run_locked(years=years)
+
+    def _run_locked(self, *, years: int):  # type: ignore[no-untyped-def]
         try:
             previous = self.data.active_snapshot(DataMode.LIVE)
             previous_manifest = self.data.manifest(DataMode.LIVE)
