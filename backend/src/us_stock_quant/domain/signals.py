@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
@@ -132,13 +133,35 @@ class SignalRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class PriceSignalCandidate:
+    ticker: str
+    rank: int
+    score: float
+    reference_price: float
+    target_weight: float
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.reference_price) or self.reference_price <= 0:
+            raise DomainValidationError("signal reference price must be positive and finite")
+        if self.rank <= 0 or not math.isfinite(self.score):
+            raise DomainValidationError("signal rank and score must be valid")
+        if not math.isfinite(self.target_weight) or not 0 < self.target_weight <= 1:
+            raise DomainValidationError("signal target weight must be positive and finite")
+
+
+@dataclass(frozen=True, slots=True)
 class SignalOutcome:
     id: str
     signal_id: str
     horizon: int
     outcome_session: date
     return_value: float
+    benchmark_return: float | None = None
+    snapshot_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.horizon <= 0:
             raise DomainValidationError("outcome horizon must be after the signal session")
+        values = (self.return_value, self.benchmark_return)
+        if any(value is not None and not math.isfinite(value) for value in values):
+            raise DomainValidationError("outcome returns must be finite")

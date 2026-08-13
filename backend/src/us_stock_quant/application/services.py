@@ -587,14 +587,32 @@ class BacktestService:
 
     def _mature_signal_batches(self, mode: DataMode) -> int:
         with self.database.session_factory() as session:
-            statement = (
-                select(func.count(func.distinct(SignalBatchORM.id)))
-                .join(SignalORM, SignalORM.batch_id == SignalBatchORM.id)
+            signal_counts = (
+                select(
+                    SignalORM.batch_id.label("batch_id"),
+                    func.count(SignalORM.id).label("signal_count"),
+                )
+                .group_by(SignalORM.batch_id)
+                .subquery()
+            )
+            outcome_counts = (
+                select(
+                    SignalORM.batch_id.label("batch_id"),
+                    func.count(SignalOutcomeORM.id).label("outcome_count"),
+                )
                 .join(SignalOutcomeORM, SignalOutcomeORM.signal_id == SignalORM.id)
+                .where(SignalOutcomeORM.horizon == 20)
+                .group_by(SignalORM.batch_id)
+                .subquery()
+            )
+            statement = (
+                select(func.count(SignalBatchORM.id))
+                .join(signal_counts, signal_counts.c.batch_id == SignalBatchORM.id)
+                .join(outcome_counts, outcome_counts.c.batch_id == SignalBatchORM.id)
                 .where(
                     SignalBatchORM.mode == mode.value,
                     SignalBatchORM.strategy == "price-baseline-v2",
-                    SignalOutcomeORM.horizon == 20,
+                    signal_counts.c.signal_count == outcome_counts.c.outcome_count,
                 )
             )
             return int(session.scalar(statement) or 0)

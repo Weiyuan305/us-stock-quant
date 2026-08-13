@@ -266,6 +266,9 @@ class SignalOutcomeORM(Base):
     outcome_session: Mapped[date] = mapped_column(Date)
     return_value: Mapped[float] = mapped_column(Float)
     benchmark_return: Mapped[float | None] = mapped_column(Float, nullable=True)
+    snapshot_id: Mapped[str | None] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

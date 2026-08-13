@@ -67,6 +67,7 @@ def test_signal_outcome_evidence_migrates_existing_rows_and_stays_immutable(
     outcome_columns = {column["name"] for column in inspector.get_columns("signal_outcomes")}
     assert "reference_price" in signal_columns
     assert "benchmark_return" in outcome_columns
+    assert "snapshot_id" in outcome_columns
     with engine.begin() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
             HEAD_REVISION
@@ -94,8 +95,8 @@ def test_signal_outcome_evidence_migrates_existing_rows_and_stays_immutable(
             text(
                 "INSERT INTO signal_outcomes "
                 "(id, signal_id, horizon, outcome_session, return_value, benchmark_return, "
-                "created_at) VALUES ('outcome-2', 'signal-2', 1, '2026-08-06', 0.02, 0.01, "
-                "'2026-08-06 00:00:00')"
+                "snapshot_id, created_at) VALUES ('outcome-2', 'signal-2', 1, '2026-08-06', "
+                "0.02, 0.01, 'snapshot', '2026-08-06 00:00:00')"
             )
         )
     with engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
@@ -112,6 +113,9 @@ def test_signal_outcome_evidence_migrates_existing_rows_and_stays_immutable(
         column["name"] for column in inspect(downgraded).get_columns("signals")
     }
     assert "benchmark_return" not in {
+        column["name"] for column in inspect(downgraded).get_columns("signal_outcomes")
+    }
+    assert "snapshot_id" not in {
         column["name"] for column in inspect(downgraded).get_columns("signal_outcomes")
     }
     downgraded.dispose()

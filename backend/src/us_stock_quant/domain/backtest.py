@@ -9,6 +9,7 @@ import pandas as pd
 from us_stock_quant.domain.errors import InsufficientDataError
 from us_stock_quant.domain.factors import compute_price_factors, score_price_strategy
 from us_stock_quant.domain.portfolio import PortfolioCandidate, build_target_portfolio
+from us_stock_quant.domain.signals import PriceSignalCandidate
 
 
 class HistoricalUniverseRequiredError(ValueError):
@@ -122,6 +123,65 @@ def _rank_at_close(
         )
         for rank, row in enumerate(scored.itertuples(index=False), start=1)
     ]
+
+
+def price_baseline_candidates(
+    bars: pd.DataFrame,
+    benchmark_adjusted_close: pd.Series,
+    *,
+    universe: set[str],
+    session: date,
+    target_size: int = 20,
+) -> tuple[PriceSignalCandidate, ...]:
+    if target_size <= 0:
+        raise ValueError("target_size must be positive")
+    required = {"session", "ticker", "adjusted_close"}
+    missing = sorted(required.difference(bars.columns))
+    if missing:
+        raise ValueError(f"missing signal columns: {', '.join(missing)}")
+    history = bars.copy()
+    history["session"] = pd.to_datetime(history["session"]).dt.date
+    history = history[history["session"] <= session]
+    histories: dict[str, pd.DataFrame] = {}
+    for ticker, group in history.groupby("ticker", sort=False):
+        ticker_history = group.sort_values("session").reset_index(drop=True)
+        ticker_history["_session_ordinal"] = ticker_history["session"].map(date.toordinal)
+        histories[str(ticker)] = ticker_history
+    benchmark = pd.to_numeric(benchmark_adjusted_close, errors="coerce").dropna()
+    benchmark.index = pd.to_datetime(benchmark.index).date
+    ranked = _rank_at_close(histories, benchmark, session, universe)
+    if not ranked:
+        return ()
+    plan = build_target_portfolio(
+        ranked,
+        set(),
+        target_size=target_size,
+        position_weight=1.0 / target_size,
+    )
+    ranked_by_ticker = {item.ticker: item for item in ranked}
+    closes = (
+        history[history["session"] == session]
+        .drop_duplicates("ticker", keep="last")
+        .set_index("ticker")["adjusted_close"]
+    )
+    result: list[PriceSignalCandidate] = []
+    for position in plan.positions:
+        if position.ticker not in closes:
+            continue
+        reference_price = float(closes[position.ticker])
+        if not np.isfinite(reference_price) or reference_price <= 0:
+            continue
+        ranked_item = ranked_by_ticker[position.ticker]
+        result.append(
+            PriceSignalCandidate(
+                position.ticker,
+                ranked_item.rank,
+                ranked_item.score,
+                reference_price,
+                position.weight,
+            )
+        )
+    return tuple(result)
 
 
 def run_price_baseline_backtest(

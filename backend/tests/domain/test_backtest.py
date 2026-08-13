@@ -6,6 +6,7 @@ import pytest
 
 from us_stock_quant.domain.backtest import (
     HistoricalUniverseRequiredError,
+    price_baseline_candidates,
     run_price_baseline_backtest,
 )
 
@@ -86,3 +87,36 @@ def test_backtest_accounting_reconciles_every_session() -> None:
         assert point.cash >= -1e-8
         assert abs(sum(point.weights.values()) + point.cash_weight - 1.0) <= 1e-8
         assert all(weight >= 0 for weight in point.weights.values())
+
+
+def test_price_baseline_candidates_use_only_as_of_prices_and_exact_reference_close() -> None:
+    bars = make_bars()
+    sessions = sorted(bars["session"].unique())
+    signal_session = sessions[-20]
+    benchmark = make_benchmark(bars)
+
+    before_future_mutation = price_baseline_candidates(
+        bars,
+        benchmark,
+        universe={"A", "B"},
+        session=signal_session,
+        target_size=2,
+    )
+    changed = bars.copy()
+    changed.loc[changed["session"] > signal_session, "adjusted_close"] *= 100
+    after_future_mutation = price_baseline_candidates(
+        changed,
+        benchmark,
+        universe={"A", "B"},
+        session=signal_session,
+        target_size=2,
+    )
+
+    assert before_future_mutation == after_future_mutation
+    assert before_future_mutation
+    for candidate in before_future_mutation:
+        expected = bars.loc[
+            (bars["ticker"] == candidate.ticker) & (bars["session"] == signal_session),
+            "adjusted_close",
+        ].iloc[0]
+        assert candidate.reference_price == pytest.approx(expected)
