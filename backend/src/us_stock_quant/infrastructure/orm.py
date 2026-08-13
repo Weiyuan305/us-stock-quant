@@ -251,6 +251,7 @@ class SignalORM(Base):
     score: Mapped[float] = mapped_column(Float)
     action: Mapped[str] = mapped_column(String(16))
     reasons_json: Mapped[list[str]] = mapped_column(JSON)
+    reference_price: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
 class SignalOutcomeORM(Base):
@@ -264,6 +265,7 @@ class SignalOutcomeORM(Base):
     horizon: Mapped[int] = mapped_column(Integer)
     outcome_session: Mapped[date] = mapped_column(Date)
     return_value: Mapped[float] = mapped_column(Float)
+    benchmark_return: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

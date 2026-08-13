@@ -85,15 +85,16 @@ def test_signal_outcome_is_unique_per_signal_and_horizon(tmp_path: Path) -> None
         connection.execute(
             text(
                 """INSERT INTO signals
-                (id, batch_id, ticker, rank, score, action, reasons_json)
-                VALUES ('s1', 'b1', 'AAPL', 1, 90, 'add', '[]')"""
+                (id, batch_id, ticker, rank, score, action, reasons_json, reference_price)
+                VALUES ('s1', 'b1', 'AAPL', 1, 90, 'add', '[]', 200.0)"""
             )
         )
         connection.execute(
             text(
                 """INSERT INTO signal_outcomes
-                (id, signal_id, horizon, outcome_session, return_value, created_at)
-                VALUES ('o1', 's1', 5, '2026-08-12', 0.03, :now)"""
+                (id, signal_id, horizon, outcome_session, return_value, benchmark_return,
+                 created_at)
+                VALUES ('o1', 's1', 5, '2026-08-12', 0.03, 0.01, :now)"""
             ),
             {"now": now},
         )
@@ -103,8 +104,9 @@ def test_signal_outcome_is_unique_per_signal_and_horizon(tmp_path: Path) -> None
             connection.execute(
                 text(
                     """INSERT INTO signal_outcomes
-                    (id, signal_id, horizon, outcome_session, return_value, created_at)
-                    VALUES ('o2', 's1', 5, '2026-08-13', 0.04, :now)"""
+                    (id, signal_id, horizon, outcome_session, return_value, benchmark_return,
+                     created_at)
+                    VALUES ('o2', 's1', 5, '2026-08-13', 0.04, 0.02, :now)"""
                 ),
                 {"now": now},
             )
