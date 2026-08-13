@@ -19,6 +19,7 @@ class DemoDataset:
     fundamentals: pd.DataFrame
     universe: pd.DataFrame
     market: pd.DataFrame
+    universe_history: pd.DataFrame
     latest_session: date
     exclusions: tuple[dict[str, str], ...]
     metadata: dict[str, Any]
@@ -29,6 +30,7 @@ class DemoDataset:
             "fundamentals": self.fundamentals,
             "universe": self.universe,
             "market": self.market,
+            "universe_history": self.universe_history,
         }
 
     def checksum(self) -> str:
@@ -162,11 +164,32 @@ class DemoProvider:
                 "message": "Deterministic missing sessions demonstrate partial-data handling.",
             },
         )
+        universe_checksum = canonical_checksum(
+            {
+                "source": "deterministic-demo",
+                "seed": self.seed_payload["seed"],
+                "start": start,
+                "tickers": [str(symbol["ticker"]) for symbol in symbols],
+            }
+        )
+        universe_history = pd.DataFrame(
+            [
+                {
+                    "effective_date": start,
+                    "ticker": str(symbol["ticker"]),
+                    "source": "deterministic-demo",
+                    "version": str(self.seed_payload["seed"]),
+                    "checksum": universe_checksum,
+                }
+                for symbol in symbols
+            ]
+        )
         return DemoDataset(
             bars=bars,
             fundamentals=fundamentals,
             universe=universe,
             market=self._market_frame(sessions),
+            universe_history=universe_history,
             latest_session=sessions[-1].date(),
             exclusions=exclusions,
             metadata={
@@ -175,5 +198,8 @@ class DemoProvider:
                 "start": start,
                 "cutoff": cutoff,
                 "symbol_count": len(symbols),
+                "historical_universe_state": "synthetic_point_in_time",
+                "historical_universe_version": str(self.seed_payload["seed"]),
+                "historical_universe_checksum": universe_checksum,
             },
         )

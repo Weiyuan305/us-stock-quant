@@ -25,6 +25,10 @@ class FakeYahooProvider:
                         "high": price + 1,
                         "low": price - 1,
                         "close": price + 0.2,
+                        "adjustment_factor": 1.0,
+                        "adjusted_open": price,
+                        "adjusted_high": price + 1,
+                        "adjusted_low": price - 1,
                         "adjusted_close": price + 0.2,
                         "volume": 2_000_000,
                     }

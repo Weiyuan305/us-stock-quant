@@ -57,6 +57,7 @@ from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
+from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
@@ -151,6 +152,7 @@ class Container:
             sec_provider,
             TreasuryRateProvider(),
             close_validator,
+            Sp500Provider(root / "data" / "reference" / "sp500-source.json"),
         )
         data = DataService(
             database,

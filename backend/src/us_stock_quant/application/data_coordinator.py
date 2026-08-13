@@ -13,6 +13,7 @@ from us_stock_quant.domain.data_quality import classify_freshness
 from us_stock_quant.domain.market_data import reconcile_close
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.provider_errors import ProviderError
@@ -38,6 +39,7 @@ class DailySnapshotCoordinator:
         fundamental_provider: Any | None,
         macro_provider: Any,
         close_validator: Any | None,
+        historical_universe_provider: Any | None = None,
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -49,6 +51,7 @@ class DailySnapshotCoordinator:
         self.fundamental_provider = fundamental_provider
         self.macro_provider = macro_provider
         self.close_validator = close_validator
+        self.historical_universe_provider = historical_universe_provider
         self.clock = clock
 
     def _seed(self) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
@@ -248,6 +251,26 @@ class DailySnapshotCoordinator:
             "universe": universe,
             "market": market,
         }
+        historical_universe_state = "unconfigured"
+        historical_universe_version: str | None = None
+        historical_universe_checksum: str | None = None
+        if self.historical_universe_provider is not None:
+            try:
+                identity = self.historical_universe_provider.identity()
+                history = self.historical_universe_provider.historical()
+                historical_universe_version = str(identity["git_commit"])
+                historical_universe_checksum = str(identity["sha256"])
+                frames["universe_history"] = membership_frame(
+                    history,
+                    source="sp500-reference",
+                    version=historical_universe_version,
+                    checksum=historical_universe_checksum,
+                )
+                historical_universe_state = "available"
+            except ProviderError:
+                historical_universe_state = "unavailable"
+                historical_universe_version = None
+                historical_universe_checksum = None
         providers = {
             "bars": "yahoo-finance-free",
             "fundamentals": "sec-edgar" if self.fundamental_provider is not None else "unavailable",
@@ -269,6 +292,9 @@ class DailySnapshotCoordinator:
             "requested_symbol_count": len(requested),
             "exclusions": exclusions,
             "history_start": start,
+            "historical_universe_state": historical_universe_state,
+            "historical_universe_version": historical_universe_version,
+            "historical_universe_checksum": historical_universe_checksum,
         }
         checksum = canonical_checksum(
             {
@@ -289,6 +315,7 @@ class DailySnapshotCoordinator:
             or self.fundamental_provider is None
             or crosscheck_status != "passed"
             or fundamental_coverage < 0.8
+            or historical_universe_state != "available"
         )
         if state is DataState.FRESH and partial:
             state = DataState.PARTIAL

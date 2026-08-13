@@ -1,5 +1,9 @@
+import hashlib
+import json
 from datetime import date
+from pathlib import Path
 
+import httpx
 import pandas as pd
 import pytest
 
@@ -101,9 +105,7 @@ def test_yahoo_mapping_applies_one_factor_to_every_adjusted_ohlc_column() -> Non
     ("close", "adjusted"),
     [(0.0, 25.0), (-1.0, 25.0), (100.0, 0.0), (100.0, float("inf"))],
 )
-def test_yahoo_mapping_drops_invalid_adjustment_factors(
-    close: float, adjusted: float
-) -> None:
+def test_yahoo_mapping_drops_invalid_adjustment_factors(close: float, adjusted: float) -> None:
     raw = pd.DataFrame(
         {
             "Open": [96.0],
@@ -130,3 +132,59 @@ def test_sp500_mapping_handles_wikipedia_and_historical_shapes() -> None:
 
     assert mapped.iloc[0]["ticker"] == "BRK-B"
     assert membership[date(2026, 8, 5)] == {"AAPL", "MSFT", "BRK-B"}
+
+
+def test_sp500_history_uses_exact_pinned_manifest_identity(tmp_path: Path) -> None:
+    content = b'date,tickers\n2026-08-05,"AAPL,MSFT,BRK.B"\n'
+    digest = hashlib.sha256(content).hexdigest()
+    manifest = tmp_path / "sp500-source.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "repository": "https://github.com/example/sp500",
+                "git_commit": "a" * 40,
+                "file": "sp500.csv",
+                "raw_url": "https://raw.example/sp500.csv",
+                "sha256": digest,
+                "license": "MIT",
+                "caveat": "fixture",
+            }
+        ),
+        encoding="utf-8",
+    )
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=content))
+    provider = Sp500Provider(manifest, transport=transport)
+
+    assert provider.identity() == {
+        "repository": "https://github.com/example/sp500",
+        "git_commit": "a" * 40,
+        "file": "sp500.csv",
+        "sha256": digest,
+    }
+    assert provider.historical()[date(2026, 8, 5)] == {"AAPL", "MSFT", "BRK-B"}
+
+
+def test_sp500_history_rejects_schema_change_before_mapping(tmp_path: Path) -> None:
+    content = b"when,symbols\n2026-08-05,AAPL\n"
+    manifest = tmp_path / "sp500-source.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "repository": "https://github.com/example/sp500",
+                "git_commit": "a" * 40,
+                "file": "sp500.csv",
+                "raw_url": "https://raw.example/sp500.csv",
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "license": "MIT",
+                "caveat": "fixture",
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = Sp500Provider(
+        manifest,
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=content)),
+    )
+
+    with pytest.raises(ProviderError, match="schema"):
+        provider.historical()

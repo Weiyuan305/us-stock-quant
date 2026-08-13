@@ -1,0 +1,97 @@
+from datetime import date
+
+import pandas as pd
+import pytest
+
+from us_stock_quant.domain.universe_history import (
+    assess_membership_coverage,
+    membership_by_session,
+    membership_frame,
+)
+
+
+def test_membership_frame_is_canonical_and_effective_dated() -> None:
+    frame = membership_frame(
+        {
+            date(2020, 1, 2): {"BRK.B", "AAPL"},
+            date(2020, 2, 3): {"AAPL", "MSFT"},
+        },
+        source="sp500-reference",
+        version="commit-abc",
+        checksum="a" * 64,
+    )
+
+    assert list(frame.columns) == [
+        "effective_date",
+        "ticker",
+        "source",
+        "version",
+        "checksum",
+    ]
+    assert frame[["effective_date", "ticker"]].values.tolist() == [
+        [date(2020, 1, 2), "AAPL"],
+        [date(2020, 1, 2), "BRK-B"],
+        [date(2020, 2, 3), "AAPL"],
+        [date(2020, 2, 3), "MSFT"],
+    ]
+    assert membership_by_session(frame)[date(2020, 1, 2)] == {"AAPL", "BRK-B"}
+
+
+@pytest.mark.parametrize(
+    ("source", "version", "checksum"),
+    [("", "commit", "a" * 64), ("source", "", "a" * 64), ("source", "commit", "bad")],
+)
+def test_membership_frame_rejects_invalid_identity(
+    source: str, version: str, checksum: str
+) -> None:
+    with pytest.raises(ValueError, match="identity"):
+        membership_frame(
+            {date(2020, 1, 2): {"AAPL"}},
+            source=source,
+            version=version,
+            checksum=checksum,
+        )
+
+
+def test_membership_by_session_rejects_mixed_identity() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "effective_date": date(2020, 1, 2),
+                "ticker": "AAPL",
+                "source": "one",
+                "version": "v1",
+                "checksum": "a" * 64,
+            },
+            {
+                "effective_date": date(2020, 1, 2),
+                "ticker": "MSFT",
+                "source": "two",
+                "version": "v1",
+                "checksum": "a" * 64,
+            },
+        ]
+    )
+
+    with pytest.raises(ValueError, match="identity"):
+        membership_by_session(frame)
+
+
+def test_membership_coverage_reports_missing_ticker_dates() -> None:
+    history = {
+        date(2020, 1, 2): {"AAPL", "OLD"},
+        date(2020, 2, 3): {"AAPL", "MSFT"},
+    }
+
+    coverage = assess_membership_coverage(
+        history,
+        {"AAPL", "MSFT"},
+        date(2020, 1, 1),
+        date(2020, 12, 31),
+    )
+
+    assert coverage.effective_date_count == 2
+    assert coverage.expected_ticker_dates == 4
+    assert coverage.available_ticker_dates == 3
+    assert coverage.ratio == pytest.approx(0.75)
+    assert coverage.missing_tickers == ("OLD",)

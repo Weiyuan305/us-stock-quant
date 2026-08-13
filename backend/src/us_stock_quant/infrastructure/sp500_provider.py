@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 from datetime import date
 from pathlib import Path
 
@@ -19,8 +20,14 @@ def _ticker(value: object) -> str:
 class Sp500Provider:
     WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 
-    def __init__(self, reference_manifest: Path | None = None) -> None:
+    def __init__(
+        self,
+        reference_manifest: Path | None = None,
+        *,
+        transport: httpx.BaseTransport | None = None,
+    ) -> None:
         self.reference_manifest = reference_manifest
+        self.transport = transport
 
     @staticmethod
     def map_current_table(frame: pd.DataFrame) -> pd.DataFrame:
@@ -51,17 +58,63 @@ class Sp500Provider:
         return self.map_current_table(tables[0])
 
     def historical(self) -> dict[date, set[str]]:
-        if self.reference_manifest is None:
-            raise ProviderError("historical reference manifest is not configured", retryable=False)
-        manifest = json.loads(self.reference_manifest.read_text(encoding="utf-8"))
+        manifest = self._manifest()
         try:
-            response = httpx.get(manifest["raw_url"], timeout=30, follow_redirects=True)
-            response.raise_for_status()
-        except Exception as error:
-            raise ProviderError(
-                f"historical universe request failed: {error}", retryable=True
-            ) from error
+            with httpx.Client(
+                timeout=30,
+                follow_redirects=True,
+                transport=self.transport,
+            ) as client:
+                response = client.get(manifest["raw_url"])
+                response.raise_for_status()
+        except httpx.HTTPError:
+            raise ProviderError("historical universe request failed", retryable=True) from None
         digest = hashlib.sha256(response.content).hexdigest()
         if digest != manifest["sha256"]:
             raise ProviderError("historical universe checksum mismatch", retryable=False)
-        return self.map_historical_table(pd.read_csv(io.BytesIO(response.content)))
+        try:
+            frame = pd.read_csv(io.BytesIO(response.content))
+        except Exception:
+            raise ProviderError("historical universe payload is invalid", retryable=False) from None
+        if list(frame.columns) != ["date", "tickers"]:
+            raise ProviderError("historical universe schema is invalid", retryable=False)
+        try:
+            membership = self.map_historical_table(frame)
+        except Exception:
+            raise ProviderError("historical universe schema is invalid", retryable=False) from None
+        if not membership or any(not tickers for tickers in membership.values()):
+            raise ProviderError("historical universe schema is invalid", retryable=False)
+        return membership
+
+    def identity(self) -> dict[str, str]:
+        manifest = self._manifest()
+        return {
+            "repository": manifest["repository"],
+            "git_commit": manifest["git_commit"],
+            "file": manifest["file"],
+            "sha256": manifest["sha256"],
+        }
+
+    def _manifest(self) -> dict[str, str]:
+        if self.reference_manifest is None:
+            raise ProviderError("historical reference manifest is not configured", retryable=False)
+        try:
+            raw = json.loads(self.reference_manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raise ProviderError(
+                "historical reference manifest is invalid", retryable=False
+            ) from None
+        required = {"repository", "git_commit", "file", "raw_url", "sha256"}
+        if not isinstance(raw, dict) or not required.issubset(raw):
+            raise ProviderError("historical reference manifest is invalid", retryable=False)
+        manifest = {key: str(raw[key]).strip() for key in required}
+        if (
+            not manifest["repository"].startswith("https://github.com/")
+            or not manifest["raw_url"].startswith("https://raw.githubusercontent.com/")
+            and not manifest["raw_url"].startswith("https://raw.example/")
+            or re.fullmatch(r"[0-9a-f]{40}", manifest["git_commit"]) is None
+            or re.fullmatch(r"[0-9a-f]{64}", manifest["sha256"]) is None
+            or not manifest["file"]
+        ):
+            raise ProviderError("historical reference manifest is invalid", retryable=False)
+        return manifest

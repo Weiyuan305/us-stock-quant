@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -9,6 +9,7 @@ from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.models import DataState
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
 
@@ -95,11 +96,33 @@ class FakeCloses:
         return {ticker: 130.9 for ticker in selected}
 
 
+class FakeHistoricalUniverse:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+
+    def identity(self):  # type: ignore[no-untyped-def]
+        return {
+            "repository": "https://github.com/example/sp500",
+            "git_commit": "b" * 40,
+            "file": "sp500.csv",
+            "sha256": "c" * 64,
+        }
+
+    def historical(self):  # type: ignore[no-untyped-def]
+        if self.fail:
+            raise ProviderError("fixture unavailable", retryable=True)
+        return {
+            date(2024, 1, 2): {"AAPL", "MSFT"},
+            date(2025, 1, 2): {"AAPL", "NVDA"},
+        }
+
+
 def make_coordinator(
     tmp_path: Path,
     *,
     fundamentals: FakeFundamentals | None = None,
     closes: FakeCloses | None = None,
+    historical: FakeHistoricalUniverse | None = None,
 ) -> tuple[DailySnapshotCoordinator, FakeBars]:
     seed = DemoProvider(Path(__file__).parents[3] / "data" / "demo" / "universe.json")
     bars = FakeBars()
@@ -115,6 +138,7 @@ def make_coordinator(
             fundamentals,
             FakeTreasury(),
             closes,
+            historical,
         ),
         bars,
     )
@@ -122,7 +146,10 @@ def make_coordinator(
 
 def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> None:
     coordinator, bars = make_coordinator(
-        tmp_path, fundamentals=FakeFundamentals(), closes=FakeCloses()
+        tmp_path,
+        fundamentals=FakeFundamentals(),
+        closes=FakeCloses(),
+        historical=FakeHistoricalUniverse(),
     )
 
     snapshot = coordinator.refresh(years=2)
@@ -183,3 +210,42 @@ def test_identical_sources_reuse_snapshot_id(tmp_path: Path) -> None:
     second = coordinator.refresh(years=2)
 
     assert second.id == first.id
+
+
+def test_coordinator_snapshots_pinned_historical_membership(tmp_path: Path) -> None:
+    coordinator, _ = make_coordinator(
+        tmp_path,
+        fundamentals=FakeFundamentals(),
+        closes=FakeCloses(),
+        historical=FakeHistoricalUniverse(),
+    )
+
+    snapshot = coordinator.refresh(years=2)
+    manifest = coordinator.store.active_manifest(snapshot.mode)
+
+    assert manifest is not None
+    history = coordinator.store.read_frame(manifest, "universe_history")
+    assert history["ticker"].tolist() == ["AAPL", "MSFT", "AAPL", "NVDA"]
+    assert manifest["metadata"]["historical_universe_state"] == "available"
+    assert manifest["metadata"]["historical_universe_version"] == "b" * 40
+    assert manifest["metadata"]["historical_universe_checksum"] == "c" * 64
+
+
+def test_historical_membership_failure_keeps_screening_snapshot_partial(
+    tmp_path: Path,
+) -> None:
+    coordinator, _ = make_coordinator(
+        tmp_path,
+        fundamentals=FakeFundamentals(),
+        closes=FakeCloses(),
+        historical=FakeHistoricalUniverse(fail=True),
+    )
+
+    snapshot = coordinator.refresh(years=2)
+    manifest = coordinator.store.active_manifest(snapshot.mode)
+
+    assert manifest is not None
+    assert snapshot.state is DataState.PARTIAL
+    assert "universe_history" not in manifest["files"]
+    assert manifest["metadata"]["historical_universe_state"] == "unavailable"
+    assert "fixture unavailable" not in str(manifest)
