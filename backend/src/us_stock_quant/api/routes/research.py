@@ -8,11 +8,27 @@ from us_stock_quant.api.schemas import (
     ResearchNoteCreateRequest,
     RunAccepted,
     SignalCreateRequest,
+    StrategyEvidenceRead,
 )
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode
 
 router = APIRouter(prefix="/api/v1/research", tags=["research"])
+
+
+@router.get("/strategy-evidence", response_model=StrategyEvidenceRead)
+def strategy_evidence(
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    try:
+        return container.research.strategy_evidence(mode)
+    except KeyError:
+        raise ApiError(
+            409,
+            "data_unavailable",
+            f"No {mode.value} snapshot is available for strategy evidence.",
+        ) from None
 
 
 @router.get("/factors")

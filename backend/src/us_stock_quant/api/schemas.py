@@ -166,6 +166,27 @@ class StrictApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class StrategyEvidenceCheckRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    code: str = Field(min_length=1, max_length=80)
+    state: Literal["passed", "failed", "limited"]
+    message: str = Field(min_length=1, max_length=500)
+
+
+class StrategyEvidenceRead(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    strategy: Literal["price-baseline-v2", "current-multifactor-v2"]
+    mode: Literal["demo", "live"]
+    status: Literal["blocked", "unvalidated", "research_only", "paper_ready"]
+    backtest_id: str | None
+    snapshot_id: str
+    checks: list[StrategyEvidenceCheckRead]
+    limitations: list[str]
+    created_at: datetime | None
+
+
 class NewsSymbolRead(StrictApiModel):
     ticker: str
     confidence: float

@@ -92,6 +92,21 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     assert client.get(f"/api/v1/backtests/{backtest_id}").status_code == 200
     assert client.get(f"/api/v1/backtests/{backtest_id}/equity").json()["points"]
     assert client.get(f"/api/v1/backtests/{backtest_id}/trades").json()["trades"]
+    evidence = client.get("/api/v1/research/strategy-evidence?mode=demo")
+    assert evidence.status_code == 200
+    assert set(evidence.json()) == {
+        "strategy",
+        "mode",
+        "status",
+        "backtest_id",
+        "snapshot_id",
+        "checks",
+        "limitations",
+        "created_at",
+    }
+    assert evidence.json()["backtest_id"] == backtest_id
+    assert evidence.json()["status"] == "research_only"
+    assert client.get("/api/v1/research/strategy-evidence").status_code == 409
 
     factor_run = client.post(
         "/api/v1/research/factors", json={"factor": "momentum", "mode": "demo"}
@@ -156,6 +171,7 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/research/experiments",
         "/api/v1/research/experiments/{experiment_id}/notes",
         "/api/v1/research/signals",
+        "/api/v1/research/strategy-evidence",
     }
 
 

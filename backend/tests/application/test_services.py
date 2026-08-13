@@ -108,5 +108,37 @@ def test_price_baseline_v2_persists_cost_and_benchmark_evidence(tmp_path: Path) 
         assert result["strategy"] == "price-baseline-v2"
         assert set(result["metrics"]["cost_sensitivity"]) == {"15", "30", "50"}
         assert set(result["metrics"]["benchmarks"]) == {"spy", "equal_weight"}
+        evidence = container.research.strategy_evidence(DataMode.DEMO)
+        assert evidence["backtest_id"] == backtest_id
+        assert evidence["strategy"] == "price-baseline-v2"
+        assert evidence["status"] == "research_only"
+        assert "signal_outcomes" in {item["code"] for item in evidence["checks"]}
+    finally:
+        container.close()
+
+
+def test_strategy_evidence_without_matching_backtest_is_unvalidated(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    try:
+        snapshot = container.data.ensure_demo()
+
+        evidence = container.research.strategy_evidence(DataMode.DEMO)
+
+        assert evidence == {
+            "strategy": "price-baseline-v2",
+            "mode": "demo",
+            "status": "unvalidated",
+            "backtest_id": None,
+            "snapshot_id": snapshot.id,
+            "checks": [
+                {
+                    "code": "matching_backtest",
+                    "state": "failed",
+                    "message": "尚无匹配当前快照的价格策略 V2 回测。",
+                }
+            ],
+            "limitations": ["需要先运行价格策略 V2 回测。"],
+            "created_at": None,
+        }
     finally:
         container.close()

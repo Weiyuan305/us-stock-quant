@@ -175,6 +175,27 @@ class BacktestTradeORM(Base):
     cost: Mapped[float] = mapped_column(Float)
 
 
+class StrategyEvidenceORM(Base):
+    __tablename__ = "strategy_evidence"
+    __table_args__ = (
+        CheckConstraint("mode IN ('demo', 'live')", name="ck_strategy_evidence_mode"),
+        CheckConstraint(
+            "status IN ('blocked', 'unvalidated', 'research_only', 'paper_ready')",
+            name="ck_strategy_evidence_status",
+        ),
+        UniqueConstraint("checksum", name="uq_strategy_evidence_checksum"),
+    )
+    backtest_id: Mapped[str] = mapped_column(
+        ForeignKey("backtests.id", ondelete="RESTRICT"), primary_key=True
+    )
+    mode: Mapped[str] = mapped_column(String(8), index=True)
+    strategy: Mapped[str] = mapped_column(String(80))
+    status: Mapped[str] = mapped_column(String(24), index=True)
+    evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class FactorStudyORM(Base):
     __tablename__ = "factor_studies"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

@@ -95,3 +95,17 @@ def test_membership_coverage_reports_missing_ticker_dates() -> None:
     assert coverage.available_ticker_dates == 3
     assert coverage.ratio == pytest.approx(0.75)
     assert coverage.missing_tickers == ("OLD",)
+
+
+def test_membership_coverage_includes_the_last_state_before_the_price_window() -> None:
+    coverage = assess_membership_coverage(
+        {date(2019, 1, 1): {"AAPL", "OLD"}},
+        {"AAPL"},
+        date(2020, 1, 1),
+        date(2020, 12, 31),
+    )
+
+    assert coverage.effective_date_count == 1
+    assert coverage.expected_ticker_dates == 2
+    assert coverage.available_ticker_dates == 1
+    assert coverage.missing_tickers == ("OLD",)

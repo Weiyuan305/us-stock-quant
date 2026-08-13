@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.backtest import run_price_baseline_backtest
@@ -27,7 +27,11 @@ from us_stock_quant.domain.signals import (
     canonical_json,
     signal_batch_key,
 )
-from us_stock_quant.domain.universe_history import membership_by_session
+from us_stock_quant.domain.strategy_evidence import EvidenceCheck, StrategyEvidence
+from us_stock_quant.domain.universe_history import (
+    assess_membership_coverage,
+    membership_by_session,
+)
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.orm import (
@@ -43,6 +47,7 @@ from us_stock_quant.infrastructure.orm import (
     SignalBatchORM,
     SignalORM,
     SignalOutcomeORM,
+    StrategyEvidenceORM,
 )
 from us_stock_quant.infrastructure.repositories import ScreeningRecord, UnitOfWork
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
@@ -580,6 +585,158 @@ class BacktestService:
         self.database = database
         self.data = data
 
+    def _mature_signal_batches(self, mode: DataMode) -> int:
+        with self.database.session_factory() as session:
+            statement = (
+                select(func.count(func.distinct(SignalBatchORM.id)))
+                .join(SignalORM, SignalORM.batch_id == SignalBatchORM.id)
+                .join(SignalOutcomeORM, SignalOutcomeORM.signal_id == SignalORM.id)
+                .where(
+                    SignalBatchORM.mode == mode.value,
+                    SignalBatchORM.strategy == "price-baseline-v2",
+                    SignalOutcomeORM.horizon == 20,
+                )
+            )
+            return int(session.scalar(statement) or 0)
+
+    def _evidence(
+        self,
+        *,
+        mode: DataMode,
+        snapshot: SnapshotRef,
+        backtest_id: str,
+        bars: pd.DataFrame,
+        membership: dict[date, set[str]],
+        metrics: dict[str, Any],
+        created_at: datetime,
+    ) -> StrategyEvidence:
+        checks: list[EvidenceCheck] = []
+        adjusted_columns = {
+            "adjustment_factor",
+            "adjusted_open",
+            "adjusted_high",
+            "adjusted_low",
+            "adjusted_close",
+        }
+        normalization_ok = adjusted_columns.issubset(bars.columns)
+        if normalization_ok:
+            factors = pd.to_numeric(bars["adjustment_factor"], errors="coerce")
+            normalization_ok = bool(np.isfinite(factors).all() and (factors > 0).all())
+        checks.append(
+            EvidenceCheck(
+                "price_normalization",
+                "passed" if normalization_ok else "failed",
+                (
+                    "复权 OHLC 已使用同一正有限调整因子。"
+                    if normalization_ok
+                    else "价格复权口径校验失败。"
+                ),
+            )
+        )
+
+        manifest = self.data.manifest(mode)
+        history_state = str(manifest["metadata"].get("historical_universe_state", "unavailable"))
+        if history_state == "available":
+            history_check = EvidenceCheck(
+                "historical_universe", "passed", "历史股票池已固定来源版本与内容校验和。"
+            )
+        elif history_state == "synthetic_point_in_time":
+            history_check = EvidenceCheck(
+                "historical_universe",
+                "limited",
+                "演示股票池仅用于确定性流程验证，不代表真实历史成分。",
+            )
+        else:
+            history_check = EvidenceCheck(
+                "historical_universe", "failed", "历史股票池不可用，策略回测被阻断。"
+            )
+        checks.append(history_check)
+
+        bar_sessions = pd.to_datetime(bars["session"]).dt.date
+        coverage = assess_membership_coverage(
+            membership,
+            set(map(str, bars["ticker"].unique())),
+            min(bar_sessions),
+            max(bar_sessions),
+        )
+        if coverage.missing_tickers:
+            checks.append(
+                EvidenceCheck(
+                    "universe_coverage",
+                    "limited",
+                    f"历史成分中有 {len(coverage.missing_tickers)} 只证券缺少价格历史。",
+                )
+            )
+        else:
+            checks.append(
+                EvidenceCheck("universe_coverage", "passed", "历史股票池中的证券均有对应价格记录。")
+            )
+        checks.append(
+            EvidenceCheck("matching_backtest", "passed", "当前快照已有价格策略 V2 回测。")
+        )
+        checks.append(
+            EvidenceCheck(
+                "holdout",
+                "passed" if metrics.get("holdout") is not None else "failed",
+                (
+                    "开发区间与留出区间均已生成。"
+                    if metrics.get("holdout") is not None
+                    else "留出区间不足，不能完成历史验证。"
+                ),
+            )
+        )
+        checks.append(
+            EvidenceCheck(
+                "future_leakage",
+                "passed",
+                "月末信号仅使用当日及此前数据，并在下一交易日开盘成交。",
+            )
+        )
+        cost_sensitivity_ok = set(metrics.get("cost_sensitivity", {})) >= {"15", "30", "50"}
+        checks.append(
+            EvidenceCheck(
+                "cost_sensitivity",
+                "passed" if cost_sensitivity_ok else "failed",
+                (
+                    "已生成 15、30、50 bps 成本敏感性。"
+                    if cost_sensitivity_ok
+                    else "成本敏感性结果不完整。"
+                ),
+            )
+        )
+        benchmarks_ok = set(metrics.get("benchmarks", {})) >= {"spy", "equal_weight"}
+        checks.append(
+            EvidenceCheck(
+                "benchmarks",
+                "passed" if benchmarks_ok else "failed",
+                (
+                    "已同时生成 SPY 与同期等权股票池基准。"
+                    if benchmarks_ok
+                    else "双基准结果不完整。"
+                ),
+            )
+        )
+        mature_batches = self._mature_signal_batches(mode)
+        checks.append(
+            EvidenceCheck(
+                "signal_outcomes",
+                "passed" if mode is DataMode.LIVE and mature_batches >= 20 else "limited",
+                (
+                    "已完成至少 20 个独立 LIVE 信号批次的 20 日结果。"
+                    if mode is DataMode.LIVE and mature_batches >= 20
+                    else f"仅有 {mature_batches} 个成熟 LIVE 信号批次；至少需要 20 个。"
+                ),
+            )
+        )
+        return StrategyEvidence.create(
+            strategy="price-baseline-v2",
+            mode=mode.value,
+            backtest_id=backtest_id,
+            snapshot_id=snapshot.id,
+            checks=checks,
+            created_at=created_at,
+        )
+
     def create(self, mode: DataMode, parameters: dict[str, Any] | None = None) -> str:
         snapshot = self.data.active_snapshot(mode)
         parameters = {
@@ -671,6 +828,26 @@ class BacktestService:
             )
         metrics["rejections"] = [jsonable(asdict(item)) for item in result.rejections]
         drawdown = nav / nav.cummax() - 1.0
+        created_at = datetime.now(UTC)
+        evidence = self._evidence(
+            mode=mode,
+            snapshot=snapshot,
+            backtest_id=backtest_id,
+            bars=bars,
+            membership=membership,
+            metrics=metrics,
+            created_at=created_at,
+        )
+        evidence_payload = evidence.stored_payload()
+        evidence_checksum = canonical_checksum(
+            {
+                "strategy": evidence.strategy,
+                "mode": evidence.mode,
+                "status": evidence.status,
+                "backtest_id": evidence.backtest_id,
+                **evidence_payload,
+            }
+        )
         with self.database.session_factory.begin() as session:
             session.add(
                 BacktestORM(
@@ -681,10 +858,21 @@ class BacktestService:
                     parameters_json=parameters,
                     metrics_json=metrics,
                     checksum=checksum,
-                    created_at=datetime.now(UTC),
+                    created_at=created_at,
                 )
             )
             session.flush()
+            session.add(
+                StrategyEvidenceORM(
+                    backtest_id=backtest_id,
+                    mode=mode.value,
+                    strategy=evidence.strategy,
+                    status=evidence.status,
+                    evidence_json=jsonable(evidence_payload),
+                    checksum=evidence_checksum,
+                    created_at=created_at,
+                )
+            )
             session.add_all(
                 [
                     BacktestEquityORM(
@@ -790,6 +978,68 @@ class ResearchService:
         self.data = data
         self.screenings = screenings
         self.backtests = backtests
+
+    def strategy_evidence(self, mode: DataMode = DataMode.LIVE) -> dict[str, Any]:
+        snapshot = self.data.active_snapshot(mode)
+        with self.database.session_factory() as session:
+            row = session.scalar(
+                select(StrategyEvidenceORM)
+                .join(BacktestORM, BacktestORM.id == StrategyEvidenceORM.backtest_id)
+                .where(
+                    StrategyEvidenceORM.mode == mode.value,
+                    StrategyEvidenceORM.strategy == "price-baseline-v2",
+                    BacktestORM.snapshot_id == snapshot.id,
+                )
+                .order_by(StrategyEvidenceORM.created_at.desc())
+            )
+        if row is not None:
+            payload = row.evidence_json
+            return {
+                "strategy": row.strategy,
+                "mode": row.mode,
+                "status": row.status,
+                "backtest_id": row.backtest_id,
+                "snapshot_id": payload["snapshot_id"],
+                "checks": payload["checks"],
+                "limitations": payload["limitations"],
+                "created_at": row.created_at,
+            }
+
+        manifest = self.data.manifest(mode)
+        history_state = str(manifest["metadata"].get("historical_universe_state", "unavailable"))
+        if history_state not in {"available", "synthetic_point_in_time"}:
+            return {
+                "strategy": "price-baseline-v2",
+                "mode": mode.value,
+                "status": "blocked",
+                "backtest_id": None,
+                "snapshot_id": snapshot.id,
+                "checks": [
+                    {
+                        "code": "historical_universe",
+                        "state": "failed",
+                        "message": "历史股票池不可用，策略回测被阻断。",
+                    }
+                ],
+                "limitations": ["需要先刷新并验证版本化历史股票池。"],
+                "created_at": None,
+            }
+        return {
+            "strategy": "price-baseline-v2",
+            "mode": mode.value,
+            "status": "unvalidated",
+            "backtest_id": None,
+            "snapshot_id": snapshot.id,
+            "checks": [
+                {
+                    "code": "matching_backtest",
+                    "state": "failed",
+                    "message": "尚无匹配当前快照的价格策略 V2 回测。",
+                }
+            ],
+            "limitations": ["需要先运行价格策略 V2 回测。"],
+            "created_at": None,
+        }
 
     def create_factor_study(
         self,

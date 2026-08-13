@@ -89,11 +89,18 @@ def assess_membership_coverage(
     end: date,
 ) -> UniverseCoverage:
     available = {_ticker(ticker) for ticker in available_tickers}
-    selected = {
-        effective_date: {_ticker(ticker) for ticker in tickers}
-        for effective_date, tickers in history.items()
-        if start <= effective_date <= end
-    }
+    selected: dict[date, set[str]] = {}
+    prior = [effective_date for effective_date in history if effective_date <= start]
+    if prior:
+        baseline = max(prior)
+        selected[baseline] = {_ticker(ticker) for ticker in history[baseline]}
+    selected.update(
+        {
+            effective_date: {_ticker(ticker) for ticker in tickers}
+            for effective_date, tickers in history.items()
+            if start < effective_date <= end
+        }
+    )
     expected = sum(len(tickers) for tickers in selected.values())
     present = sum(len(tickers.intersection(available)) for tickers in selected.values())
     missing = sorted(set().union(*selected.values()).difference(available)) if selected else []

@@ -13,6 +13,7 @@ IMMUTABLE_TABLES = (
     "signal_batches",
     "signals",
     "signal_outcomes",
+    "strategy_evidence",
     "news_universe_snapshots",
     "news_universe_symbols",
     "news_source_items",
