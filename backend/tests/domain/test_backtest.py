@@ -1,8 +1,13 @@
+from datetime import date
+
 import numpy as np
 import pandas as pd
 import pytest
 
-from us_stock_quant.domain.backtest import run_price_baseline_backtest
+from us_stock_quant.domain.backtest import (
+    HistoricalUniverseRequiredError,
+    run_price_baseline_backtest,
+)
 
 
 def make_bars(periods: int = 330) -> pd.DataFrame:
@@ -23,9 +28,32 @@ def make_bars(periods: int = 330) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def make_benchmark(bars: pd.DataFrame) -> pd.Series:
+    sessions = sorted(bars["session"].unique())
+    values = 100 * np.cumprod(1 + 0.0003 + np.sin(np.arange(len(sessions))) * 0.0002)
+    return pd.Series(values, index=sessions, name="SPY")
+
+
+def make_universe(bars: pd.DataFrame) -> dict[date, set[str]]:
+    return {min(bars["session"]): set(map(str, bars["ticker"].unique()))}
+
+
+def test_price_backtest_requires_historical_membership() -> None:
+    bars = make_bars()
+
+    with pytest.raises(HistoricalUniverseRequiredError):
+        run_price_baseline_backtest(bars, make_benchmark(bars), universe_by_session={})
+
+
 def test_backtest_signals_at_close_and_fills_next_session_open_with_costs() -> None:
     bars = make_bars()
-    result = run_price_baseline_backtest(bars, initial_cash=100_000, cost_bps=15)
+    result = run_price_baseline_backtest(
+        bars,
+        make_benchmark(bars),
+        universe_by_session=make_universe(bars),
+        initial_cash=100_000,
+        cost_bps=15,
+    )
 
     assert result.signals
     assert result.trades
@@ -45,7 +73,13 @@ def test_backtest_signals_at_close_and_fills_next_session_open_with_costs() -> N
 
 
 def test_backtest_accounting_reconciles_every_session() -> None:
-    result = run_price_baseline_backtest(make_bars(), initial_cash=100_000)
+    bars = make_bars()
+    result = run_price_baseline_backtest(
+        bars,
+        make_benchmark(bars),
+        universe_by_session=make_universe(bars),
+        initial_cash=100_000,
+    )
 
     for point in result.daily:
         assert abs(point.nav - (point.cash + point.market_value)) <= 1e-8

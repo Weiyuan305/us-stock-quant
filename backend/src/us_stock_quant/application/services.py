@@ -16,7 +16,7 @@ from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.factors import compute_price_factors
 from us_stock_quant.domain.market_regime import MarketRegimeInputs, score_regime
 from us_stock_quant.domain.models import DataMode, DataState, PortfolioAction, SnapshotRef
-from us_stock_quant.domain.performance import compute_performance
+from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
 from us_stock_quant.domain.portfolio import PortfolioCandidate, build_target_portfolio
 from us_stock_quant.domain.research import analyze_factor
 from us_stock_quant.domain.risk import analyze_return_risk
@@ -27,6 +27,7 @@ from us_stock_quant.domain.signals import (
     canonical_json,
     signal_batch_key,
 )
+from us_stock_quant.domain.universe_history import membership_by_session
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.orm import (
@@ -581,9 +582,14 @@ class BacktestService:
 
     def create(self, mode: DataMode, parameters: dict[str, Any] | None = None) -> str:
         snapshot = self.data.active_snapshot(mode)
-        parameters = {"cost_bps": 15.0, "target_size": 20, **(parameters or {})}
+        parameters = {
+            "cost_bps": 15.0,
+            "target_size": 20,
+            "cost_scenarios_bps": [15, 30, 50],
+            **(parameters or {}),
+        }
         checksum = canonical_checksum(
-            {"snapshot_id": snapshot.id, "strategy": "price-baseline-v1", "parameters": parameters}
+            {"snapshot_id": snapshot.id, "strategy": "price-baseline-v2", "parameters": parameters}
         )
         with self.database.session_factory() as session:
             existing = session.scalar(select(BacktestORM).where(BacktestORM.checksum == checksum))
@@ -591,17 +597,35 @@ class BacktestService:
                 return existing.id
 
         bars = self.data.read_frame("bars", mode)
-        result = run_price_baseline_backtest(
-            bars,
-            cost_bps=float(parameters["cost_bps"]),
-            target_size=int(parameters["target_size"]),
+        membership = membership_by_session(self.data.read_frame("universe_history", mode))
+        market = self.data.read_frame("market", mode)
+        spy = market[market["series"] == "SPY"].sort_values("session")
+        spy_history = pd.Series(
+            spy["value"].astype(float).to_numpy(),
+            index=pd.to_datetime(spy["session"]).dt.date,
+            name="SPY",
         )
+        scenario_costs = {
+            15.0,
+            30.0,
+            50.0,
+            float(parameters["cost_bps"]),
+        }
+        scenario_results = {
+            cost: run_price_baseline_backtest(
+                bars,
+                spy_history,
+                universe_by_session=membership,
+                cost_bps=cost,
+                target_size=int(parameters["target_size"]),
+            )
+            for cost in sorted(scenario_costs)
+        }
+        result = scenario_results[float(parameters["cost_bps"])]
         nav = pd.Series(
             [point.nav for point in result.daily],
             index=pd.to_datetime([point.session for point in result.daily]),
         )
-        market = self.data.read_frame("market", mode)
-        spy = market[market["series"] == "SPY"].sort_values("session")
         benchmark = (
             pd.Series(spy["value"].astype(float).to_numpy(), index=pd.to_datetime(spy["session"]))
             .reindex(nav.index)
@@ -611,8 +635,41 @@ class BacktestService:
         performance = compute_performance(
             nav, benchmark, turnover=result.turnover, costs=result.total_costs
         )
+        sessions = [point.session for point in result.daily]
+        equal_weight = build_equal_weight_benchmark(
+            bars,
+            membership,
+            sessions,
+            float(nav.iloc[0]),
+        )
+        equal_weight_performance = compute_performance(
+            nav,
+            equal_weight,
+            turnover=result.turnover,
+            costs=result.total_costs,
+        )
         backtest_id = f"backtest-{checksum[:16]}"
         metrics = jsonable(asdict(performance))
+        metrics["benchmarks"] = {
+            "spy": jsonable(asdict(performance.benchmark)),
+            "equal_weight": jsonable(asdict(equal_weight_performance.benchmark)),
+        }
+        metrics["cost_sensitivity"] = {}
+        for cost, scenario in scenario_results.items():
+            scenario_nav = pd.Series(
+                [point.nav for point in scenario.daily],
+                index=pd.to_datetime([point.session for point in scenario.daily]),
+            )
+            scenario_performance = compute_performance(
+                scenario_nav,
+                benchmark,
+                turnover=scenario.turnover,
+                costs=scenario.total_costs,
+            )
+            metrics["cost_sensitivity"][str(int(cost))] = jsonable(
+                asdict(scenario_performance.full)
+            )
+        metrics["rejections"] = [jsonable(asdict(item)) for item in result.rejections]
         drawdown = nav / nav.cummax() - 1.0
         with self.database.session_factory.begin() as session:
             session.add(
@@ -620,7 +677,7 @@ class BacktestService:
                     id=backtest_id,
                     snapshot_id=snapshot.id,
                     mode=mode.value,
-                    strategy="price-baseline-v1",
+                    strategy="price-baseline-v2",
                     parameters_json=parameters,
                     metrics_json=metrics,
                     checksum=checksum,
@@ -817,7 +874,11 @@ class ResearchService:
 
     def create_experiment(self, name: str, *, mode: DataMode | None = None) -> str:
         snapshot = self.data.active_snapshot(mode)
-        backtests = self.backtests.list(snapshot.mode)
+        backtests = [
+            item
+            for item in self.backtests.list(snapshot.mode)
+            if item["strategy"] == "price-baseline-v2" and item["snapshot_id"] == snapshot.id
+        ]
         backtest_id = backtests[0]["id"] if backtests else self.backtests.create(snapshot.mode)
         backtest = self.backtests.get(str(backtest_id))
         assert backtest is not None

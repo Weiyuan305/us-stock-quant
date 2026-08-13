@@ -4,7 +4,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from us_stock_quant.domain.factors import compute_price_factors, normalize_factor_groups
+from us_stock_quant.domain.factors import (
+    compute_price_factors,
+    normalize_factor_groups,
+    score_price_strategy,
+)
 
 
 def test_price_factors_exclude_the_latest_21_sessions() -> None:
@@ -116,3 +120,34 @@ def test_missing_subfactor_reweights_without_crossing_group_boundaries() -> None
     assert scored.loc["A", "momentum_score"] == pytest.approx(100.0)
     assert scored.loc["A", "factor_coverage"] == pytest.approx(0.86)
     assert scored.loc["A", "total_score"] > scored.loc["B", "total_score"]
+
+
+def test_price_strategy_uses_shared_momentum_and_risk_weights() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "ticker": "A",
+                "sector": "Tech",
+                "momentum_12_1": 0.30,
+                "momentum_6_1": 0.20,
+                "volatility_63d": 0.15,
+                "max_drawdown_252d": 0.10,
+                "beta_252d": 0.8,
+            },
+            {
+                "ticker": "B",
+                "sector": "Health",
+                "momentum_12_1": 0.10,
+                "momentum_6_1": 0.05,
+                "volatility_63d": 0.30,
+                "max_drawdown_252d": 0.25,
+                "beta_252d": 1.4,
+            },
+        ]
+    )
+
+    scored = score_price_strategy(frame)
+    expected = scored["momentum_score"] * 0.65 + scored["risk_score"] * 0.35
+
+    assert scored["score"].tolist() == pytest.approx(expected.tolist())
+    assert scored["ticker"].tolist() == ["A", "B"]

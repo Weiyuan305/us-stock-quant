@@ -87,3 +87,26 @@ def test_screening_liquidity_uses_observed_raw_close_not_adjusted_close(
     row = frame.loc[frame["ticker"] == ticker].iloc[0]
 
     assert row["median_dollar_volume_20d"] == pytest.approx(100_000_000.0)
+
+
+def test_price_baseline_v2_persists_cost_and_benchmark_evidence(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    try:
+        container.data.ensure_demo()
+        original = container.data.read_frame
+
+        def read_without_fundamentals(name: str, mode: DataMode):
+            if name == "fundamentals":
+                raise AssertionError("price baseline must not read current fundamentals")
+            return original(name, mode)
+
+        container.data.read_frame = read_without_fundamentals  # type: ignore[method-assign]
+        backtest_id = container.backtests.create(DataMode.DEMO)
+        result = container.backtests.get(backtest_id)
+
+        assert result is not None
+        assert result["strategy"] == "price-baseline-v2"
+        assert set(result["metrics"]["cost_sensitivity"]) == {"15", "30", "50"}
+        assert set(result["metrics"]["benchmarks"]) == {"spy", "equal_weight"}
+    finally:
+        container.close()

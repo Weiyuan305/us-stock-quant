@@ -77,6 +77,63 @@ def _value_score_input(values: pd.Series) -> pd.Series:
     return numeric.where(numeric > 0, floor)
 
 
+def score_price_strategy(frame: pd.DataFrame) -> pd.DataFrame:
+    required = {
+        "ticker",
+        "sector",
+        *MOMENTUM_WEIGHTS,
+        *RISK_WEIGHTS,
+    }
+    missing = sorted(required.difference(frame.columns))
+    if missing:
+        raise ValueError(f"missing price factor columns: {', '.join(missing)}")
+    result = frame.copy()
+    for factor in MOMENTUM_WEIGHTS:
+        result[f"{factor}_score"] = _score_column(result[factor])
+    result["volatility_63d_score"] = _score_column(result["volatility_63d"], higher_is_better=False)
+    result["max_drawdown_252d_score"] = _score_column(
+        result["max_drawdown_252d"], higher_is_better=False
+    )
+    beta_preference = 1.0 / (1.0 + pd.to_numeric(result["beta_252d"], errors="coerce").abs())
+    result["beta_252d_score"] = _score_column(beta_preference)
+
+    momentum_scores: list[float | None] = []
+    risk_scores: list[float | None] = []
+    final_scores: list[float | None] = []
+    for index in result.index:
+        momentum, _ = weighted_available_score(
+            {
+                factor: (
+                    None
+                    if pd.isna(result.loc[index, f"{factor}_score"])
+                    else float(result.loc[index, f"{factor}_score"])
+                )
+                for factor in MOMENTUM_WEIGHTS
+            },
+            MOMENTUM_WEIGHTS,
+        )
+        risk, _ = weighted_available_score(
+            {
+                factor: (
+                    None
+                    if pd.isna(result.loc[index, f"{factor}_score"])
+                    else float(result.loc[index, f"{factor}_score"])
+                )
+                for factor in RISK_WEIGHTS
+            },
+            RISK_WEIGHTS,
+        )
+        momentum_scores.append(momentum)
+        risk_scores.append(risk)
+        final_scores.append(
+            None if momentum is None or risk is None else momentum * 0.65 + risk * 0.35
+        )
+    result["momentum_score"] = momentum_scores
+    result["risk_score"] = risk_scores
+    result["score"] = final_scores
+    return result.sort_values(["score", "ticker"], ascending=[False, True]).reset_index(drop=True)
+
+
 def normalize_factor_groups(frame: pd.DataFrame) -> pd.DataFrame:
     result = frame.copy()
     normalized: dict[str, pd.Series] = {}

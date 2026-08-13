@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from us_stock_quant.domain.performance import compute_performance
+from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
 
 
 def test_performance_report_contains_strategy_benchmark_and_period_splits() -> None:
@@ -39,3 +39,23 @@ def test_performance_edge_cases_return_unavailable_instead_of_infinity() -> None
     assert report.full.sortino is None
     assert report.full.recovery_date is None
     assert report.full.beta is None
+
+
+def test_equal_weight_benchmark_uses_effective_historical_membership() -> None:
+    sessions = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    bars = pd.DataFrame(
+        [
+            {"session": sessions[0], "ticker": "A", "adjusted_close": 100.0},
+            {"session": sessions[1], "ticker": "A", "adjusted_close": 110.0},
+            {"session": sessions[2], "ticker": "A", "adjusted_close": 121.0},
+            {"session": sessions[0], "ticker": "B", "adjusted_close": 100.0},
+            {"session": sessions[1], "ticker": "B", "adjusted_close": 90.0},
+            {"session": sessions[2], "ticker": "B", "adjusted_close": 99.0},
+        ]
+    )
+    universe = {sessions[0]: {"A"}, sessions[2]: {"A", "B"}}
+
+    benchmark = build_equal_weight_benchmark(bars, universe, sessions, 100.0)
+
+    assert benchmark.loc[pd.Timestamp(sessions[1])] == pytest.approx(110.0)
+    assert benchmark.loc[pd.Timestamp(sessions[2])] == pytest.approx(121.0)

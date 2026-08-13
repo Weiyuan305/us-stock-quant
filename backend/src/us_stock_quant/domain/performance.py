@@ -31,6 +31,35 @@ class PerformanceReport:
     excess_return: float
 
 
+def build_equal_weight_benchmark(
+    bars: pd.DataFrame,
+    universe_by_session: dict[date, set[str]],
+    sessions: list[date],
+    initial_nav: float,
+) -> pd.Series:
+    if not universe_by_session:
+        raise ValueError("historical universe membership is required")
+    prices = bars.copy()
+    prices["session"] = pd.to_datetime(prices["session"]).dt.date
+    close = prices.pivot(index="session", columns="ticker", values="adjusted_close")
+    returns = close.pct_change(fill_method=None)
+    nav = float(initial_nav)
+    values: list[float] = []
+    for index, session in enumerate(sessions):
+        if index:
+            effective = [candidate for candidate in universe_by_session if candidate <= session]
+            members = universe_by_session[max(effective)] if effective else set()
+            available = [
+                float(returns.loc[session, ticker])
+                for ticker in sorted(members)
+                if ticker in returns.columns and pd.notna(returns.loc[session, ticker])
+            ]
+            if available:
+                nav *= 1.0 + float(np.mean(available))
+        values.append(nav)
+    return pd.Series(values, index=pd.to_datetime(sessions), name="equal_weight")
+
+
 def _metrics(
     nav: pd.Series,
     benchmark: pd.Series | None = None,

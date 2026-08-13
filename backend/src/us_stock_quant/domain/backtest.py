@@ -6,8 +6,13 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
+from us_stock_quant.domain.errors import InsufficientDataError
+from us_stock_quant.domain.factors import compute_price_factors, score_price_strategy
 from us_stock_quant.domain.portfolio import PortfolioCandidate, build_target_portfolio
-from us_stock_quant.domain.statistics import maximum_drawdown, percentile_score
+
+
+class HistoricalUniverseRequiredError(ValueError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +35,14 @@ class BacktestTrade:
 
 
 @dataclass(frozen=True, slots=True)
+class BacktestRejection:
+    signal_session: date
+    session: date
+    ticker: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class DailyAccount:
     session: date
     cash: float
@@ -46,21 +59,20 @@ class BacktestResult:
     daily: tuple[DailyAccount, ...]
     total_costs: float
     turnover: float
+    rejections: tuple[BacktestRejection, ...]
 
 
 def _universe_on(
     session: date,
-    all_tickers: set[str],
-    universe_by_session: dict[date, set[str]] | None,
+    universe_by_session: dict[date, set[str]],
 ) -> set[str]:
-    if not universe_by_session:
-        return set(all_tickers)
     effective = [candidate for candidate in universe_by_session if candidate <= session]
     return set(universe_by_session[max(effective)]) if effective else set()
 
 
 def _rank_at_close(
     histories: dict[str, pd.DataFrame],
+    benchmark_history: pd.Series,
     session: date,
     universe: set[str],
 ) -> list[PortfolioCandidate]:
@@ -75,31 +87,32 @@ def _rank_at_close(
             )
         )
         ticker_history = full_history.iloc[:end]
-        closes = pd.to_numeric(ticker_history["adjusted_close"], errors="coerce").dropna()
-        if len(closes) < 253:
+        closes = pd.Series(
+            pd.to_numeric(ticker_history["adjusted_close"], errors="coerce").to_numpy(),
+            index=ticker_history["session"],
+        ).dropna()
+        benchmark = benchmark_history.loc[benchmark_history.index <= session]
+        if len(closes) < 253 or len(benchmark) < 253:
             continue
-        momentum_12_1 = float(closes.iloc[-22] / closes.iloc[-253] - 1.0)
-        momentum_6_1 = float(closes.iloc[-22] / closes.iloc[-127] - 1.0)
-        momentum = momentum_12_1 * 0.6 + momentum_6_1 * 0.4
-        returns = closes.pct_change(fill_method=None).dropna().iloc[-63:]
-        volatility = float(returns.std(ddof=1) * np.sqrt(252))
-        drawdown = maximum_drawdown(closes.iloc[-252:])
+        try:
+            factors = compute_price_factors(closes, benchmark)
+        except InsufficientDataError:
+            continue
         sector = str(ticker_history.iloc[-1].get("sector", "Unknown"))
         raw.append(
             {
                 "ticker": ticker,
                 "sector": sector,
-                "momentum": momentum,
-                "risk": -(volatility * 0.4 + drawdown * 0.6),
+                "momentum_12_1": factors.momentum_12_1,
+                "momentum_6_1": factors.momentum_6_1,
+                "volatility_63d": factors.volatility_63d,
+                "max_drawdown_252d": factors.max_drawdown_252d,
+                "beta_252d": factors.beta_252d,
             }
         )
     if not raw:
         return []
-    scored = pd.DataFrame(raw)
-    scored["momentum_score"] = percentile_score(scored["momentum"])
-    scored["risk_score"] = percentile_score(scored["risk"])
-    scored["score"] = scored["momentum_score"] * 0.65 + scored["risk_score"] * 0.35
-    scored = scored.sort_values(["score", "ticker"], ascending=[False, True])
+    scored = score_price_strategy(pd.DataFrame(raw))
     return [
         PortfolioCandidate(
             ticker=str(row.ticker),
@@ -113,12 +126,21 @@ def _rank_at_close(
 
 def run_price_baseline_backtest(
     bars: pd.DataFrame,
+    benchmark_adjusted_close: pd.Series,
     *,
-    universe_by_session: dict[date, set[str]] | None = None,
+    universe_by_session: dict[date, set[str]],
     initial_cash: float = 100_000.0,
     cost_bps: float = 15.0,
     target_size: int = 20,
 ) -> BacktestResult:
+    if not universe_by_session or not any(universe_by_session.values()):
+        raise HistoricalUniverseRequiredError("historical universe membership is required")
+    benchmark_history = pd.to_numeric(benchmark_adjusted_close, errors="coerce").dropna()
+    if benchmark_history.empty:
+        raise ValueError("SPY adjusted-close history is required")
+    benchmark_history.index = pd.to_datetime(benchmark_history.index).date
+    benchmark_history = benchmark_history[~benchmark_history.index.duplicated(keep="last")]
+    benchmark_history = benchmark_history.sort_index()
     required = {"session", "ticker", "adjusted_open", "adjusted_close"}
     missing = sorted(required.difference(bars.columns))
     if missing:
@@ -127,7 +149,6 @@ def run_price_baseline_backtest(
     history["session"] = pd.to_datetime(history["session"]).dt.date
     history = history.sort_values(["session", "ticker"]).drop_duplicates(["session", "ticker"])
     sessions = sorted(history["session"].unique())
-    all_tickers = set(map(str, history["ticker"].unique()))
     histories = {}
     for ticker, group in history.groupby("ticker", sort=False):
         ticker_history = group.sort_values("session").reset_index(drop=True)
@@ -140,6 +161,7 @@ def run_price_baseline_backtest(
     shares: dict[str, float] = {}
     signals: list[BacktestSignal] = []
     trades: list[BacktestTrade] = []
+    rejections: list[BacktestRejection] = []
     daily: list[DailyAccount] = []
     pending: BacktestSignal | None = None
     total_traded = 0.0
@@ -158,6 +180,14 @@ def run_price_baseline_backtest(
             deltas: dict[str, float] = {}
             for ticker in sorted(set(shares) | set(target_weights)):
                 if ticker not in opens or pd.isna(opens[ticker]):
+                    rejections.append(
+                        BacktestRejection(
+                            pending.session,
+                            session,
+                            ticker,
+                            "missing_adjusted_open",
+                        )
+                    )
                     continue
                 price = float(opens[ticker])
                 current = shares.get(ticker, 0.0)
@@ -214,8 +244,8 @@ def run_price_baseline_backtest(
             session_index < len(sessions) - 1 and sessions[session_index + 1].month != session.month
         )
         if is_month_end:
-            universe = _universe_on(session, all_tickers, universe_by_session)
-            candidates = _rank_at_close(histories, session, universe)
+            universe = _universe_on(session, universe_by_session)
+            candidates = _rank_at_close(histories, benchmark_history, session, universe)
             if candidates:
                 plan = build_target_portfolio(
                     candidates,
@@ -235,4 +265,11 @@ def run_price_baseline_backtest(
     total_costs = sum(trade.cost for trade in trades)
     average_nav = float(np.mean([point.nav for point in daily])) if daily else initial_cash
     turnover = total_traded / average_nav if average_nav else 0.0
-    return BacktestResult(tuple(signals), tuple(trades), tuple(daily), total_costs, turnover)
+    return BacktestResult(
+        tuple(signals),
+        tuple(trades),
+        tuple(daily),
+        total_costs,
+        turnover,
+        tuple(rejections),
+    )
