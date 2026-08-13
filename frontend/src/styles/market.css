@@ -47,13 +47,13 @@
 .action-cash { color: var(--color-secondary); background: var(--color-line); }
 
 .rebalance-plan { overflow: hidden; border: 1px solid var(--color-line); border-radius: var(--radius-large); background: var(--color-surface); }
-.rebalance-summary { display: grid; grid-template-columns: repeat(3, minmax(130px, .7fr)) minmax(250px, 1.25fr); border-bottom: 1px solid var(--color-line); }
-.rebalance-summary > div { display: grid; min-height: 116px; padding: 24px; align-content: center; border-right: 1px solid var(--color-line); }
-.rebalance-summary > div:last-child { border-right: 0; }
+.rebalance-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; border-bottom: 1px solid var(--color-line); background: var(--color-line); }
+.rebalance-summary > div { display: grid; min-height: 108px; padding: 22px 24px; align-content: center; background: var(--color-surface); }
 .rebalance-summary span, .rebalance-summary small { color: var(--color-secondary); font-size: 11px; }
 .rebalance-summary strong { margin-top: 5px; font-size: 24px; font-weight: 600; letter-spacing: -.04em; }
-.rebalance-summary .rebalance-model strong { font-size: 16px; letter-spacing: -.02em; }
-.rebalance-summary .rebalance-model small { margin-top: 5px; }
+.rebalance-model { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 8px 18px; align-items: baseline; padding: 16px 24px; border-bottom: 1px solid var(--color-line); }
+.rebalance-model span, .rebalance-model small { color: var(--color-secondary); font-size: 11px; }
+.rebalance-model strong { font-size: 14px; letter-spacing: -.01em; }
 .rebalance-basis { margin: 0; padding: 14px 24px; border-bottom: 1px solid var(--color-line); color: var(--color-secondary); background: color-mix(in srgb, var(--color-accent) 3%, var(--color-surface)); font-size: 11px; }
 .rebalance-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: var(--color-line); }
 .rebalance-action { display: grid; min-width: 0; padding: 26px; gap: 18px; background: var(--color-surface); }
@@ -223,8 +223,8 @@
   .action-strip { grid-template-columns: 1fr; }
   .action-strip article { min-height: auto; }
   .rebalance-summary { grid-template-columns: repeat(2, 1fr); }
-  .rebalance-summary > div:nth-child(2) { border-right: 0; }
-  .rebalance-summary > div:nth-child(-n + 2) { border-bottom: 1px solid var(--color-line); }
+  .rebalance-model { grid-template-columns: auto minmax(0, 1fr); }
+  .rebalance-model small { grid-column: 1 / -1; }
   .stock-analysis-grid, .method-note, .quality-panel { grid-template-columns: 1fr; }
   .quality-panel > p { grid-column: 1; }
   .filter-bar { flex-wrap: wrap; }

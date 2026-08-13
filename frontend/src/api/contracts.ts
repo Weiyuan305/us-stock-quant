@@ -488,6 +488,7 @@ export interface TodayPortfolio {
   id: string;
   name: string;
   mode: DataMode;
+  cash_balance_usd: number | null;
   positions: Array<{ ticker: string; shares: number; cost_basis?: number | null }>;
 }
 
@@ -529,6 +530,13 @@ export interface TodayAction {
 
 export interface TodayRebalance {
   portfolio_value: number;
+  holdings_value: number;
+  cash_balance_usd: number | null;
+  cash_used_for_planning: number;
+  account_value: number;
+  target_cash_value: number;
+  projected_cash_after: number;
+  balance_basis: "holdings_only" | "provided_cash";
   price_session: string;
   price_basis: "latest_adjusted_close";
   fractional_shares: boolean;

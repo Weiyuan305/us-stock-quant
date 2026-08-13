@@ -69,6 +69,7 @@ const decision: TodayDecision = {
     id: "portfolio-1",
     name: "我的组合",
     mode: "live" as const,
+    cash_balance_usd: null,
     positions: [
       { ticker: "AAPL", shares: 1, cost_basis: 333.37 },
       { ticker: "AMZN", shares: 1, cost_basis: 247.54 },
@@ -85,6 +86,13 @@ const decision: TodayDecision = {
   },
   rebalance: {
     portfolio_value: 569.53,
+    holdings_value: 569.53,
+    cash_balance_usd: null,
+    cash_used_for_planning: 0,
+    account_value: 569.53,
+    target_cash_value: 512.577,
+    projected_cash_after: 512.57,
+    balance_basis: "holdings_only" as const,
     price_session: "2026-08-12",
     price_basis: "latest_adjusted_close" as const,
     fractional_shares: true,
@@ -233,9 +241,62 @@ it("renders real personalized actions in decision priority order", async () => {
   expect(screen.getByText(/按碎股计算/)).toBeInTheDocument();
   expect(screen.getByText(/误差不超过 0.5 个百分点不调整/)).toBeInTheDocument();
   expect(screen.getByText(/基于 2026-08-12/)).toBeInTheDocument();
+  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("账户总资产$569.53");
+  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("持仓市值$569.53");
+  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("可用现金未填写");
+  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("调仓后预计现金$512.57");
+  expect(screen.getByText(/现金未填写，当前按持仓市值计算/)).toBeInTheDocument();
   expect(screen.queryByText("关注前 20 名候选")).not.toBeInTheDocument();
   expect(screen.getByText(/集中度 55%/)).toBeInTheDocument();
   expect(screen.getByText(/Beta 1.12/)).toBeInTheDocument();
+});
+
+it("shows the provided cash and account-value funding basis", async () => {
+  const withCash: TodayDecision = {
+    ...decision,
+    portfolio: { ...decision.portfolio!, cash_balance_usd: 430.47 },
+    rebalance: {
+      ...decision.rebalance!,
+      cash_balance_usd: 430.47,
+      cash_used_for_planning: 430.47,
+      account_value: 1000,
+      target_cash_value: 900,
+      projected_cash_after: 900,
+      balance_basis: "provided_cash",
+      recommended_buy_value: 50,
+      recommended_sell_value: 519.53,
+    },
+  };
+
+  render(<ApiProvider client={makeClient(withCash)}><TodayPage /></ApiProvider>);
+
+  const summary = await screen.findByLabelText("调仓计算摘要");
+  expect(summary).toHaveTextContent("账户总资产$1,000.00");
+  expect(summary).toHaveTextContent("持仓市值$569.53");
+  expect(summary).toHaveTextContent("可用现金$430.47");
+  expect(summary).toHaveTextContent("建议卖出$519.53");
+  expect(summary).toHaveTextContent("建议买入$50.00");
+  expect(summary).toHaveTextContent("调仓后预计现金$900.00");
+  expect(screen.getByText(/已计入你填写的可用现金/)).toBeInTheDocument();
+});
+
+it("distinguishes an explicit zero cash balance from an omitted balance", async () => {
+  const withZeroCash: TodayDecision = {
+    ...decision,
+    portfolio: { ...decision.portfolio!, cash_balance_usd: 0 },
+    rebalance: {
+      ...decision.rebalance!,
+      cash_balance_usd: 0,
+      balance_basis: "provided_cash",
+    },
+  };
+
+  render(<ApiProvider client={makeClient(withZeroCash)}><TodayPage /></ApiProvider>);
+
+  const summary = await screen.findByLabelText("调仓计算摘要");
+  expect(summary).toHaveTextContent("可用现金$0.00");
+  expect(summary).not.toHaveTextContent("可用现金未填写");
+  expect(screen.getByText(/已计入你填写的可用现金/)).toBeInTheDocument();
 });
 
 it("shows an honest import state instead of fake actions without a portfolio", async () => {

@@ -68,6 +68,7 @@ export function TodayPage() {
   const candidates = screening.rows.filter((row) => row.status === "candidate").slice(0, 5);
   const actions = selectedActions(remote.data.actions, expandedActions);
   const hiddenActionCount = remote.data.actions.length - actions.length;
+  const rebalance = remote.data.rebalance;
   const regimeCopy = market.regime.label === "risk_on" ? "环境支持承担经过约束的股票风险" : market.regime.label === "risk_off" ? "优先保护资金，降低新增风险" : "保持均衡，等待更清晰的方向";
 
   return (
@@ -94,15 +95,18 @@ export function TodayPage() {
 
       <section className="priority-section" aria-labelledby="actions-heading">
         <div className="section-heading"><div><p className="section-kicker">02 · ACTIONS</p><h2 id="actions-heading">今日动作</h2></div><p>系统给出股数与金额，但不会自动提交订单；最终操作由你确认。</p></div>
-        {portfolio && remote.data.rebalance ? (
+        {portfolio && rebalance ? (
           <div className="rebalance-plan">
             <div className="rebalance-summary" aria-label="调仓计算摘要">
-              <div><span>当前组合市值</span><strong>{currency.format(remote.data.rebalance.portfolio_value)}</strong></div>
-              <div><span>建议卖出</span><strong className="negative-value">{currency.format(remote.data.rebalance.recommended_sell_value)}</strong></div>
-              <div><span>建议买入</span><strong className="positive-value">{currency.format(remote.data.rebalance.recommended_buy_value)}</strong></div>
-              <div className="rebalance-model"><span>目标模型</span><strong>{remote.data.rebalance.target_position_count} 只等权 · 每只 {precisePercentage(remote.data.rebalance.target_position_weight)}</strong><small>单行业最多 {remote.data.rebalance.sector_position_limit} 只 · {remote.data.rebalance.fractional_shares ? "按碎股计算" : "仅整股"} · 误差不超过 {precisePercentage(remote.data.rebalance.weight_tolerance).replace("%", " 个百分点")}不调整</small></div>
+              <div><span>账户总资产</span><strong>{currency.format(rebalance.account_value)}</strong></div>
+              <div><span>持仓市值</span><strong>{currency.format(rebalance.holdings_value)}</strong></div>
+              <div><span>可用现金</span><strong>{rebalance.cash_balance_usd === null ? "未填写" : currency.format(rebalance.cash_balance_usd)}</strong></div>
+              <div><span>建议卖出</span><strong className="negative-value">{currency.format(rebalance.recommended_sell_value)}</strong></div>
+              <div><span>建议买入</span><strong className="positive-value">{currency.format(rebalance.recommended_buy_value)}</strong></div>
+              <div><span>调仓后预计现金</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
             </div>
-            <p className="rebalance-basis">基于 {remote.data.rebalance.price_session} 最新有效复权收盘价计算；金额未计佣金与滑点，下单前请按实时价格复核。</p>
+            <div className="rebalance-model"><span>目标模型</span><strong>{rebalance.target_position_count} 只等权 · 每只 {precisePercentage(rebalance.target_position_weight)}</strong><small>单行业最多 {rebalance.sector_position_limit} 只 · {rebalance.fractional_shares ? "按碎股计算" : "仅整股"} · 误差不超过 {precisePercentage(rebalance.weight_tolerance).replace("%", " 个百分点")}不调整</small></div>
+            <p className="rebalance-basis">{rebalance.balance_basis === "provided_cash" ? "已计入你填写的可用现金；账户总资产等于持仓市值加可用现金。" : "现金未填写，当前按持仓市值计算。"} 基于 {rebalance.price_session} 最新有效复权收盘价计算；金额未计佣金与滑点，下单前请按实时价格复核。</p>
             <div className="rebalance-list">
               {actions.map((item) => (
                 <article className={`rebalance-action action-${item.action}`} key={`${item.action}-${item.ticker}`}>
