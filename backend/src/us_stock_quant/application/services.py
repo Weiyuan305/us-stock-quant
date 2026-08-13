@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import UTC, date, datetime
 from typing import Any
@@ -583,6 +584,8 @@ class PortfolioService:
         )
         return {
             "portfolio_id": portfolio_id,
+            "snapshot_id": screening["snapshot_id"],
+            "mode": analysis_mode.value,
             "session": screening["session"],
             "positions": [
                 {
@@ -606,6 +609,145 @@ class PortfolioService:
             "target_positions": [jsonable(asdict(item)) for item in plan.positions],
             "cash_weight": plan.cash_weight,
         }
+
+
+class TodayDecisionService:
+    def __init__(
+        self,
+        data: DataService,
+        market: MarketService,
+        screenings: ScreeningService,
+        portfolios: PortfolioService,
+    ) -> None:
+        self.data = data
+        self.market = market
+        self.screenings = screenings
+        self.portfolios = portfolios
+
+    @staticmethod
+    def _is_consistent(
+        before: SnapshotRef,
+        after: SnapshotRef,
+        status: dict[str, Any],
+        market: dict[str, Any],
+        screening: dict[str, Any],
+        portfolio: dict[str, Any] | None,
+        analysis: dict[str, Any] | None,
+    ) -> bool:
+        snapshot_ids: list[object] = [
+            before.id,
+            after.id,
+            status.get("snapshot_id"),
+            market.get("snapshot_id"),
+            screening.get("snapshot_id"),
+        ]
+        sessions: list[object] = [
+            str(before.latest_session),
+            str(after.latest_session),
+            str(status.get("latest_session")),
+            str(market.get("session")),
+            str(screening.get("session")),
+        ]
+        modes: list[object] = [
+            before.mode.value,
+            after.mode.value,
+            status.get("mode"),
+            screening.get("mode"),
+        ]
+        if portfolio is not None:
+            modes.append(portfolio.get("mode"))
+        if analysis is not None:
+            snapshot_ids.append(analysis.get("snapshot_id"))
+            sessions.append(str(analysis.get("session")))
+            modes.append(analysis.get("mode"))
+        return len(set(snapshot_ids)) == 1 and len(set(sessions)) == 1 and len(set(modes)) == 1
+
+    @staticmethod
+    def _actions(screening: dict[str, Any], analysis: dict[str, Any]) -> list[dict[str, Any]]:
+        current = {str(position["ticker"]) for position in analysis.get("positions", [])}
+        rows = {str(row["ticker"]): row for row in screening.get("rows", [])}
+        targets = {
+            str(position["ticker"]): position for position in analysis.get("target_positions", [])
+        }
+        actions: list[dict[str, Any]] = []
+        for item in analysis.get("actions", []):
+            ticker = str(item["ticker"])
+            target = targets.get(ticker)
+            row = rows.get(ticker)
+            evidence = target or row or {}
+            actions.append(
+                {
+                    "ticker": ticker,
+                    "action": item["action"],
+                    "reason": item["reason"],
+                    "rank": evidence.get("rank"),
+                    "score": evidence.get("score", evidence.get("total_score")),
+                    "current_holding": ticker in current,
+                    "target_weight": target.get("weight") if target is not None else None,
+                }
+            )
+        return actions
+
+    @staticmethod
+    def _portfolio_summary(analysis: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "position_count": len(analysis["positions"]),
+            "volatility": analysis["volatility"],
+            "beta": analysis["beta"],
+            "maximum_drawdown": analysis["maximum_drawdown"],
+            "position_concentration": analysis["position_concentration"],
+            "turnover": analysis["turnover"],
+            "cash_weight": analysis["cash_weight"],
+        }
+
+    def _get_consistent(self, mode: DataMode) -> dict[str, Any]:
+        for _attempt in range(2):
+            before = self.data.active_snapshot(mode)
+            status = self.data.status(mode)
+            market = self.market.overview(mode)
+            screening = self.screenings.latest(mode)
+            portfolio = self.portfolios.default(mode)
+            analysis = (
+                self.portfolios.analysis(str(portfolio["id"]), mode=mode)
+                if portfolio is not None
+                else None
+            )
+            if portfolio is not None and analysis is None:
+                raise KeyError("portfolio_analysis")
+            after = self.data.active_snapshot(mode)
+            if not self._is_consistent(
+                before,
+                after,
+                status,
+                market,
+                screening,
+                portfolio,
+                analysis,
+            ):
+                continue
+            return {
+                "snapshot_id": before.id,
+                "mode": before.mode.value,
+                "session": str(before.latest_session),
+                "generated_at": datetime.now(UTC).isoformat(),
+                "status": status,
+                "market": market,
+                "screening": screening,
+                "portfolio": portfolio,
+                "portfolio_summary": (
+                    self._portfolio_summary(analysis) if analysis is not None else None
+                ),
+                "actions": self._actions(screening, analysis) if analysis is not None else [],
+            }
+        raise StaleDataError(
+            "The active snapshot changed while building today's decision.",
+            details={"mode": mode.value},
+        )
+
+    def get(self, mode: DataMode = DataMode.LIVE) -> dict[str, Any]:
+        read_guard = self.data.live_refresh_lock() if mode is DataMode.LIVE else nullcontext()
+        with read_guard:
+            return self._get_consistent(mode)
 
 
 class BacktestService:

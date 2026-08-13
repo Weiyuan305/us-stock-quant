@@ -144,6 +144,35 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     assert client.get("/api/v1/research/signals?mode=demo").json()["batches"]
 
 
+def test_today_decision_returns_snapshot_consistent_portfolio_evidence(
+    client: TestClient,
+) -> None:
+    imported = client.post(
+        "/api/v1/portfolio/import",
+        json={
+            "name": "Today's Portfolio",
+            "mode": "demo",
+            "positions": [
+                {"ticker": "AAPL", "shares": 1, "cost_basis": 150},
+                {"ticker": "MSFT", "shares": 1, "cost_basis": 300},
+            ],
+        },
+    )
+    assert imported.status_code == 201
+
+    response = client.get("/api/v1/today/decision?mode=demo")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mode"] == "demo"
+    assert payload["snapshot_id"] == payload["status"]["snapshot_id"]
+    assert payload["snapshot_id"] == payload["market"]["snapshot_id"]
+    assert payload["snapshot_id"] == payload["screening"]["snapshot_id"]
+    assert payload["portfolio"]["id"] == imported.json()["id"]
+    assert {item["ticker"] for item in payload["actions"]} >= {"AAPL", "MSFT"}
+    assert all("current_holding" in item for item in payload["actions"])
+
+
 def test_openapi_exposes_every_required_route(client: TestClient) -> None:
     paths = set(client.get("/openapi.json").json()["paths"])
     assert paths >= {
@@ -155,6 +184,7 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/ai-research/runs",
         "/api/v1/ai-research/results/{result_id}",
         "/api/v1/market/overview",
+        "/api/v1/today/decision",
         "/api/v1/providers/status",
         "/api/v1/quotes",
         "/api/v1/alerts",
@@ -184,6 +214,7 @@ def test_public_product_read_modes_default_to_live(client: TestClient) -> None:
     operations = (
         ("/api/v1/data/status", "get"),
         ("/api/v1/market/overview", "get"),
+        ("/api/v1/today/decision", "get"),
         ("/api/v1/screenings/latest", "get"),
         ("/api/v1/stocks/{ticker}", "get"),
         ("/api/v1/stocks/{ticker}/bars", "get"),

@@ -32,10 +32,19 @@
 .action-strip article { min-height: 215px; padding: 28px; background: var(--color-surface); }
 .action-strip strong { display: block; margin-top: 26px; font-size: 21px; font-weight: 600; letter-spacing: -0.03em; }
 .action-strip p { margin-bottom: 0; color: var(--color-secondary); font-size: 14px; }
+.decision-actions article { display: flex; flex-direction: column; }
+.decision-actions article > p { margin-top: auto; padding-top: 22px; }
+.action-evidence { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 12px; color: var(--color-secondary); font-size: 11px; }
+.action-evidence span + span { position: relative; }
+.action-evidence span + span::before { position: absolute; left: -7px; color: var(--color-tertiary); content: "·"; }
+.today-empty-action { display: flex; align-items: center; justify-content: space-between; gap: 32px; padding: 28px; border: 1px solid var(--color-line); border-radius: var(--radius-large); background: var(--color-surface); }
+.today-empty-action strong { font-size: 21px; font-weight: 600; letter-spacing: -0.03em; }
+.today-empty-action p { max-width: 680px; margin: 8px 0 0; color: var(--color-secondary); font-size: 14px; }
 .action-tag { display: inline-grid; min-height: 26px; padding: 0 9px; place-items: center; border-radius: 999px; font-size: 10px; font-weight: 600; letter-spacing: 0.08em; }
 .action-add { color: var(--color-positive); background: color-mix(in srgb, var(--color-positive) 12%, transparent); }
 .action-retain { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 11%, transparent); }
 .action-review { color: var(--color-warning); background: color-mix(in srgb, var(--color-warning) 12%, transparent); }
+.action-cash { color: var(--color-secondary); background: var(--color-line); }
 
 .candidate-list { border-top: 1px solid var(--color-line); }
 .candidate-row { display: grid; grid-template-columns: 60px 1fr 2fr 84px; align-items: center; min-height: 86px; border-bottom: 1px solid var(--color-line); transition: padding var(--duration-fast), background var(--duration-fast); }
@@ -203,6 +212,7 @@
   .candidate-reasons { display: none; }
   .monitor-heading-meta { justify-items: start; }
   .realtime-setup-card { align-items: flex-start; flex-direction: column; }
+  .today-empty-action { align-items: flex-start; flex-direction: column; }
   .monitor-row { grid-template-columns: 34px 1fr auto; gap: 8px; padding: 13px 0; }
   .monitor-daily-score { display: none; }
   .monitor-row .live-quote { grid-column: 2 / 4; justify-items: start; }

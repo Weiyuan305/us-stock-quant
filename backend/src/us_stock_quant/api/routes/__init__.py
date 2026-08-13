@@ -10,6 +10,7 @@ from us_stock_quant.api.routes import (
     screenings,
     stocks,
     system,
+    today,
 )
 
 ROUTERS = (
@@ -17,6 +18,7 @@ ROUTERS = (
     news.router,
     ai_research.router,
     market.router,
+    today.router,
     providers.router,
     quotes.router,
     screenings.router,

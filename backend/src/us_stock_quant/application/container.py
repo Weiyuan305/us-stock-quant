@@ -28,6 +28,7 @@ from us_stock_quant.application.services import (
     ResearchService,
     ScreeningService,
     StockService,
+    TodayDecisionService,
 )
 from us_stock_quant.application.signal_observation import (
     LiveResearchRefreshService,
@@ -75,6 +76,7 @@ class Container:
         database: Database,
         data: DataService,
         market: MarketService,
+        today: TodayDecisionService,
         screenings: ScreeningService,
         stocks: StockService,
         portfolios: PortfolioService,
@@ -98,6 +100,7 @@ class Container:
         self.database = database
         self.data = data
         self.market = market
+        self.today = today
         self.screenings = screenings
         self.stocks = stocks
         self.portfolios = portfolios
@@ -173,6 +176,8 @@ class Container:
         signal_observations = SignalObservationService(database, data)
         live_research = LiveResearchRefreshService(data, screenings, signal_observations)
         portfolios = PortfolioService(database, data, screenings)
+        market = MarketService(data)
+        today = TodayDecisionService(data, market, screenings, portfolios)
         latest_quotes = LatestQuoteRepository(database)
         alert_repository = MarketAlertRepository(database)
         e2e_quotes = os.environ.get("NORTHSTAR_E2E_QUOTES") == "1"
@@ -280,7 +285,8 @@ class Container:
         return cls(
             database=database,
             data=data,
-            market=MarketService(data),
+            market=market,
+            today=today,
             screenings=screenings,
             stocks=StockService(data, screenings),
             portfolios=portfolios,

@@ -942,6 +942,21 @@ describe("ApiClient", () => {
     ]);
   });
 
+  it("uses live mode for the unified today decision read", () => {
+    const fetcher = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Promise<Response>(() => undefined),
+    );
+    const client = new ApiClient("", fetcher);
+
+    void client.todayDecision();
+
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/today/decision?mode=live",
+      expect.objectContaining({ signal: undefined }),
+    );
+  });
+
   it("sanitizes failed news refresh details before exposing ApiError", async () => {
     vi.useFakeTimers();
     try {

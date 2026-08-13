@@ -464,6 +464,8 @@ export interface PortfolioInput {
 
 export interface PortfolioAnalysis {
   portfolio_id: string;
+  snapshot_id: string;
+  mode: DataMode;
   session: string;
   positions: PositionDetail[];
   weights: Record<string, number>;
@@ -478,6 +480,46 @@ export interface PortfolioAnalysis {
   actions: Array<{ ticker: string; action: "add" | "retain" | "review" | "cash"; reason: string }>;
   target_positions: Array<{ ticker: string; sector: string; weight: number; action: string; rank: number; score: number }>;
   cash_weight: number;
+}
+
+export interface TodayPortfolio {
+  id: string;
+  name: string;
+  mode: DataMode;
+  positions: Array<{ ticker: string; shares: number; cost_basis?: number | null }>;
+}
+
+export interface TodayPortfolioSummary {
+  position_count: number;
+  volatility: number;
+  beta: number;
+  maximum_drawdown: number;
+  position_concentration: number;
+  turnover: number;
+  cash_weight: number;
+}
+
+export interface TodayAction {
+  ticker: string;
+  action: "add" | "retain" | "review" | "cash";
+  reason: string;
+  rank: number | null;
+  score: number | null;
+  current_holding: boolean;
+  target_weight: number | null;
+}
+
+export interface TodayDecision {
+  snapshot_id: string;
+  mode: DataMode;
+  session: string;
+  generated_at: string;
+  status: DataStatus;
+  market: MarketOverview;
+  screening: Screening;
+  portfolio: TodayPortfolio | null;
+  portfolio_summary: TodayPortfolioSummary | null;
+  actions: TodayAction[];
 }
 
 export interface PositionDetail {

@@ -1,4 +1,5 @@
 import { useCallback } from "react";
+import type { TodayAction } from "../../api/contracts";
 import { useApi } from "../../app/ApiProvider";
 import { AppLink } from "../../app/App";
 import { useRemote } from "../../api/useRemote";
@@ -9,16 +10,34 @@ import { MetricTile } from "../../components/MetricTile";
 import { RegimeGauge } from "../../components/RegimeGauge";
 import { RealtimeMonitor } from "./RealtimeMonitor";
 
+const actionOrder: TodayAction["action"][] = ["review", "retain", "add", "cash"];
+const actionLabel: Record<TodayAction["action"], string> = {
+  review: "需要复核",
+  retain: "继续保留",
+  add: "新增候选",
+  cash: "保留现金",
+};
+
+function selectedActions(actions: TodayAction[]): TodayAction[] {
+  return actionOrder.flatMap((action) =>
+    actions.filter((item) => item.action === action).slice(0, 2),
+  );
+}
+
+function actionExplanation(action: TodayAction): string {
+  if (action.action === "review") return "未进入受约束目标组合，需要复核排名、行业集中度和继续持有的理由。";
+  if (action.action === "retain") return "当前排名与行业约束仍满足目标组合条件，避免没有证据的换手。";
+  if (action.action === "add") return "当前排名与行业约束满足目标组合候选条件，仍需由你决定是否调整。";
+  return "候选数量或行业约束没有填满目标组合，研究方案保留现金空间。";
+}
+
+function percentage(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
 export function TodayPage() {
   const api = useApi();
-  const load = useCallback(async (signal: AbortSignal) => {
-    const [status, market, screening] = await Promise.all([
-      api.dataStatus(signal),
-      api.marketOverview(signal),
-      api.latestScreening(signal),
-    ]);
-    return { status, market, screening };
-  }, [api]);
+  const load = useCallback((signal: AbortSignal) => api.todayDecision(signal), [api]);
   const remote = useRemote(load, [load]);
   const monitoringRows = remote.data?.screening.rows.filter(
     (row) => row.status === "candidate",
@@ -28,8 +47,9 @@ export function TodayPage() {
   if (remote.loading) return <main className="page-shell"><LoadingState label="正在准备今日决策" /></main>;
   if (remote.error || !remote.data) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
 
-  const { status, market, screening } = remote.data;
+  const { status, market, screening, portfolio, portfolio_summary: portfolioSummary } = remote.data;
   const candidates = screening.rows.filter((row) => row.status === "candidate").slice(0, 5);
+  const actions = selectedActions(remote.data.actions);
   const regimeCopy = market.regime.label === "risk_on" ? "环境支持承担经过约束的股票风险" : market.regime.label === "risk_off" ? "优先保护资金，降低新增风险" : "保持均衡，等待更清晰的方向";
 
   return (
@@ -56,11 +76,28 @@ export function TodayPage() {
 
       <section className="priority-section" aria-labelledby="actions-heading">
         <div className="section-heading"><div><p className="section-kicker">02 · ACTIONS</p><h2 id="actions-heading">今日动作</h2></div><p>当前是研究建议，不会触发真实交易。</p></div>
-        <div className="action-strip">
-          <article><span className="action-tag action-add">ADD</span><strong>关注前 20 名候选</strong><p>只有通过流动性、历史长度与数据质量门槛的股票才会进入。</p></article>
-          <article><span className="action-tag action-retain">RETAIN</span><strong>保留排名前 30 的持仓</strong><p>减少不必要换手，同时保持每个行业不超过 25%。</p></article>
-          <article><span className="action-tag action-review">REVIEW</span><strong>复核低排名与集中风险</strong><p>先理解退出原因，再决定是否调整自己的仓位。</p></article>
-        </div>
+        {portfolio ? (
+          <div className="action-strip decision-actions">
+            {actions.map((item) => (
+              <article key={`${item.action}-${item.ticker}`}>
+                <span className={`action-tag action-${item.action}`}>{actionLabel[item.action]}</span>
+                <strong>{item.ticker}</strong>
+                <div className="action-evidence">
+                  <span>{item.current_holding ? "当前持仓" : "非当前持仓"}</span>
+                  {item.rank !== null ? <span>排名 #{item.rank}</span> : null}
+                  {item.score !== null ? <span>总分 {Math.round(item.score)}</span> : null}
+                  {item.target_weight !== null ? <span>目标权重 {percentage(item.target_weight)}</span> : null}
+                </div>
+                <p>{actionExplanation(item)}</p>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <div className="today-empty-action">
+            <div><strong>尚未导入真实持仓</strong><p>系统不会用通用模板冒充个性化建议。导入持仓后，这里会显示真实的保留、复核和新增候选。</p></div>
+            <AppLink className="secondary-button" to="/portfolio" label="导入我的持仓">导入我的持仓</AppLink>
+          </div>
+        )}
       </section>
 
       <section className="priority-section" aria-labelledby="candidates-heading">
@@ -86,7 +123,7 @@ export function TodayPage() {
       />
 
       <section className="priority-section compact-decision-grid">
-        <article className="editorial-card"><p className="section-kicker">05 · PORTFOLIO</p><h2>组合风险</h2><p>导入真实持仓后，系统会计算集中度、相关性、Beta、最大回撤和每只股票的风险贡献。</p><AppLink className="text-link" to="/portfolio">分析我的持仓 →</AppLink></article>
+        <article className="editorial-card"><p className="section-kicker">05 · PORTFOLIO</p><h2>组合风险</h2>{portfolioSummary ? <p>当前 {portfolioSummary.position_count} 只持仓 · 集中度 {percentage(portfolioSummary.position_concentration)} · Beta {portfolioSummary.beta.toFixed(2)} · 年化波动 {percentage(portfolioSummary.volatility)} · 最大回撤 {percentage(portfolioSummary.maximum_drawdown)}。</p> : <p>尚无真实持仓，因此不生成虚构风险指标。</p>}<AppLink className="text-link" to="/portfolio">分析我的持仓 →</AppLink></article>
         <article className="editorial-card"><p className="section-kicker">06 · RESEARCH</p><h2>最近研究</h2><p>价格基线回测采用月末信号、下一交易日开盘成交和单边 15 bps 成本，研究记录不可篡改。</p><AppLink className="text-link" to="/research">打开研究工作台 →</AppLink></article>
       </section>
     </main>
