@@ -683,6 +683,16 @@ class TodayDecisionService:
         return len(set(snapshot_ids)) == 1 and len(set(sessions)) == 1 and len(set(modes)) == 1
 
     @staticmethod
+    def _allocation_basis(analysis: dict[str, Any]) -> tuple[float, float, float]:
+        holdings_value = sum(
+            float(position["shares"]) * float(position["reference_price"])
+            for position in analysis["positions"]
+        )
+        provided_cash = analysis.get("cash_balance_usd")
+        planning_cash = 0.0 if provided_cash is None else float(provided_cash)
+        return holdings_value, planning_cash, holdings_value + planning_cash
+
+    @staticmethod
     def _actions(screening: dict[str, Any], analysis: dict[str, Any]) -> list[dict[str, Any]]:
         positions = {
             str(position["ticker"]): position for position in analysis.get("positions", [])
@@ -692,12 +702,11 @@ class TodayDecisionService:
         targets = {
             str(position["ticker"]): position for position in analysis.get("target_positions", [])
         }
-        weights = {str(ticker): float(weight) for ticker, weight in analysis["weights"].items()}
         current_values = {
             ticker: float(position["shares"]) * float(position["reference_price"])
             for ticker, position in positions.items()
         }
-        portfolio_value = sum(current_values.values())
+        _, _, account_value = TodayDecisionService._allocation_basis(analysis)
         volatility = float(analysis["volatility"])
         risk_contributions = analysis.get("risk_contributions", {})
         actions: list[dict[str, Any]] = []
@@ -719,7 +728,7 @@ class TodayDecisionService:
                         "share_delta": None,
                         "current_price": None,
                         "current_value": None,
-                        "target_value": portfolio_value * float(analysis["cash_weight"]),
+                        "target_value": account_value * float(analysis["cash_weight"]),
                         "dollar_delta": None,
                         "current_weight": None,
                         "target_weight": float(analysis["cash_weight"]),
@@ -741,9 +750,9 @@ class TodayDecisionService:
                 position["reference_price"] if position is not None else row["reference_price"]
             )
             current_value = current_values.get(ticker, 0.0)
-            current_weight = weights.get(ticker, 0.0)
+            current_weight = current_value / account_value if account_value > 0 else 0.0
             target_weight = float(target["weight"]) if target is not None else 0.0
-            target_value = portfolio_value * target_weight
+            target_value = account_value * target_weight
             target_shares = target_value / current_price
             share_delta = target_shares - current_shares
             dollar_delta = target_value - current_value
@@ -826,13 +835,45 @@ class TodayDecisionService:
 
     @staticmethod
     def _rebalance(analysis: dict[str, Any], actions: list[dict[str, Any]]) -> dict[str, Any]:
-        positions = analysis["positions"]
-        portfolio_value = sum(
-            float(position["shares"]) * float(position["reference_price"]) for position in positions
+        holdings_value, planning_cash, account_value = TodayDecisionService._allocation_basis(
+            analysis
         )
+        target_weights = [
+            float(position["weight"]) for position in analysis.get("target_positions", [])
+        ]
+        cash_weight = float(analysis["cash_weight"])
+        if any(not np.isfinite(weight) or weight < 0 for weight in [*target_weights, cash_weight]):
+            raise ValueError("target portfolio weights are invalid")
+        if sum(target_weights) + cash_weight > 1.0 + 1e-9:
+            raise ValueError("target portfolio weights exceed 100%")
         model = analysis["target_model"]
+        recommended_buy_value = sum(
+            max(float(action["dollar_delta"]), 0.0)
+            for action in actions
+            if action["dollar_delta"] is not None and action["side"] == "buy"
+        )
+        recommended_sell_value = sum(
+            max(-float(action["dollar_delta"]), 0.0)
+            for action in actions
+            if action["dollar_delta"] is not None and action["side"] == "sell"
+        )
+        target_cash_value = account_value * cash_weight
+        projected_cash_after = planning_cash + recommended_sell_value - recommended_buy_value
+        if abs(projected_cash_after) < 0.005:
+            projected_cash_after = 0.0
+        available_buying_power = planning_cash + recommended_sell_value - target_cash_value
+        if recommended_buy_value > available_buying_power + 0.01:
+            raise ValueError("target portfolio exceeds available funding")
+        provided_cash = analysis.get("cash_balance_usd")
         return {
-            "portfolio_value": portfolio_value,
+            "portfolio_value": holdings_value,
+            "holdings_value": holdings_value,
+            "cash_balance_usd": None if provided_cash is None else float(provided_cash),
+            "cash_used_for_planning": planning_cash,
+            "account_value": account_value,
+            "target_cash_value": target_cash_value,
+            "projected_cash_after": projected_cash_after,
+            "balance_basis": "holdings_only" if provided_cash is None else "provided_cash",
             "price_session": str(analysis["session"]),
             "price_basis": "latest_adjusted_close",
             "fractional_shares": True,
@@ -840,16 +881,8 @@ class TodayDecisionService:
             "target_position_count": int(model["target_size"]),
             "target_position_weight": float(model["position_weight"]),
             "sector_position_limit": int(model["sector_limit"]),
-            "recommended_buy_value": sum(
-                max(float(action["dollar_delta"]), 0.0)
-                for action in actions
-                if action["dollar_delta"] is not None and action["side"] == "buy"
-            ),
-            "recommended_sell_value": sum(
-                max(-float(action["dollar_delta"]), 0.0)
-                for action in actions
-                if action["dollar_delta"] is not None and action["side"] == "sell"
-            ),
+            "recommended_buy_value": recommended_buy_value,
+            "recommended_sell_value": recommended_sell_value,
         }
 
     @staticmethod

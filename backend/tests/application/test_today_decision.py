@@ -104,6 +104,9 @@ class Portfolios:
         assert mode is DataMode.LIVE
         return {
             "portfolio_id": "portfolio-1",
+            "cash_balance_usd": (
+                self.portfolio.get("cash_balance_usd") if self.portfolio is not None else None
+            ),
             "snapshot_id": SNAPSHOT.id,
             "mode": "live",
             "session": "2026-08-12",
@@ -128,7 +131,7 @@ class Portfolios:
             "maximum_drawdown": 0.13,
             "position_concentration": 0.55,
             "turnover": 0.4,
-            "cash_weight": 0.0,
+            "cash_weight": 0.9,
             "target_model": {
                 "target_size": 20,
                 "position_weight": 0.05,
@@ -138,6 +141,7 @@ class Portfolios:
                 {"ticker": "AAPL", "action": "retain", "reason": "rank retained"},
                 {"ticker": "AMZN", "action": "review", "reason": "outside target"},
                 {"ticker": "JNJ", "action": "add", "reason": "target candidate"},
+                {"ticker": "CASH", "action": "cash", "reason": "target cash"},
             ],
             "target_positions": [
                 {
@@ -165,6 +169,7 @@ def test_today_decision_uses_one_snapshot_and_real_portfolio_actions() -> None:
         "id": "portfolio-1",
         "name": "我的组合",
         "mode": "live",
+        "cash_balance_usd": None,
         "positions": [
             {"ticker": "AAPL", "shares": 1},
             {"ticker": "AMZN", "shares": 1},
@@ -184,7 +189,7 @@ def test_today_decision_uses_one_snapshot_and_real_portfolio_actions() -> None:
         "maximum_drawdown": 0.13,
         "position_concentration": 0.55,
         "turnover": 0.4,
-        "cash_weight": 0.0,
+        "cash_weight": 0.9,
     }
     actions = {item["ticker"]: item for item in result["actions"]}
     assert actions["AAPL"]["action"] == "reduce"
@@ -219,6 +224,13 @@ def test_today_decision_uses_one_snapshot_and_real_portfolio_actions() -> None:
 
     assert result["rebalance"] == {
         "portfolio_value": pytest.approx(569.53),
+        "holdings_value": pytest.approx(569.53),
+        "cash_balance_usd": None,
+        "cash_used_for_planning": 0.0,
+        "account_value": pytest.approx(569.53),
+        "target_cash_value": pytest.approx(512.577),
+        "projected_cash_after": pytest.approx(512.577),
+        "balance_basis": "holdings_only",
         "price_session": "2026-08-12",
         "price_basis": "latest_adjusted_close",
         "fractional_shares": True,
@@ -229,6 +241,100 @@ def test_today_decision_uses_one_snapshot_and_real_portfolio_actions() -> None:
         "recommended_buy_value": pytest.approx(28.4765),
         "recommended_sell_value": pytest.approx(273.7735 + 267.28),
     }
+
+
+def test_today_decision_uses_provided_cash_for_account_allocation() -> None:
+    portfolio = {
+        "id": "portfolio-1",
+        "name": "我的组合",
+        "mode": "live",
+        "cash_balance_usd": 430.47,
+        "positions": [
+            {"ticker": "AAPL", "shares": 1},
+            {"ticker": "AMZN", "shares": 1},
+        ],
+    }
+
+    result = service(Data(), portfolio).get(DataMode.LIVE)
+    actions = {item["ticker"]: item for item in result["actions"]}
+
+    assert actions["AAPL"]["current_weight"] == pytest.approx(0.30225)
+    assert actions["AAPL"]["target_value"] == pytest.approx(50.0)
+    assert actions["AAPL"]["target_shares"] == pytest.approx(50.0 / 302.25)
+    assert actions["AAPL"]["dollar_delta"] == pytest.approx(50.0 - 302.25)
+    assert actions["AMZN"]["current_weight"] == pytest.approx(0.26728)
+    assert actions["JNJ"]["target_value"] == pytest.approx(50.0)
+    assert actions["CASH"]["target_value"] == pytest.approx(900.0)
+    assert result["rebalance"] == {
+        "portfolio_value": pytest.approx(569.53),
+        "holdings_value": pytest.approx(569.53),
+        "cash_balance_usd": 430.47,
+        "cash_used_for_planning": 430.47,
+        "account_value": pytest.approx(1000.0),
+        "target_cash_value": pytest.approx(900.0),
+        "projected_cash_after": pytest.approx(900.0),
+        "balance_basis": "provided_cash",
+        "price_session": "2026-08-12",
+        "price_basis": "latest_adjusted_close",
+        "fractional_shares": True,
+        "weight_tolerance": 0.005,
+        "target_position_count": 20,
+        "target_position_weight": 0.05,
+        "sector_position_limit": 5,
+        "recommended_buy_value": pytest.approx(50.0),
+        "recommended_sell_value": pytest.approx(252.25 + 267.28),
+    }
+    available_buying_power = (
+        result["rebalance"]["cash_used_for_planning"]
+        + result["rebalance"]["recommended_sell_value"]
+        - result["rebalance"]["target_cash_value"]
+    )
+    assert result["rebalance"]["recommended_buy_value"] <= available_buying_power + 0.01
+
+
+def test_explicit_zero_uses_provided_cash_basis_without_changing_amounts() -> None:
+    portfolio = {
+        "id": "portfolio-1",
+        "name": "我的组合",
+        "mode": "live",
+        "cash_balance_usd": 0.0,
+        "positions": [
+            {"ticker": "AAPL", "shares": 1},
+            {"ticker": "AMZN", "shares": 1},
+        ],
+    }
+
+    result = service(Data(), portfolio).get(DataMode.LIVE)
+
+    assert result["rebalance"]["balance_basis"] == "provided_cash"
+    assert result["rebalance"]["cash_balance_usd"] == 0.0
+    assert result["rebalance"]["account_value"] == pytest.approx(569.53)
+    assert result["rebalance"]["recommended_buy_value"] == pytest.approx(28.4765)
+
+
+def test_today_decision_rejects_target_weights_above_one() -> None:
+    class BrokenPortfolios(Portfolios):
+        def analysis(self, portfolio_id: str, *, mode: DataMode) -> dict[str, object]:
+            result = super().analysis(portfolio_id, mode=mode)
+            result["cash_weight"] = 0.91
+            return result
+
+    portfolio = {
+        "id": "portfolio-1",
+        "name": "我的组合",
+        "mode": "live",
+        "cash_balance_usd": 100.0,
+        "positions": [{"ticker": "AAPL", "shares": 1}],
+    }
+    today = TodayDecisionService(
+        Data(),
+        Market(),
+        Screenings(),
+        BrokenPortfolios(portfolio),
+    )  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="target portfolio weights exceed 100%"):
+        today.get(DataMode.LIVE)
 
 
 def test_today_decision_without_portfolio_returns_no_fake_actions() -> None:
