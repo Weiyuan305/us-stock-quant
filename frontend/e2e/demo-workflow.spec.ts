@@ -103,7 +103,7 @@ test("@desktop live fixture supports decisions screening stock portfolio and res
 
   await page.getByRole("link", { name: "策略研究" }).first().click();
   await expect(page.getByRole("heading", { name: "信号日志" })).toBeVisible();
-  for (const button of ["生成今日信号", "运行价格基线", "研究动量因子", "锁定实验清单"]) {
+  for (const button of ["生成今日信号", "运行价格策略 V2", "研究动量因子", "锁定实验清单"]) {
     const action = page.getByRole("button", { name: button });
     await action.click();
     await expect(action).toBeEnabled({ timeout: 90_000 });
@@ -111,6 +111,30 @@ test("@desktop live fixture supports decisions screening stock portfolio and res
   await expect(page.getByText("完整性校验")).toBeVisible();
   await expect(page.getByRole("img", { name: "策略与基准净值曲线" })).toBeVisible();
   await expect(page.getByText("退市历史缺失")).toBeVisible();
+});
+
+test("@desktop strategy evidence keeps the live price strategy research-only", async ({ page }) => {
+  await page.goto("/research");
+  const evidence = page.getByRole("status", { name: "策略可信度" });
+  await expect(evidence).toContainText("价格策略 V2");
+
+  const run = page.getByRole("button", { name: "运行价格策略 V2" });
+  if (await run.isEnabled()) {
+    await run.click();
+    await expect(run).toBeEnabled({ timeout: 90_000 });
+  }
+  const generateSignals = page.getByRole("button", { name: "生成今日信号" });
+  await generateSignals.click();
+  await expect(generateSignals).toBeEnabled({ timeout: 90_000 });
+
+  await expect(evidence).toContainText("仅研究");
+  await expect(evidence).toContainText("证据状态不代表未来收益，也不是实盘资格");
+  await expect(page.getByText("研究记录，不是交易指令")).toBeVisible();
+  await expect(page.getByText("研究候选").first()).toBeVisible();
+  await expect(page.getByText("demo-snapshot", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("可实盘", { exact: false })).toHaveCount(0);
+  await expect(page.getByText("自动下单", { exact: false })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /买入/ })).toHaveCount(0);
 });
 
 test("@iphone layout keeps primary navigation usable without horizontal page overflow", async ({ page }) => {

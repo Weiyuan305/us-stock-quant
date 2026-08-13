@@ -63,7 +63,7 @@ it("shows validation evidence before immutable signals and performance", async (
   expect(screen.getByText("研究候选")).toBeInTheDocument();
   expect(screen.getByText("研究记录，不是交易指令")).toBeInTheDocument();
   expect(screen.queryByText("买入")).not.toBeInTheDocument();
-  for (const label of ["AAPL", "2026-08-05", "live-snapshot-1", "1 日", "5 日", "20 日", "完整性校验", "Git 提交", "开发集", "样本外", "IC", "Rank IC", "ICIR", "基准", "交易成本", "退市历史缺失"]) {
+  for (const label of ["AAPL", "2026-08-05", "live-snapshot-1", "1 日", "5 日", "20 日", "完整性校验", "Git 提交", "开发集", "样本外", "IC", "Rank IC", "ICIR", "基准", "累计交易成本", "退市历史缺失"]) {
     expect(screen.getAllByText(new RegExp(label))[0]).toBeInTheDocument();
   }
   expect(screen.getByText(/历史回测暂不使用当前基本面/)).toBeInTheDocument();

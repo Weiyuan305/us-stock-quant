@@ -57,6 +57,30 @@ make api
 make web
 ```
 
+## 策略验证状态与处理
+
+研究页的“策略可信度”是唯一就绪状态，不得根据 CAGR 或 Sharpe 自行推断可用性。Price Baseline V2 与当前四因子筛选分开运行；后者仍依赖当前质量/估值快照，尚未完成 SEC 点时基本面历史验证。
+
+| 状态 | 含义 | 操作员应做什么 |
+| --- | --- | --- |
+| `blocked` | 历史股票池或价格规范化等硬性前提失败 | 停止回测；先运行 `make live` 并查看快照清单和失败检查，不得切换 demo 冒充 live |
+| `unvalidated` | 当前 LIVE 快照尚无匹配的 Price Baseline V2 结果 | 在研究页运行“价格策略 V2”，或执行 `backend/.venv/bin/python -m us_stock_quant.cli backtest --mode live` |
+| `research_only` | 回测可复现，但退市价格覆盖、信号结果或其他检查仍受限 | 只用于研究和复核限制；不得解释为买卖指令或实盘资格 |
+| `paper_ready` | 历史检查通过且成熟 LIVE 信号结果达到门槛 | 只进入隔离的模拟观察与人工复核；仍不得自动下单或承诺收益 |
+
+固定历史成员参考位于 `data/reference/sp500-source.json`。更新时必须选择上游不可变的 40 位提交，计算目标 `sp500.csv` 的 SHA-256，并同时更新 `git_commit`、`raw_url`、`sha256` 与许可/限制说明；不要指向可变分支。随后运行：
+
+```bash
+PYTHONPATH=backend/src backend/.venv/bin/python -m pytest \
+  backend/tests/infrastructure/test_provider_mapping.py \
+  backend/tests/application/test_data_coordinator.py -q
+make live
+```
+
+新参考只生成新快照，不能改写既有快照或策略证据。即使成员文件校验通过，Yahoo 缺失退市价格仍会把证据保持在 `research_only`。SEC 点时事实链和自动闭合 1/5/20 日 LIVE 信号结果属于后续独立实现，不得用当前基本面或手填结果代替。
+
+系统没有券商订单表、订单服务或下单 API。所有状态都只是研究证据；面向客户、私募或真实资金前，还要完成数据许可、模型验证、模拟观察、合规和独立人工审批。
+
 ## 新闻与事件中心配置
 
 新闻中心有九个独立来源；配置了凭据只代表“已配置”，真实可用性仍以运行结果、权限和来源健康为准。
