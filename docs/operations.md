@@ -68,7 +68,7 @@ make web
 | `research_only` | 回测可复现，但退市价格覆盖、信号结果或其他检查仍受限 | 只用于研究和复核限制；不得解释为买卖指令或实盘资格 |
 | `paper_ready` | 历史检查通过且成熟 LIVE 信号结果达到门槛 | 只进入隔离的模拟观察与人工复核；仍不得自动下单或承诺收益 |
 
-固定历史成员参考位于 `data/reference/sp500-source.json`。更新时必须选择上游不可变的 40 位提交，计算目标 `sp500.csv` 的 SHA-256，并同时更新 `git_commit`、`raw_url`、`sha256` 与许可/限制说明；不要指向可变分支。随后运行：
+固定历史成员参考位于 `data/reference/sp500-source.json`。当前目标必须是包含严格 `date,tickers` 两列的历史成分文件，不能使用只有当前成分的 `sp500.csv`。更新时必须选择上游不可变的 40 位提交，计算目标历史 CSV 的 SHA-256，并同时更新 `git_commit`、`file`、`raw_url`、`sha256` 与许可/限制说明；不要指向可变分支。随后运行：
 
 ```bash
 PYTHONPATH=backend/src backend/.venv/bin/python -m pytest \

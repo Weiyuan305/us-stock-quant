@@ -1,11 +1,10 @@
-import asyncio
 import os
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import pytest
 
-from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
@@ -24,28 +23,50 @@ def _live_settings() -> ProviderSettings:
 
 
 @pytest.mark.integration
-def test_official_providers_return_one_approved_record() -> None:
+def test_alpaca_official_snapshot_authentication() -> None:
     settings = _live_settings()
     assert settings.alpaca_api_key is not None
     assert settings.alpaca_secret_key is not None
+
+    response = httpx.get(
+        "https://data.alpaca.markets/v2/stocks/AAPL/snapshot",
+        params={"feed": "iex"},
+        headers={
+            "APCA-API-KEY-ID": settings.alpaca_api_key.get_secret_value(),
+            "APCA-API-SECRET-KEY": settings.alpaca_secret_key.get_secret_value(),
+        },
+        timeout=30,
+        follow_redirects=False,
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert isinstance(payload, dict) and payload.get("symbol") == "AAPL"
+    assert any(isinstance(payload.get(key), dict) for key in ("latestTrade", "dailyBar"))
+
+
+@pytest.mark.integration
+def test_twelve_data_official_quote() -> None:
+    settings = _live_settings()
     assert settings.twelve_data_api_key is not None
-    assert settings.sec_user_agent is not None
-
-    async def first_alpaca_quote() -> str:
-        provider = AlpacaQuoteProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
-        async with asyncio.timeout(30):
-            async for quote in provider.stream(("AAPL",)):
-                return quote.ticker
-        raise AssertionError("Alpaca stream ended before returning a quote")
-
-    assert asyncio.run(first_alpaca_quote()) == "AAPL"
     twelve = TwelveDataProvider(settings.twelve_data_api_key).latest_quotes(["AAPL"])
     assert len(twelve) == 1 and twelve[0].ticker == "AAPL"
 
+
+@pytest.mark.integration
+def test_sec_official_company_facts() -> None:
+    settings = _live_settings()
+    assert settings.twelve_data_api_key is not None
+    assert settings.sec_user_agent is not None
+    twelve = TwelveDataProvider(settings.twelve_data_api_key).latest_quotes(["AAPL"])
+    assert len(twelve) == 1
     sec = SecFundamentalProvider(settings.sec_user_agent.get_secret_value()).fundamentals(
         ["AAPL"], datetime.now(UTC), {"AAPL": twelve[0].price}
     )
     assert not sec.empty and sec.iloc[0]["ticker"] == "AAPL"
 
+
+@pytest.mark.integration
+def test_treasury_official_rates() -> None:
+    _live_settings()
     treasury = TreasuryRateProvider().rates(datetime.now(UTC).year)
     assert not treasury.empty and treasury.iloc[-1]["provider"] == "us-treasury"

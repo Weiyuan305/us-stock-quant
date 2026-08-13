@@ -134,6 +134,23 @@ def test_sp500_mapping_handles_wikipedia_and_historical_shapes() -> None:
     assert membership[date(2026, 8, 5)] == {"AAPL", "MSFT", "BRK-B"}
 
 
+def test_project_sp500_manifest_targets_the_pinned_date_tickers_history() -> None:
+    project_root = Path(__file__).resolve().parents[3]
+    manifest = json.loads(
+        (project_root / "data" / "reference" / "sp500-source.json").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert manifest["file"] == "S&P 500 Historical Components & Changes (Updated).csv"
+    assert manifest["raw_url"].endswith(
+        "/S%26P%20500%20Historical%20Components%20%26%20Changes%20%28Updated%29.csv"
+    )
+    assert manifest["sha256"] == (
+        "39a9202c9ef69a74c0ff07e2113ad41fb6da7c8c5b6cd9541f0185fb4391e717"
+    )
+
+
 def test_sp500_history_uses_exact_pinned_manifest_identity(tmp_path: Path) -> None:
     content = b'date,tickers\n2026-08-05,"AAPL,MSFT,BRK.B"\n'
     digest = hashlib.sha256(content).hexdigest()
