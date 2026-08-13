@@ -1,10 +1,37 @@
 import {
   normalizeTicker,
+  parseCashBalance,
   parsePositionTable,
   toPortfolioPositions,
   validatePositionDraft,
   type PositionDraft,
 } from "./portfolioImport";
+
+it.each([
+  ["", { value: null, error: null }],
+  ["  ", { value: null, error: null }],
+  ["0", { value: 0, error: null }],
+  ["1250.50", { value: 1250.5, error: null }],
+])("parses portfolio cash %s without conflating blank and zero", (input, expected) => {
+  expect(parseCashBalance(input)).toEqual(expected);
+});
+
+it.each(["-1", "1.001", "cash", "01", "NaN", "Infinity"])(
+  "rejects malformed portfolio cash %s",
+  (input) => {
+    expect(parseCashBalance(input)).toEqual({
+      value: null,
+      error: "请输入最多两位小数的非负美元金额",
+    });
+  },
+);
+
+it("rejects portfolio cash above one trillion dollars", () => {
+  expect(parseCashBalance("1000000000000.01")).toEqual({
+    value: null,
+    error: "可用现金不能超过 1 万亿美元",
+  });
+});
 
 function idFactory() {
   let value = 0;

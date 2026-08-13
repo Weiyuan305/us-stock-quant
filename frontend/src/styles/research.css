@@ -28,17 +28,25 @@
   scroll-margin-top: 88px;
 }
 
-.portfolio-name-field {
+.portfolio-basics {
   display: grid;
-  max-width: 360px;
-  gap: 7px;
+  grid-template-columns: minmax(220px, 360px) minmax(260px, 440px);
+  gap: 18px;
+  align-items: start;
   margin-bottom: 18px;
+}
+
+.portfolio-name-field,
+.portfolio-cash-field {
+  display: grid;
+  gap: 7px;
   color: var(--ink-secondary);
   font-size: .74rem;
   font-weight: 650;
 }
 
 .portfolio-name-field input,
+.portfolio-cash-field input,
 .position-field input,
 .table-paste-field textarea {
   width: 100%;
@@ -54,14 +62,35 @@
 }
 
 .portfolio-name-field input,
+.portfolio-cash-field input,
 .position-field input { padding: 0 13px; }
 
 .portfolio-name-field input:focus,
+.portfolio-cash-field input:focus,
 .position-field input:focus,
 .table-paste-field textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 4px var(--accent-soft);
 }
+
+.portfolio-cash-field > small { color: var(--ink-tertiary); font-size: .68rem; line-height: 1.4; }
+.portfolio-cash-field.has-error input { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-soft); }
+.portfolio-cash-field.has-error > small:last-child { color: var(--danger); }
+
+.portfolio-account-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin-bottom: 18px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--border);
+  gap: 1px;
+}
+.portfolio-account-summary > div { display: grid; min-width: 0; padding: 18px; background: var(--surface); }
+.portfolio-account-summary span,
+.portfolio-account-summary small { color: var(--ink-secondary); font-size: .68rem; }
+.portfolio-account-summary strong { margin: 5px 0 3px; font-size: 1.25rem; letter-spacing: -.03em; }
 
 .import-method-tabs {
   display: grid;
@@ -516,6 +545,8 @@
 }
 
 @media (max-width: 430px) {
+  .portfolio-basics,
+  .portfolio-account-summary { grid-template-columns: 1fr; }
   .import-method-tabs { grid-template-columns: 1fr; }
   .import-method-tabs small { float: right; }
   .import-method-panel { padding: 14px; }

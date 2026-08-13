@@ -14,6 +14,7 @@ import { useRemote } from "../../api/useRemote";
 import { PortfolioImportPanel } from "./PortfolioImportPanel";
 
 function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 const quoteProviderLabels: Record<string, string> = {
   alpaca: "Alpaca IEX",
@@ -124,6 +125,7 @@ export function PortfolioPage() {
       <PortfolioImportPanel
         initialName={remote.data.portfolio?.name ?? "我的组合"}
         initialPositions={remote.data.portfolio?.positions ?? []}
+        initialCashBalance={remote.data.portfolio?.cash_balance_usd ?? null}
         submitting={submitting}
         messages={messages}
         onSubmit={submit}
@@ -150,6 +152,8 @@ function PortfolioDiagnostics({
     : latestCloseCount
       ? `最新收盘 ${latestCloseCount}/${live.rows.length}`
       : `日线参考 0/${live.rows.length}`;
+  const providedCash = analysis.cash_balance_usd;
+  const accountValue = live.total + (providedCash ?? 0);
   return <>
     <section className="priority-section" aria-labelledby="risk-heading">
       <div className="section-heading"><div><p className="section-kicker">02 · DIAGNOSE</p><h2 id="risk-heading">风险总览</h2></div><p>截至 {analysis.session}</p></div>
@@ -164,6 +168,11 @@ function PortfolioDiagnostics({
 
     <section className="priority-section live-portfolio-section" aria-labelledby="live-portfolio-heading">
       <div className="section-heading"><div><p className="section-kicker">INTRADAY · OBSERVE</p><h2 id="live-portfolio-heading">盘中估值</h2></div><p>估值来源：{valuationSource} · 集中度 {percentage(live.concentration)}（较收盘 {percentage(live.concentration - analysis.position_concentration)}）</p></div>
+      <div className="portfolio-account-summary" aria-label="账户资产摘要">
+        <div><span>持仓市值</span><strong>{usd.format(live.total)}</strong><small>按当前可用观察价</small></div>
+        <div><span>可用现金</span><strong>{providedCash === null ? "未填写" : usd.format(providedCash)}</strong><small>{providedCash === null ? "今日决策不计额外现金" : "尚未投资的美元现金"}</small></div>
+        <div><span>账户总资产</span><strong>{usd.format(accountValue)}</strong><small>持仓市值 + 已填写现金</small></div>
+      </div>
       <div className="live-portfolio-list">
         {live.rows.map((row) => <article key={row.ticker}><div><strong>{row.ticker}</strong><small>{row.source === "latest-close" ? `最新收盘 · ${quoteProviderLabels[row.provider ?? ""] ?? row.provider}` : row.source === "live-quote" ? `盘中观察价 · ${quoteProviderLabels[row.provider ?? ""] ?? row.provider}` : `日线参考 · ${analysis.session}`}</small></div><span><small>观察价格</small><strong>${row.price.toFixed(2)}</strong></span><span><small>当前市值</small><strong>${row.marketValue.toLocaleString("en-US", { maximumFractionDigits: 0 })}</strong></span><span><small>较收盘</small><strong className={row.referencePnl < 0 ? "negative" : "positive"}>{row.referencePnl >= 0 ? "+" : ""}${row.referencePnl.toFixed(0)}</strong></span><span><small>实时权重 / 漂移</small><strong>{percentage(row.liveWeight)} · {row.weightDrift >= 0 ? "+" : ""}{percentage(row.weightDrift)}</strong></span></article>)}
       </div>

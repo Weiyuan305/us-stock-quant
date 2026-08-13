@@ -5,6 +5,7 @@ import { ScreenshotImportPlaceholder } from "./ScreenshotImportPlaceholder";
 import { TableImport } from "./TableImport";
 import {
   emptyPositionDraft,
+  parseCashBalance,
   toPortfolioPositions,
   validatePositionDraft,
   type PositionDraft,
@@ -16,6 +17,7 @@ type ImportMethod = "manual" | "table" | "screenshot";
 interface PortfolioImportPanelProps {
   initialName: string;
   initialPositions: PortfolioInput["positions"];
+  initialCashBalance: number | null;
   submitting: boolean;
   messages: string[];
   onSubmit: (input: PortfolioInput) => void | Promise<void>;
@@ -30,6 +32,7 @@ const METHODS: Array<{ id: ImportMethod; label: string }> = [
 export function PortfolioImportPanel({
   initialName,
   initialPositions,
+  initialCashBalance,
   submitting,
   messages,
   onSubmit,
@@ -38,19 +41,24 @@ export function PortfolioImportPanel({
   const nextId = () => `position-${++nextValue.current}`;
   const [method, setMethod] = useState<ImportMethod>("manual");
   const [name, setName] = useState(initialName);
+  const [cashBalance, setCashBalance] = useState(
+    initialCashBalance === null ? "" : String(initialCashBalance),
+  );
+  const [cashError, setCashError] = useState<string | null>(null);
   const [rows, setRows] = useState<PositionDraft[]>(() =>
     initialPositions.length
       ? initialPositions.map((position) => ({
           id: nextId(),
           ticker: position.ticker,
           shares: String(position.shares),
-          costBasis: position.cost_basis === undefined ? "" : String(position.cost_basis),
+          costBasis: position.cost_basis == null ? "" : String(position.cost_basis),
         }))
       : [emptyPositionDraft(nextId())],
   );
   const [errors, setErrors] = useState<Record<string, PositionDraftError>>({});
   const [importMessages, setImportMessages] = useState<string[]>([]);
   const firstErrorRef = useRef<HTMLInputElement>(null);
+  const cashErrorRef = useRef<HTMLInputElement>(null);
 
   const replaceRows = (nextRows: PositionDraft[]) => {
     setRows(nextRows);
@@ -58,6 +66,13 @@ export function PortfolioImportPanel({
   };
 
   const submit = async () => {
+    const parsedCash = parseCashBalance(cashBalance);
+    if (parsedCash.error) {
+      setCashError(parsedCash.error);
+      setImportMessages([]);
+      setTimeout(() => cashErrorRef.current?.focus(), 0);
+      return;
+    }
     const nonEmpty = rows.filter((row) => row.ticker.trim() || row.shares.trim() || row.costBasis.trim());
     if (!nonEmpty.length) {
       const first = rows[0] ?? emptyPositionDraft(nextId());
@@ -80,7 +95,12 @@ export function PortfolioImportPanel({
     }
     setErrors({});
     setImportMessages([]);
-    await onSubmit({ name: name.trim() || "我的组合", positions: toPortfolioPositions(nonEmpty) });
+    setCashError(null);
+    await onSubmit({
+      name: name.trim() || "我的组合",
+      cash_balance_usd: parsedCash.value,
+      positions: toPortfolioPositions(nonEmpty),
+    });
   };
 
   return (
@@ -89,10 +109,29 @@ export function PortfolioImportPanel({
         <div><p className="section-kicker">01 · IMPORT</p><h2 id="import-heading">导入并检查持仓</h2></div>
         <p>选择最顺手的方式，最后都在同一张表里确认。</p>
       </div>
-      <label className="portfolio-name-field">
-        <span>组合名称</span>
-        <input value={name} onChange={(event) => setName(event.target.value)} />
-      </label>
+      <div className="portfolio-basics">
+        <label className="portfolio-name-field">
+          <span>组合名称</span>
+          <input value={name} onChange={(event) => setName(event.target.value)} />
+        </label>
+        <div className={`portfolio-cash-field${cashError ? " has-error" : ""}`}>
+          <label htmlFor="portfolio-cash-balance">可用美元现金（USD）</label>
+          <input
+            id="portfolio-cash-balance"
+            ref={cashErrorRef}
+            inputMode="decimal"
+            value={cashBalance}
+            aria-invalid={cashError ? "true" : undefined}
+            aria-describedby={cashError ? "portfolio-cash-help portfolio-cash-error" : "portfolio-cash-help"}
+            onChange={(event) => {
+              setCashBalance(event.target.value);
+              if (cashError) setCashError(null);
+            }}
+          />
+          <small id="portfolio-cash-help">仅填写尚未投资的现金，不要填写账户总资产；可以留空。</small>
+          {cashError && <small id="portfolio-cash-error" role="alert">{cashError}</small>}
+        </div>
+      </div>
       <div className="import-method-tabs" role="tablist" aria-label="持仓导入方式">
         {METHODS.map((item) => (
           <button

@@ -6,6 +6,7 @@ import { PortfolioImportPanel } from "./PortfolioImportPanel";
 const props = {
   initialName: "我的组合",
   initialPositions: [],
+  initialCashBalance: null,
   submitting: false,
   messages: [],
   onSubmit: vi.fn(),
@@ -39,6 +40,7 @@ it("previews a pasted table and submits only after confirmation", async () => {
   await user.click(screen.getByRole("button", { name: "保存并分析" }));
   expect(onSubmit).toHaveBeenCalledWith({
     name: "我的组合",
+    cash_balance_usd: null,
     positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
   });
 });
@@ -91,6 +93,7 @@ it("hydrates the confirmation table from an existing portfolio", () => {
       {...props}
       initialName="长期组合"
       initialPositions={[{ ticker: "NVDA", shares: 3, cost_basis: 207.26 }]}
+      initialCashBalance={250.25}
     />,
   );
 
@@ -98,4 +101,65 @@ it("hydrates the confirmation table from an existing portfolio", () => {
   expect(screen.getByLabelText("第 1 行股票代码")).toHaveValue("NVDA");
   expect(screen.getByLabelText("第 1 行持有数量")).toHaveValue("3");
   expect(screen.getByLabelText("第 1 行平均成本")).toHaveValue("207.26");
+  expect(screen.getByLabelText("可用美元现金（USD）")).toHaveValue("250.25");
+});
+
+it("hydrates a missing average cost as blank instead of text", () => {
+  render(
+    <PortfolioImportPanel
+      {...props}
+      initialPositions={[{ ticker: "MSFT", shares: 2, cost_basis: null }]}
+    />,
+  );
+
+  expect(screen.getByLabelText("第 1 行平均成本")).toHaveValue("");
+});
+
+it("submits blank cash as null and preserves explicit zero", async () => {
+  const user = userEvent.setup();
+  const onSubmit = vi.fn();
+  render(
+    <PortfolioImportPanel
+      {...props}
+      initialPositions={[{ ticker: "AAPL", shares: 1 }]}
+      onSubmit={onSubmit}
+    />,
+  );
+
+  const cash = screen.getByLabelText("可用美元现金（USD）");
+  await user.clear(cash);
+  await user.click(screen.getByRole("button", { name: "保存并分析" }));
+  expect(onSubmit).toHaveBeenLastCalledWith({
+    name: "我的组合",
+    cash_balance_usd: null,
+    positions: [{ ticker: "AAPL", shares: 1 }],
+  });
+
+  await user.type(cash, "0");
+  await user.click(screen.getByRole("button", { name: "保存并分析" }));
+  expect(onSubmit).toHaveBeenLastCalledWith({
+    name: "我的组合",
+    cash_balance_usd: 0,
+    positions: [{ ticker: "AAPL", shares: 1 }],
+  });
+});
+
+it.each(["-1", "1.001"])("blocks invalid cash %s and focuses the field", async (value) => {
+  const user = userEvent.setup();
+  const onSubmit = vi.fn();
+  render(
+    <PortfolioImportPanel
+      {...props}
+      initialPositions={[{ ticker: "AAPL", shares: 1 }]}
+      onSubmit={onSubmit}
+    />,
+  );
+
+  const cash = screen.getByLabelText("可用美元现金（USD）");
+  await user.type(cash, value);
+  await user.click(screen.getByRole("button", { name: "保存并分析" }));
+
+  expect(onSubmit).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent("请输入最多两位小数的非负美元金额");
+  expect(cash).toHaveFocus();
 });

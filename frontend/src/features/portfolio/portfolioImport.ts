@@ -20,6 +20,8 @@ export interface ParseTableResult {
 
 type IdFactory = () => string;
 type ColumnName = "ticker" | "shares" | "costBasis";
+const CASH_BALANCE_PATTERN = /^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/;
+const MAX_CASH_BALANCE_USD = 1_000_000_000_000;
 
 const HEADER_ALIASES: Record<ColumnName, readonly string[]> = {
   ticker: ["ticker", "symbol", "代码", "股票代码"],
@@ -33,6 +35,22 @@ export function emptyPositionDraft(id: string): PositionDraft {
 
 export function normalizeTicker(value: string): string {
   return value.trim().toUpperCase().replace(/\.US$/, "").replaceAll(".", "-");
+}
+
+export function parseCashBalance(value: string): { value: number | null; error: string | null } {
+  const trimmed = value.trim();
+  if (!trimmed) return { value: null, error: null };
+  if (!CASH_BALANCE_PATTERN.test(trimmed)) {
+    return { value: null, error: "请输入最多两位小数的非负美元金额" };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) {
+    return { value: null, error: "请输入最多两位小数的非负美元金额" };
+  }
+  if (parsed > MAX_CASH_BALANCE_USD) {
+    return { value: null, error: "可用现金不能超过 1 万亿美元" };
+  }
+  return { value: parsed, error: null };
 }
 
 function positiveNumber(value: string): boolean {

@@ -459,11 +459,13 @@ export interface PriceBar {
 
 export interface PortfolioInput {
   name: string;
-  positions: Array<{ ticker: string; shares: number; cost_basis?: number }>;
+  cash_balance_usd?: number | null;
+  positions: Array<{ ticker: string; shares: number; cost_basis?: number | null }>;
 }
 
 export interface PortfolioAnalysis {
   portfolio_id: string;
+  cash_balance_usd: number | null;
   snapshot_id: string;
   mode: DataMode;
   session: string;

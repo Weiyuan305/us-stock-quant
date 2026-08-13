@@ -7,6 +7,7 @@ import { deriveRealtimePortfolio, PortfolioPage } from "./PortfolioPage";
 
 const analysis = {
   portfolio_id: "portfolio-1",
+  cash_balance_usd: 1000,
   session: "2026-08-05",
   positions: [
     { ticker: "AAPL", shares: 12, cost_basis: 188.5, reference_price: 220 },
@@ -53,12 +54,19 @@ it("imports editable positions and explains portfolio risk without trading contr
   expect(await screen.findByText("风险总览")).toBeInTheDocument();
   expect(imported).toEqual({
     name: "我的组合",
+    cash_balance_usd: null,
     positions: [{ ticker: "AAPL", shares: 12, cost_basis: 188.5 }],
   });
   for (const label of ["风险总览", "盘中估值", "持仓与行业暴露", "相关性矩阵", "风险贡献", "建议动作", "预计换手"]) {
     expect(screen.getByText(label)).toBeInTheDocument();
   }
   expect(screen.getByText(/集中度偏高/)).toBeInTheDocument();
+  expect(screen.getByText("持仓市值")).toBeInTheDocument();
+  expect(screen.getByText("可用现金")).toBeInTheDocument();
+  expect(screen.getByText("账户总资产")).toBeInTheDocument();
+  expect(screen.getByText("$4,690.00")).toBeInTheDocument();
+  expect(screen.getByText("$1,000.00")).toBeInTheDocument();
+  expect(screen.getByText("$5,690.00")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: /交易|下单|买入|卖出/ })).not.toBeInTheDocument();
 });
 
@@ -106,6 +114,7 @@ it("shows the latest closed quote and its real provider on the portfolio page", 
         id: "portfolio-1",
         name: "我的组合",
         mode: "demo",
+        cash_balance_usd: 250.25,
         positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
       },
     }),
@@ -129,7 +138,8 @@ it("shows the latest closed quote and its real provider on the portfolio page", 
 
   render(<ApiProvider client={client}><PortfolioPage /></ApiProvider>);
 
-  expect(await screen.findByText("$308.26")).toBeInTheDocument();
+  expect((await screen.findAllByText("$308.26"))).toHaveLength(2);
+  expect(screen.getByLabelText("可用美元现金（USD）")).toHaveValue("250.25");
   expect(screen.getByText("最新收盘 · Twelve Data")).toBeInTheDocument();
   expect(screen.getByText(/估值来源：最新收盘 1\/1/)).toBeInTheDocument();
   expect(screen.queryByText(/报价缺失或已过期/)).not.toBeInTheDocument();

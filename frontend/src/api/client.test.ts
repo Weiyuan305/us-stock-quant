@@ -1087,6 +1087,7 @@ describe("ApiClient", () => {
 
     await client.importPortfolio({
       name: "我的组合",
+      cash_balance_usd: 1250.5,
       positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
     });
     await client.portfolioAnalysis("portfolio-live");
@@ -1095,6 +1096,7 @@ describe("ApiClient", () => {
     expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({
       mode: "live",
       name: "我的组合",
+      cash_balance_usd: 1250.5,
       positions: [{ ticker: "AAPL", shares: 1, cost_basis: 333.37 }],
     });
     expect(fetcher.mock.calls[1][0]).toBe(
