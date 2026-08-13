@@ -43,6 +43,22 @@ def test_generic_run_catch_all_never_persists_exception_text(tmp_path) -> None: 
         database.engine.dispose()
 
 
+def test_successful_run_may_truthfully_have_no_result_id(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = Database.from_path(tmp_path / "no-result-runs.sqlite3")
+    database.initialize()
+    runs = RunManager(database, inline=True)
+
+    try:
+        result = runs.get(runs.submit("month_end_signal_check", lambda: None))
+        assert result is not None
+        assert result["state"] == "succeeded"
+        assert result["result_id"] is None
+        assert result["error"] is None
+    finally:
+        runs.shutdown()
+        database.engine.dispose()
+
+
 def test_domain_run_preserves_an_explicit_safe_retryable_contract(tmp_path) -> None:  # type: ignore[no-untyped-def]
     class RetryableFailure(DomainError):
         code = "safe_retryable_failure"

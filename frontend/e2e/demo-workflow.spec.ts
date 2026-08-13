@@ -103,7 +103,7 @@ test("@desktop live fixture supports decisions screening stock portfolio and res
 
   await page.getByRole("link", { name: "策略研究" }).first().click();
   await expect(page.getByRole("heading", { name: "信号日志" })).toBeVisible();
-  for (const button of ["生成今日信号", "运行价格策略 V2", "研究动量因子", "锁定实验清单"]) {
+  for (const button of ["检查月末价格信号", "运行价格策略 V2", "研究动量因子", "锁定实验清单"]) {
     const action = page.getByRole("button", { name: button });
     await action.click();
     await expect(action).toBeEnabled({ timeout: 90_000 });
@@ -123,7 +123,7 @@ test("@desktop strategy evidence keeps the live price strategy research-only", a
     await run.click();
     await expect(run).toBeEnabled({ timeout: 90_000 });
   }
-  const generateSignals = page.getByRole("button", { name: "生成今日信号" });
+  const generateSignals = page.getByRole("button", { name: "检查月末价格信号" });
   await generateSignals.click();
   await expect(generateSignals).toBeEnabled({ timeout: 90_000 });
 

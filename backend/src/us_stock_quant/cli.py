@@ -126,8 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                 "session": snapshot.latest_session,
             }
         elif args.command == "refresh-live":
-            snapshot = container.data.refresh_live(years=args.years)
-            container.screenings.create(DataMode.LIVE)
+            snapshot = container.live_research.run(years=args.years)
             output = {
                 "snapshot_id": snapshot.id,
                 "mode": snapshot.mode.value,
@@ -181,8 +180,7 @@ def main(argv: list[str] | None = None) -> int:
             except NewsUniverseUnavailableError:
                 if not args.bootstrap_live_universe:
                     raise
-                container.data.refresh_live(years=2)
-                container.screenings.create(DataMode.LIVE)
+                container.live_research.run(years=2)
                 result = collect()
             output = {"run_id": result.run_id, "status": result.status.value}
         elif args.command == "export-news-state":

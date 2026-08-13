@@ -28,12 +28,11 @@ def refresh_data(
     container: Container = Depends(get_container),
 ) -> RunAccepted:
     def operation() -> str:
-        snapshot = (
-            container.data.refresh_live()
-            if request.mode is DataMode.LIVE
-            else container.data.ensure_demo()
-        )
-        container.screenings.create(request.mode)
+        if request.mode is DataMode.LIVE:
+            snapshot = container.live_research.run()
+        else:
+            snapshot = container.data.ensure_demo()
+            container.screenings.create(request.mode)
         return snapshot.id
 
     run_id = container.runs.submit("data_refresh", operation)

@@ -564,6 +564,13 @@ export interface SignalBatch {
     score: number;
     action: string;
     reasons: string[];
-    outcomes: Array<{ horizon: number; outcome_session: string; return_value: number }>;
+    reference_price: number | null;
+    outcomes: Array<{
+      horizon: number;
+      outcome_session: string;
+      return_value: number;
+      benchmark_return: number | null;
+      snapshot_id: string | null;
+    }>;
   }>;
 }

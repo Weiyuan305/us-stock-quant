@@ -810,6 +810,95 @@ function decodeStrategyEvidence(value: unknown): StrategyEvidence {
   };
 }
 
+const SIGNAL_STRATEGIES = new Set(["price-baseline-v2", "current-multifactor-v1"]);
+const SIGNAL_ACTIONS = new Set(["add", "retain", "review", "cash"]);
+const SIGNAL_HORIZONS = new Set([1, 5, 20]);
+
+function decodeSignalBatches(value: unknown): { batches: SignalBatch[] } {
+  requiredExactObject(value, "signal batches", new Set(["batches"]));
+  const batches = requiredArray(value.batches, "signal batches.batches");
+  if (batches.length > 500) {
+    throw new ApiError(500, "invalid_response", "signal batches contains too many items.");
+  }
+  return {
+    batches: batches.map((batch, batchIndex) => {
+      const batchLabel = `signal batches.batches[${batchIndex}]`;
+      requiredExactObject(batch, batchLabel, new Set([
+        "id", "key", "strategy", "session", "snapshot_id", "mode",
+        "parameters_checksum", "created_at", "signals",
+      ]));
+      const signals = requiredArray(batch.signals, `${batchLabel}.signals`);
+      if (signals.length > 100) {
+        throw new ApiError(500, "invalid_response", `${batchLabel}.signals has too many items.`);
+      }
+      return {
+        id: requiredNonblankString(batch.id, `${batchLabel}.id`),
+        key: requiredNonblankString(batch.key, `${batchLabel}.key`),
+        strategy: requiredEnum(batch.strategy, `${batchLabel}.strategy`, SIGNAL_STRATEGIES),
+        session: requiredNonblankString(batch.session, `${batchLabel}.session`),
+        snapshot_id: requiredNonblankString(batch.snapshot_id, `${batchLabel}.snapshot_id`),
+        mode: decodeDataMode(batch.mode, `${batchLabel}.mode`),
+        parameters_checksum: requiredNonblankString(
+          batch.parameters_checksum,
+          `${batchLabel}.parameters_checksum`,
+        ),
+        created_at: requiredTimestamp(batch.created_at, `${batchLabel}.created_at`),
+        signals: signals.map((signal, signalIndex) => {
+          const signalLabel = `${batchLabel}.signals[${signalIndex}]`;
+          requiredExactObject(signal, signalLabel, new Set([
+            "id", "ticker", "rank", "score", "action", "reasons",
+            "reference_price", "outcomes",
+          ]));
+          const rank = requiredInteger(signal.rank, `${signalLabel}.rank`);
+          const referencePrice = nullableNumber(
+            signal.reference_price,
+            `${signalLabel}.reference_price`,
+          );
+          if (rank < 1 || (referencePrice !== null && referencePrice <= 0)) {
+            throw new ApiError(500, "invalid_response", `${signalLabel} is invalid.`);
+          }
+          const outcomes = requiredArray(signal.outcomes, `${signalLabel}.outcomes`);
+          if (outcomes.length > 3) {
+            throw new ApiError(500, "invalid_response", `${signalLabel}.outcomes has too many items.`);
+          }
+          return {
+            id: requiredNonblankString(signal.id, `${signalLabel}.id`),
+            ticker: requiredNonblankString(signal.ticker, `${signalLabel}.ticker`),
+            rank,
+            score: requiredNumber(signal.score, `${signalLabel}.score`),
+            action: requiredEnum(signal.action, `${signalLabel}.action`, SIGNAL_ACTIONS),
+            reasons: decodeNonblankStrings(signal.reasons, `${signalLabel}.reasons`, 50),
+            reference_price: referencePrice,
+            outcomes: outcomes.map((outcome, outcomeIndex) => {
+              const outcomeLabel = `${signalLabel}.outcomes[${outcomeIndex}]`;
+              requiredExactObject(outcome, outcomeLabel, new Set([
+                "horizon", "outcome_session", "return_value", "benchmark_return", "snapshot_id",
+              ]));
+              const horizon = requiredInteger(outcome.horizon, `${outcomeLabel}.horizon`);
+              if (!SIGNAL_HORIZONS.has(horizon)) {
+                throw new ApiError(500, "invalid_response", `${outcomeLabel}.horizon is invalid.`);
+              }
+              return {
+                horizon,
+                outcome_session: requiredNonblankString(
+                  outcome.outcome_session,
+                  `${outcomeLabel}.outcome_session`,
+                ),
+                return_value: requiredNumber(outcome.return_value, `${outcomeLabel}.return_value`),
+                benchmark_return: nullableNumber(
+                  outcome.benchmark_return,
+                  `${outcomeLabel}.benchmark_return`,
+                ),
+                snapshot_id: nullableString(outcome.snapshot_id, `${outcomeLabel}.snapshot_id`),
+              };
+            }),
+          };
+        }),
+      };
+    }),
+  };
+}
+
 function decodeAiResearchHistoryRequest(value: unknown): AiResearchHistoryRequest {
   requiredObject(value, "AI research history request");
   const ticker = requiredString(value.ticker, "AI research history request.ticker");
@@ -1157,8 +1246,17 @@ export class ApiClient {
   createExperiment(name: string) { return this.accepted("/api/v1/research/experiments", { name, mode: this.dataMode }); }
   experimentNotes(id: string, signal?: AbortSignal) { return this.request<{ items: ResearchNote[] }>(`/api/v1/research/experiments/${id}/notes`, { signal }); }
   addExperimentNote(id: string, content: string) { return this.post<ResearchNote>(`/api/v1/research/experiments/${id}/notes`, { content }); }
-  signals(signal?: AbortSignal) { return this.request<{ batches: SignalBatch[] }>(this.modePath("/api/v1/research/signals"), { signal }); }
-  createSignals(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/research/signals", { mode }); }
+  async signals(signal?: AbortSignal): Promise<{ batches: SignalBatch[] }> {
+    return decodeSignalBatches(
+      await this.request<unknown>(this.modePath("/api/v1/research/signals"), { signal }),
+    );
+  }
+  createSignals(mode: DataMode = this.dataMode) {
+    return this.accepted("/api/v1/research/signals", {
+      mode,
+      strategy: "price-baseline-v2",
+    });
+  }
 }
 
 export const apiClient = new ApiClient();

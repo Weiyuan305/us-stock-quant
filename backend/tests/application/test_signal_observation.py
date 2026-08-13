@@ -9,7 +9,10 @@ import pandas as pd
 from sqlalchemy import func, select
 
 from us_stock_quant.application.services import BacktestService
-from us_stock_quant.application.signal_observation import SignalObservationService
+from us_stock_quant.application.signal_observation import (
+    LiveResearchRefreshService,
+    SignalObservationService,
+)
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import membership_frame
@@ -157,3 +160,31 @@ def test_incomplete_ticker_coverage_does_not_count_as_mature_batch(tmp_path: Pat
     assert service.settle_due(DataMode.LIVE) == 5
     backtests = BacktestService(database, data)  # type: ignore[arg-type]
     assert backtests._mature_signal_batches(DataMode.LIVE) == 0
+
+
+def test_live_refresh_runs_screening_settlement_then_signal_generation() -> None:
+    calls: list[str] = []
+    snapshot = SnapshotRef("snapshot", DataMode.LIVE, date(2026, 8, 31), DataState.FRESH)
+
+    class Data:
+        def refresh_live(self, *, years: int) -> SnapshotRef:
+            calls.append(f"refresh:{years}")
+            return snapshot
+
+    class Screenings:
+        def create(self, mode: DataMode) -> None:
+            calls.append(f"screen:{mode.value}")
+
+    class Observations:
+        def settle_due(self, mode: DataMode) -> int:
+            calls.append(f"settle:{mode.value}")
+            return 1
+
+        def generate(self, mode: DataMode) -> str:
+            calls.append(f"generate:{mode.value}")
+            return "signals"
+
+    service = LiveResearchRefreshService(Data(), Screenings(), Observations())
+
+    assert service.run(years=2) == snapshot
+    assert calls == ["refresh:2", "screen:live", "settle:live", "generate:live"]

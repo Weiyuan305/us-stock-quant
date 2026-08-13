@@ -26,7 +26,7 @@ class RunManager:
     def submit(
         self,
         kind: str,
-        operation: Callable[[], str],
+        operation: Callable[[], str | None],
         *,
         request: dict[str, object] | None = None,
     ) -> str:
@@ -54,7 +54,7 @@ class RunManager:
             self.executor.submit(self._execute, run_id, operation)
         return run_id
 
-    def _execute(self, run_id: str, operation: Callable[[], str]) -> None:
+    def _execute(self, run_id: str, operation: Callable[[], str | None]) -> None:
         self._update(run_id, state="running", progress=0.1)
         try:
             result_id = operation()

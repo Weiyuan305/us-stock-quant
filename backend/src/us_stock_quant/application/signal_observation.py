@@ -186,3 +186,17 @@ class SignalObservationService:
         with self.database.session_factory.begin() as session:
             session.add_all(pending)
         return len(pending)
+
+
+class LiveResearchRefreshService:
+    def __init__(self, data: Any, screenings: Any, observations: Any) -> None:
+        self.data = data
+        self.screenings = screenings
+        self.observations = observations
+
+    def run(self, *, years: int = 10):  # type: ignore[no-untyped-def]
+        snapshot = self.data.refresh_live(years=years)
+        self.screenings.create(DataMode.LIVE)
+        self.observations.settle_due(DataMode.LIVE)
+        self.observations.generate(DataMode.LIVE)
+        return snapshot

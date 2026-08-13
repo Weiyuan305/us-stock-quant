@@ -30,12 +30,12 @@ const client = {
     created_at: "2026-08-13T08:00:00Z",
   } satisfies StrategyEvidence),
   signals: async () => ({ batches: [{
-    id: "signals-1", key: "batch-checksum", strategy: "current-multifactor-v1", session: "2026-08-05",
+    id: "signals-1", key: "batch-checksum", strategy: "price-baseline-v2", session: "2026-08-05",
     snapshot_id: "live-snapshot-1", mode: "live", parameters_checksum: "parameters-checksum", created_at: "2026-08-06T00:00:00Z",
-    signals: [{ id: "signal-1", ticker: "AAPL", rank: 1, score: 92, action: "add", reasons: ["动量 95", "质量 91"], outcomes: [
-      { horizon: 1, outcome_session: "2026-08-06", return_value: 0.01 },
-      { horizon: 5, outcome_session: "2026-08-12", return_value: 0.03 },
-      { horizon: 20, outcome_session: "2026-09-03", return_value: 0.08 },
+    signals: [{ id: "signal-1", ticker: "AAPL", rank: 1, score: 92, action: "add", reasons: ["动量 95", "质量 91"], reference_price: 200, outcomes: [
+      { horizon: 1, outcome_session: "2026-08-06", return_value: 0.01, benchmark_return: 0.005, snapshot_id: "live-snapshot-2" },
+      { horizon: 5, outcome_session: "2026-08-12", return_value: 0.03, benchmark_return: 0.01, snapshot_id: "live-snapshot-3" },
+      { horizon: 20, outcome_session: "2026-09-03", return_value: 0.08, benchmark_return: 0.04, snapshot_id: "live-snapshot-4" },
     ] }],
   }] }),
   experiments: async () => ({ items: [{ id: "experiment-1", name: "Price Baseline", git_commit: "abc1234", snapshot_id: "live-snapshot-1", mode: "live", parameters: { cost_bps: 15, target_size: 20 }, metrics, checksum: "experiment-checksum", created_at: "2026-08-06T00:00:00Z" }] }),
@@ -62,6 +62,7 @@ it("shows validation evidence before immutable signals and performance", async (
   expect(screen.getByRole("status", { name: "策略可信度" })).toHaveTextContent("仅研究");
   expect(screen.getByText("研究候选")).toBeInTheDocument();
   expect(screen.getByText("研究记录，不是交易指令")).toBeInTheDocument();
+  expect(screen.getByText("较 SPY +4.00%")).toBeInTheDocument();
   expect(screen.queryByText("买入")).not.toBeInTheDocument();
   for (const label of ["AAPL", "2026-08-05", "live-snapshot-1", "1 日", "5 日", "20 日", "完整性校验", "Git 提交", "开发集", "样本外", "IC", "Rank IC", "ICIR", "基准", "累计交易成本", "退市历史缺失"]) {
     expect(screen.getAllByText(new RegExp(label))[0]).toBeInTheDocument();
@@ -86,7 +87,7 @@ it("runs every research action through the current live client mode", async () =
   render(<ApiProvider client={actionClient}><ResearchPage /></ApiProvider>);
   await screen.findByText("信号日志");
 
-  await user.click(screen.getByRole("button", { name: "生成今日信号" }));
+  await user.click(screen.getByRole("button", { name: "检查月末价格信号" }));
   await waitFor(() => expect(actionClient.createSignals).toHaveBeenCalledWith());
   await user.click(screen.getByRole("button", { name: "运行价格策略 V2" }));
   await waitFor(() => expect(actionClient.createBacktest).toHaveBeenCalledWith());

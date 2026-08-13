@@ -19,6 +19,7 @@ def test_product_write_requests_default_to_live_mode() -> None:
     assert FactorStudyCreateRequest().mode is DataMode.LIVE
     assert ExperimentCreateRequest().mode is DataMode.LIVE
     assert SignalCreateRequest().mode is DataMode.LIVE
+    assert SignalCreateRequest().strategy == "price-baseline-v2"
     assert (
         PortfolioImportRequest(
             name="Live Portfolio",
@@ -114,7 +115,10 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     experiment_run = client.post(
         "/api/v1/research/experiments", json={"name": "Baseline Review", "mode": "demo"}
     )
-    signal_run = client.post("/api/v1/research/signals", json={"mode": "demo"})
+    signal_run = client.post(
+        "/api/v1/research/signals",
+        json={"mode": "demo", "strategy": "current-multifactor-v1"},
+    )
     for response in (factor_run, experiment_run, signal_run):
         assert response.status_code == 202
         assert (

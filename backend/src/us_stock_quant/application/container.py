@@ -29,6 +29,10 @@ from us_stock_quant.application.services import (
     ScreeningService,
     StockService,
 )
+from us_stock_quant.application.signal_observation import (
+    LiveResearchRefreshService,
+    SignalObservationService,
+)
 from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
@@ -88,6 +92,8 @@ class Container:
         news_scheduler: NewsIncrementalScheduler,
         news_repository: NewsRepository,
         news_resources: tuple[object, ...],
+        signal_observations: SignalObservationService,
+        live_research: LiveResearchRefreshService,
     ) -> None:
         self.database = database
         self.data = data
@@ -109,6 +115,8 @@ class Container:
         self.news_scheduler = news_scheduler
         self.news_repository = news_repository
         self.news_resources = news_resources
+        self.signal_observations = signal_observations
+        self.live_research = live_research
 
     @classmethod
     def for_demo(
@@ -162,6 +170,8 @@ class Container:
         )
         screenings = ScreeningService(database, data)
         backtests = BacktestService(database, data)
+        signal_observations = SignalObservationService(database, data)
+        live_research = LiveResearchRefreshService(data, screenings, signal_observations)
         portfolios = PortfolioService(database, data, screenings)
         latest_quotes = LatestQuoteRepository(database)
         alert_repository = MarketAlertRepository(database)
@@ -288,6 +298,8 @@ class Container:
             news_scheduler=news_scheduler,
             news_repository=news_repository,
             news_resources=tuple((*live_news_providers, analyzer)),
+            signal_observations=signal_observations,
+            live_research=live_research,
         )
 
     def unit_of_work(self) -> UnitOfWork:

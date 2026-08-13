@@ -7,6 +7,7 @@ from us_stock_quant.api.schemas import (
     FactorStudyCreateRequest,
     ResearchNoteCreateRequest,
     RunAccepted,
+    SignalBatchesResponse,
     SignalCreateRequest,
     StrategyEvidenceRead,
 )
@@ -96,7 +97,7 @@ def add_experiment_note(
     return note
 
 
-@router.get("/signals")
+@router.get("/signals", response_model=SignalBatchesResponse)
 def signals(
     mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
@@ -109,8 +110,9 @@ def create_signals(
     request: SignalCreateRequest,
     container: Container = Depends(get_container),
 ) -> RunAccepted:
-    return RunAccepted(
-        run_id=container.runs.submit(
-            "signals", lambda: container.research.create_signals(request.mode)
-        )
-    )
+    def operation() -> str | None:
+        if request.strategy == "price-baseline-v2":
+            return container.signal_observations.generate(request.mode)
+        return container.research.create_signals(request.mode)
+
+    return RunAccepted(run_id=container.runs.submit("signals", operation))

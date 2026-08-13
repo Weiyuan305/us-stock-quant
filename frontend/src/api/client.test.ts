@@ -221,6 +221,62 @@ describe("ApiClient", () => {
     });
   });
 
+  it("strictly decodes audited signal prices and benchmark outcomes", async () => {
+    const payload = {
+      batches: [{
+        id: "batch-1",
+        key: "key-1",
+        strategy: "price-baseline-v2",
+        session: "2026-07-31",
+        snapshot_id: "snapshot-july",
+        mode: "live",
+        parameters_checksum: "checksum",
+        created_at: "2026-08-01T00:00:00Z",
+        signals: [{
+          id: "signal-1",
+          ticker: "AAPL",
+          rank: 1,
+          score: 0.9,
+          action: "add",
+          reasons: ["价格策略 V2 月末研究候选"],
+          reference_price: 200,
+          outcomes: [{
+            horizon: 20,
+            outcome_session: "2026-08-28",
+            return_value: 0.08,
+            benchmark_return: 0.04,
+            snapshot_id: "snapshot-august",
+          }],
+        }],
+      }],
+    };
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+    await expect(client.signals()).resolves.toEqual(payload);
+  });
+
+  it("rejects signal responses with unaudited extra fields", async () => {
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse({
+      batches: [{
+        id: "batch-1",
+        key: "key-1",
+        strategy: "price-baseline-v2",
+        session: "2026-07-31",
+        snapshot_id: "snapshot-july",
+        mode: "live",
+        parameters_checksum: "checksum",
+        created_at: "2026-08-01T00:00:00Z",
+        signals: [],
+        raw_payload: "must-not-survive",
+      }],
+    })));
+
+    await expect(client.signals()).rejects.toMatchObject({
+      status: 500,
+      code: "invalid_response",
+    });
+  });
+
   it("decodes provider status and quotes without retaining secret-like fields", async () => {
     const fetcher = vi
       .fn()
@@ -860,7 +916,7 @@ describe("ApiClient", () => {
       { mode: "live" },
       { factor: "momentum", mode: "live" },
       { name: "Live Review", mode: "live" },
-      { mode: "live" },
+      { mode: "live", strategy: "price-baseline-v2" },
     ]);
   });
 

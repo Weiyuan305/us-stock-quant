@@ -1299,6 +1299,8 @@ class ResearchService:
                             "horizon": outcome.horizon,
                             "outcome_session": outcome.outcome_session,
                             "return_value": outcome.return_value,
+                            "benchmark_return": outcome.benchmark_return,
+                            "snapshot_id": outcome.snapshot_id,
                         }
                     )
                 result.append(
@@ -1319,6 +1321,7 @@ class ResearchService:
                                 "score": signal.score,
                                 "action": signal.action,
                                 "reasons": signal.reasons_json,
+                                "reference_price": signal.reference_price,
                                 "outcomes": by_signal.get(signal.id, []),
                             }
                             for signal in signals

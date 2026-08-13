@@ -63,6 +63,7 @@ class ResearchNoteCreateRequest(BaseModel):
 
 class SignalCreateRequest(BaseModel):
     mode: DataMode = DataMode.LIVE
+    strategy: Literal["price-baseline-v2", "current-multifactor-v1"] = "price-baseline-v2"
 
 
 class AiResearchRunRequest(BaseModel):
@@ -185,6 +186,41 @@ class StrategyEvidenceRead(BaseModel):
     checks: list[StrategyEvidenceCheckRead]
     limitations: list[str]
     created_at: datetime | None
+
+
+class SignalOutcomeRead(StrictApiModel):
+    horizon: Literal[1, 5, 20]
+    outcome_session: date
+    return_value: float
+    benchmark_return: float | None
+    snapshot_id: str | None
+
+
+class SignalRead(StrictApiModel):
+    id: str
+    ticker: str
+    rank: int = Field(ge=1)
+    score: float
+    action: Literal["add", "retain", "review", "cash"]
+    reasons: list[str]
+    reference_price: float | None = Field(default=None, gt=0)
+    outcomes: list[SignalOutcomeRead]
+
+
+class SignalBatchRead(StrictApiModel):
+    id: str
+    key: str
+    strategy: Literal["price-baseline-v2", "current-multifactor-v1"]
+    session: date
+    snapshot_id: str
+    mode: DataMode
+    parameters_checksum: str
+    created_at: datetime
+    signals: list[SignalRead]
+
+
+class SignalBatchesResponse(StrictApiModel):
+    batches: list[SignalBatchRead]
 
 
 class NewsSymbolRead(StrictApiModel):
