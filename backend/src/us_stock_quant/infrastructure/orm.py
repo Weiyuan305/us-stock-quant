@@ -5,6 +5,7 @@ from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -89,9 +90,16 @@ class ScreeningORM(Base):
 
 class PortfolioORM(Base):
     __tablename__ = "portfolios"
+    __table_args__ = (
+        CheckConstraint(
+            "cash_balance_cents IS NULL OR cash_balance_cents >= 0",
+            name="ck_portfolio_cash_balance_nonnegative",
+        ),
+    )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(100))
     mode: Mapped[str] = mapped_column(String(8))
+    cash_balance_cents: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 

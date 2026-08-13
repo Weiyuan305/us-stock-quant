@@ -128,10 +128,14 @@ def test_portfolio_import_persists_the_explicit_live_mode(tmp_path: Path) -> Non
             "Live Portfolio",
             [{"ticker": "AAPL", "shares": 1.0, "cost_basis": 300.0}],
             mode=DataMode.LIVE,
+            cash_balance_usd=1250.5,
         )
 
         assert imported["mode"] == "live"
-        assert container.portfolios.default()["mode"] == "live"
+        assert imported["cash_balance_usd"] == 1250.5
+        default = container.portfolios.default()
+        assert default["mode"] == "live"
+        assert default["cash_balance_usd"] == 1250.5
     finally:
         container.close()
 

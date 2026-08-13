@@ -44,6 +44,7 @@
 - Create: `backend/src/us_stock_quant/domain/money.py`
 - Create: `backend/alembic/versions/20260813_0008_portfolio_cash_balance.py`
 - Create: `backend/tests/infrastructure/test_portfolio_cash_migration.py`
+- Create: `backend/tests/domain/test_money.py`
 - Modify: `backend/src/us_stock_quant/infrastructure/orm.py`
 - Modify: `backend/src/us_stock_quant/api/schemas.py`
 - Modify: `backend/src/us_stock_quant/api/routes/portfolio.py`

@@ -27,6 +27,7 @@ def import_portfolio(
             request.name,
             [position.model_dump() for position in request.positions],
             mode=request.mode,
+            cash_balance_usd=request.cash_balance_usd,
         )
     except ValueError as error:
         raise ApiError(422, "validation_error", str(error)) from error

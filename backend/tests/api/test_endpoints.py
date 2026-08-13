@@ -1,4 +1,6 @@
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from us_stock_quant.api.schemas import (
     BacktestCreateRequest,
@@ -27,6 +29,31 @@ def test_product_write_requests_default_to_live_mode() -> None:
         ).mode
         is DataMode.LIVE
     )
+
+
+@pytest.mark.parametrize("value", ["100", True, -0.01, 1.001, 1_000_000_000_000.01])
+def test_portfolio_request_rejects_unsafe_cash_balance(value: object) -> None:
+    with pytest.raises(ValidationError):
+        PortfolioImportRequest(
+            name="Invalid Cash",
+            cash_balance_usd=value,
+            positions=[{"ticker": "AAPL", "shares": 1}],
+        )
+
+
+def test_portfolio_request_distinguishes_missing_cash_from_explicit_zero() -> None:
+    missing = PortfolioImportRequest(
+        name="Missing Cash",
+        positions=[{"ticker": "AAPL", "shares": 1}],
+    )
+    explicit_zero = PortfolioImportRequest(
+        name="Zero Cash",
+        cash_balance_usd=0,
+        positions=[{"ticker": "AAPL", "shares": 1}],
+    )
+
+    assert missing.cash_balance_usd is None
+    assert explicit_zero.cash_balance_usd == 0
 
 
 def test_demo_system_market_screening_and_stock_endpoints(client: TestClient) -> None:
@@ -61,6 +88,7 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
         json={
             "name": "My Research Portfolio",
             "mode": "demo",
+            "cash_balance_usd": 1250.5,
             "positions": [
                 {"ticker": "AAPL", "shares": 10, "cost_basis": 150},
                 {"ticker": "MSFT", "shares": 8, "cost_basis": 300},
@@ -70,14 +98,16 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
     )
     assert imported.status_code == 201
     portfolio_id = imported.json()["id"]
+    assert imported.json()["cash_balance_usd"] == 1250.5
     assert imported.json()["invalid_tickers"] == ["INVALID"]
     assert client.get("/api/v1/portfolio/default").json()["portfolio"] is None
-    assert (
-        client.get("/api/v1/portfolio/default?mode=demo").json()["portfolio"]["id"] == portfolio_id
-    )
+    default_portfolio = client.get("/api/v1/portfolio/default?mode=demo").json()["portfolio"]
+    assert default_portfolio["id"] == portfolio_id
+    assert default_portfolio["cash_balance_usd"] == 1250.5
 
     analysis = client.get(f"/api/v1/portfolio/{portfolio_id}/analysis?mode=demo")
     assert analysis.status_code == 200
+    assert analysis.json()["cash_balance_usd"] == 1250.5
     assert analysis.json()["volatility"] >= 0
     assert analysis.json()["actions"]
     positions = {item["ticker"]: item for item in analysis.json()["positions"]}

@@ -17,6 +17,7 @@ from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.factors import compute_price_factors
 from us_stock_quant.domain.market_regime import MarketRegimeInputs, score_regime
 from us_stock_quant.domain.models import DataMode, DataState, PortfolioAction, SnapshotRef
+from us_stock_quant.domain.money import cents_to_usd, usd_to_cents
 from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
 from us_stock_quant.domain.portfolio import (
     TARGET_POSITION_COUNT,
@@ -473,7 +474,9 @@ class PortfolioService:
         positions: list[dict[str, Any]],
         *,
         mode: DataMode | None = None,
+        cash_balance_usd: object | None = None,
     ) -> dict[str, Any]:
+        cash_balance_cents = usd_to_cents(cash_balance_usd)
         snapshot = self.data.active_snapshot(mode)
         universe = set(self.data.read_frame("universe", snapshot.mode)["ticker"].astype(str))
         valid = [item for item in positions if item["ticker"].upper() in universe]
@@ -490,6 +493,7 @@ class PortfolioService:
                     id=portfolio_id,
                     name=name,
                     mode=snapshot.mode.value,
+                    cash_balance_cents=cash_balance_cents,
                     created_at=now,
                     updated_at=now,
                 )
@@ -509,6 +513,7 @@ class PortfolioService:
             "id": portfolio_id,
             "name": name,
             "mode": snapshot.mode.value,
+            "cash_balance_usd": cents_to_usd(cash_balance_cents),
             "invalid_tickers": invalid,
         }
 
@@ -527,6 +532,7 @@ class PortfolioService:
                 "id": portfolio.id,
                 "name": portfolio.name,
                 "mode": portfolio.mode,
+                "cash_balance_usd": cents_to_usd(portfolio.cash_balance_cents),
                 "positions": [
                     {"ticker": item.ticker, "shares": item.shares, "cost_basis": item.cost_basis}
                     for item in positions
@@ -590,6 +596,7 @@ class PortfolioService:
         )
         return {
             "portfolio_id": portfolio_id,
+            "cash_balance_usd": cents_to_usd(portfolio.cash_balance_cents),
             "snapshot_id": screening["snapshot_id"],
             "mode": analysis_mode.value,
             "session": screening["session"],

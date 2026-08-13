@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.domain.money import validate_cash_balance_usd
 
 
 class RefreshRequest(BaseModel):
@@ -29,8 +31,14 @@ class PositionInput(BaseModel):
 
 class PortfolioImportRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
+    cash_balance_usd: Decimal | None = None
     positions: list[PositionInput] = Field(min_length=1, max_length=200)
     mode: DataMode = DataMode.LIVE
+
+    @field_validator("cash_balance_usd", mode="before")
+    @classmethod
+    def validate_cash_balance(cls, value: object) -> Decimal | None:
+        return validate_cash_balance_usd(value)
 
 
 class BacktestCreateRequest(BaseModel):
