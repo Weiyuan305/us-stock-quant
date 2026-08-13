@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { ApiProvider } from "../../app/ApiProvider";
 import type { ApiClient } from "../../api/client";
 import type { TodayDecision } from "../../api/contracts";
@@ -83,33 +83,93 @@ const decision: TodayDecision = {
     turnover: 0.4,
     cash_weight: 0,
   },
+  rebalance: {
+    portfolio_value: 569.53,
+    price_session: "2026-08-12",
+    price_basis: "latest_adjusted_close" as const,
+    fractional_shares: true,
+    weight_tolerance: 0.005,
+    target_position_count: 20,
+    target_position_weight: 0.05,
+    sector_position_limit: 5,
+    recommended_buy_value: 28.48,
+    recommended_sell_value: 541.05,
+  },
   actions: [
     {
       ticker: "AMZN",
-      action: "review" as const,
-      reason: "outside target",
+      action: "exit" as const,
+      side: "sell" as const,
+      reason: "未进入目标组合，复核退出。",
       rank: 41,
       score: 48.3,
       current_holding: true,
-      target_weight: null,
+      sector: "Consumer Discretionary",
+      current_shares: 1,
+      target_shares: 0,
+      share_delta: -1,
+      current_price: 267.28,
+      current_value: 267.28,
+      target_value: 0,
+      dollar_delta: -267.28,
+      current_weight: 0.4693,
+      target_weight: 0,
+      weight_delta: -0.4693,
+      cost_basis: 247.54,
+      unrealized_return: 0.0797,
+      risk_share: 0.3889,
+      positive_drivers: ["动量 59", "估值 51"],
+      risk_driver: "风险 24",
     },
     {
       ticker: "AAPL",
-      action: "retain" as const,
-      reason: "rank retained",
+      action: "reduce" as const,
+      side: "sell" as const,
+      reason: "当前权重高于模型目标，研究降低仓位。",
       rank: 2,
       score: 71.2,
       current_holding: true,
+      sector: "Information Technology",
+      current_shares: 1,
+      target_shares: 0.0942,
+      share_delta: -0.9058,
+      current_price: 302.25,
+      current_value: 302.25,
+      target_value: 28.48,
+      dollar_delta: -273.77,
+      current_weight: 0.5307,
       target_weight: 0.05,
+      weight_delta: -0.4807,
+      cost_basis: 333.37,
+      unrealized_return: -0.0934,
+      risk_share: 0.6111,
+      positive_drivers: ["动量 79", "质量 78"],
+      risk_driver: "风险 58",
     },
     {
       ticker: "JNJ",
-      action: "add" as const,
-      reason: "target candidate",
+      action: "initiate" as const,
+      side: "buy" as const,
+      reason: "进入目标组合，研究建立仓位。",
       rank: 1,
       score: 75,
       current_holding: false,
+      sector: "Healthcare",
+      current_shares: 0,
+      target_shares: 0.1899,
+      share_delta: 0.1899,
+      current_price: 150,
+      current_value: 0,
+      target_value: 28.48,
+      dollar_delta: 28.48,
+      current_weight: 0,
       target_weight: 0.05,
+      weight_delta: 0.05,
+      cost_basis: null,
+      unrealized_return: null,
+      risk_share: null,
+      positive_drivers: ["风险 82", "估值 77"],
+      risk_driver: "动量 68",
     },
   ],
 };
@@ -156,10 +216,23 @@ it("renders real personalized actions in decision priority order", async () => {
     expect(content.indexOf(labels[index - 1])).toBeLessThan(content.indexOf(labels[index]));
   }
   expect(screen.getByText("AMZN")).toBeInTheDocument();
-  expect(screen.getByText("需要复核")).toBeInTheDocument();
-  expect(screen.getByText("继续保留")).toBeInTheDocument();
-  expect(screen.getByText("新增候选")).toBeInTheDocument();
+  expect(screen.getByText("退出持仓")).toBeInTheDocument();
+  expect(screen.getByText("降低仓位")).toBeInTheDocument();
+  expect(screen.getByText("新建仓位")).toBeInTheDocument();
   expect(content.indexOf("AMZN")).toBeLessThan(content.indexOf("AAPL"));
+  expect(screen.getByText("卖出 1 股")).toBeInTheDocument();
+  expect(screen.getByText("卖出 0.9058 股")).toBeInTheDocument();
+  expect(screen.getByText("买入 0.1899 股")).toBeInTheDocument();
+  expect(screen.getByText("$267.28")).toBeInTheDocument();
+  expect(screen.getByText("$273.77")).toBeInTheDocument();
+  expect(screen.getAllByText("$28.48").length).toBeGreaterThanOrEqual(2);
+  expect(screen.getByText("53.1% → 5.0%")).toBeInTheDocument();
+  expect(screen.getByText("浮亏 9.3%")).toBeInTheDocument();
+  expect(screen.getByText("风险贡献 61.1%")).toBeInTheDocument();
+  expect(screen.getByText(/20 只等权/)).toBeInTheDocument();
+  expect(screen.getByText(/按碎股计算/)).toBeInTheDocument();
+  expect(screen.getByText(/误差不超过 0.5 个百分点不调整/)).toBeInTheDocument();
+  expect(screen.getByText(/基于 2026-08-12/)).toBeInTheDocument();
   expect(screen.queryByText("关注前 20 名候选")).not.toBeInTheDocument();
   expect(screen.getByText(/集中度 55%/)).toBeInTheDocument();
   expect(screen.getByText(/Beta 1.12/)).toBeInTheDocument();
@@ -181,4 +254,29 @@ it("shows an honest import state instead of fake actions without a portfolio", a
     "/portfolio",
   );
   expect(screen.queryByText("关注前 20 名候选")).not.toBeInTheDocument();
+});
+
+it("shows every current holding and lets the user expand the complete rebalance list", async () => {
+  const initiate = decision.actions.find((item) => item.action === "initiate")!;
+  const withMoreCandidates: TodayDecision = {
+    ...decision,
+    actions: [
+      ...decision.actions,
+      { ...initiate, ticker: "UNH", rank: 3 },
+      { ...initiate, ticker: "CSCO", rank: 4 },
+    ],
+  };
+
+  render(<ApiProvider client={makeClient(withMoreCandidates)}><TodayPage /></ApiProvider>);
+
+  expect(await screen.findByText("AMZN")).toBeInTheDocument();
+  expect(screen.getByText("AAPL")).toBeInTheDocument();
+  expect(screen.getAllByText("JNJ").length).toBeGreaterThanOrEqual(2);
+  expect(screen.getByText("UNH")).toBeInTheDocument();
+  expect(screen.queryByText("CSCO")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "查看完整调仓清单（另有 1 项）" }));
+
+  expect(screen.getByText("CSCO")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "收起新增候选" })).toBeInTheDocument();
 });

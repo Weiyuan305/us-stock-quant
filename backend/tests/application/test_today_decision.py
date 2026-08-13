@@ -62,9 +62,33 @@ class Screenings:
             "mode": "live",
             "session": "2026-08-12",
             "rows": [
-                {"ticker": "AAPL", "rank": 2, "total_score": 71.2},
-                {"ticker": "AMZN", "rank": 41, "total_score": 48.3},
-                {"ticker": "JNJ", "rank": 1, "total_score": 75.0},
+                {
+                    "ticker": "AAPL",
+                    "sector": "Information Technology",
+                    "reference_price": 302.25,
+                    "rank": 2,
+                    "total_score": 71.2,
+                    "positive_drivers": ["动量 79", "质量 78"],
+                    "risk_driver": "风险 58",
+                },
+                {
+                    "ticker": "AMZN",
+                    "sector": "Consumer Discretionary",
+                    "reference_price": 267.28,
+                    "rank": 41,
+                    "total_score": 48.3,
+                    "positive_drivers": ["动量 59", "估值 51"],
+                    "risk_driver": "风险 24",
+                },
+                {
+                    "ticker": "JNJ",
+                    "sector": "Health Care",
+                    "reference_price": 150.0,
+                    "rank": 1,
+                    "total_score": 75.0,
+                    "positive_drivers": ["风险 82", "估值 77"],
+                    "risk_driver": "质量 67",
+                },
             ],
         }
 
@@ -84,15 +108,32 @@ class Portfolios:
             "mode": "live",
             "session": "2026-08-12",
             "positions": [
-                {"ticker": "AAPL", "shares": 1, "reference_price": 302.25},
-                {"ticker": "AMZN", "shares": 1, "reference_price": 267.28},
+                {
+                    "ticker": "AAPL",
+                    "shares": 1,
+                    "cost_basis": 333.37,
+                    "reference_price": 302.25,
+                },
+                {
+                    "ticker": "AMZN",
+                    "shares": 1,
+                    "cost_basis": 247.54,
+                    "reference_price": 267.28,
+                },
             ],
+            "weights": {"AAPL": 302.25 / 569.53, "AMZN": 267.28 / 569.53},
+            "risk_contributions": {"AAPL": 0.11, "AMZN": 0.07},
             "volatility": 0.18,
             "beta": 1.12,
             "maximum_drawdown": 0.13,
             "position_concentration": 0.55,
             "turnover": 0.4,
             "cash_weight": 0.0,
+            "target_model": {
+                "target_size": 20,
+                "position_weight": 0.05,
+                "sector_limit": 5,
+            },
             "actions": [
                 {"ticker": "AAPL", "action": "retain", "reason": "rank retained"},
                 {"ticker": "AMZN", "action": "review", "reason": "outside target"},
@@ -146,18 +187,48 @@ def test_today_decision_uses_one_snapshot_and_real_portfolio_actions() -> None:
         "cash_weight": 0.0,
     }
     actions = {item["ticker"]: item for item in result["actions"]}
-    assert actions["AAPL"] == {
-        "ticker": "AAPL",
-        "action": "retain",
-        "reason": "rank retained",
-        "rank": 2,
-        "score": 71.2,
-        "current_holding": True,
-        "target_weight": 0.05,
+    assert actions["AAPL"]["action"] == "reduce"
+    assert actions["AAPL"]["side"] == "sell"
+    assert actions["AAPL"]["current_shares"] == 1
+    assert actions["AAPL"]["current_price"] == 302.25
+    assert actions["AAPL"]["current_value"] == pytest.approx(302.25)
+    assert actions["AAPL"]["current_weight"] == pytest.approx(302.25 / 569.53)
+    assert actions["AAPL"]["target_weight"] == 0.05
+    assert actions["AAPL"]["target_value"] == pytest.approx(28.4765)
+    assert actions["AAPL"]["target_shares"] == pytest.approx(28.4765 / 302.25)
+    assert actions["AAPL"]["share_delta"] == pytest.approx(28.4765 / 302.25 - 1)
+    assert actions["AAPL"]["dollar_delta"] == pytest.approx(28.4765 - 302.25)
+    assert actions["AAPL"]["weight_delta"] == pytest.approx(0.05 - 302.25 / 569.53)
+    assert actions["AAPL"]["unrealized_return"] == pytest.approx(302.25 / 333.37 - 1)
+    assert actions["AAPL"]["risk_share"] == pytest.approx(0.11 / 0.18)
+    assert actions["AAPL"]["positive_drivers"] == ["动量 79", "质量 78"]
+    assert actions["AAPL"]["risk_driver"] == "风险 58"
+
+    assert actions["AMZN"]["action"] == "exit"
+    assert actions["AMZN"]["side"] == "sell"
+    assert actions["AMZN"]["target_weight"] == 0
+    assert actions["AMZN"]["target_shares"] == 0
+    assert actions["AMZN"]["share_delta"] == -1
+    assert actions["AMZN"]["dollar_delta"] == pytest.approx(-267.28)
+
+    assert actions["JNJ"]["action"] == "initiate"
+    assert actions["JNJ"]["side"] == "buy"
+    assert actions["JNJ"]["current_shares"] == 0
+    assert actions["JNJ"]["target_shares"] == pytest.approx(28.4765 / 150)
+    assert actions["JNJ"]["dollar_delta"] == pytest.approx(28.4765)
+
+    assert result["rebalance"] == {
+        "portfolio_value": pytest.approx(569.53),
+        "price_session": "2026-08-12",
+        "price_basis": "latest_adjusted_close",
+        "fractional_shares": True,
+        "weight_tolerance": 0.005,
+        "target_position_count": 20,
+        "target_position_weight": 0.05,
+        "sector_position_limit": 5,
+        "recommended_buy_value": pytest.approx(28.4765),
+        "recommended_sell_value": pytest.approx(273.7735 + 267.28),
     }
-    assert actions["AMZN"]["current_holding"] is True
-    assert actions["AMZN"]["target_weight"] is None
-    assert actions["JNJ"]["current_holding"] is False
 
 
 def test_today_decision_without_portfolio_returns_no_fake_actions() -> None:
@@ -165,6 +236,7 @@ def test_today_decision_without_portfolio_returns_no_fake_actions() -> None:
 
     assert result["portfolio"] is None
     assert result["portfolio_summary"] is None
+    assert result["rebalance"] is None
     assert result["actions"] == []
 
 
@@ -198,3 +270,50 @@ def test_today_decision_holds_the_live_refresh_lock_for_the_complete_read() -> N
 
     assert data.calls == 2
     assert data.lock_held is False
+
+
+def test_today_decision_does_not_turn_a_hold_tolerance_into_a_small_order() -> None:
+    screening = {
+        "rows": [
+            {
+                "ticker": "AAPL",
+                "sector": "Information Technology",
+                "reference_price": 49.0,
+                "rank": 1,
+                "total_score": 80.0,
+                "positive_drivers": ["质量 80"],
+                "risk_driver": "风险 60",
+            }
+        ]
+    }
+    analysis = {
+        "session": "2026-08-12",
+        "positions": [
+            {"ticker": "AAPL", "shares": 1.0, "reference_price": 49.0},
+            {"ticker": "OTHER", "shares": 951.0, "reference_price": 1.0},
+        ],
+        "weights": {"AAPL": 0.049, "OTHER": 0.951},
+        "volatility": 0.2,
+        "risk_contributions": {"AAPL": 0.01, "OTHER": 0.19},
+        "actions": [{"ticker": "AAPL", "action": "retain", "reason": "retained"}],
+        "target_positions": [
+            {
+                "ticker": "AAPL",
+                "sector": "Information Technology",
+                "weight": 0.05,
+                "rank": 1,
+                "score": 80.0,
+            }
+        ],
+        "cash_weight": 0.0,
+        "target_model": {"target_size": 20, "position_weight": 0.05, "sector_limit": 5},
+    }
+
+    actions = TodayDecisionService._actions(screening, analysis)
+    rebalance = TodayDecisionService._rebalance(analysis, actions)
+
+    assert actions[0]["action"] == "hold"
+    assert actions[0]["side"] == "hold"
+    assert actions[0]["dollar_delta"] == pytest.approx(1.0)
+    assert rebalance["recommended_buy_value"] == 0
+    assert rebalance["recommended_sell_value"] == 0

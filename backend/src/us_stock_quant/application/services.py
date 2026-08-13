@@ -18,7 +18,13 @@ from us_stock_quant.domain.factors import compute_price_factors
 from us_stock_quant.domain.market_regime import MarketRegimeInputs, score_regime
 from us_stock_quant.domain.models import DataMode, DataState, PortfolioAction, SnapshotRef
 from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
-from us_stock_quant.domain.portfolio import PortfolioCandidate, build_target_portfolio
+from us_stock_quant.domain.portfolio import (
+    TARGET_POSITION_COUNT,
+    TARGET_POSITION_WEIGHT,
+    TARGET_SECTOR_POSITION_LIMIT,
+    PortfolioCandidate,
+    build_target_portfolio,
+)
 from us_stock_quant.domain.research import analyze_factor
 from us_stock_quant.domain.risk import analyze_return_risk
 from us_stock_quant.domain.screening import run_screening
@@ -608,10 +614,17 @@ class PortfolioService:
             "actions": [jsonable(asdict(item)) for item in plan.actions],
             "target_positions": [jsonable(asdict(item)) for item in plan.positions],
             "cash_weight": plan.cash_weight,
+            "target_model": {
+                "target_size": TARGET_POSITION_COUNT,
+                "position_weight": TARGET_POSITION_WEIGHT,
+                "sector_limit": TARGET_SECTOR_POSITION_LIMIT,
+            },
         }
 
 
 class TodayDecisionService:
+    WEIGHT_TOLERANCE = 0.005
+
     def __init__(
         self,
         data: DataService,
@@ -664,29 +677,173 @@ class TodayDecisionService:
 
     @staticmethod
     def _actions(screening: dict[str, Any], analysis: dict[str, Any]) -> list[dict[str, Any]]:
-        current = {str(position["ticker"]) for position in analysis.get("positions", [])}
+        positions = {
+            str(position["ticker"]): position for position in analysis.get("positions", [])
+        }
+        current = set(positions)
         rows = {str(row["ticker"]): row for row in screening.get("rows", [])}
         targets = {
             str(position["ticker"]): position for position in analysis.get("target_positions", [])
         }
+        weights = {str(ticker): float(weight) for ticker, weight in analysis["weights"].items()}
+        current_values = {
+            ticker: float(position["shares"]) * float(position["reference_price"])
+            for ticker, position in positions.items()
+        }
+        portfolio_value = sum(current_values.values())
+        volatility = float(analysis["volatility"])
+        risk_contributions = analysis.get("risk_contributions", {})
         actions: list[dict[str, Any]] = []
         for item in analysis.get("actions", []):
             ticker = str(item["ticker"])
+            if ticker == "CASH":
+                actions.append(
+                    {
+                        "ticker": ticker,
+                        "action": "cash",
+                        "side": "cash",
+                        "reason": "目标组合未用满 100%，保留未配置资金。",
+                        "rank": None,
+                        "score": None,
+                        "current_holding": False,
+                        "sector": None,
+                        "current_shares": None,
+                        "target_shares": None,
+                        "share_delta": None,
+                        "current_price": None,
+                        "current_value": None,
+                        "target_value": portfolio_value * float(analysis["cash_weight"]),
+                        "dollar_delta": None,
+                        "current_weight": None,
+                        "target_weight": float(analysis["cash_weight"]),
+                        "weight_delta": None,
+                        "cost_basis": None,
+                        "unrealized_return": None,
+                        "risk_share": None,
+                        "positive_drivers": [],
+                        "risk_driver": None,
+                    }
+                )
+                continue
             target = targets.get(ticker)
             row = rows.get(ticker)
             evidence = target or row or {}
+            position = positions.get(ticker)
+            current_shares = float(position["shares"]) if position is not None else 0.0
+            current_price = float(
+                position["reference_price"] if position is not None else row["reference_price"]
+            )
+            current_value = current_values.get(ticker, 0.0)
+            current_weight = weights.get(ticker, 0.0)
+            target_weight = float(target["weight"]) if target is not None else 0.0
+            target_value = portfolio_value * target_weight
+            target_shares = target_value / current_price
+            share_delta = target_shares - current_shares
+            dollar_delta = target_value - current_value
+            weight_delta = target_weight - current_weight
+            if ticker not in current and target_weight > 0:
+                recommendation = "initiate"
+                reason = f"进入受约束目标组合，建议建立 {target_weight:.1%} 目标仓位。"
+            elif ticker in current and target_weight == 0:
+                recommendation = "exit"
+                reason = "未进入受约束目标组合，模型目标权重为 0%，建议复核退出。"
+            elif weight_delta < -TodayDecisionService.WEIGHT_TOLERANCE:
+                recommendation = "reduce"
+                reason = (
+                    f"当前权重 {current_weight:.1%} 高于模型目标 {target_weight:.1%}，"
+                    f"建议降低 {abs(weight_delta):.1%}。"
+                )
+            elif weight_delta > TodayDecisionService.WEIGHT_TOLERANCE:
+                recommendation = "increase"
+                reason = (
+                    f"当前权重 {current_weight:.1%} 低于模型目标 {target_weight:.1%}，"
+                    f"建议增加 {weight_delta:.1%}。"
+                )
+            else:
+                recommendation = "hold"
+                reason = "当前权重已接近模型目标，保持仓位。"
+            side = (
+                "buy"
+                if recommendation in {"increase", "initiate"}
+                else "sell"
+                if recommendation in {"exit", "reduce"}
+                else "hold"
+            )
+            cost_basis = position.get("cost_basis") if position is not None else None
+            unrealized_return = (
+                current_price / float(cost_basis) - 1
+                if cost_basis is not None and float(cost_basis) > 0
+                else None
+            )
+            raw_risk = risk_contributions.get(ticker)
             actions.append(
                 {
                     "ticker": ticker,
-                    "action": item["action"],
-                    "reason": item["reason"],
+                    "action": recommendation,
+                    "side": side,
+                    "reason": reason,
                     "rank": evidence.get("rank"),
                     "score": evidence.get("score", evidence.get("total_score")),
                     "current_holding": ticker in current,
-                    "target_weight": target.get("weight") if target is not None else None,
+                    "sector": evidence.get("sector", row.get("sector") if row else None),
+                    "current_shares": current_shares,
+                    "target_shares": target_shares,
+                    "share_delta": share_delta,
+                    "current_price": current_price,
+                    "current_value": current_value,
+                    "target_value": target_value,
+                    "dollar_delta": dollar_delta,
+                    "current_weight": current_weight,
+                    "target_weight": target_weight,
+                    "weight_delta": weight_delta,
+                    "cost_basis": float(cost_basis) if cost_basis is not None else None,
+                    "unrealized_return": unrealized_return,
+                    "risk_share": (
+                        float(raw_risk) / volatility
+                        if raw_risk is not None and volatility > 0
+                        else None
+                    ),
+                    "positive_drivers": list(row.get("positive_drivers", [])) if row else [],
+                    "risk_driver": row.get("risk_driver") if row else None,
                 }
             )
-        return actions
+        priority = {"exit": 0, "reduce": 1, "increase": 2, "hold": 3, "initiate": 4, "cash": 5}
+        return sorted(
+            actions,
+            key=lambda action: (
+                priority[str(action["action"])],
+                action["rank"] or 9999,
+                action["ticker"],
+            ),
+        )
+
+    @staticmethod
+    def _rebalance(analysis: dict[str, Any], actions: list[dict[str, Any]]) -> dict[str, Any]:
+        positions = analysis["positions"]
+        portfolio_value = sum(
+            float(position["shares"]) * float(position["reference_price"]) for position in positions
+        )
+        model = analysis["target_model"]
+        return {
+            "portfolio_value": portfolio_value,
+            "price_session": str(analysis["session"]),
+            "price_basis": "latest_adjusted_close",
+            "fractional_shares": True,
+            "weight_tolerance": TodayDecisionService.WEIGHT_TOLERANCE,
+            "target_position_count": int(model["target_size"]),
+            "target_position_weight": float(model["position_weight"]),
+            "sector_position_limit": int(model["sector_limit"]),
+            "recommended_buy_value": sum(
+                max(float(action["dollar_delta"]), 0.0)
+                for action in actions
+                if action["dollar_delta"] is not None and action["side"] == "buy"
+            ),
+            "recommended_sell_value": sum(
+                max(-float(action["dollar_delta"]), 0.0)
+                for action in actions
+                if action["dollar_delta"] is not None and action["side"] == "sell"
+            ),
+        }
 
     @staticmethod
     def _portfolio_summary(analysis: dict[str, Any]) -> dict[str, Any]:
@@ -725,6 +882,7 @@ class TodayDecisionService:
                 analysis,
             ):
                 continue
+            actions = self._actions(screening, analysis) if analysis is not None else []
             return {
                 "snapshot_id": before.id,
                 "mode": before.mode.value,
@@ -737,7 +895,8 @@ class TodayDecisionService:
                 "portfolio_summary": (
                     self._portfolio_summary(analysis) if analysis is not None else None
                 ),
-                "actions": self._actions(screening, analysis) if analysis is not None else [],
+                "rebalance": self._rebalance(analysis, actions) if analysis is not None else None,
+                "actions": actions,
             }
         raise StaleDataError(
             "The active snapshot changed while building today's decision.",

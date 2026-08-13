@@ -501,12 +501,41 @@ export interface TodayPortfolioSummary {
 
 export interface TodayAction {
   ticker: string;
-  action: "add" | "retain" | "review" | "cash";
+  action: "exit" | "reduce" | "increase" | "hold" | "initiate" | "cash";
+  side: "buy" | "sell" | "hold" | "cash";
   reason: string;
   rank: number | null;
   score: number | null;
   current_holding: boolean;
-  target_weight: number | null;
+  sector: string | null;
+  current_shares: number | null;
+  target_shares: number | null;
+  share_delta: number | null;
+  current_price: number | null;
+  current_value: number | null;
+  target_value: number | null;
+  dollar_delta: number | null;
+  current_weight: number | null;
+  target_weight: number;
+  weight_delta: number | null;
+  cost_basis: number | null;
+  unrealized_return: number | null;
+  risk_share: number | null;
+  positive_drivers: string[];
+  risk_driver: string | null;
+}
+
+export interface TodayRebalance {
+  portfolio_value: number;
+  price_session: string;
+  price_basis: "latest_adjusted_close";
+  fractional_shares: boolean;
+  weight_tolerance: number;
+  target_position_count: number;
+  target_position_weight: number;
+  sector_position_limit: number;
+  recommended_buy_value: number;
+  recommended_sell_value: number;
 }
 
 export interface TodayDecision {
@@ -519,6 +548,7 @@ export interface TodayDecision {
   screening: Screening;
   portfolio: TodayPortfolio | null;
   portfolio_summary: TodayPortfolioSummary | null;
+  rebalance: TodayRebalance | null;
   actions: TodayAction[];
 }
 

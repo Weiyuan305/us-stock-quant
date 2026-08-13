@@ -6,6 +6,11 @@ from dataclasses import dataclass
 from us_stock_quant.domain.errors import DomainValidationError
 from us_stock_quant.domain.models import PortfolioAction
 
+TARGET_POSITION_COUNT = 20
+TARGET_RETAIN_RANK = 30
+TARGET_POSITION_WEIGHT = 0.05
+TARGET_SECTOR_POSITION_LIMIT = 5
+
 
 @dataclass(frozen=True, slots=True)
 class PortfolioCandidate:
@@ -44,10 +49,10 @@ def build_target_portfolio(
     candidates: list[PortfolioCandidate],
     current_tickers: set[str],
     *,
-    target_size: int = 20,
-    retain_rank: int = 30,
-    position_weight: float = 0.05,
-    sector_limit: int = 5,
+    target_size: int = TARGET_POSITION_COUNT,
+    retain_rank: int = TARGET_RETAIN_RANK,
+    position_weight: float = TARGET_POSITION_WEIGHT,
+    sector_limit: int = TARGET_SECTOR_POSITION_LIMIT,
 ) -> PortfolioPlan:
     if target_size * position_weight > 1.0 + 1e-12:
         raise DomainValidationError("target weights would require leverage")
