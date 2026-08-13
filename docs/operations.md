@@ -77,7 +77,20 @@ PYTHONPATH=backend/src backend/.venv/bin/python -m pytest \
 make live
 ```
 
-新参考只生成新快照，不能改写既有快照或策略证据。即使成员文件校验通过，Yahoo 缺失退市价格仍会把证据保持在 `research_only`。SEC 点时事实链和自动闭合 1/5/20 日 LIVE 信号结果属于后续独立实现，不得用当前基本面或手填结果代替。
+新参考只生成新快照，不能改写既有快照或策略证据。即使成员文件校验通过，Yahoo 缺失退市价格仍会把证据保持在 `research_only`。自动闭合 1/5/20 日 LIVE 信号结果已经实现；SEC 点时事实链仍属于后续独立实现，不得用当前基本面或手填结果代替。
+
+`make live`、`refresh-live` CLI 和网页的 LIVE 数据刷新复用同一完整流程：成功提升快照后生成筛选，结算已到期观察结果，并仅在最新完成交易日是美股交易月末时生成一个 Price Baseline V2 批次。非月末没有新批次是正常结果；页面按钮“检查月末价格信号”也只执行相同幂等检查。不要为了让日记非空而切换 demo、修改系统日期或手填结果。
+
+运行一次完整刷新后可安全检查证据数量，不读取密钥：
+
+```bash
+sqlite3 runtime/quant.sqlite3 \
+  "SELECT strategy, mode, COUNT(*) FROM signal_batches GROUP BY strategy, mode;"
+sqlite3 runtime/quant.sqlite3 \
+  "SELECT horizon, COUNT(*) FROM signal_outcomes GROUP BY horizon ORDER BY horizon;"
+```
+
+每个自然月最多产生一个 LIVE 观察批次；第 20 个批次还需再经过 20 个真实交易日才成熟。因此 20 批门槛通常至少需要约 20 个月。达到门槛后重新运行 Price Baseline V2 回测以生成引用最新成熟计数的新证据；不得直接修改旧 `strategy_evidence`。缺价格的标的不会被当作已成熟，数据库中的信号和结果禁止 UPDATE/DELETE。
 
 系统没有券商订单表、订单服务或下单 API。所有状态都只是研究证据；面向客户、私募或真实资金前，还要完成数据许可、模型验证、模拟观察、合规和独立人工审批。
 

@@ -46,7 +46,7 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
 
 `current-multifactor-v2` 服务当前截面筛选，使用动量、质量、估值和风险；它不是历史回测结果。`price-baseline-v2` 只使用当时可得的价格、成交量和版本化历史成员，负责验证时间顺序、双基准、成本与样本外表现。两者不能用同一个“分数”或绩效状态互相背书。
 
-V2 回测完成后，应用把 `blocked`、`unvalidated`、`research_only`、`paper_ready` 之一连同检查与限制写入 SQLite。硬性失败阻断运行；缺少退市价格或成熟 LIVE 信号结果只允许研究；`paper_ready` 也只允许进入模拟观察。SEC 点时基本面和自动 1/5/20 日信号结果闭合仍是后续子系统。架构中没有订单仓储、券商执行端口或下单 API，策略状态不会触发交易。
+V2 回测完成后，应用把 `blocked`、`unvalidated`、`research_only`、`paper_ready` 之一连同检查与限制写入 SQLite。硬性失败阻断运行；缺少退市价格或成熟 LIVE 信号结果只允许研究；`paper_ready` 也只允许进入模拟观察。`LiveResearchRefreshService` 在成功提升 LIVE 快照后依次生成筛选、结算已到期的 1/5/20 日信号结果，并在交易月末幂等生成一个 `price-baseline-v2` 观察批次；信号基准价、结果、SPY 同期收益和结算快照只追加且不可修改。SEC 点时基本面仍是后续独立子系统。架构中没有订单仓储、券商执行端口或下单 API，策略状态不会触发交易。
 
 ## 两条数据时间线
 

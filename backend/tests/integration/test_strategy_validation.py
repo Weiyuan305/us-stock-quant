@@ -4,13 +4,14 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
-from sqlalchemy import inspect
+from sqlalchemy import func, inspect, select
 
 from us_stock_quant.api.routes import ROUTERS
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
+from us_stock_quant.infrastructure.orm import SignalOutcomeORM
 from us_stock_quant.infrastructure.repositories import UnitOfWork
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
@@ -121,7 +122,16 @@ def test_live_strategy_stays_research_only_when_delisted_price_coverage_is_incom
         assert evidence["mode"] == "live"
         assert evidence["status"] == "research_only"
         assert checks["universe_coverage"]["state"] == "limited"
+        assert checks["signal_outcomes"]["state"] == "limited"
         assert "缺少价格历史" in checks["universe_coverage"]["message"]
+
+        # The fixture ends on a normal trading day, so the observation workflow
+        # must not invent a month-end signal or any future 1/5/20-session return.
+        assert container.signal_observations.generate(DataMode.LIVE) is None
+        assert container.signal_observations.settle_due(DataMode.LIVE) == 0
+        assert container.research.signals(DataMode.LIVE) == []
+        with container.database.session_factory() as session:
+            assert session.scalar(select(func.count()).select_from(SignalOutcomeORM)) == 0
 
         table_names = set(inspect(container.database.engine).get_table_names())
         route_paths = {route.path for router in ROUTERS for route in router.routes}

@@ -130,7 +130,9 @@ test("@desktop strategy evidence keeps the live price strategy research-only", a
   await expect(evidence).toContainText("仅研究");
   await expect(evidence).toContainText("证据状态不代表未来收益，也不是实盘资格");
   await expect(page.getByText("研究记录，不是交易指令")).toBeVisible();
-  await expect(page.getByText("研究候选").first()).toBeVisible();
+  await expect(page.getByRole("heading", { name: "还没有价格策略信号批次" })).toBeVisible();
+  await expect(page.getByText("每月最后一个完成交易日刷新后", { exact: false })).toBeVisible();
+  await expect(page.getByText("研究候选").first()).toHaveCount(0);
   await expect(page.getByText("demo-snapshot", { exact: false })).toHaveCount(0);
   await expect(page.getByText("可实盘", { exact: false })).toHaveCount(0);
   await expect(page.getByText("自动下单", { exact: false })).toHaveCount(0);
