@@ -70,6 +70,107 @@ it("imports editable positions and explains portfolio risk without trading contr
   expect(screen.queryByRole("button", { name: /交易|下单|买入|卖出/ })).not.toBeInTheDocument();
 });
 
+it("saves an external holding, shows its real sync stage, and unlocks editing", async () => {
+  const user = userEvent.setup();
+  const client = {
+    defaultPortfolio: async () => ({ portfolio: null }),
+    importPortfolio: async () => ({
+      id: "portfolio-intc",
+      name: "我的组合",
+      mode: "live",
+      cash_balance_usd: null,
+      invalid_tickers: [],
+      sync_run_id: "run-intc",
+      sync_state: "queued",
+      position_statuses: [
+        { ticker: "INTC", sync_state: "queued", analysis_origin: "holding_overlay" },
+      ],
+    }),
+    holdingSync: async () => ({
+      portfolio_id: "portfolio-intc",
+      run_id: "run-intc",
+      state: "running",
+      items: [
+        {
+          ticker: "INTC",
+          stage: "validating",
+          state: "running",
+          sources: {},
+          data_as_of: null,
+          last_success_at: null,
+          error: null,
+        },
+      ],
+    }),
+    retryHoldingSync: async () => ({ run_id: "run-intc", state: "queued" }),
+    portfolioAnalysis: async () => new Promise(() => undefined),
+    providerStatus: async () => ({ usage_tier: "personal_research", generated_at: "now", providers: [] }),
+    quotes: async () => ({ quotes: [], generated_at: "now" }),
+    alerts: async () => ({ alerts: [] }),
+  } as unknown as ApiClient;
+  render(<ApiProvider client={client}><PortfolioPage /></ApiProvider>);
+
+  await user.type(await screen.findByLabelText("第 1 行股票代码"), "INTC");
+  await user.type(screen.getByLabelText("第 1 行持有数量"), "10");
+  await user.click(screen.getByRole("button", { name: "保存并分析" }));
+
+  expect(await screen.findByText("验证代码")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "保存并分析" })).toBeEnabled();
+});
+
+it("labels an ineligible external holding for review without a zero-dollar exit", async () => {
+  const reviewAnalysis = {
+    ...analysis,
+    positions: [
+      {
+        ticker: "INTC",
+        shares: 10,
+        cost_basis: 22,
+        reference_price: 24,
+        sector: "Technology",
+        analysis_origin: "holding_overlay",
+        sync_state: "partial",
+        factor_evidence: { factor_coverage: 0.5, shadow_rank: null },
+        data_coverage: {
+          sessions: 253,
+          first_session: "2025-08-13",
+          last_session: "2026-08-13",
+        },
+      },
+    ],
+    weights: { INTC: 1 },
+    actions: [{ ticker: "INTC", action: "review", reason: "factor coverage is limited" }],
+    unavailable_positions: [],
+  };
+  const client = {
+    defaultPortfolio: async () => ({
+      portfolio: {
+        id: "portfolio-intc",
+        name: "我的组合",
+        mode: "live",
+        cash_balance_usd: null,
+        positions: [{ ticker: "INTC", shares: 10, cost_basis: 22 }],
+      },
+    }),
+    portfolioAnalysis: async () => reviewAnalysis,
+    holdingSync: async () => ({
+      portfolio_id: "portfolio-intc",
+      run_id: "run-intc",
+      state: "partial",
+      items: [],
+    }),
+    providerStatus: async () => ({ usage_tier: "personal_research", generated_at: "now", providers: [] }),
+    quotes: async () => ({ quotes: [], generated_at: "now" }),
+    alerts: async () => ({ alerts: [] }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><PortfolioPage /></ApiProvider>);
+
+  expect(await screen.findByText("专项复核")).toBeInTheDocument();
+  expect(screen.getByText("持仓专项分析")).toBeInTheDocument();
+  expect(screen.queryByText(/目标 \$0|建议清仓/)).not.toBeInTheDocument();
+});
+
 const closedQuote: RealtimeQuote = {
   ticker: "AAPL",
   price: 308.26,

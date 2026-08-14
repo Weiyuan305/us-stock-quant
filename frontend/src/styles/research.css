@@ -375,6 +375,31 @@
 .portfolio-actions p { margin: 0; color: var(--ink-secondary); font-size: .8rem; }
 .compliance-note { margin: 18px 0 0; color: var(--ink-tertiary); font-size: .76rem; }
 
+.holding-sync-live { display: grid; gap: 8px; }
+.holding-sync-live > p { margin: 0; color: var(--ink-secondary); }
+.holding-sync-item {
+  display: grid;
+  grid-template-columns: minmax(160px, .7fr) minmax(220px, 1fr) auto;
+  gap: 18px;
+  align-items: center;
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-muted);
+}
+.holding-sync-primary, .holding-sync-evidence { display: grid; gap: 3px; min-width: 0; }
+.holding-sync-primary strong { font-size: .92rem; }
+.holding-sync-primary span, .holding-sync-evidence { color: var(--ink-secondary); font-size: .74rem; }
+.holding-sync-evidence span, .holding-sync-evidence time { overflow-wrap: anywhere; }
+.holding-sync-item.state-ready { border-left: 3px solid var(--success); }
+.holding-sync-item.state-partial { border-left: 3px solid var(--warning); }
+.holding-sync-item.state-failed { border-left: 3px solid var(--danger); }
+.holding-sync-retry { min-height: 44px; margin: 0; }
+.holding-unavailable-list { display: grid; gap: 8px; margin-top: 14px; }
+.holding-unavailable-list article { padding: 14px; border-radius: var(--radius-small); background: var(--surface-muted); }
+.holding-unavailable-list p { margin: 4px 0 0; color: var(--ink-secondary); font-size: .8rem; }
+.portfolio-actions article > small { color: var(--accent); font-size: .68rem; }
+
 .research-heading {
   display: grid;
   grid-template-columns: 1fr minmax(220px, .35fr);
@@ -542,6 +567,9 @@
   .live-portfolio-list article > span:nth-last-child(-n + 2) { grid-row: auto; }
   .screenshot-import-placeholder { grid-template-columns: 48px minmax(0, 1fr); }
   .screenshot-import-placeholder button { grid-column: 1 / -1; width: 100%; }
+  .holding-sync-item { grid-template-columns: 1fr auto; gap: 10px; }
+  .holding-sync-evidence { grid-column: 1 / -1; grid-row: 2; }
+  .holding-sync-retry { grid-column: 2; grid-row: 1; }
 }
 
 @media (max-width: 430px) {
@@ -559,6 +587,9 @@
   .table-import-actions > * { width: 100%; }
   .portfolio-actions article { grid-template-columns: auto 1fr; }
   .portfolio-actions p { grid-column: 1 / -1; }
+  .holding-sync-item { grid-template-columns: minmax(0, 1fr); }
+  .holding-sync-evidence, .holding-sync-retry { grid-column: 1; grid-row: auto; }
+  .holding-sync-retry { width: 100%; }
   .integrity-strip,
   .credibility-grid { grid-template-columns: 1fr; }
   .factor-metric-table { overflow-x: auto; }

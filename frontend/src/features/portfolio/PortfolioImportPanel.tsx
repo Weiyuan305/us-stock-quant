@@ -185,7 +185,7 @@ export function PortfolioImportPanel({
         </div>
       )}
       <button className="primary-button" type="button" disabled={submitting} onClick={submit}>
-        {submitting ? "正在分析…" : "保存并分析"}
+        {submitting ? "正在保存…" : "保存并分析"}
       </button>
     </section>
   );

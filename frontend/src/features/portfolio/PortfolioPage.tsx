@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   PortfolioAnalysis,
   PortfolioInput,
@@ -11,7 +11,10 @@ import { CorrelationMatrix } from "../../components/CorrelationMatrix";
 import { MetricTile } from "../../components/MetricTile";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
 import { useRemote } from "../../api/useRemote";
+import { useHoldingSync } from "../../api/useHoldingSync";
+import { ApiError } from "../../api/client";
 import { PortfolioImportPanel } from "./PortfolioImportPanel";
+import { HoldingSyncPanel } from "./HoldingSyncPanel";
 
 function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -84,18 +87,64 @@ export function PortfolioPage() {
   const initial = useCallback(async (signal: AbortSignal) => {
     const response = await api.defaultPortfolio(signal);
     const portfolio = response.portfolio as (PortfolioInput & { id?: string }) | null;
-    const analysis = portfolio?.id ? await api.portfolioAnalysis(portfolio.id, signal) : null;
-    return { portfolio, analysis };
+    return { portfolio };
   }, [api]);
   const remote = useRemote(initial, [initial]);
   const [analysis, setAnalysis] = useState<PortfolioAnalysis | null>(null);
+  const [analysisLoading, setAnalysisLoading] = useState(false);
   const [messages, setMessages] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [portfolioId, setPortfolioId] = useState<string | null>(null);
+  const [showSync, setShowSync] = useState(false);
+  const analysisRequest = useRef<AbortController | null>(null);
+  const refreshedSyncKey = useRef<string | null>(null);
+  const sync = useHoldingSync(portfolioId);
+
+  const loadAnalysis = useCallback(async (id: string) => {
+    analysisRequest.current?.abort();
+    const controller = new AbortController();
+    analysisRequest.current = controller;
+    setAnalysisLoading(true);
+    try {
+      const next = await api.portfolioAnalysis(id, controller.signal);
+      if (!controller.signal.aborted) setAnalysis(next);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof ApiError && error.code === "portfolio_data_not_ready") {
+        setAnalysis(null);
+        return;
+      }
+      setMessages((current) => [
+        ...current.filter((message) => message !== "组合分析暂时不可用。"),
+        "组合分析暂时不可用。",
+      ]);
+    } finally {
+      if (analysisRequest.current === controller) setAnalysisLoading(false);
+    }
+  }, [api]);
 
   useEffect(() => {
     if (!remote.data) return;
-    setAnalysis(remote.data.analysis);
-  }, [remote.data]);
+    const id = remote.data.portfolio?.id ?? null;
+    setPortfolioId(id);
+    if (id) void loadAnalysis(id);
+    return () => analysisRequest.current?.abort();
+  }, [loadAnalysis, remote.data]);
+
+  useEffect(() => {
+    if (!sync.status) return;
+    setShowSync(true);
+    const usable = sync.status.items.some(
+      (item) => item.state === "ready" || item.state === "partial",
+    );
+    const key = `${sync.status.run_id ?? "none"}:${sync.status.state}:${sync.status.items
+      .map((item) => `${item.ticker}:${item.state}:${item.data_as_of ?? ""}`)
+      .join("|")}`;
+    if (usable && key !== refreshedSyncKey.current) {
+      refreshedSyncKey.current = key;
+      void loadAnalysis(sync.status.portfolio_id);
+    }
+  }, [loadAnalysis, sync.status]);
   const realtime = useQuotes(analysis?.positions.map((position) => position.ticker) ?? []);
 
   const submit = async (input: PortfolioInput) => {
@@ -103,11 +152,15 @@ export function PortfolioPage() {
     setMessages([]);
     try {
       const imported = await api.importPortfolio(input);
-      const next = await api.portfolioAnalysis(imported.id);
-      setAnalysis(next);
+      analysisRequest.current?.abort();
+      setAnalysis(null);
+      setPortfolioId(imported.id);
+      setShowSync(imported.sync_state === "queued");
+      refreshedSyncKey.current = null;
       setMessages(imported.invalid_tickers.length
         ? [`未识别代码：${imported.invalid_tickers.join("、")}。这些行未进入分析。`]
         : []);
+      void loadAnalysis(imported.id);
     } catch (error) {
       setMessages([error instanceof Error ? error.message : "组合分析失败。"]);
     } finally {
@@ -131,7 +184,23 @@ export function PortfolioPage() {
         onSubmit={submit}
       />
 
-      {analysis ? <PortfolioDiagnostics analysis={analysis} quotes={realtime.quotes} /> : <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>}
+      {showSync || sync.status ? (
+        <HoldingSyncPanel
+          status={sync.status}
+          loading={sync.loading}
+          retrying={sync.retrying}
+          error={sync.error}
+          onRetry={sync.retry}
+        />
+      ) : null}
+
+      {analysis ? (
+        <PortfolioDiagnostics analysis={analysis} quotes={realtime.quotes} />
+      ) : analysisLoading ? (
+        <LoadingState label="正在生成持仓诊断" />
+      ) : (
+        <section className="empty-workspace"><p className="section-kicker">READY WHEN YOU ARE</p><h2>导入后生成组合诊断</h2><p>你会看到波动率、Beta、回撤、集中度、相关性以及研究层面的建议动作。</p></section>
+      )}
     </main>
   );
 }
@@ -186,7 +255,22 @@ function PortfolioDiagnostics({
 
     <section className="priority-section" aria-labelledby="actions-heading">
       <div className="section-heading"><div><p className="section-kicker">03 · PLAN</p><h2 id="actions-heading">建议动作</h2></div><div className="turnover-callout"><span>预计换手</span><strong>{percentage(analysis.turnover)}</strong></div></div>
-      <div className="portfolio-actions">{analysis.actions.slice(0, 20).map((item) => <article key={`${item.ticker}-${item.action}`}><span className={`action-tag action-${item.action}`}>{item.action.toUpperCase()}</span><strong>{item.ticker}</strong><p>{item.reason}</p></article>)}</div>
+      <div className="portfolio-actions">{analysis.actions.slice(0, 20).map((item) => {
+        const position = analysis.positions.find((candidate) => candidate.ticker === item.ticker);
+        const overlay = position?.analysis_origin === "holding_overlay";
+        return <article key={`${item.ticker}-${item.action}`}>
+          <span className={`action-tag action-${item.action}`}>{item.action === "review" ? "专项复核" : item.action.toUpperCase()}</span>
+          <strong>{item.ticker}</strong>
+          {overlay ? <small>持仓专项分析</small> : null}
+          <p>{item.reason}</p>
+        </article>;
+      })}</div>
+      {(analysis.unavailable_positions ?? []).length ? <div className="holding-unavailable-list">
+        {(analysis.unavailable_positions ?? []).map((item) => <article key={item.ticker}>
+          <strong>{item.ticker} 尚未进入数值分析</strong>
+          <p>状态：{item.sync_state} · 原因：{item.reason_code}</p>
+        </article>)}
+      </div> : null}
       <p className="compliance-note">这是研究层面的目标组合比较，不构成投资建议，也不会执行下单。</p>
     </section>
   </>;
