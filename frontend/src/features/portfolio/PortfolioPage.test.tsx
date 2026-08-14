@@ -72,6 +72,7 @@ it("imports editable positions and explains portfolio risk without trading contr
 
 it("saves an external holding, shows its real sync stage, and unlocks editing", async () => {
   const user = userEvent.setup();
+  let analysisCalls = 0;
   const client = {
     defaultPortfolio: async () => ({ portfolio: null }),
     importPortfolio: async () => ({
@@ -103,7 +104,10 @@ it("saves an external holding, shows its real sync stage, and unlocks editing", 
       ],
     }),
     retryHoldingSync: async () => ({ run_id: "run-intc", state: "queued" }),
-    portfolioAnalysis: async () => new Promise(() => undefined),
+    portfolioAnalysis: async () => {
+      analysisCalls += 1;
+      return new Promise(() => undefined);
+    },
     providerStatus: async () => ({ usage_tier: "personal_research", generated_at: "now", providers: [] }),
     quotes: async () => ({ quotes: [], generated_at: "now" }),
     alerts: async () => ({ alerts: [] }),
@@ -116,6 +120,7 @@ it("saves an external holding, shows its real sync stage, and unlocks editing", 
 
   expect(await screen.findByText("验证代码")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "保存并分析" })).toBeEnabled();
+  expect(analysisCalls).toBe(0);
 });
 
 it("labels an ineligible external holding for review without a zero-dollar exit", async () => {

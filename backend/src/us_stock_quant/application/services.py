@@ -754,7 +754,11 @@ class PortfolioService:
                     "sector": inputs.sectors[position.ticker],
                     "analysis_origin": inputs.origins[position.ticker],
                     "sync_state": inputs.sync_states[position.ticker],
-                    "factor_evidence": inputs.factor_evidence[position.ticker],
+                    "factor_evidence": (
+                        None
+                        if inputs.factor_evidence[position.ticker] is None
+                        else jsonable(dict(inputs.factor_evidence[position.ticker] or {}))
+                    ),
                     "data_coverage": {
                         "sessions": len(histories[position.ticker]),
                         "first_session": str(histories[position.ticker].iloc[0]["session"]),

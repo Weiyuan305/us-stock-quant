@@ -71,6 +71,10 @@ from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
+from us_stock_quant.testing.e2e_holding_provider import (
+    E2EHoldingDataProvider,
+    E2EHoldingNewsProvider,
+)
 
 
 class Container:
@@ -190,11 +194,19 @@ class Container:
             if settings.massive_api_key is not None
             else None
         )
-        holding_provider = HoldingDataProvider(
-            NasdaqUniverseProvider(),
-            YahooProvider(),
-            massive_history=massive_history,
-            fundamental_provider=sec_provider,
+        e2e_holdings = os.environ.get("NORTHSTAR_E2E_HOLDINGS") == "1"
+        holding_provider = (
+            E2EHoldingDataProvider(
+                data,
+                fail_first=os.environ.get("NORTHSTAR_E2E_HOLDING_FAIL_ONCE") == "1",
+            )
+            if e2e_holdings
+            else HoldingDataProvider(
+                NasdaqUniverseProvider(),
+                YahooProvider(),
+                massive_history=massive_history,
+                fundamental_provider=sec_provider,
+            )
         )
         portfolios = PortfolioService(
             database,
@@ -250,25 +262,28 @@ class Container:
         demo_news = DemoNewsProvider(root / "data" / "demo" / "news.json")
         live_news_providers: list[object] = []
         alpaca_news = None
-        if settings.alpaca_api_key is not None and settings.alpaca_secret_key is not None:
+        if e2e_holdings:
+            live_news_providers.append(E2EHoldingNewsProvider())
+        elif settings.alpaca_api_key is not None and settings.alpaca_secret_key is not None:
             alpaca_news = AlpacaNewsProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
             live_news_providers.append(alpaca_news)
-        if settings.sec_user_agent is not None:
+        if not e2e_holdings and settings.sec_user_agent is not None:
             live_news_providers.append(SecNewsProvider(settings.sec_user_agent))
-        if settings.finnhub_api_key is not None:
+        if not e2e_holdings and settings.finnhub_api_key is not None:
             live_news_providers.append(FinnhubNewsProvider(settings.finnhub_api_key))
-        if settings.marketaux_api_token is not None:
+        if not e2e_holdings and settings.marketaux_api_token is not None:
             live_news_providers.append(MarketauxNewsProvider(settings.marketaux_api_token))
-        if settings.alpha_vantage_api_key is not None:
+        if not e2e_holdings and settings.alpha_vantage_api_key is not None:
             live_news_providers.append(AlphaVantageNewsProvider(settings.alpha_vantage_api_key))
-        live_news_providers.extend(
-            (
-                GdeltNewsProvider(),
-                YahooNewsProvider(),
-                FederalReserveNewsProvider(),
-                OpenFdaNewsProvider(),
+        if not e2e_holdings:
+            live_news_providers.extend(
+                (
+                    GdeltNewsProvider(),
+                    YahooNewsProvider(),
+                    FederalReserveNewsProvider(),
+                    OpenFdaNewsProvider(),
+                )
             )
-        )
         news_registry = NewsProviderRegistry(live_news_providers)  # type: ignore[arg-type]
         news_universes = NewsUniverseService(
             screenings,

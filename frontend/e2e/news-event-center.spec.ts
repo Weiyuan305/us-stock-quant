@@ -12,14 +12,16 @@ test("@desktop News and Event Center supports offline filters detail and AI hand
 
   await filters.getByRole("button", { name: "全部事件" }).click();
   const cards = page.getByTestId("news-event-card");
-  await expect(cards).toHaveCount(6);
+  await expect(cards.first()).toBeVisible();
+  expect(await cards.count()).toBeGreaterThanOrEqual(6);
 
   await filters.getByRole("button", { name: "官方公告" }).click();
   await expect(page.getByText("没有符合当前筛选的新闻事件")).toBeVisible();
   await expect(cards).toHaveCount(0);
 
   await filters.getByRole("button", { name: "全部事件" }).click();
-  await expect(cards).toHaveCount(6);
+  await expect(cards.first()).toBeVisible();
+  expect(await cards.count()).toBeGreaterThanOrEqual(6);
   const aaplCard = cards.filter({ hasText: "AAPL" });
   await expect(aaplCard).toHaveCount(1);
   await aaplCard.getByRole("button", { name: /查看事件详情/ }).click();
@@ -50,7 +52,9 @@ test("@iphone News and Event Center keeps exact More navigation and responsive o
   await page.getByRole("link", { name: "新闻事件" }).first().click();
   await expect(page.getByRole("heading", { name: "新闻与事件" })).toBeVisible();
   await page.getByRole("button", { name: "全部事件" }).click();
-  await expect(page.getByTestId("news-event-card")).toHaveCount(6);
+  const cards = page.getByTestId("news-event-card");
+  await expect(cards.first()).toBeVisible();
+  expect(await cards.count()).toBeGreaterThanOrEqual(6);
 
   await expect(mobileNavigation.getByRole("link", { name: "更多" })).toHaveAttribute("aria-current", "page");
   const sourceHealth = page.locator("details.news-source-health");

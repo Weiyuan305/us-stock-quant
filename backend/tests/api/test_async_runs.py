@@ -137,6 +137,7 @@ def test_lifespan_start_failure_still_stops_started_resources(monkeypatch, tmp_p
             calls.append(f"{self.name}.stop")
 
     fake = SimpleNamespace(
+        recover_startup=lambda: calls.append("holding.recover"),
         data=SimpleNamespace(ensure_demo=lambda: calls.append("data.ensure_demo")),
         screenings=SimpleNamespace(create=lambda _mode: calls.append("screenings.create")),
         news=SimpleNamespace(refresh=lambda **_kwargs: calls.append("news.refresh")),
@@ -172,6 +173,7 @@ def test_lifespan_auto_seed_and_shutdown_order_is_exact(monkeypatch, tmp_path) -
             calls.append(f"{self.name}.stop")
 
     fake = SimpleNamespace(
+        recover_startup=lambda: calls.append("holding.recover"),
         data=SimpleNamespace(ensure_demo=lambda: calls.append("data.ensure_demo")),
         screenings=SimpleNamespace(create=lambda _mode: calls.append("screenings.create")),
         news=SimpleNamespace(refresh=lambda **_kwargs: calls.append("news.refresh")),
@@ -189,6 +191,7 @@ def test_lifespan_auto_seed_and_shutdown_order_is_exact(monkeypatch, tmp_path) -
         pass
 
     assert calls == [
+        "holding.recover",
         "data.ensure_demo",
         "screenings.create",
         "news.refresh",

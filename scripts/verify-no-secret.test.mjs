@@ -21,6 +21,24 @@ test("detects configured values without returning the secret text", async () => 
   }
 });
 
+test("detects a configured Massive key through the default environment list", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-massive-secret-"));
+  const fixture = path.join(directory, "provider.log");
+  const secret = "massive-test-provider-value-123456";
+  const previous = process.env.MASSIVE_API_KEY;
+  process.env.MASSIVE_API_KEY = secret;
+  await writeFile(fixture, `provider=${secret}\n`);
+  try {
+    const findings = await scanPaths([fixture]);
+    assert.deepEqual(findings, [fixture]);
+    assert.equal(findings.join("\n").includes(secret), false);
+  } finally {
+    if (previous === undefined) delete process.env.MASSIVE_API_KEY;
+    else process.env.MASSIVE_API_KEY = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("allows the documented example environment file", async () => {
   const findings = await scanPaths([path.resolve(".env.example")]);
   assert.deepEqual(findings, []);

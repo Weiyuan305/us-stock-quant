@@ -18,7 +18,7 @@ export default defineConfig({
   ],
   webServer: [
     {
-      command: "PYTHONPATH=src .venv/bin/python -m us_stock_quant.testing.e2e_seed --runtime ../runtime/e2e-live --project-root .. && PYTHONPATH=src NORTHSTAR_E2E_QUOTES=1 NEWS_BACKGROUND_ENABLED=false .venv/bin/python -m us_stock_quant.cli --runtime ../runtime/e2e-live serve --host 127.0.0.1 --port 8011",
+      command: "PYTHONPATH=src .venv/bin/python -m us_stock_quant.testing.e2e_seed --runtime ../runtime/e2e-live --project-root .. && PYTHONPATH=src NORTHSTAR_E2E_QUOTES=1 NORTHSTAR_E2E_HOLDINGS=1 NORTHSTAR_E2E_HOLDING_FAIL_ONCE=1 NEWS_BACKGROUND_ENABLED=false .venv/bin/python -m us_stock_quant.cli --runtime ../runtime/e2e-live serve --host 127.0.0.1 --port 8011",
       cwd: "../backend",
       url: "http://127.0.0.1:8011/api/v1/health",
       reuseExistingServer: false,

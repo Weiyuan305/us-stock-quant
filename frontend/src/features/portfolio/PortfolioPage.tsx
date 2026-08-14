@@ -98,7 +98,7 @@ export function PortfolioPage() {
   const [showSync, setShowSync] = useState(false);
   const analysisRequest = useRef<AbortController | null>(null);
   const refreshedSyncKey = useRef<string | null>(null);
-  const sync = useHoldingSync(portfolioId);
+  const sync = useHoldingSync(showSync ? portfolioId : null);
 
   const loadAnalysis = useCallback(async (id: string) => {
     analysisRequest.current?.abort();
@@ -107,11 +107,17 @@ export function PortfolioPage() {
     setAnalysisLoading(true);
     try {
       const next = await api.portfolioAnalysis(id, controller.signal);
-      if (!controller.signal.aborted) setAnalysis(next);
+      if (!controller.signal.aborted) {
+        setAnalysis(next);
+        if (next.positions.some((position) => position.analysis_origin === "holding_overlay")) {
+          setShowSync(true);
+        }
+      }
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof ApiError && error.code === "portfolio_data_not_ready") {
         setAnalysis(null);
+        setShowSync(true);
         return;
       }
       setMessages((current) => [
@@ -132,7 +138,7 @@ export function PortfolioPage() {
   }, [loadAnalysis, remote.data]);
 
   useEffect(() => {
-    if (!sync.status) return;
+    if (!sync.status || sync.status.portfolio_id !== portfolioId) return;
     setShowSync(true);
     const usable = sync.status.items.some(
       (item) => item.state === "ready" || item.state === "partial",
@@ -160,7 +166,7 @@ export function PortfolioPage() {
       setMessages(imported.invalid_tickers.length
         ? [`未识别代码：${imported.invalid_tickers.join("、")}。这些行未进入分析。`]
         : []);
-      void loadAnalysis(imported.id);
+      if (imported.sync_state !== "queued") void loadAnalysis(imported.id);
     } catch (error) {
       setMessages([error instanceof Error ? error.message : "组合分析失败。"]);
     } finally {
