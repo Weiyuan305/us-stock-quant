@@ -208,7 +208,7 @@ function evidenceTimeline(
       referenceId: evidence.snapshot_id,
     });
   }
-  return entries.toSorted((left, right) => left.occurredAt.localeCompare(right.occurredAt));
+  return [...entries].sort((left, right) => left.occurredAt.localeCompare(right.occurredAt));
 }
 
 export function buildAgentResearchModel(input: AgentResearchInput): AgentResearchModel {
