@@ -23,6 +23,39 @@
   padding-bottom: 20px;
 }
 
+.research-view-tabs {
+  display: flex;
+  gap: 28px;
+  border-bottom: 1px solid var(--border);
+}
+
+.research-view-tabs button {
+  position: relative;
+  min-height: 48px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink-tertiary);
+  font: inherit;
+  font-size: .76rem;
+  font-weight: 680;
+  cursor: pointer;
+}
+
+.research-view-tabs button::after {
+  position: absolute;
+  right: 0;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  background: transparent;
+  content: "";
+}
+
+.research-view-tabs button[aria-selected="true"] { color: var(--ink); }
+.research-view-tabs button[aria-selected="true"]::after { background: var(--accent); }
+.research-view-tabs button:focus-visible { outline: 3px solid var(--accent-soft); outline-offset: 4px; }
+
 .import-card,
 .research-section {
   scroll-margin-top: 88px;

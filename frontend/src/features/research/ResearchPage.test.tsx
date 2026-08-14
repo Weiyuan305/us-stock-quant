@@ -53,6 +53,7 @@ it("shows validation evidence before immutable signals and performance", async (
   const user = userEvent.setup();
   render(<ApiProvider client={client}><ResearchPage /></ApiProvider>);
 
+  await user.click(await screen.findByRole("tab", { name: "研究记录" }));
   await screen.findByText("信号日志");
   const content = document.body.textContent ?? "";
   const labels = ["策略可信度", "信号日志", "实验账本", "因子实验室"];
@@ -85,6 +86,7 @@ it("runs every research action through the current live client mode", async () =
     createExperiment: vi.fn(async () => undefined),
   } as unknown as ApiClient;
   render(<ApiProvider client={actionClient}><ResearchPage /></ApiProvider>);
+  await user.click(await screen.findByRole("tab", { name: "研究记录" }));
   await screen.findByText("信号日志");
 
   await user.click(screen.getByRole("button", { name: "检查月末价格信号" }));
@@ -112,6 +114,7 @@ it("disables the V2 backtest action when a hard evidence prerequisite is blocked
 
   render(<ApiProvider client={blockedClient}><ResearchPage /></ApiProvider>);
 
+  await userEvent.setup().click(await screen.findByRole("tab", { name: "研究记录" }));
   expect(await screen.findByRole("button", { name: "运行价格策略 V2" })).toBeDisabled();
 });
 
@@ -125,6 +128,55 @@ it("does not display retained demo research records in the live product", async 
   } as unknown as ApiClient;
   render(<ApiProvider client={retainedDemoClient}><ResearchPage /></ApiProvider>);
 
+  await userEvent.setup().click(await screen.findByRole("tab", { name: "研究记录" }));
   await screen.findByText("信号日志");
   expect(screen.queryByText("demo-snapshot-1")).not.toBeInTheDocument();
+});
+
+it("opens Agent research by default and preserves the existing research record tab", async () => {
+  const user = userEvent.setup();
+  render(<ApiProvider client={client}><ResearchPage /></ApiProvider>);
+
+  const agentTab = await screen.findByRole("tab", { name: "Agent 研究" });
+  expect(agentTab).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByRole("heading", { name: "先在影子里证明，再进入真实决策。" })).toBeInTheDocument();
+  expect(screen.queryByText("信号日志")).not.toBeInTheDocument();
+
+  await user.click(screen.getByRole("tab", { name: "研究记录" }));
+  expect(await screen.findByText("信号日志")).toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "先在影子里证明，再进入真实决策。" })).not.toBeInTheDocument();
+});
+
+it("runs the LIVE backtest and factor study before reloading the observatory", async () => {
+  const user = userEvent.setup();
+  const preflightClient = {
+    ...client,
+    createBacktest: vi.fn(async () => ({ id: "run-backtest", kind: "backtest", state: "succeeded", progress: 1, result_id: "backtest-1", error: null })),
+    createFactorStudy: vi.fn(async () => ({ id: "run-factor", kind: "factor_study", state: "succeeded", progress: 1, result_id: "factor-1", error: null })),
+  } as unknown as ApiClient;
+  render(<ApiProvider client={preflightClient}><ResearchPage /></ApiProvider>);
+
+  await user.click(await screen.findByRole("button", { name: "运行研究前置检查" }));
+  await waitFor(() => expect(preflightClient.createBacktest).toHaveBeenCalledWith());
+  expect(preflightClient.createFactorStudy).toHaveBeenCalledWith("momentum");
+});
+
+it("uses only the evidence-matching backtest equity in the observatory", async () => {
+  const mismatchedClient = {
+    ...client,
+    backtests: async () => ({
+      items: [
+        { ...(await client.backtests()).items[0], id: "backtest-stale", snapshot_id: "live-snapshot-stale", created_at: "2026-08-14T00:00:00Z" },
+        ...(await client.backtests()).items,
+      ],
+    }),
+    backtestEquity: vi.fn(async (id: string) => ({
+      points: id === "backtest-1" ? (await client.backtestEquity(id)).points : [],
+    })),
+  } as unknown as ApiClient;
+  render(<ApiProvider client={mismatchedClient}><ResearchPage /></ApiProvider>);
+
+  await screen.findByText("price-baseline-v2");
+  expect(mismatchedClient.backtestEquity).toHaveBeenCalledWith("backtest-1", expect.any(AbortSignal));
+  expect(mismatchedClient.backtestEquity).not.toHaveBeenCalledWith("backtest-stale", expect.anything());
 });
