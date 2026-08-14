@@ -89,7 +89,9 @@ class YahooProvider:
                 )
                 rows.append(self.map_history(ticker, raw))
         except Exception as error:
-            raise ProviderError(f"Yahoo price request failed: {error}", retryable=True) from error
+            raise ProviderError(
+                "Yahoo price request failed", category="network", retryable=True
+            ) from error
         return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
 
     def fundamentals(self, tickers: list[str]) -> pd.DataFrame:
@@ -99,7 +101,9 @@ class YahooProvider:
                 info = yf.Ticker(ticker.replace("-", ".")).info
             except Exception as error:
                 raise ProviderError(
-                    f"Yahoo fundamentals request failed: {error}", retryable=True
+                    "Yahoo fundamentals request failed",
+                    category="network",
+                    retryable=True,
                 ) from error
             rows.append(
                 {

@@ -1,0 +1,29 @@
+{
+  "ticker": "INTC",
+  "queryCount": 2,
+  "resultsCount": 2,
+  "adjusted": true,
+  "results": [
+    {
+      "v": 22000000,
+      "o": 22.0,
+      "c": 22.5,
+      "h": 22.8,
+      "l": 21.8,
+      "t": 1786507200000,
+      "n": 120000
+    },
+    {
+      "v": 24000000,
+      "o": 22.6,
+      "c": 23.0,
+      "h": 23.2,
+      "l": 22.4,
+      "t": 1786593600000,
+      "n": 130000
+    }
+  ],
+  "status": "OK",
+  "request_id": "fixture-request",
+  "count": 2
+}
