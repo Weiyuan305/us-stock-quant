@@ -154,6 +154,32 @@ def test_source_item_and_event_version_are_idempotent(
     assert news_repository.add_event_version(event_record) is False
 
 
+def test_recent_ticker_evidence_returns_only_bounded_safe_fields(
+    news_repository: NewsRepository,
+    source_record: SourceItemRecord,
+    event_record: EventVersionRecord,
+) -> None:
+    news_repository.add_source_item(source_record)
+    news_repository.add_event_version(event_record)
+
+    result = news_repository.recent_ticker_evidence("aapl", mode=DataMode.LIVE, limit=3)
+
+    assert result == (
+        {
+            "id": "event-1",
+            "title": "Apple files an 8-K",
+            "event_type": "sec_filing",
+            "importance": "high",
+            "published_at": NOW,
+            "match_basis": "cik",
+            "sources": ["SEC"],
+            "source_count": 1,
+        },
+    )
+    assert "excerpt" not in result[0]
+    assert "url" not in result[0]
+
+
 def test_mode_reads_exclude_a_cluster_mixed_across_versions(
     news_repository: NewsRepository,
     source_record: SourceItemRecord,

@@ -301,6 +301,15 @@ def test_overlay_review_never_becomes_a_zero_weight_exit() -> None:
             "cost_basis": 22,
             "reference_price": 25,
             "analysis_origin": "holding_overlay",
+            "sync_state": "ready",
+            "factor_evidence": {
+                "eligible": False,
+                "factor_coverage": 0.6,
+                "shadow_score": None,
+                "shadow_rank": None,
+                "reason_codes": ["low_factor_coverage"],
+            },
+            "data_coverage": {"sessions": 253, "last_session": "2026-08-12"},
         }
     ]
     analysis["actions"] = [
@@ -311,31 +320,62 @@ def test_overlay_review_never_becomes_a_zero_weight_exit() -> None:
 
     actions = TodayDecisionService._actions({"rows": []}, analysis)
 
-    assert actions == [
+    assert len(actions) == 1
+    action = actions[0]
+    assert action["ticker"] == "INTC"
+    assert action["action"] == "review"
+    assert action["side"] == "hold"
+    assert action["current_value"] == 250.0
+    assert action["current_weight"] == 1.0
+    assert action["analysis_origin"] == "holding_overlay"
+    assert action["factor_coverage"] == 0.6
+    assert action["reason_codes"] == ["low_factor_coverage"]
+    assert action["reference_session"] == "2026-08-12"
+    for field in (
+        "target_shares",
+        "share_delta",
+        "target_value",
+        "dollar_delta",
+        "target_weight",
+        "weight_delta",
+    ):
+        assert action[field] is None
+
+
+def test_pending_overlay_is_visible_in_today_unavailable_positions() -> None:
+    class PendingPortfolios(Portfolios):
+        def analysis(self, portfolio_id: str, *, mode: DataMode) -> dict[str, object]:
+            result = super().analysis(portfolio_id, mode=mode)
+            result["unavailable_positions"] = [
+                {
+                    "ticker": "INTC",
+                    "sync_state": "running",
+                    "reason_code": "holding_data_pending",
+                }
+            ]
+            return result
+
+    portfolio = {
+        "id": "portfolio-1",
+        "name": "我的组合",
+        "mode": "live",
+        "cash_balance_usd": None,
+        "positions": [{"ticker": "AAPL", "shares": 1}],
+    }
+    today = TodayDecisionService(
+        Data(),
+        Market(),
+        Screenings(),
+        PendingPortfolios(portfolio),
+    )  # type: ignore[arg-type]
+
+    result = today.get(DataMode.LIVE)
+
+    assert result["unavailable_positions"] == [
         {
             "ticker": "INTC",
-            "action": "review",
-            "side": "hold",
-            "reason": "证据不足，保留当前仓位并建议人工复核。",
-            "rank": None,
-            "score": None,
-            "current_holding": True,
-            "sector": None,
-            "current_shares": 10.0,
-            "target_shares": None,
-            "share_delta": None,
-            "current_price": 25.0,
-            "current_value": 250.0,
-            "target_value": None,
-            "dollar_delta": None,
-            "current_weight": 1.0,
-            "target_weight": None,
-            "weight_delta": None,
-            "cost_basis": 22.0,
-            "unrealized_return": 25 / 22 - 1,
-            "risk_share": 0.1 / 0.18,
-            "positive_drivers": [],
-            "risk_driver": None,
+            "sync_state": "running",
+            "reason_code": "holding_data_pending",
         }
     ]
 

@@ -64,6 +64,7 @@ from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
 from .data_coordinator import DailySnapshotCoordinator
 from .holding_analysis import HoldingAnalysisService, PortfolioDataNotReadyError
+from .holding_decisions import HoldingDecisionBuilder
 
 
 def jsonable(value: Any) -> Any:
@@ -770,11 +771,14 @@ class TodayDecisionService:
         market: MarketService,
         screenings: ScreeningService,
         portfolios: PortfolioService,
+        *,
+        news_repository=None,  # type: ignore[no-untyped-def]
     ) -> None:
         self.data = data
         self.market = market
         self.screenings = screenings
         self.portfolios = portfolios
+        self.holding_decisions = HoldingDecisionBuilder(news_repository)
 
     @staticmethod
     def _is_consistent(
@@ -825,7 +829,12 @@ class TodayDecisionService:
         return holdings_value, planning_cash, holdings_value + planning_cash
 
     @staticmethod
-    def _actions(screening: dict[str, Any], analysis: dict[str, Any]) -> list[dict[str, Any]]:
+    def _actions(
+        screening: dict[str, Any],
+        analysis: dict[str, Any],
+        holding_decisions: HoldingDecisionBuilder | None = None,
+    ) -> list[dict[str, Any]]:
+        overlay_builder = holding_decisions or HoldingDecisionBuilder()
         positions = {
             str(position["ticker"]): position for position in analysis.get("positions", [])
         }
@@ -883,50 +892,21 @@ class TodayDecisionService:
             )
             current_value = current_values.get(ticker, 0.0)
             current_weight = current_value / account_value if account_value > 0 else 0.0
-            overlay_review = (
-                item.get("action") == PortfolioAction.REVIEW.value
-                and position is not None
-                and position.get("analysis_origin") == "holding_overlay"
-                and target is None
+            overlay_position = (
+                position is not None and position.get("analysis_origin") == "holding_overlay"
             )
-            if overlay_review:
-                cost_basis = position.get("cost_basis")
-                raw_risk = risk_contributions.get(ticker)
-                factor = position.get("factor_evidence") or {}
+            if overlay_position:
+                mode = DataMode(str(analysis.get("mode", DataMode.LIVE.value)))
                 actions.append(
-                    {
-                        "ticker": ticker,
-                        "action": "review",
-                        "side": "hold",
-                        "reason": "证据不足，保留当前仓位并建议人工复核。",
-                        "rank": factor.get("shadow_rank"),
-                        "score": factor.get("shadow_score"),
-                        "current_holding": True,
-                        "sector": position.get("sector"),
-                        "current_shares": current_shares,
-                        "target_shares": None,
-                        "share_delta": None,
-                        "current_price": current_price,
-                        "current_value": current_value,
-                        "target_value": None,
-                        "dollar_delta": None,
-                        "current_weight": current_weight,
-                        "target_weight": None,
-                        "weight_delta": None,
-                        "cost_basis": (float(cost_basis) if cost_basis is not None else None),
-                        "unrealized_return": (
-                            current_price / float(cost_basis) - 1
-                            if cost_basis is not None and float(cost_basis) > 0
-                            else None
-                        ),
-                        "risk_share": (
-                            float(raw_risk) / volatility
-                            if raw_risk is not None and volatility > 0
-                            else None
-                        ),
-                        "positive_drivers": [],
-                        "risk_driver": None,
-                    }
+                    overlay_builder.build(
+                        position,
+                        target=target,
+                        account_value=account_value,
+                        volatility=volatility,
+                        risk_contribution=risk_contributions.get(ticker),
+                        news=overlay_builder.recent_news(ticker, mode),
+                        weight_tolerance=TodayDecisionService.WEIGHT_TOLERANCE,
+                    )
                 )
                 continue
             target_weight = float(target["weight"]) if target is not None else 0.0
@@ -1108,7 +1088,11 @@ class TodayDecisionService:
                 analysis,
             ):
                 continue
-            actions = self._actions(screening, analysis) if analysis is not None else []
+            actions = (
+                self._actions(screening, analysis, self.holding_decisions)
+                if analysis is not None
+                else []
+            )
             return {
                 "snapshot_id": before.id,
                 "mode": before.mode.value,
@@ -1123,6 +1107,9 @@ class TodayDecisionService:
                 ),
                 "rebalance": self._rebalance(analysis, actions) if analysis is not None else None,
                 "actions": actions,
+                "unavailable_positions": (
+                    list(analysis.get("unavailable_positions", [])) if analysis is not None else []
+                ),
             }
         raise StaleDataError(
             "The active snapshot changed while building today's decision.",

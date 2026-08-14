@@ -1635,6 +1635,36 @@ class NewsRepository:
             NewsEventQuery(symbol=_ticker(ticker), mode=mode), limit=limit, cursor=cursor
         )
 
+    def recent_ticker_evidence(
+        self,
+        ticker: str,
+        *,
+        mode: DataMode,
+        limit: int = 3,
+    ) -> tuple[dict[str, Any], ...]:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
+            raise ValueError("news evidence limit is invalid")
+        records = self.list_events(
+            NewsEventQuery(symbol=_ticker(ticker), mode=DataMode(mode)),
+            limit=limit,
+        ).items
+        result: list[dict[str, Any]] = []
+        for record in records:
+            symbol = next(item for item in record.event.symbols if item.ticker == _ticker(ticker))
+            result.append(
+                {
+                    "id": record.event.id,
+                    "title": record.event.title,
+                    "event_type": record.event.event_type.value,
+                    "importance": record.event.importance.value,
+                    "published_at": record.event.published_at,
+                    "match_basis": symbol.match_basis,
+                    "sources": sorted({source.source_name for source in record.sources}),
+                    "source_count": len(record.sources),
+                }
+            )
+        return tuple(result)
+
     def brief_candidates(
         self, *, mode: DataMode, as_of: datetime, limit: int
     ) -> tuple[NewsEventRecord, ...]:
