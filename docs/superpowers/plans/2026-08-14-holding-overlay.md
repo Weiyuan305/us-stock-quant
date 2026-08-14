@@ -250,7 +250,7 @@ class MassiveHistoryProvider:
     URL = "https://api.massive.com/v2/aggs/ticker/{ticker}/range/1/day/{start}/{end}"
 ```
 
-Use `Authorization: Bearer`, `adjusted=true`, `sort=asc`, `limit=50000`, 30-second timeout, no redirects, 16 MiB response limit, same-scheme/same-host `next_url`, strict OHLC/volume/session mapping, and fixed ProviderError categories for authentication, license, rate limit, network, unavailable, and schema change.
+Use a bearer authorization header, `adjusted=true`, `sort=asc`, `limit=50000`, 30-second timeout, no redirects, 16 MiB response limit, same-scheme/same-host `next_url`, strict OHLC/volume/session mapping, and fixed ProviderError categories for authentication, license, rate limit, network, unavailable, and schema change.
 
 - [ ] **Step 4: Implement the identity/history/fundamental cascade**
 

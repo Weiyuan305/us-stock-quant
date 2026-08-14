@@ -18,6 +18,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -112,6 +113,153 @@ class PositionORM(Base):
     ticker: Mapped[str] = mapped_column(String(16))
     shares: Mapped[float] = mapped_column(Float)
     cost_basis: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class HoldingInstrumentORM(Base):
+    __tablename__ = "holding_instruments"
+    __table_args__ = (
+        CheckConstraint(
+            "listing_state IN ('active', 'inactive', 'unknown')",
+            name="ck_holding_instrument_listing_state",
+        ),
+    )
+    ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    exchange: Mapped[str] = mapped_column(String(120))
+    sector: Mapped[str] = mapped_column(String(120))
+    cik: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    listing_state: Mapped[str] = mapped_column(String(16))
+    identity_source: Mapped[str] = mapped_column(String(40))
+    validated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class HoldingDataSnapshotORM(Base):
+    __tablename__ = "holding_data_snapshots"
+    __table_args__ = (
+        UniqueConstraint("ticker", "checksum", name="uq_holding_snapshot_ticker_checksum"),
+        CheckConstraint("first_session <= last_session", name="ck_holding_snapshot_session_order"),
+        Index(
+            "uq_holding_snapshot_active_ticker",
+            "ticker",
+            unique=True,
+            sqlite_where=text("active = 1"),
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ticker: Mapped[str] = mapped_column(
+        ForeignKey("holding_instruments.ticker", ondelete="RESTRICT"), index=True
+    )
+    checksum: Mapped[str] = mapped_column(String(64))
+    first_session: Mapped[date] = mapped_column(Date)
+    last_session: Mapped[date] = mapped_column(Date)
+    sources_json: Mapped[dict[str, str]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class HoldingBarORM(Base):
+    __tablename__ = "holding_bars"
+    __table_args__ = (
+        UniqueConstraint("snapshot_id", "ticker", "session", name="uq_holding_bar_session"),
+        CheckConstraint(
+            "open > 0 AND high > 0 AND low > 0 AND close > 0 "
+            "AND adjustment_factor > 0 AND adjusted_open > 0 "
+            "AND adjusted_high > 0 AND adjusted_low > 0 AND adjusted_close > 0 "
+            "AND volume >= 0",
+            name="ck_holding_bar_values",
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("holding_data_snapshots.id", ondelete="CASCADE"), index=True
+    )
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    session: Mapped[date] = mapped_column(Date)
+    open: Mapped[float] = mapped_column(Float)
+    high: Mapped[float] = mapped_column(Float)
+    low: Mapped[float] = mapped_column(Float)
+    close: Mapped[float] = mapped_column(Float)
+    adjustment_factor: Mapped[float] = mapped_column(Float)
+    adjusted_open: Mapped[float] = mapped_column(Float)
+    adjusted_high: Mapped[float] = mapped_column(Float)
+    adjusted_low: Mapped[float] = mapped_column(Float)
+    adjusted_close: Mapped[float] = mapped_column(Float)
+    volume: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(String(40))
+    fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class HoldingFundamentalORM(Base):
+    __tablename__ = "holding_fundamentals"
+    __table_args__ = (
+        CheckConstraint(
+            "factor_coverage >= 0 AND factor_coverage <= 1",
+            name="ck_holding_fundamental_coverage",
+        ),
+    )
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("holding_data_snapshots.id", ondelete="CASCADE"), primary_key=True
+    )
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    available_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    return_on_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    net_margin: Mapped[float | None] = mapped_column(Float, nullable=True)
+    free_cash_flow_margin: Mapped[float | None] = mapped_column(Float, nullable=True)
+    debt_to_equity: Mapped[float | None] = mapped_column(Float, nullable=True)
+    earnings_yield: Mapped[float | None] = mapped_column(Float, nullable=True)
+    free_cash_flow_yield: Mapped[float | None] = mapped_column(Float, nullable=True)
+    factor_coverage: Mapped[float] = mapped_column(Float)
+    provider: Mapped[str] = mapped_column(String(40))
+
+
+class PortfolioHoldingSyncORM(Base):
+    __tablename__ = "portfolio_holding_syncs"
+    __table_args__ = (
+        UniqueConstraint("portfolio_id", "ticker", name="uq_portfolio_holding_sync"),
+        CheckConstraint(
+            "stage IN ('validating', 'prices', 'fundamentals', 'news', 'decision', 'complete')",
+            name="ck_portfolio_holding_sync_stage",
+        ),
+        CheckConstraint(
+            "state IN ('queued', 'running', 'ready', 'partial', 'failed')",
+            name="ck_portfolio_holding_sync_state",
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    portfolio_id: Mapped[str] = mapped_column(
+        ForeignKey("portfolios.id", ondelete="CASCADE"), index=True
+    )
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    stage: Mapped[str] = mapped_column(String(24))
+    state: Mapped[str] = mapped_column(String(16))
+    role_status_json: Mapped[dict[str, str]] = mapped_column(JSON)
+    safe_error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class HoldingFactorSnapshotORM(Base):
+    __tablename__ = "holding_factor_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "base_snapshot_id",
+            "ticker",
+            "holding_checksum",
+            name="uq_holding_factor_evidence",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    base_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    ticker: Mapped[str] = mapped_column(
+        ForeignKey("holding_instruments.ticker", ondelete="RESTRICT"), index=True
+    )
+    holding_checksum: Mapped[str] = mapped_column(String(64))
+    evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class LatestQuoteORM(Base):

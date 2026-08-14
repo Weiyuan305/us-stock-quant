@@ -24,6 +24,9 @@ IMMUTABLE_TABLES = (
     "news_ai_analyses",
     "news_event_reviews",
     "news_provider_run_items",
+    "holding_bars",
+    "holding_fundamentals",
+    "holding_factor_snapshots",
 )
 
 _NEWS_UNIVERSE_TABLE = "news_universe_snapshots"
@@ -99,8 +102,10 @@ def _create_table_immutable_triggers(connection: Connection, table: str) -> None
 
 
 def _create_immutable_triggers(connection: Connection) -> None:
+    existing_tables = set(inspect(connection).get_table_names())
     for table in IMMUTABLE_TABLES:
-        _create_table_immutable_triggers(connection, table)
+        if table in existing_tables:
+            _create_table_immutable_triggers(connection, table)
 
 
 def _unsupported_news_universe_schema(reason: str) -> RuntimeError:

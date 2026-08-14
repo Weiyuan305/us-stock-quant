@@ -35,6 +35,15 @@ def downgrade() -> None:
     columns = {column["name"] for column in sa.inspect(op.get_bind()).get_columns("portfolios")}
     if "cash_balance_cents" in columns:
         bind = op.get_bind()
+        positions = (
+            bind.execute(
+                sa.text(
+                    "SELECT id, portfolio_id, ticker, shares, cost_basis FROM positions ORDER BY id"
+                )
+            )
+            .mappings()
+            .all()
+        )
         bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
         try:
             with op.batch_alter_table("portfolios", recreate="always") as batch:
@@ -43,5 +52,14 @@ def downgrade() -> None:
                     type_="check",
                 )
                 batch.drop_column("cash_balance_cents")
+            for position in positions:
+                bind.execute(
+                    sa.text(
+                        "INSERT OR IGNORE INTO positions "
+                        "(id, portfolio_id, ticker, shares, cost_basis) "
+                        "VALUES (:id, :portfolio_id, :ticker, :shares, :cost_basis)"
+                    ),
+                    dict(position),
+                )
         finally:
             bind.exec_driver_sql("PRAGMA foreign_keys=ON")
