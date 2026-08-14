@@ -15,9 +15,13 @@ import type {
   Experiment,
   FactorStudy,
   HealthResponse,
+  HoldingSyncStage,
+  HoldingSyncState,
   MarketOverview,
   PortfolioAnalysis,
+  PortfolioHoldingSync,
   PortfolioInput,
+  PortfolioImportResult,
   PriceBar,
   ProviderHealth,
   ProviderStatusResponse,
@@ -49,6 +53,7 @@ import type {
   NewsVersionSummary,
   ResearchNote,
   Run,
+  SafeHoldingError,
   Screening,
   ScreeningRow,
   SignalBatch,
@@ -146,6 +151,45 @@ function nullableNumber(value: unknown, label: string): number | null {
 }
 
 const DATA_MODES = new Set<DataMode>(["demo", "live"]);
+const HOLDING_SYNC_STAGES = new Set<HoldingSyncStage>([
+  "validating",
+  "prices",
+  "fundamentals",
+  "news",
+  "decision",
+  "complete",
+]);
+const HOLDING_SYNC_STATES = new Set<HoldingSyncState>([
+  "queued",
+  "running",
+  "ready",
+  "partial",
+  "failed",
+]);
+const HOLDING_ERROR_CODES = new Set<SafeHoldingError["code"]>([
+  "invalid_ticker",
+  "inactive_listing",
+  "identity_unavailable",
+  "history_unavailable",
+  "history_insufficient",
+  "fundamentals_unavailable",
+  "news_unavailable",
+  "decision_unavailable",
+  "sync_interrupted",
+  "sync_failed",
+]);
+const HOLDING_ERROR_RETRYABLE: Readonly<Record<SafeHoldingError["code"], boolean>> = {
+  invalid_ticker: false,
+  inactive_listing: false,
+  identity_unavailable: true,
+  history_unavailable: true,
+  history_insufficient: false,
+  fundamentals_unavailable: true,
+  news_unavailable: true,
+  decision_unavailable: true,
+  sync_interrupted: true,
+  sync_failed: false,
+};
 const NEWS_IMPORTANCES = new Set<NewsImportance>([
   "critical",
   "high",
@@ -655,6 +699,122 @@ function decodeGenericRun(value: unknown): Run {
     progress: requiredNumber(value.progress, "run.progress"),
     result_id: nullableString(value.result_id, "run.result_id"),
     error,
+  };
+}
+
+function decodePortfolioImport(value: unknown): PortfolioImportResult {
+  requiredExactObject(
+    value,
+    "portfolio import",
+    new Set([
+      "id",
+      "name",
+      "mode",
+      "cash_balance_usd",
+      "invalid_tickers",
+      "sync_run_id",
+      "sync_state",
+      "position_statuses",
+    ]),
+  );
+  const syncState = requiredEnum(
+    value.sync_state,
+    "portfolio import.sync_state",
+    new Set(["queued", "not_required"] as const),
+  );
+  return {
+    id: requiredString(value.id, "portfolio import.id"),
+    name: requiredString(value.name, "portfolio import.name"),
+    mode: requiredEnum(value.mode, "portfolio import.mode", DATA_MODES),
+    cash_balance_usd: nullableNumber(value.cash_balance_usd, "portfolio import.cash_balance_usd"),
+    invalid_tickers: requiredArray(value.invalid_tickers, "portfolio import.invalid_tickers").map(
+      (item) => requiredString(item, "portfolio import.invalid_ticker"),
+    ),
+    sync_run_id: nullableString(value.sync_run_id, "portfolio import.sync_run_id"),
+    sync_state: syncState,
+    position_statuses: requiredArray(
+      value.position_statuses,
+      "portfolio import.position_statuses",
+    ).map((item) => {
+      requiredExactObject(
+        item,
+        "portfolio import.position_status",
+        new Set(["ticker", "sync_state", "analysis_origin"]),
+      );
+      return {
+        ticker: requiredString(item.ticker, "portfolio import.position_status.ticker"),
+        sync_state: requiredEnum(
+          item.sync_state,
+          "portfolio import.position_status.sync_state",
+          new Set(["queued", "not_required"] as const),
+        ),
+        analysis_origin: requiredEnum(
+          item.analysis_origin,
+          "portfolio import.position_status.analysis_origin",
+          new Set(["screening_universe", "holding_overlay"] as const),
+        ),
+      };
+    }),
+  };
+}
+
+function decodeHoldingError(value: unknown): SafeHoldingError | null {
+  if (value === null) return null;
+  requiredExactObject(value, "holding sync.error", new Set(["code", "retryable", "details"]));
+  requiredExactObject(value.details, "holding sync.error.details", new Set());
+  const code = requiredEnum(value.code, "holding sync.error.code", HOLDING_ERROR_CODES);
+  const retryable = requiredBoolean(value.retryable, "holding sync.error.retryable");
+  if (retryable !== HOLDING_ERROR_RETRYABLE[code]) {
+    throw new ApiError(500, "invalid_response", "holding sync.error retry policy is invalid.");
+  }
+  return { code, retryable, details: {} };
+}
+
+function decodePortfolioHoldingSync(value: unknown): PortfolioHoldingSync {
+  requiredExactObject(
+    value,
+    "holding sync",
+    new Set(["portfolio_id", "run_id", "state", "items"]),
+  );
+  return {
+    portfolio_id: requiredString(value.portfolio_id, "holding sync.portfolio_id"),
+    run_id: nullableString(value.run_id, "holding sync.run_id"),
+    state: requiredEnum(value.state, "holding sync.state", HOLDING_SYNC_STATES),
+    items: requiredArray(value.items, "holding sync.items").map((item) => {
+      requiredExactObject(
+        item,
+        "holding sync.item",
+        new Set([
+          "ticker",
+          "stage",
+          "state",
+          "sources",
+          "data_as_of",
+          "last_success_at",
+          "error",
+        ]),
+      );
+      requiredObject(item.sources, "holding sync.item.sources");
+      const sources: Record<string, string> = {};
+      for (const [key, source] of Object.entries(item.sources)) {
+        if (!new Set(["history", "fundamentals"]).has(key)) {
+          throw new ApiError(500, "invalid_response", "holding sync.item.sources is invalid.");
+        }
+        sources[key] = requiredString(source, `holding sync.item.sources.${key}`);
+      }
+      return {
+        ticker: requiredString(item.ticker, "holding sync.item.ticker"),
+        stage: requiredEnum(item.stage, "holding sync.item.stage", HOLDING_SYNC_STAGES),
+        state: requiredEnum(item.state, "holding sync.item.state", HOLDING_SYNC_STATES),
+        sources,
+        data_as_of: nullableString(item.data_as_of, "holding sync.item.data_as_of"),
+        last_success_at: nullableString(
+          item.last_success_at,
+          "holding sync.item.last_success_at",
+        ),
+        error: decodeHoldingError(item.error),
+      };
+    }),
   };
 }
 
@@ -1250,8 +1410,30 @@ export class ApiClient {
   }
   stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(this.modePath(`/api/v1/stocks/${ticker}/factors`), { signal }); }
   defaultPortfolio(signal?: AbortSignal) { return this.request<{ portfolio: PortfolioInput | null }>(this.modePath("/api/v1/portfolio/default"), { signal }); }
-  importPortfolio(input: PortfolioInput) {
-    return this.post<{ id: string; name: string; mode: DataMode; cash_balance_usd: number | null; invalid_tickers: string[] }>("/api/v1/portfolio/import", { ...input, mode: this.dataMode });
+  async importPortfolio(input: PortfolioInput): Promise<PortfolioImportResult> {
+    return decodePortfolioImport(
+      await this.post<unknown>("/api/v1/portfolio/import", { ...input, mode: this.dataMode }),
+    );
+  }
+  async holdingSync(portfolioId: string, signal?: AbortSignal): Promise<PortfolioHoldingSync> {
+    return decodePortfolioHoldingSync(
+      await this.request<unknown>(
+        `/api/v1/portfolio/${encodeURIComponent(portfolioId)}/sync`,
+        { signal },
+      ),
+    );
+  }
+  async retryHoldingSync(portfolioId: string): Promise<{ run_id: string; state: "queued" }> {
+    const value = await this.post<unknown>(
+      `/api/v1/portfolio/${encodeURIComponent(portfolioId)}/sync`,
+      {},
+    );
+    requiredExactObject(value, "holding sync retry", new Set(["run_id", "state"]));
+    const state = requiredString(value.state, "holding sync retry.state");
+    if (state !== "queued") {
+      throw new ApiError(500, "invalid_response", "holding sync retry.state is invalid.");
+    }
+    return { run_id: requiredString(value.run_id, "holding sync retry.run_id"), state };
   }
   portfolioAnalysis(id: string, signal?: AbortSignal) { return this.request<PortfolioAnalysis>(this.modePath(`/api/v1/portfolio/${id}/analysis`), { signal }); }
   run(id: string) { return this.request<Run>(`/api/v1/runs/${id}`); }

@@ -1078,7 +1078,17 @@ describe("ApiClient", () => {
           id: "portfolio-live",
           name: "我的组合",
           mode: "live",
+          cash_balance_usd: 1250.5,
           invalid_tickers: [],
+          sync_run_id: null,
+          sync_state: "not_required",
+          position_statuses: [
+            {
+              ticker: "AAPL",
+              sync_state: "not_required",
+              analysis_origin: "screening_universe",
+            },
+          ],
         }, 201),
       )
       .mockResolvedValueOnce(jsonResponse({ portfolio_id: "portfolio-live" }));
@@ -1102,5 +1112,63 @@ describe("ApiClient", () => {
     expect(fetcher.mock.calls[1][0]).toBe(
       "/api/v1/portfolio/portfolio-live/analysis?mode=live",
     );
+  });
+
+  it("strictly decodes holding synchronization and retry acceptance", async () => {
+    const payload = {
+      portfolio_id: "portfolio-intc",
+      run_id: "run-holding-intc",
+      state: "running",
+      items: [
+        {
+          ticker: "INTC",
+          stage: "prices",
+          state: "running",
+          sources: { history: "yahoo" },
+          data_as_of: "2026-08-13",
+          last_success_at: null,
+          error: null,
+        },
+      ],
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(payload))
+      .mockResolvedValueOnce(jsonResponse({ run_id: "run-holding-intc", state: "queued" }, 202));
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.holdingSync("portfolio-intc")).resolves.toEqual(payload);
+    await expect(client.retryHoldingSync("portfolio-intc")).resolves.toEqual({
+      run_id: "run-holding-intc",
+      state: "queued",
+    });
+  });
+
+  it("rejects malformed or sensitive holding synchronization errors", async () => {
+    const payload = {
+      portfolio_id: "portfolio-intc",
+      run_id: "run-holding-intc",
+      state: "failed",
+      items: [
+        {
+          ticker: "INTC",
+          stage: "prices",
+          state: "failed",
+          sources: {},
+          data_as_of: null,
+          last_success_at: null,
+          error: {
+            code: "history_unavailable",
+            retryable: true,
+            details: "api_key=must-not-survive",
+          },
+        },
+      ],
+    };
+    const fetcher = vi.fn(async () => jsonResponse(payload));
+
+    await expect(new ApiClient("", fetcher).holdingSync("portfolio-intc")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
   });
 });

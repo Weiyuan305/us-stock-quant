@@ -463,13 +463,84 @@ export interface PortfolioInput {
   positions: Array<{ ticker: string; shares: number; cost_basis?: number | null }>;
 }
 
+export type HoldingSyncStage =
+  | "validating"
+  | "prices"
+  | "fundamentals"
+  | "news"
+  | "decision"
+  | "complete";
+export type HoldingSyncState = "queued" | "running" | "ready" | "partial" | "failed";
+
+export interface PortfolioImportPositionStatus {
+  ticker: string;
+  sync_state: "queued" | "not_required";
+  analysis_origin: "screening_universe" | "holding_overlay";
+}
+
+export interface PortfolioImportResult {
+  id: string;
+  name: string;
+  mode: DataMode;
+  cash_balance_usd: number | null;
+  invalid_tickers: string[];
+  sync_run_id: string | null;
+  sync_state: "queued" | "not_required";
+  position_statuses: PortfolioImportPositionStatus[];
+}
+
+export interface SafeHoldingError {
+  code:
+    | "invalid_ticker"
+    | "inactive_listing"
+    | "identity_unavailable"
+    | "history_unavailable"
+    | "history_insufficient"
+    | "fundamentals_unavailable"
+    | "news_unavailable"
+    | "decision_unavailable"
+    | "sync_interrupted"
+    | "sync_failed";
+  retryable: boolean;
+  details: Record<string, never>;
+}
+
+export interface HoldingPositionSync {
+  ticker: string;
+  stage: HoldingSyncStage;
+  state: HoldingSyncState;
+  sources: Record<string, string>;
+  data_as_of: string | null;
+  last_success_at: string | null;
+  error: SafeHoldingError | null;
+}
+
+export interface PortfolioHoldingSync {
+  portfolio_id: string;
+  run_id: string | null;
+  state: HoldingSyncState;
+  items: HoldingPositionSync[];
+}
+
 export interface PortfolioAnalysis {
   portfolio_id: string;
   cash_balance_usd: number | null;
   snapshot_id: string;
   mode: DataMode;
   session: string;
-  positions: PositionDetail[];
+  positions: Array<
+    PositionDetail & {
+      sector: string;
+      analysis_origin: "screening_universe" | "holding_overlay";
+      sync_state: HoldingSyncState;
+      factor_evidence: Record<string, unknown> | null;
+      data_coverage: {
+        sessions: number;
+        first_session: string;
+        last_session: string;
+      };
+    }
+  >;
   weights: Record<string, number>;
   volatility: number;
   beta: number;
@@ -482,6 +553,17 @@ export interface PortfolioAnalysis {
   actions: Array<{ ticker: string; action: "add" | "retain" | "review" | "cash"; reason: string }>;
   target_positions: Array<{ ticker: string; sector: string; weight: number; action: string; rank: number; score: number }>;
   cash_weight: number;
+  review_weight: number;
+  unavailable_positions: Array<{
+    ticker: string;
+    sync_state: string;
+    reason_code: string;
+  }>;
+  target_model: {
+    target_size: number;
+    position_weight: number;
+    sector_limit: number;
+  };
 }
 
 export interface TodayPortfolio {
