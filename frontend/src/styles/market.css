@@ -64,6 +64,7 @@
 .rebalance-action.action-exit .action-tag, .rebalance-action.action-reduce .action-tag { color: var(--color-negative); background: color-mix(in srgb, var(--color-negative) 11%, transparent); }
 .rebalance-action.action-increase .action-tag, .rebalance-action.action-initiate .action-tag { color: var(--color-positive); background: color-mix(in srgb, var(--color-positive) 11%, transparent); }
 .rebalance-action.action-hold .action-tag { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 11%, transparent); }
+.rebalance-action.action-review .action-tag { color: var(--color-warning); background: color-mix(in srgb, var(--color-warning) 12%, transparent); }
 .action-rank { display: grid; justify-items: end; }
 .action-rank span, .action-rank small { color: var(--color-secondary); font-size: 10px; }
 .action-rank strong { font-size: 18px; }
@@ -77,6 +78,15 @@
 .action-metrics { display: flex; flex-wrap: wrap; gap: 7px 16px; color: var(--color-secondary); font-size: 11px; }
 .rebalance-action > p { margin: 0; color: var(--color-primary); font-size: 13px; line-height: 1.6; }
 .action-drivers { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 18px; padding-top: 14px; border-top: 1px solid var(--color-line); color: var(--color-secondary); font-size: 10px; }
+.review-command { align-items: center; }
+.review-command span { color: var(--color-secondary); font-size: 12px; font-weight: 500; }
+.overlay-action-evidence { display: grid; gap: 5px; padding: 14px; border-left: 2px solid var(--color-accent); background: color-mix(in srgb, var(--color-accent) 5%, var(--color-surface)); color: var(--color-secondary); font-size: 11px; }
+.overlay-action-evidence > strong { color: var(--color-accent); font-size: 12px; }
+.overlay-news-evidence { display: grid; gap: 5px; margin-top: 4px; }
+.overlay-news-evidence .text-link { justify-self: start; }
+.today-holding-pending { display: grid; gap: 1px; border-top: 1px solid var(--color-line); background: var(--color-line); }
+.today-holding-pending article { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 16px; align-items: center; padding: 18px 24px; background: var(--color-surface); }
+.today-holding-pending span { color: var(--color-secondary); font-size: 11px; }
 .negative-value { color: var(--color-negative); }
 .positive-value { color: var(--color-positive); }
 
@@ -255,6 +265,7 @@
   .rebalance-summary strong { font-size: 20px; }
   .rebalance-action { padding: 20px; }
   .trade-command strong { font-size: 22px; }
+  .today-holding-pending article { grid-template-columns: 1fr; gap: 6px; }
   .monitor-row { grid-template-columns: 34px 1fr auto; gap: 8px; padding: 13px 0; }
   .monitor-daily-score { display: none; }
   .monitor-row .live-quote { grid-column: 2 / 4; justify-items: start; }

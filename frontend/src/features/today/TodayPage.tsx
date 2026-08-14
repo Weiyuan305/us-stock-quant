@@ -16,6 +16,7 @@ const actionLabel: Record<TodayAction["action"], string> = {
   increase: "增加仓位",
   hold: "保持仓位",
   initiate: "新建仓位",
+  review: "专项复核",
   cash: "保留现金",
 };
 
@@ -49,6 +50,50 @@ function percentage(value: number): string {
 
 function precisePercentage(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
+}
+
+function overlayReason(code: string): string {
+  return {
+    low_factor_coverage: "因子覆盖不足",
+    value_data_missing: "估值证据不足",
+    history_insufficient: "历史行情不足",
+  }[code] ?? code;
+}
+
+function OverlayEvidence({ action }: { action: TodayAction }) {
+  if (action.analysis_origin !== "holding_overlay") return null;
+  const rank = action.shadow_rank === null || action.shadow_rank === undefined
+    ? "专项排名待定"
+    : `专项排名 #${action.shadow_rank}`;
+  return (
+    <div className="overlay-action-evidence">
+      <strong>持仓专项分析</strong>
+      <span>
+        因子覆盖 {action.factor_coverage == null ? "待定" : precisePercentage(action.factor_coverage)} · {rank}
+        {action.shadow_score == null ? "" : ` · 专项分 ${action.shadow_score.toFixed(1)}`}
+      </span>
+      {action.reference_session ? (
+        <time dateTime={action.reference_session}>数据截至 {action.reference_session}</time>
+      ) : null}
+      {(action.reason_codes ?? []).length ? (
+        <span>复核原因：{(action.reason_codes ?? []).map(overlayReason).join(" · ")}</span>
+      ) : null}
+      {action.news_evidence_state === "unavailable" ? (
+        <span>新闻证据暂不可用</span>
+      ) : (action.news_evidence ?? []).length ? (
+        <div className="overlay-news-evidence">
+          {(action.news_evidence ?? []).map((item) => (
+            <span key={item.id}>{item.title}</span>
+          ))}
+          <AppLink className="text-link" to={`/news?symbol=${encodeURIComponent(action.ticker)}`}>
+            查看 {action.ticker} 持仓新闻 →
+          </AppLink>
+        </div>
+      ) : (
+        <span>暂未发现近期相关事件</span>
+      )}
+    </div>
+  );
 }
 
 export function TodayPage() {
@@ -116,10 +161,19 @@ export function TodayPage() {
                   </div>
                   {item.side === "cash" ? (
                     <div className="trade-command"><strong>保留现金</strong><span>{currency.format(item.target_value ?? 0)}</span></div>
+                  ) : item.action === "review" || item.target_weight === null ? (
+                    <>
+                      <div className="trade-command review-command"><strong>保留当前仓位，专项复核</strong><span>不生成买卖金额</span></div>
+                      <div className="action-metrics">
+                        <span>现有 {shares.format(item.current_shares ?? 0)} 股 · {currency.format(item.current_value ?? 0)}</span>
+                        {item.unrealized_return !== null ? <span className={item.unrealized_return >= 0 ? "positive-value" : "negative-value"}>{item.unrealized_return >= 0 ? "浮盈" : "浮亏"} {precisePercentage(Math.abs(item.unrealized_return))}</span> : null}
+                        {item.risk_share !== null ? <span>风险贡献 {precisePercentage(item.risk_share)}</span> : null}
+                      </div>
+                    </>
                   ) : (
                     <>
                       <div className="trade-command"><strong>{tradeInstruction(item)}</strong><span>{currency.format(Math.abs(item.dollar_delta ?? 0))}</span></div>
-                      <div className="weight-transition"><span>当前 {precisePercentage(item.current_weight ?? 0)}</span><strong>{precisePercentage(item.current_weight ?? 0)} → {precisePercentage(item.target_weight)}</strong><span>目标 {precisePercentage(item.target_weight)}</span></div>
+                      <div className="weight-transition"><span>当前 {precisePercentage(item.current_weight ?? 0)}</span><strong>{precisePercentage(item.current_weight ?? 0)} → {precisePercentage(item.target_weight)}</strong><span>目标权重 {precisePercentage(item.target_weight)}</span></div>
                       <div className="action-metrics">
                         <span>现有 {shares.format(item.current_shares ?? 0)} 股 · {currency.format(item.current_value ?? 0)}</span>
                         <span>目标 {shares.format(item.target_shares ?? 0)} 股 · {currency.format(item.target_value ?? 0)}</span>
@@ -129,10 +183,22 @@ export function TodayPage() {
                     </>
                   )}
                   <p>{item.reason}</p>
+                  <OverlayEvidence action={item} />
                   {item.positive_drivers.length > 0 || item.risk_driver ? <div className="action-drivers"><span>{item.positive_drivers.join(" · ")}</span>{item.risk_driver ? <span>主要风险：{item.risk_driver}</span> : null}</div> : null}
                 </article>
               ))}
             </div>
+            {(remote.data.unavailable_positions ?? []).length ? (
+              <div className="today-holding-pending" aria-label="等待持仓数据">
+                {(remote.data.unavailable_positions ?? []).map((item) => (
+                  <article key={item.ticker}>
+                    <strong>{item.ticker} 正在准备持仓专项分析</strong>
+                    <span>{item.sync_state} · {item.reason_code}</span>
+                    <AppLink className="text-link" to="/portfolio">查看同步状态 →</AppLink>
+                  </article>
+                ))}
+              </div>
+            ) : null}
             {hiddenActionCount > 0 || expandedActions ? <button className="monitor-expand" type="button" onClick={() => setExpandedActions((value) => !value)}>{expandedActions ? "收起新增候选" : `查看完整调仓清单（另有 ${hiddenActionCount} 项）`}</button> : null}
           </div>
         ) : (

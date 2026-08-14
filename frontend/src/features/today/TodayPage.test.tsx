@@ -341,3 +341,70 @@ it("shows every current holding and lets the user expand the complete rebalance 
   expect(screen.getByText("CSCO")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "收起新增候选" })).toBeInTheDocument();
 });
+
+it("labels an eligible external holding and shows its exact target evidence", async () => {
+  const overlay = {
+    ...decision.actions[1],
+    ticker: "INTC",
+    action: "increase",
+    side: "buy",
+    analysis_origin: "holding_overlay",
+    data_status: "ready",
+    factor_coverage: 0.8,
+    shadow_score: 68.4,
+    shadow_rank: 24,
+    reason_codes: [],
+    reference_session: "2026-08-12",
+    news_evidence: [],
+    news_evidence_state: "available",
+    target_weight: 0.05,
+  } as const;
+  const payload = {
+    ...decision,
+    actions: [overlay],
+  } as unknown as TodayDecision;
+
+  render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
+
+  expect(await screen.findByText("持仓专项分析")).toBeInTheDocument();
+  expect(screen.getByText("目标权重 5.0%")).toBeInTheDocument();
+  expect(screen.getByText(/专项排名 #24/)).toBeInTheDocument();
+  expect(screen.getByText(/数据截至 2026-08-12/)).toBeInTheDocument();
+});
+
+it("shows an external review without fabricating a sell amount or zero target", async () => {
+  const review = {
+    ...decision.actions[1],
+    ticker: "INTC",
+    action: "review",
+    side: "hold",
+    reason: "证据不足或未进入组合约束，保留当前仓位并建议专项复核。",
+    analysis_origin: "holding_overlay",
+    data_status: "partial",
+    factor_coverage: 0.6,
+    shadow_score: null,
+    shadow_rank: null,
+    reason_codes: ["low_factor_coverage"],
+    reference_session: "2026-08-12",
+    news_evidence: [],
+    news_evidence_state: "unavailable",
+    target_shares: null,
+    share_delta: null,
+    target_value: null,
+    dollar_delta: null,
+    target_weight: null,
+    weight_delta: null,
+  } as const;
+  const payload = {
+    ...decision,
+    actions: [review],
+  } as unknown as TodayDecision;
+
+  render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
+
+  expect(await screen.findByText("专项复核")).toBeInTheDocument();
+  expect(screen.getByText("因子覆盖 60.0% · 专项排名待定")).toBeInTheDocument();
+  expect(screen.getByText("新闻证据暂不可用")).toBeInTheDocument();
+  expect(screen.queryByText(/卖出 \$/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/目标 \$0|目标 0\.0%/)).not.toBeInTheDocument();
+});

@@ -586,7 +586,7 @@ export interface TodayPortfolioSummary {
 
 export interface TodayAction {
   ticker: string;
-  action: "exit" | "reduce" | "increase" | "hold" | "initiate" | "cash";
+  action: "exit" | "reduce" | "increase" | "hold" | "initiate" | "review" | "cash";
   side: "buy" | "sell" | "hold" | "cash";
   reason: string;
   rank: number | null;
@@ -601,13 +601,37 @@ export interface TodayAction {
   target_value: number | null;
   dollar_delta: number | null;
   current_weight: number | null;
-  target_weight: number;
+  target_weight: number | null;
   weight_delta: number | null;
   cost_basis: number | null;
   unrealized_return: number | null;
   risk_share: number | null;
   positive_drivers: string[];
   risk_driver: string | null;
+  analysis_origin?: "holding_overlay";
+  data_status?: HoldingSyncState;
+  factor_coverage?: number | null;
+  shadow_score?: number | null;
+  shadow_rank?: number | null;
+  reason_codes?: string[];
+  data_coverage?: {
+    sessions?: number;
+    first_session?: string;
+    last_session?: string;
+  } | null;
+  reference_session?: string | null;
+  price_source?: "holding_overlay_adjusted_close";
+  news_evidence?: Array<{
+    id: string;
+    title: string;
+    event_type: string;
+    importance: NewsImportance;
+    published_at: string;
+    match_basis: string;
+    sources: string[];
+    source_count: number;
+  }>;
+  news_evidence_state?: "available" | "unavailable";
 }
 
 export interface TodayRebalance {
@@ -642,6 +666,11 @@ export interface TodayDecision {
   portfolio_summary: TodayPortfolioSummary | null;
   rebalance: TodayRebalance | null;
   actions: TodayAction[];
+  unavailable_positions?: Array<{
+    ticker: string;
+    sync_state: string;
+    reason_code: string;
+  }>;
 }
 
 export interface PositionDetail {
