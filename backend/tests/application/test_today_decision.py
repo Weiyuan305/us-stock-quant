@@ -292,6 +292,54 @@ def test_today_decision_uses_provided_cash_for_account_allocation() -> None:
     assert result["rebalance"]["recommended_buy_value"] <= available_buying_power + 0.01
 
 
+def test_overlay_review_never_becomes_a_zero_weight_exit() -> None:
+    analysis = Portfolios({"cash_balance_usd": None}).analysis("portfolio-1", mode=DataMode.LIVE)
+    analysis["positions"] = [
+        {
+            "ticker": "INTC",
+            "shares": 10,
+            "cost_basis": 22,
+            "reference_price": 25,
+            "analysis_origin": "holding_overlay",
+        }
+    ]
+    analysis["actions"] = [
+        {"ticker": "INTC", "action": "review", "reason": "insufficient evidence"}
+    ]
+    analysis["target_positions"] = []
+    analysis["risk_contributions"] = {"INTC": 0.1}
+
+    actions = TodayDecisionService._actions({"rows": []}, analysis)
+
+    assert actions == [
+        {
+            "ticker": "INTC",
+            "action": "review",
+            "side": "hold",
+            "reason": "证据不足，保留当前仓位并建议人工复核。",
+            "rank": None,
+            "score": None,
+            "current_holding": True,
+            "sector": None,
+            "current_shares": 10.0,
+            "target_shares": None,
+            "share_delta": None,
+            "current_price": 25.0,
+            "current_value": 250.0,
+            "target_value": None,
+            "dollar_delta": None,
+            "current_weight": 1.0,
+            "target_weight": None,
+            "weight_delta": None,
+            "cost_basis": 22.0,
+            "unrealized_return": 25 / 22 - 1,
+            "risk_share": 0.1 / 0.18,
+            "positive_drivers": [],
+            "risk_driver": None,
+        }
+    ]
+
+
 def test_explicit_zero_uses_provided_cash_basis_without_changing_amounts() -> None:
     portfolio = {
         "id": "portfolio-1",

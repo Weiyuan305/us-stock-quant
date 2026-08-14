@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import UTC, date, datetime
@@ -23,6 +24,7 @@ from us_stock_quant.domain.portfolio import (
     TARGET_POSITION_COUNT,
     TARGET_POSITION_WEIGHT,
     TARGET_SECTOR_POSITION_LIMIT,
+    PortfolioActionItem,
     PortfolioCandidate,
     build_target_portfolio,
 )
@@ -61,6 +63,7 @@ from us_stock_quant.infrastructure.repositories import ScreeningRecord, UnitOfWo
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
 from .data_coordinator import DailySnapshotCoordinator
+from .holding_analysis import HoldingAnalysisService, PortfolioDataNotReadyError
 
 
 def jsonable(value: Any) -> Any:
@@ -467,10 +470,33 @@ class StockService:
 
 
 class PortfolioService:
-    def __init__(self, database: Database, data: DataService, screenings: ScreeningService) -> None:
+    def __init__(
+        self,
+        database: Database,
+        data: DataService,
+        screenings: ScreeningService,
+        *,
+        holding_repository=None,  # type: ignore[no-untyped-def]
+        holding_sync_submit=None,  # type: ignore[no-untyped-def]
+    ) -> None:
         self.database = database
         self.data = data
         self.screenings = screenings
+        self.holding_analysis = HoldingAnalysisService(data, holding_repository)
+        self.holding_sync_submit = holding_sync_submit
+
+    @staticmethod
+    def _portfolio_ticker(value: object) -> str | None:
+        if type(value) is not str:
+            return None
+        ticker = value.strip().upper().replace(".", "-")
+        if (
+            not ticker
+            or len(ticker) > 16
+            or not all(part and part.isascii() and part.isalnum() for part in ticker.split("-"))
+        ):
+            return None
+        return ticker
 
     def import_portfolio(
         self,
@@ -483,10 +509,18 @@ class PortfolioService:
         cash_balance_cents = usd_to_cents(cash_balance_usd)
         snapshot = self.data.active_snapshot(mode)
         universe = set(self.data.read_frame("universe", snapshot.mode)["ticker"].astype(str))
-        valid = [item for item in positions if item["ticker"].upper() in universe]
-        invalid = sorted(
-            {item["ticker"].upper() for item in positions if item["ticker"].upper() not in universe}
-        )
+        valid: list[dict[str, Any]] = []
+        invalid: set[str] = set()
+        seen: set[str] = set()
+        for item in positions:
+            ticker = self._portfolio_ticker(item.get("ticker"))
+            if ticker is None or (snapshot.mode is DataMode.DEMO and ticker not in universe):
+                invalid.add(str(item.get("ticker", "")).strip().upper())
+                continue
+            if ticker in seen:
+                raise ValueError(f"portfolio contains duplicate ticker {ticker}")
+            seen.add(ticker)
+            valid.append({**item, "ticker": ticker})
         if not valid:
             raise ValueError("portfolio contains no valid tickers")
         portfolio_id = f"portfolio-{uuid4().hex[:16]}"
@@ -506,19 +540,23 @@ class PortfolioService:
                 [
                     PositionORM(
                         portfolio_id=portfolio_id,
-                        ticker=item["ticker"].upper(),
+                        ticker=item["ticker"],
                         shares=float(item["shares"]),
                         cost_basis=item.get("cost_basis"),
                     )
                     for item in valid
                 ]
             )
+        sync_run_id = None
+        if snapshot.mode is DataMode.LIVE and self.holding_sync_submit is not None:
+            sync_run_id = self.holding_sync_submit(portfolio_id)
         return {
             "id": portfolio_id,
             "name": name,
             "mode": snapshot.mode.value,
             "cash_balance_usd": cents_to_usd(cash_balance_cents),
-            "invalid_tickers": invalid,
+            "invalid_tickers": sorted(invalid),
+            "sync_run_id": sync_run_id,
         }
 
     def default(self, mode: DataMode | None = None) -> dict[str, Any] | None:
@@ -552,14 +590,22 @@ class PortfolioService:
                 select(PositionORM).where(PositionORM.portfolio_id == portfolio_id)
             ).all()
         analysis_mode = mode or DataMode(portfolio.mode)
-        bars = self.data.read_frame("bars", analysis_mode)
-        histories = {
-            ticker: group.sort_values("session") for ticker, group in bars.groupby("ticker")
-        }
+        inputs = self.holding_analysis.inputs(
+            portfolio_id,
+            [position.ticker for position in positions],
+            analysis_mode,
+        )
+        histories = dict(inputs.histories)
+        if not histories:
+            raise PortfolioDataNotReadyError(
+                "Portfolio holdings are waiting for market data.",
+                details={"tickers": [item.ticker for item in inputs.unavailable]},
+            )
+        analyzable_positions = [position for position in positions if position.ticker in histories]
         values = {
             position.ticker: position.shares
             * float(histories[position.ticker].iloc[-1]["adjusted_close"])
-            for position in positions
+            for position in analyzable_positions
         }
         total = sum(values.values())
         weights = {ticker: value / total for ticker, value in values.items()}
@@ -585,22 +631,93 @@ class PortfolioService:
             .pct_change(fill_method=None)
             .reindex(returns.index)
         )
-        universe = self.data.read_frame("universe", analysis_mode).set_index("ticker")
-        sectors = {ticker: str(universe.loc[ticker, "sector"]) for ticker in weights}
+        sectors = dict(inputs.sectors)
         screening = self.screenings.latest(analysis_mode)
         candidates = [
             PortfolioCandidate(row["ticker"], row["sector"], row["rank"], row["total_score"])
             for row in screening["rows"]
             if row["eligible"]
         ]
+        for ticker in sorted(weights):
+            if inputs.origins[ticker] != "holding_overlay":
+                continue
+            factor = inputs.factor_evidence.get(ticker)
+            candidate = factor.get("candidate") if factor is not None else None
+            if isinstance(candidate, Mapping):
+                candidates.append(
+                    PortfolioCandidate(
+                        ticker,
+                        str(candidate["sector"]),
+                        int(candidate["rank"]),
+                        float(candidate["score"]),
+                    )
+                )
         plan = build_target_portfolio(candidates, set(weights))
-        target_weights = {position.ticker: position.weight for position in plan.positions}
+        cash_balance_usd = cents_to_usd(portfolio.cash_balance_cents)
+        account_value = total + (0.0 if cash_balance_usd is None else cash_balance_usd)
+        account_weights = {ticker: value / account_value for ticker, value in values.items()}
+        target_positions = plan.positions
+        for target_count in range(len(plan.positions), -1, -1):
+            selected = {position.ticker for position in plan.positions[:target_count]}
+            protected_tickers = {
+                ticker
+                for ticker in weights
+                if inputs.origins[ticker] == "holding_overlay" and ticker not in selected
+            }
+            protected_weight = sum(account_weights[ticker] for ticker in protected_tickers)
+            if target_count * TARGET_POSITION_WEIGHT + protected_weight <= 1.0 + 1e-12:
+                target_positions = plan.positions[:target_count]
+                break
+        selected_tickers = {position.ticker for position in target_positions}
+        protected_tickers = {
+            ticker
+            for ticker in weights
+            if inputs.origins[ticker] == "holding_overlay" and ticker not in selected_tickers
+        }
+        protected_weight = sum(account_weights[ticker] for ticker in protected_tickers)
+        cash_weight = max(
+            0.0,
+            round(
+                1.0 - sum(position.weight for position in target_positions) - protected_weight,
+                12,
+            ),
+        )
+        actions = [
+            PortfolioActionItem(
+                position.ticker,
+                position.action,
+                "rank and sector constraints satisfied",
+            )
+            for position in target_positions
+        ]
+        actions.extend(
+            PortfolioActionItem(
+                ticker,
+                PortfolioAction.REVIEW,
+                "not included in the constrained target portfolio",
+            )
+            for ticker in sorted(set(weights) - selected_tickers)
+        )
+        if cash_weight > 1e-12:
+            actions.append(
+                PortfolioActionItem(
+                    "CASH",
+                    PortfolioAction.CASH,
+                    "candidate or sector constraints left capacity unfilled",
+                )
+            )
+        target_weights = {position.ticker: position.weight for position in target_positions}
+        target_weights.update({ticker: account_weights[ticker] for ticker in protected_tickers})
         risk = analyze_return_risk(
-            weights, returns, benchmark, sectors, target_weights=target_weights
+            weights,
+            returns,
+            benchmark,
+            sectors,
+            target_weights=target_weights or None,
         )
         return {
             "portfolio_id": portfolio_id,
-            "cash_balance_usd": cents_to_usd(portfolio.cash_balance_cents),
+            "cash_balance_usd": cash_balance_usd,
             "snapshot_id": screening["snapshot_id"],
             "mode": analysis_mode.value,
             "session": screening["session"],
@@ -610,8 +727,17 @@ class PortfolioService:
                     "shares": position.shares,
                     "cost_basis": position.cost_basis,
                     "reference_price": float(histories[position.ticker].iloc[-1]["adjusted_close"]),
+                    "sector": inputs.sectors[position.ticker],
+                    "analysis_origin": inputs.origins[position.ticker],
+                    "sync_state": inputs.sync_states[position.ticker],
+                    "factor_evidence": inputs.factor_evidence[position.ticker],
+                    "data_coverage": {
+                        "sessions": len(histories[position.ticker]),
+                        "first_session": str(histories[position.ticker].iloc[0]["session"]),
+                        "last_session": str(histories[position.ticker].iloc[-1]["session"]),
+                    },
                 }
-                for position in positions
+                for position in analyzable_positions
             ],
             "weights": risk.weights,
             "volatility": risk.volatility,
@@ -622,9 +748,11 @@ class PortfolioService:
             "correlation": jsonable(risk.correlation.to_dict()),
             "risk_contributions": risk.risk_contributions,
             "turnover": risk.turnover,
-            "actions": [jsonable(asdict(item)) for item in plan.actions],
-            "target_positions": [jsonable(asdict(item)) for item in plan.positions],
-            "cash_weight": plan.cash_weight,
+            "actions": [jsonable(asdict(item)) for item in actions],
+            "target_positions": [jsonable(asdict(item)) for item in target_positions],
+            "cash_weight": cash_weight,
+            "review_weight": protected_weight,
+            "unavailable_positions": [item.to_dict() for item in inputs.unavailable],
             "target_model": {
                 "target_size": TARGET_POSITION_COUNT,
                 "position_weight": TARGET_POSITION_WEIGHT,
@@ -755,6 +883,52 @@ class TodayDecisionService:
             )
             current_value = current_values.get(ticker, 0.0)
             current_weight = current_value / account_value if account_value > 0 else 0.0
+            overlay_review = (
+                item.get("action") == PortfolioAction.REVIEW.value
+                and position is not None
+                and position.get("analysis_origin") == "holding_overlay"
+                and target is None
+            )
+            if overlay_review:
+                cost_basis = position.get("cost_basis")
+                raw_risk = risk_contributions.get(ticker)
+                factor = position.get("factor_evidence") or {}
+                actions.append(
+                    {
+                        "ticker": ticker,
+                        "action": "review",
+                        "side": "hold",
+                        "reason": "证据不足，保留当前仓位并建议人工复核。",
+                        "rank": factor.get("shadow_rank"),
+                        "score": factor.get("shadow_score"),
+                        "current_holding": True,
+                        "sector": position.get("sector"),
+                        "current_shares": current_shares,
+                        "target_shares": None,
+                        "share_delta": None,
+                        "current_price": current_price,
+                        "current_value": current_value,
+                        "target_value": None,
+                        "dollar_delta": None,
+                        "current_weight": current_weight,
+                        "target_weight": None,
+                        "weight_delta": None,
+                        "cost_basis": (float(cost_basis) if cost_basis is not None else None),
+                        "unrealized_return": (
+                            current_price / float(cost_basis) - 1
+                            if cost_basis is not None and float(cost_basis) > 0
+                            else None
+                        ),
+                        "risk_share": (
+                            float(raw_risk) / volatility
+                            if raw_risk is not None and volatility > 0
+                            else None
+                        ),
+                        "positive_drivers": [],
+                        "risk_driver": None,
+                    }
+                )
+                continue
             target_weight = float(target["weight"]) if target is not None else 0.0
             target_value = account_value * target_weight
             target_shares = target_value / current_price
@@ -827,7 +1001,15 @@ class TodayDecisionService:
                     "risk_driver": row.get("risk_driver") if row else None,
                 }
             )
-        priority = {"exit": 0, "reduce": 1, "increase": 2, "hold": 3, "initiate": 4, "cash": 5}
+        priority = {
+            "exit": 0,
+            "reduce": 1,
+            "increase": 2,
+            "review": 3,
+            "hold": 4,
+            "initiate": 5,
+            "cash": 6,
+        }
         return sorted(
             actions,
             key=lambda action: (

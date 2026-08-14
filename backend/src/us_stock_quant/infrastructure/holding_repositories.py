@@ -693,7 +693,11 @@ class HoldingRepository:
         return record
 
     def latest_factor_snapshot(
-        self, ticker: str, base_snapshot_id: str | None = None
+        self,
+        ticker: str,
+        base_snapshot_id: str | None = None,
+        *,
+        holding_checksum: str | None = None,
     ) -> HoldingFactorSnapshotRecord | None:
         with self._database.session_factory() as session:
             query = select(HoldingFactorSnapshotORM).where(
@@ -701,6 +705,8 @@ class HoldingRepository:
             )
             if base_snapshot_id is not None:
                 query = query.where(HoldingFactorSnapshotORM.base_snapshot_id == base_snapshot_id)
+            if holding_checksum is not None:
+                query = query.where(HoldingFactorSnapshotORM.holding_checksum == holding_checksum)
             row = session.scalar(query.order_by(HoldingFactorSnapshotORM.created_at.desc()))
             return None if row is None else self._to_factor(row)
 
