@@ -324,6 +324,23 @@ class HoldingRepository:
                 row.validated_at = record.validated_at
         return record
 
+    def portfolio_tickers(self, portfolio_id: str) -> tuple[str, ...]:
+        with self._database.session_factory() as session:
+            if session.get(PortfolioORM, portfolio_id) is None:
+                raise ValueError("portfolio does not exist")
+            return tuple(
+                sorted(
+                    {
+                        _ticker(value)
+                        for value in session.scalars(
+                            select(PositionORM.ticker).where(
+                                PositionORM.portfolio_id == portfolio_id
+                            )
+                        ).all()
+                    }
+                )
+            )
+
     def identity(self, ticker: str) -> HoldingIdentityRecord | None:
         with self._database.session_factory() as session:
             row = session.get(HoldingInstrumentORM, _ticker(ticker))

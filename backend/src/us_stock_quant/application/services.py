@@ -305,6 +305,10 @@ class ScreeningService:
             )
         return pd.DataFrame(rows)
 
+    def reference_frame(self, mode: DataMode) -> pd.DataFrame:
+        """Return an isolated factor input for sample-out holding scoring."""
+        return self._build_frame(mode).copy(deep=True)
+
     def create(self, mode: DataMode) -> dict[str, Any]:
         snapshot = self.data.active_snapshot(mode)
         if snapshot.state not in {DataState.FRESH, DataState.PARTIAL}:

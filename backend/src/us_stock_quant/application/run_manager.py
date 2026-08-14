@@ -29,8 +29,18 @@ class RunManager:
         operation: Callable[[], str | None],
         *,
         request: dict[str, object] | None = None,
+        run_id: str | None = None,
     ) -> str:
-        run_id = f"run-{uuid4().hex}"
+        if run_id is None:
+            run_id = f"run-{uuid4().hex}"
+        elif (
+            type(run_id) is not str
+            or not run_id
+            or len(run_id) > 64
+            or run_id.strip() != run_id
+            or any(not (character.isalnum() or character in "-_") for character in run_id)
+        ):
+            raise ValueError("invalid run id")
         now = datetime.now(UTC)
         with self.database.session_factory.begin() as session:
             session.add(
