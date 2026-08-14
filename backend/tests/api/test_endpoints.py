@@ -227,6 +227,7 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/portfolio/default",
         "/api/v1/portfolio/import",
         "/api/v1/portfolio/{portfolio_id}/analysis",
+        "/api/v1/portfolio/{portfolio_id}/sync",
         "/api/v1/backtests",
         "/api/v1/backtests/{backtest_id}",
         "/api/v1/backtests/{backtest_id}/equity",

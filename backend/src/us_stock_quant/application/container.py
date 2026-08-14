@@ -7,6 +7,7 @@ from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
+from us_stock_quant.application.holding_sync import HoldingSyncService
 from us_stock_quant.application.monitoring import MonitoringUniverseService
 from us_stock_quant.application.news_ai import (
     AIEnrichmentService,
@@ -46,8 +47,11 @@ from us_stock_quant.infrastructure.federal_reserve_news_provider import FederalR
 from us_stock_quant.infrastructure.finnhub_news_provider import FinnhubNewsProvider
 from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuoteProvider
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
+from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
+from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
 from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
+from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
@@ -96,6 +100,8 @@ class Container:
         news_resources: tuple[object, ...],
         signal_observations: SignalObservationService,
         live_research: LiveResearchRefreshService,
+        holding_sync: HoldingSyncService,
+        holding_repository: HoldingRepository,
     ) -> None:
         self.database = database
         self.data = data
@@ -120,6 +126,8 @@ class Container:
         self.news_resources = news_resources
         self.signal_observations = signal_observations
         self.live_research = live_research
+        self.holding_sync = holding_sync
+        self.holding_repository = holding_repository
 
     @classmethod
     def for_demo(
@@ -135,6 +143,7 @@ class Container:
         runtime_path.mkdir(parents=True, exist_ok=True)
         database = Database.from_path(runtime_path / "quant.sqlite3")
         database.initialize()
+        runs = RunManager(database, inline=inline_runs)
         store = SnapshotStore(runtime_path / "snapshots")
         demo_provider = DemoProvider(root / "data" / "demo" / "universe.json")
         settings = provider_settings or ProviderSettings.load(root)
@@ -175,9 +184,34 @@ class Container:
         backtests = BacktestService(database, data)
         signal_observations = SignalObservationService(database, data)
         live_research = LiveResearchRefreshService(data, screenings, signal_observations)
-        portfolios = PortfolioService(database, data, screenings)
+        holding_repository = HoldingRepository(database)
+        massive_history = (
+            MassiveHistoryProvider(settings.massive_api_key)
+            if settings.massive_api_key is not None
+            else None
+        )
+        holding_provider = HoldingDataProvider(
+            NasdaqUniverseProvider(),
+            YahooProvider(),
+            massive_history=massive_history,
+            fundamental_provider=sec_provider,
+        )
+        portfolios = PortfolioService(
+            database,
+            data,
+            screenings,
+            holding_repository=holding_repository,
+        )
         market = MarketService(data)
-        today = TodayDecisionService(data, market, screenings, portfolios)
+        holding_sync = HoldingSyncService(
+            holding_repository,
+            holding_provider,
+            data,
+            screenings,
+            portfolios,
+            runs=runs,
+        )
+        portfolios.holding_sync_submit = holding_sync.submit
         latest_quotes = LatestQuoteRepository(database)
         alert_repository = MarketAlertRepository(database)
         e2e_quotes = os.environ.get("NORTHSTAR_E2E_QUOTES") == "1"
@@ -241,6 +275,7 @@ class Container:
             data,
             news_repository,
             portfolio=portfolios,
+            holding_repository=holding_repository,
         )
         news_coordinator = NewsRunCoordinator(
             news_universes,
@@ -274,6 +309,14 @@ class Container:
             data=data,
             screenings=screenings,
         )
+        holding_sync.on_portfolio_ready = lambda portfolio_id: news.refresh_holdings(portfolio_id)
+        today = TodayDecisionService(
+            data,
+            market,
+            screenings,
+            portfolios,
+            news_repository=news_repository,
+        )
         news_scheduler = NewsIncrementalScheduler(
             news_schedule,
             news_coordinator,
@@ -293,7 +336,7 @@ class Container:
             backtests=backtests,
             research=ResearchService(database, data, screenings, backtests),
             ai_research=ai_research_service or TradingAgentsService(root),
-            runs=RunManager(database, inline=inline_runs),
+            runs=runs,
             settings=settings,
             quote_hub=quote_hub,
             provider_health=provider_health,
@@ -306,7 +349,12 @@ class Container:
             news_resources=tuple((*live_news_providers, analyzer)),
             signal_observations=signal_observations,
             live_research=live_research,
+            holding_sync=holding_sync,
+            holding_repository=holding_repository,
         )
+
+    def recover_startup(self) -> int:
+        return self.holding_sync.recover_interrupted()
 
     def unit_of_work(self) -> UnitOfWork:
         return UnitOfWork(self.database)

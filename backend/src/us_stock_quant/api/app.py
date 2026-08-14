@@ -13,6 +13,7 @@ from us_stock_quant.api.routes import ROUTERS
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.settings import ProviderSettings
 
 
 def create_app(
@@ -21,6 +22,7 @@ def create_app(
     auto_seed: bool = False,
     inline_runs: bool = False,
     ai_research_service: TradingAgentsService | None = None,
+    provider_settings: ProviderSettings | None = None,
 ) -> FastAPI:
     project_root = Path(__file__).resolve().parents[4]
     container = Container.for_demo(
@@ -28,11 +30,13 @@ def create_app(
         project_root=project_root,
         inline_runs=inline_runs,
         ai_research_service=ai_research_service,
+        provider_settings=provider_settings,
     )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
+            container.recover_startup()
             if auto_seed:
                 container.data.ensure_demo()
                 container.screenings.create(DataMode.DEMO)

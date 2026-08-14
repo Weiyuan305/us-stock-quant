@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from us_stock_quant.application.holding_analysis import PortfolioDataNotReadyError
 from us_stock_quant.domain.errors import DomainError, ModeMismatchError, StaleDataError
 
 
@@ -68,6 +69,16 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(DomainError)
     async def domain_error_handler(_request: Request, error: DomainError) -> JSONResponse:
+        if isinstance(error, PortfolioDataNotReadyError):
+            return JSONResponse(
+                status_code=409,
+                content=envelope(
+                    error.code,
+                    "Portfolio holdings are waiting for market data.",
+                    error.details,
+                    True,
+                ),
+            )
         status = 409 if isinstance(error, (StaleDataError, ModeMismatchError)) else 422
         return JSONResponse(
             status_code=status,

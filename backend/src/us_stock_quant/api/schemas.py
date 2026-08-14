@@ -175,6 +175,57 @@ class StrictApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class PortfolioImportPositionStatus(StrictApiModel):
+    ticker: str = Field(min_length=1, max_length=16)
+    sync_state: Literal["queued", "not_required"]
+    analysis_origin: Literal["screening_universe", "holding_overlay"]
+
+
+class PortfolioImportResponse(StrictApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=100)
+    mode: DataMode
+    cash_balance_usd: float | None
+    invalid_tickers: list[str]
+    sync_run_id: str | None
+    sync_state: Literal["queued", "not_required"]
+    position_statuses: list[PortfolioImportPositionStatus]
+
+
+class SafeHoldingErrorRead(StrictApiModel):
+    code: Literal[
+        "invalid_ticker",
+        "inactive_listing",
+        "identity_unavailable",
+        "history_unavailable",
+        "history_insufficient",
+        "fundamentals_unavailable",
+        "news_unavailable",
+        "decision_unavailable",
+        "sync_interrupted",
+        "sync_failed",
+    ]
+    retryable: bool
+    details: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+
+
+class HoldingPositionSyncRead(StrictApiModel):
+    ticker: str = Field(min_length=1, max_length=16)
+    stage: Literal["validating", "prices", "fundamentals", "news", "decision", "complete"]
+    state: Literal["queued", "running", "ready", "partial", "failed"]
+    sources: dict[str, str]
+    data_as_of: date | None
+    last_success_at: datetime | None
+    error: SafeHoldingErrorRead | None
+
+
+class PortfolioHoldingSyncRead(StrictApiModel):
+    portfolio_id: str = Field(min_length=1, max_length=64)
+    run_id: str | None
+    state: Literal["queued", "running", "ready", "partial", "failed"]
+    items: list[HoldingPositionSyncRead]
+
+
 class StrategyEvidenceCheckRead(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 

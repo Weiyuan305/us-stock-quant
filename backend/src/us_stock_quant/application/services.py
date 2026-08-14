@@ -548,9 +548,17 @@ class PortfolioService:
                     for item in valid
                 ]
             )
+        overlay_tickers = tuple(
+            sorted(item["ticker"] for item in valid if item["ticker"] not in universe)
+        )
         sync_run_id = None
-        if snapshot.mode is DataMode.LIVE and self.holding_sync_submit is not None:
-            sync_run_id = self.holding_sync_submit(portfolio_id)
+        if (
+            snapshot.mode is DataMode.LIVE
+            and overlay_tickers
+            and self.holding_sync_submit is not None
+        ):
+            sync_run_id = self.holding_sync_submit(portfolio_id, overlay_tickers)
+        sync_state = "queued" if overlay_tickers else "not_required"
         return {
             "id": portfolio_id,
             "name": name,
@@ -558,6 +566,21 @@ class PortfolioService:
             "cash_balance_usd": cents_to_usd(cash_balance_cents),
             "invalid_tickers": sorted(invalid),
             "sync_run_id": sync_run_id,
+            "sync_state": sync_state,
+            "position_statuses": [
+                {
+                    "ticker": item["ticker"],
+                    "sync_state": (
+                        "queued" if item["ticker"] in overlay_tickers else "not_required"
+                    ),
+                    "analysis_origin": (
+                        "holding_overlay"
+                        if item["ticker"] in overlay_tickers
+                        else "screening_universe"
+                    ),
+                }
+                for item in valid
+            ],
         }
 
     def default(self, mode: DataMode | None = None) -> dict[str, Any] | None:

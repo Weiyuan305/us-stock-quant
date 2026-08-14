@@ -73,7 +73,7 @@ class HoldingSyncService:
         self.clock = clock
         self.on_portfolio_ready = on_portfolio_ready
 
-    def submit(self, portfolio_id: str) -> str:
+    def submit(self, portfolio_id: str, tickers: tuple[str, ...] | None = None) -> str:
         if self.runs is None:
             raise RuntimeError("holding sync run manager is not configured")
         existing = self.repository.sync_status(portfolio_id)
@@ -83,12 +83,12 @@ class HoldingSyncService:
             and existing.state in {HoldingSyncState.QUEUED, HoldingSyncState.RUNNING}
         ):
             return existing.run_id
-        tickers = self.repository.portfolio_tickers(portfolio_id)
-        if not tickers:
+        queued_tickers = tickers or self.repository.portfolio_tickers(portfolio_id)
+        if not queued_tickers:
             raise ValueError("portfolio contains no holdings")
         run_id = f"run-holding-{uuid4().hex[:32]}"
         now = _aware(self.clock())
-        self.repository.queue_portfolio(portfolio_id, tickers, run_id=run_id, now=now)
+        self.repository.queue_portfolio(portfolio_id, queued_tickers, run_id=run_id, now=now)
         try:
             return self.runs.submit(
                 "holding_sync",
@@ -97,7 +97,7 @@ class HoldingSyncService:
                 run_id=run_id,
             )
         except Exception:
-            for ticker in tickers:
+            for ticker in queued_tickers:
                 self.repository.mark_failure(
                     portfolio_id,
                     ticker,
@@ -116,20 +116,55 @@ class HoldingSyncService:
             if status.run_id is None:
                 raise RuntimeError("active holding sync has no run id")
             return status.run_id
-        return self.submit(portfolio_id)
+        tickers = None if status is None else tuple(item.ticker for item in status.items)
+        return self.submit(portfolio_id, tickers)
 
-    def status(self, portfolio_id: str):  # type: ignore[no-untyped-def]
-        return self.repository.sync_status(portfolio_id)
+    def status(self, portfolio_id: str) -> dict[str, object] | None:
+        status = self.repository.sync_status(portfolio_id)
+        if status is None:
+            return None
+        items: list[dict[str, object]] = []
+        for item in status.items:
+            snapshot = self.repository.latest_ticker_snapshot(item.ticker)
+            items.append(
+                {
+                    "ticker": item.ticker,
+                    "stage": item.stage.value,
+                    "state": item.state.value,
+                    "sources": {} if snapshot is None else dict(snapshot.sources),
+                    "data_as_of": (None if snapshot is None else snapshot.bars[-1].session),
+                    "last_success_at": item.last_success_at,
+                    "error": (
+                        None
+                        if item.safe_error is None
+                        else {
+                            "code": item.safe_error.code,
+                            "retryable": item.safe_error.retryable,
+                            "details": {},
+                        }
+                    ),
+                }
+            )
+        return {
+            "portfolio_id": status.portfolio_id,
+            "run_id": status.run_id,
+            "state": status.state.value,
+            "items": items,
+        }
 
     def recover_interrupted(self) -> int:
         return self.repository.recover_interrupted(_aware(self.clock()))
 
     def sync(self, portfolio_id: str, *, run_id: str | None = None) -> str:
-        tickers = self.repository.portfolio_tickers(portfolio_id)
+        current = self.repository.sync_status(portfolio_id)
+        tickers = (
+            tuple(item.ticker for item in current.items)
+            if current is not None
+            else self.repository.portfolio_tickers(portfolio_id)
+        )
         if not tickers:
             raise ValueError("portfolio contains no holdings")
         effective_run_id = run_id or f"sync-holding-{uuid4().hex[:32]}"
-        current = self.repository.sync_status(portfolio_id)
         if current is None or current.run_id != effective_run_id:
             self.repository.queue_portfolio(
                 portfolio_id,
