@@ -140,6 +140,7 @@ class NewsUniverseService:
         data: Any,
         repository: NewsRepository,
         portfolio: Any | None = None,
+        holding_repository: Any | None = None,
         cik_by_ticker: Mapping[str, str | int] | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -147,10 +148,31 @@ class NewsUniverseService:
         self.data = data
         self.repository = repository
         self.portfolio = portfolio
+        self.holding_repository = holding_repository
         self.cik_by_ticker = {
             _ticker(ticker): value for ticker, value in (cik_by_ticker or {}).items()
         }
         self.clock = clock or (lambda: datetime.now(UTC))
+
+    def holding_tickers(self, mode: DataMode) -> tuple[str, ...]:
+        normalized_mode = DataMode(mode)
+        if self.portfolio is None:
+            return ()
+        portfolio = self.portfolio.default(normalized_mode)
+        if not isinstance(portfolio, dict) or portfolio.get("mode") != normalized_mode.value:
+            return ()
+        positions = portfolio.get("positions")
+        if not isinstance(positions, list):
+            return ()
+        holdings: set[str] = set()
+        for position in positions:
+            if not isinstance(position, dict):
+                continue
+            try:
+                holdings.add(_ticker(position.get("ticker")))
+            except ValueError:
+                continue
+        return tuple(sorted(holdings))
 
     def resolve(self, mode: DataMode) -> EffectiveNewsUniverse:
         normalized_mode = DataMode(mode)
@@ -279,18 +301,7 @@ class NewsUniverseService:
         source: _ValidatedLatestUniverse,
     ) -> EffectiveNewsUniverse:
 
-        holdings: set[str] = set()
-        if self.portfolio is not None:
-            portfolio = self.portfolio.default(mode)
-            if isinstance(portfolio, dict) and portfolio.get("mode") == mode.value:
-                positions = portfolio.get("positions")
-                if isinstance(positions, list):
-                    for position in positions:
-                        if isinstance(position, dict):
-                            try:
-                                holdings.add(_ticker(position.get("ticker")))
-                            except ValueError:
-                                continue
+        holdings = set(self.holding_tickers(mode))
 
         identities: list[NewsUniverseIdentity] = []
         for row in source.rows:
@@ -310,6 +321,25 @@ class NewsUniverseService:
                     is_holding=row.ticker in holdings,
                 )
             )
+        if mode is DataMode.LIVE and self.holding_repository is not None:
+            base_tickers = {identity.ticker for identity in identities}
+            for ticker in sorted(holdings - base_tickers):
+                identity = self.holding_repository.identity(ticker)
+                if identity is None or identity.listing_state != "active":
+                    continue
+                identities.append(
+                    NewsUniverseIdentity(
+                        ticker=identity.ticker,
+                        name=identity.name,
+                        aliases=(identity.name,),
+                        cik=identity.cik,
+                        sector=identity.sector,
+                        exchange=identity.exchange,
+                        rank=None,
+                        is_top30=False,
+                        is_holding=True,
+                    )
+                )
         ordered = tuple(sorted(identities, key=lambda identity: identity.ticker))
         canonical = [
             {

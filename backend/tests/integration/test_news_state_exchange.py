@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,10 @@ from us_stock_quant.application.news_universe import NewsUniverseUnavailableErro
 from us_stock_quant.cli import main
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunStatus
+from us_stock_quant.infrastructure.news_repositories import (
+    NewsUniverseSnapshotRecord,
+    UniverseSymbolRecord,
+)
 
 
 def _seed_news(container: Container) -> None:
@@ -87,6 +92,52 @@ def test_public_state_exchange_is_sanitized_and_idempotent(tmp_path: Path) -> No
     finally:
         source.close()
         target.close()
+
+
+def test_public_state_exchange_excludes_overlay_only_universe_identity(tmp_path: Path) -> None:
+    source = Container.for_demo(tmp_path / "source", inline_runs=True)
+    archive = tmp_path / "public-overlay.jsonl.gz"
+    try:
+        _seed_news(source)
+        base = source.news_repository.latest_universe(DataMode.DEMO)
+        assert base is not None
+        source.news_repository.add_universe_snapshot(
+            NewsUniverseSnapshotRecord(
+                id="news-universe-demo-with-private-overlay",
+                screening_id=base.screening_id,
+                market_snapshot_id=base.market_snapshot_id,
+                mode=DataMode.DEMO,
+                source_state="latest_screening",
+                identities=(
+                    *base.identities,
+                    UniverseSymbolRecord(
+                        "XOVER",
+                        "Private Overlay Corporation",
+                        "Technology",
+                        "0000009999",
+                        None,
+                        False,
+                        True,
+                    ),
+                ),
+                created_at=datetime.now(UTC) + timedelta(seconds=1),
+            )
+        )
+
+        source.news.export_state(archive, public=True)
+        records = _read_archive(archive)
+        universe = next(
+            item
+            for item in records
+            if item["type"] == "universe"
+            and item["data"]["id"] == "news-universe-demo-with-private-overlay"  # type: ignore[index]
+        )
+        tickers = {item["ticker"] for item in universe["data"]["identities"]}  # type: ignore[index]
+
+        assert "AAPL" in tickers
+        assert "XOVER" not in tickers
+    finally:
+        source.close()
 
 
 def test_import_rejects_manifest_hash_failure_without_mutation(tmp_path: Path) -> None:

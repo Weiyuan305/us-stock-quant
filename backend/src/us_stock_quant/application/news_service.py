@@ -170,9 +170,11 @@ class NewsService:
         scheduled_for: datetime | None = None,
         since: datetime | None = None,
         generic_run_id: str | None = None,
+        scope: NewsScope = NewsScope.ALL,
     ) -> NewsRunResult:
         normalized_mode = DataMode(mode)
         normalized_phase = NewsRunPhase(phase)
+        normalized_scope = NewsScope(scope)
         selected = self._providers(normalized_mode, normalized_phase, providers)
         now = self._now()
         provider_since: dict[str, datetime] = {}
@@ -188,7 +190,7 @@ class NewsService:
                     since=now,
                     until=now,
                     providers=selected,
-                    scope=NewsScope.ALL,
+                    scope=normalized_scope,
                     slot="incremental-evidence",
                 )
                 for provider in selected:
@@ -213,7 +215,7 @@ class NewsService:
                 since=since.astimezone(UTC),
                 until=now,
                 providers=selected,
-                scope=NewsScope.ALL,
+                scope=normalized_scope,
                 slot=slot,
                 scheduled_for=(scheduled_for or now),
                 generic_run_id=generic_run_id,
@@ -226,6 +228,26 @@ class NewsService:
                 raise RuntimeError("persisted analysis candidate is missing")
             self.ai.enrich(event.event)
         return result
+
+    def refresh_holdings(
+        self,
+        portfolio_id: str,
+        generic_run_id: str | None = None,
+    ) -> NewsRunResult:
+        if (
+            not isinstance(portfolio_id, str)
+            or not portfolio_id
+            or len(portfolio_id) > 64
+            or re.fullmatch(r"[A-Za-z0-9-]+", portfolio_id) is None
+        ):
+            raise ValueError("portfolio_id is invalid")
+        return self.refresh(
+            mode=DataMode.LIVE,
+            phase=NewsRunPhase.FIXED,
+            scope=NewsScope.HOLDINGS,
+            slot=f"portfolio-{portfolio_id}",
+            generic_run_id=generic_run_id,
+        )
 
     def refresh_fixed_slot(
         self,
@@ -379,7 +401,11 @@ class NewsService:
             "market_snapshot_id": universe.market_snapshot_id,
             "created_at": universe.created_at,
             "universe_count": universe.symbol_count,
-            "holding_count": sum(item.is_holding for item in universe.identities),
+            "holding_count": (
+                sum(item.is_holding for item in universe.identities)
+                if universe_id is not None
+                else len(self.universes.holding_tickers(mode))
+            ),
         }
 
     @staticmethod

@@ -270,11 +270,49 @@ def test_news_snapshot_reports_current_holding_count(tmp_path: Path) -> None:
                 created_at=datetime(2026, 8, 10, 12, tzinfo=UTC),
             )
         )
+        container.news.universes.holding_tickers = lambda _mode: ("AAPL", "INTC")  # type: ignore[method-assign]
 
         snapshot = container.news.list_events(mode=DataMode.LIVE)["snapshot"]
 
         assert snapshot["universe_count"] == 2
-        assert snapshot["holding_count"] == 1
+        assert snapshot["holding_count"] == 2
+    finally:
+        container.close()
+
+
+def test_holding_refresh_uses_only_holding_scope(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path, inline_runs=True)
+    captured = []
+
+    def run(request):  # type: ignore[no-untyped-def]
+        captured.append(request)
+        return NewsRunResult(
+            run_id="news-run-holdings",
+            status=NewsRunStatus.SUCCEEDED,
+            universe_id="live-universe",
+            source_count=0,
+            event_count=0,
+            symbol_count=0,
+            symbols_pending=0,
+            unmatched_count=0,
+            affected_symbol_count=0,
+            provider_statuses={},
+            analysis_event_ids=(),
+        )
+
+    try:
+        container.news.coordinator.run = run  # type: ignore[method-assign]
+
+        result = container.news.refresh_holdings(
+            "portfolio-intc",
+            generic_run_id="run-holding-intc",
+        )
+
+        assert result.run_id == "news-run-holdings"
+        assert len(captured) == 1
+        assert captured[0].scope.value == "holdings"
+        assert captured[0].slot == "portfolio-portfolio-intc"
+        assert captured[0].generic_run_id == "run-holding-intc"
     finally:
         container.close()
 

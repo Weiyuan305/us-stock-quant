@@ -36,6 +36,7 @@ from us_stock_quant.infrastructure.orm import (
     NewsSourceItemORM,
     NewsUniverseSnapshotORM,
     NewsUniverseSymbolORM,
+    ScreeningORM,
 )
 
 SCHEMA_VERSION = 1
@@ -473,10 +474,31 @@ def _rows(session: Session, model: type[Any], *order: Any) -> list[Any]:
     return list(session.scalars(select(model).order_by(*order)).all())
 
 
+def _screening_tickers(session: Session, screening_id: str | None) -> frozenset[str] | None:
+    if screening_id is None:
+        return None
+    screening = session.get(ScreeningORM, screening_id)
+    if screening is None or not isinstance(screening.payload_json, dict):
+        return None
+    rows = screening.payload_json.get("rows")
+    if not isinstance(rows, list):
+        return None
+    tickers: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("ticker"), str):
+            return None
+        ticker = row["ticker"].strip().upper().replace(".", "-")
+        if not ticker:
+            return None
+        tickers.add(ticker)
+    return frozenset(tickers)
+
+
 def _export_records(session: Session, *, public: bool) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     universe_rows = _rows(session, NewsUniverseSnapshotORM, NewsUniverseSnapshotORM.id)
     for row in universe_rows:
+        base_tickers = _screening_tickers(session, row.screening_id) if public else None
         symbols = _rows(
             session,
             NewsUniverseSymbolORM,
@@ -495,6 +517,11 @@ def _export_records(session: Session, *, public: bool) -> list[dict[str, Any]]:
             }
             for item in symbols
             if item.universe_id == row.id
+            and (
+                not public
+                or (base_tickers is not None and item.ticker in base_tickers)
+                or (base_tickers is None and not (item.is_holding and item.rank is None))
+            )
         ]
         records.append(
             _record(

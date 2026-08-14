@@ -44,12 +44,13 @@ class _Data:
         self.read_calls: list[tuple[str, DataMode]] = []
 
     def active_snapshot(self, mode: DataMode) -> SnapshotRef:
-        assert mode is DataMode.LIVE
+        assert mode is self.snapshot.mode
         return self.snapshot
 
     def read_frame(self, name: str, mode: DataMode) -> pd.DataFrame:
         self.read_calls.append((name, mode))
         assert name == "universe"
+        assert mode is self.snapshot.mode
         return self.frame.copy()
 
 
@@ -72,7 +73,7 @@ class _Repository:
         return snapshot.id
 
     def latest_universe(self, mode: DataMode) -> NewsUniverseSnapshotRecord | None:
-        assert mode is DataMode.LIVE
+        assert isinstance(mode, DataMode)
         return self.previous
 
 
@@ -144,6 +145,79 @@ def test_universe_uses_every_latest_screening_row_not_only_top30() -> None:
     assert universe.identities[0].aliases == ("COMPANY 001", "TICKER 001 INCORPORATED")
     assert universe.identities[0].cik == "0000000001"
     assert len(repository.saved) == 1
+
+
+def test_live_universe_merges_validated_external_holding_without_changing_base_rows() -> None:
+    repository = _Repository()
+    positions = [{"ticker": "T001"}, {"ticker": "INTC"}]
+    holding_repository = SimpleNamespace(
+        identity=lambda ticker: (
+            SimpleNamespace(
+                ticker="INTC",
+                name="Intel Corporation",
+                exchange="NASDAQ",
+                sector="Technology",
+                cik="0000050863",
+                listing_state="active",
+            )
+            if ticker == "INTC"
+            else None
+        )
+    )
+    service = NewsUniverseService(
+        _Screenings(_screening_payload(2)),
+        _Data(_universe_frame(2)),
+        repository,
+        portfolio=SimpleNamespace(
+            default=lambda _mode: {"mode": "live", "positions": list(positions)}
+        ),
+        holding_repository=holding_repository,
+        clock=lambda: NOW,
+    )
+
+    base = service.resolve(DataMode.LIVE)
+    by_ticker = {item.ticker: item for item in base.identities}
+
+    assert tuple(item.ticker for item in base.identities) == ("INTC", "T001", "T002")
+    assert by_ticker["INTC"].name == "Intel Corporation"
+    assert by_ticker["INTC"].rank is None
+    assert by_ticker["INTC"].is_top30 is False
+    assert by_ticker["INTC"].is_holding is True
+    assert by_ticker["T001"].name == "Ticker 001 Incorporated"
+    assert by_ticker["T001"].rank == 1
+    assert by_ticker["T001"].is_top30 is True
+
+    positions[:] = [{"ticker": "T001"}]
+    next_universe = service.resolve(DataMode.LIVE)
+
+    assert tuple(item.ticker for item in next_universe.identities) == ("T001", "T002")
+    assert next_universe.snapshot_id != base.snapshot_id
+
+
+def test_demo_universe_never_merges_live_holding_overlay() -> None:
+    data = _Data(_universe_frame(2))
+    data.snapshot = SnapshotRef(
+        "market-live-1",
+        DataMode.DEMO,
+        date(2026, 8, 7),
+        DataState.FRESH,
+    )
+    service = NewsUniverseService(
+        _Screenings({**_screening_payload(2), "mode": "demo"}),
+        data,
+        _Repository(),
+        portfolio=SimpleNamespace(
+            default=lambda _mode: {"mode": "demo", "positions": [{"ticker": "INTC"}]}
+        ),
+        holding_repository=SimpleNamespace(
+            identity=lambda _ticker: (_ for _ in ()).throw(AssertionError("live overlay read"))
+        ),
+        clock=lambda: NOW,
+    )
+
+    universe = service.resolve(DataMode.DEMO)
+
+    assert "INTC" not in {item.ticker for item in universe.identities}
 
 
 def test_universe_resolution_is_deterministic_and_idempotent() -> None:
