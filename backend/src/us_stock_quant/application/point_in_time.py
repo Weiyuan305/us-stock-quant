@@ -53,6 +53,12 @@ _SEC_COLUMNS = (
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def _agent_policy() -> dict[str, Any]:
+    return {
+        key: value for key, value in asdict(FACTOR_PROMOTION_V1).items() if "holdout" not in key
+    }
+
+
 def _frozen_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
     copied = json.loads(json.dumps(value, sort_keys=True, allow_nan=False, default=str))
     return MappingProxyType(copied)
@@ -137,6 +143,28 @@ class ResearchPanel:
         materialized_manifest = dict(manifest)
         if canonical_checksum(materialized_manifest) != manifest_checksum:
             raise ValueError("manifest checksum does not match its canonical content")
+        agent_visible = materialized_manifest.get("agent_visible")
+        if type(agent_visible) is not bool:
+            raise ValueError("manifest authority is invalid")
+        expected_manifest_keys = {
+            "schema_version",
+            "factor_version_id",
+            "factor_code_checksum",
+            "context_snapshot_id",
+            "mode",
+            "agent_visible",
+            "policy",
+            "partitions",
+            "coverage",
+            "outputs",
+        }
+        if not agent_visible:
+            expected_manifest_keys.update({"context_checksum", "inputs"})
+        if set(materialized_manifest) != expected_manifest_keys:
+            raise ValueError("manifest authority schema is invalid")
+        expected_policy = _agent_policy() if agent_visible else asdict(FACTOR_PROMOTION_V1)
+        if materialized_manifest.get("policy") != expected_policy:
+            raise ValueError("manifest policy identity is invalid")
         if (
             materialized_manifest.get("factor_version_id") != factor_version_id
             or materialized_manifest.get("context_snapshot_id") != context_snapshot_id
@@ -155,10 +183,12 @@ class ResearchPanel:
         if outputs != expected_outputs:
             raise ValueError("manifest output identity is stale")
         partitions = materialized_manifest.get("partitions")
-        if not isinstance(partitions, dict) or set(partitions) != {
-            "development_sessions",
-            "holdout_sessions",
-        }:
+        expected_partition_keys = (
+            {"development_sessions"}
+            if agent_visible
+            else {"development_sessions", "holdout_sessions"}
+        )
+        if not isinstance(partitions, dict) or set(partitions) != expected_partition_keys:
             raise ValueError("manifest partition identity is invalid")
 
         def partition_sessions(name: str) -> tuple[date, ...]:
@@ -176,26 +206,23 @@ class ResearchPanel:
             return parsed
 
         manifest_development = partition_sessions("development_sessions")
-        manifest_holdout = partition_sessions("holdout_sessions")
         if manifest_development != tuple(development_sessions):
             raise ValueError("manifest development partition is stale")
-        agent_visible = materialized_manifest.get("agent_visible")
-        if type(agent_visible) is not bool:
-            raise ValueError("manifest authority is invalid")
-        if len(manifest_holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
-            raise ValueError("manifest holdout partition does not match policy")
-        if manifest_development + manifest_holdout != tuple(
-            sorted((*manifest_development, *manifest_holdout))
-        ):
-            raise ValueError("manifest partitions overlap or are unordered")
-        expected_visible = (
-            manifest_development if agent_visible else manifest_development + manifest_holdout
-        )
         if agent_visible:
             if holdout_sessions:
                 raise ValueError("Agent holdout must remain hidden")
-        elif tuple(holdout_sessions) != manifest_holdout:
-            raise ValueError("Judge holdout partition is stale")
+            expected_visible = manifest_development
+        else:
+            manifest_holdout = partition_sessions("holdout_sessions")
+            if len(manifest_holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
+                raise ValueError("manifest holdout partition does not match policy")
+            if manifest_development + manifest_holdout != tuple(
+                sorted((*manifest_development, *manifest_holdout))
+            ):
+                raise ValueError("manifest partitions overlap or are unordered")
+            if tuple(holdout_sessions) != manifest_holdout:
+                raise ValueError("Judge holdout partition is stale")
+            expected_visible = manifest_development + manifest_holdout
         for name, frame in (("features", features), ("universe", universe)):
             if (
                 "session" not in frame
@@ -207,12 +234,9 @@ class ResearchPanel:
         forward_sessions = set(forward_returns["session"])
         if not forward_sessions <= set(expected_visible):
             raise ValueError("forward return partition identity is stale")
-        full_axis = set(manifest_development + manifest_holdout)
         for column in (name for name in forward_returns if name.startswith("outcome_session_")):
             outcomes = set(forward_returns[column].dropna())
-            if not outcomes <= full_axis or (
-                agent_visible and not outcomes <= set(manifest_development)
-            ):
+            if agent_visible and not outcomes <= set(manifest_development):
                 raise ValueError("forward outcome reaches the hidden holdout")
         object.__setattr__(self, "factor_version_id", factor_version_id)
         object.__setattr__(self, "context_snapshot_id", context_snapshot_id)
@@ -466,10 +490,17 @@ class PointInTimePanelBuilder:
         frozen_news = self._context_news_evidence(context_row, context)
         features, news_evidence = self._news_features(features, frozen_news)
         forward_returns = self._forward_returns(prices, universe)
-        if len(expected_sessions) <= FACTOR_PROMOTION_V1.holdout_sessions:
+        eligible_sessions = self._eligible_sessions(expected_sessions, universe, forward_returns)
+        if len(eligible_sessions) <= FACTOR_PROMOTION_V1.holdout_sessions:
             raise ValueError("insufficient sessions for the final holdout")
-        holdout = expected_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
-        development = expected_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
+        holdout = eligible_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
+        development = eligible_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
+        panel_sessions = development + holdout
+        features = features.loc[features["session"].isin(panel_sessions)].reset_index(drop=True)
+        universe = universe.loc[universe["session"].isin(panel_sessions)].reset_index(drop=True)
+        forward_returns = forward_returns.loc[
+            forward_returns["session"].isin(panel_sessions)
+        ].reset_index(drop=True)
 
         visible_holdout: tuple[date, ...]
         if agent_visible:
@@ -509,16 +540,13 @@ class PointInTimePanelBuilder:
             "factor_version_id": factor_version_id,
             "factor_code_checksum": factor.code_checksum,
             "context_snapshot_id": context_snapshot_id,
-            "context_checksum": context_row.checksum,
             "mode": mode.value,
             "agent_visible": agent_visible,
-            "policy": asdict(FACTOR_PROMOTION_V1),
+            "policy": _agent_policy() if agent_visible else asdict(FACTOR_PROMOTION_V1),
             "partitions": {
-                "development_sessions": [session.isoformat() for session in development],
-                "holdout_sessions": [session.isoformat() for session in holdout],
+                "development_sessions": [session.isoformat() for session in development]
             },
             "coverage": _coverage_identity(coverage),
-            "inputs": {**context_inputs, **source_inputs},
             "outputs": {
                 "features": {
                     "sha256": _frame_checksum(features),
@@ -534,6 +562,16 @@ class PointInTimePanelBuilder:
                 },
             },
         }
+        if not agent_visible:
+            manifest.update(
+                {
+                    "context_checksum": context_row.checksum,
+                    "inputs": {**context_inputs, **source_inputs},
+                }
+            )
+            manifest["partitions"]["holdout_sessions"] = [
+                session.isoformat() for session in holdout
+            ]
         manifest_checksum = canonical_checksum(manifest)
         return ResearchPanel(
             factor_version_id=factor_version_id,
@@ -1454,6 +1492,50 @@ class PointInTimePanelBuilder:
             ["session", "ticker"], kind="stable"
         )
         return result.reset_index(drop=True)
+
+    @staticmethod
+    def _eligible_sessions(
+        expected_sessions: tuple[date, ...],
+        universe: pd.DataFrame,
+        forward_returns: pd.DataFrame,
+    ) -> tuple[date, ...]:
+        required_columns = {"session", "ticker", "forward_return_60d", "outcome_session_60d"}
+        if not required_columns <= set(forward_returns) or not {"session", "ticker"} <= set(
+            universe
+        ):
+            raise ValueError("forward-return eligibility identity is invalid")
+        if (
+            universe.duplicated(["session", "ticker"]).any()
+            or forward_returns.duplicated(["session", "ticker"]).any()
+        ):
+            raise ValueError("forward-return eligibility keys are invalid")
+        universe_by_session = {
+            session: tuple(sorted(group["ticker"].astype(str)))
+            for session, group in universe.groupby("session", sort=False)
+        }
+        returns_by_session = {
+            session: group.set_index("ticker", verify_integrity=True)
+            for session, group in forward_returns.groupby("session", sort=False)
+        }
+        eligible: list[date] = []
+        for index, session in enumerate(expected_sessions):
+            if index + 60 >= len(expected_sessions):
+                continue
+            expected_tickers = universe_by_session.get(session, ())
+            returns = returns_by_session.get(session)
+            if (
+                not expected_tickers
+                or returns is None
+                or tuple(sorted(returns.index.astype(str))) != expected_tickers
+            ):
+                continue
+            if (
+                returns["outcome_session_60d"].ne(expected_sessions[index + 60]).any()
+                or returns["forward_return_60d"].isna().any()
+            ):
+                continue
+            eligible.append(session)
+        return tuple(eligible)
 
     @staticmethod
     def _complete_price_sessions(

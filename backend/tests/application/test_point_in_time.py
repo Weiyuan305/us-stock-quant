@@ -566,7 +566,7 @@ def test_sec_same_period_and_filed_at_with_different_accessions_fails_closed(
         )
 
 
-def test_panel_keeps_missing_whole_ticker_rows_from_historical_universe(
+def test_panel_rejects_universe_members_without_mature_price_outcomes(
     panel_setup: dict[str, Any],
 ) -> None:
     _write_context(
@@ -578,19 +578,10 @@ def test_panel_keeps_missing_whole_ticker_rows_from_historical_universe(
         tickers=("AAPL",),
     )
 
-    panel = panel_setup["builder"].build(
-        panel_setup["price_factor"], "context-aapl-only", agent_visible=False
-    )
-    aapl = panel.features.loc[panel.features["ticker"].eq("AAPL")]
-    msft = panel.features.loc[panel.features["ticker"].eq("MSFT")]
-
-    assert len(msft) == len(aapl)
-    assert msft["adjusted_close"].isna().all()
-    missing_outcomes = panel.forward_returns.loc[panel.forward_returns["ticker"].eq("MSFT")]
-    assert len(missing_outcomes) == len(
-        panel.forward_returns.loc[panel.forward_returns["ticker"].eq("AAPL")]
-    )
-    assert missing_outcomes["forward_return_20d"].isna().all()
+    with pytest.raises(ValueError, match="insufficient sessions"):
+        panel_setup["builder"].build(
+            panel_setup["price_factor"], "context-aapl-only", agent_visible=False
+        )
 
 
 def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_path: Path) -> None:
@@ -616,7 +607,14 @@ def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_pa
         factor_id, "context-long-sparse", agent_visible=False
     )
 
-    expected_holdout = sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
+    mature_sessions = sessions[:-60]
+    missing_outcome_origin = sessions[sessions.index(missing_session) - 60]
+    eligible_sessions = tuple(
+        session
+        for session in mature_sessions
+        if session not in {missing_session, missing_outcome_origin}
+    )
+    expected_holdout = eligible_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
     missing = panel.features.loc[
         panel.features["session"].eq(missing_session) & panel.features["ticker"].eq("AAPL")
     ]
@@ -625,8 +623,10 @@ def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_pa
         & panel.forward_returns["ticker"].eq("AAPL")
     ]
     assert panel.holdout_sessions == expected_holdout
-    assert len(panel.development_sessions) == len(sessions) - len(expected_holdout)
-    assert len(missing) == 1 and missing["adjusted_close"].isna().all()
+    assert panel.development_sessions == eligible_sessions[: -len(expected_holdout)]
+    assert set(panel.features["session"]) == set(eligible_sessions)
+    assert missing.empty
+    assert set(sessions[-60:]).isdisjoint(panel.features["session"])
     assert preceding["outcome_session_1d"].tolist() == [missing_session]
     assert preceding["forward_return_1d"].isna().all()
 
@@ -640,11 +640,45 @@ def test_agent_panel_excludes_holdout_and_returns_that_depend_on_it(
 
     assert agent.holdout_sessions == ()
     assert len(judge.holdout_sessions) == FACTOR_PROMOTION_V1.holdout_sessions
+    assert set(agent.manifest["partitions"]) == {"development_sessions"}
+    assert set(judge.manifest["partitions"]) == {"development_sessions", "holdout_sessions"}
+    serialized_agent_manifest = json.dumps(dict(agent.manifest), sort_keys=True)
+    assert "holdout" not in serialized_agent_manifest
+    assert all(
+        session.isoformat() not in serialized_agent_manifest for session in judge.holdout_sessions
+    )
     assert set(agent.features["session"]).isdisjoint(judge.holdout_sessions)
     assert set(agent.forward_returns["session"]).isdisjoint(judge.holdout_sessions)
     first_holdout = judge.holdout_sessions[0]
     assert agent.forward_returns["outcome_session_60d"].max() < first_holdout
     assert judge.forward_returns["forward_return_60d"].notna().all()
+    assert set(judge.forward_returns["session"]) == set(
+        judge.development_sessions + judge.holdout_sessions
+    )
+
+
+def test_agent_research_panel_rejects_holdout_partition_in_manifest(
+    panel_setup: dict[str, Any],
+) -> None:
+    agent = panel_setup["builder"].build(
+        panel_setup["price_factor"], "context-pinned", agent_visible=True
+    )
+    manifest = json.loads(json.dumps(dict(agent.manifest)))
+    manifest["partitions"]["holdout_sessions"] = ["2026-01-02"]
+
+    with pytest.raises(ValueError, match="partition|authority"):
+        ResearchPanel(
+            factor_version_id=agent.factor_version_id,
+            context_snapshot_id=agent.context_snapshot_id,
+            features=agent.features,
+            forward_returns=agent.forward_returns,
+            universe=agent.universe,
+            coverage=agent.coverage,
+            manifest_checksum=canonical_checksum(manifest),
+            development_sessions=agent.development_sessions,
+            holdout_sessions=(),
+            manifest=manifest,
+        )
 
 
 def test_forward_returns_use_only_future_close_and_are_independent_of_features(
@@ -1600,8 +1634,7 @@ def test_agent_coverage_and_manifest_exclude_holdout_news_evidence(
 
     assert agent.coverage.news_sessions is None
     assert agent.coverage.news_clusters is None
-    assert "news_evidence" not in agent.manifest["inputs"]
-    assert "context:news-evidence.json" not in agent.manifest["inputs"]
+    assert "inputs" not in agent.manifest
     assert "news-evidence.json" not in json.dumps(dict(agent.manifest))
     assert judge.coverage.news_sessions == 1
     assert judge.coverage.news_clusters == 1
