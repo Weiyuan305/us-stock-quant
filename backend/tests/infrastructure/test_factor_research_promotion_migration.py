@@ -157,6 +157,7 @@ EXPECTED_INDEXES = {
         "ix_backtest_scenarios_backtest_id",
         "ix_backtest_scenarios_strategy_version_id",
         "ix_backtest_scenarios_created_at",
+        "uq_backtest_scenarios_promotion_identity",
     },
     "backtest_rejections": {"ix_backtest_rejections_scenario_id"},
     "strategy_version_events": {
@@ -2145,6 +2146,36 @@ def test_downgrade_and_reupgrade_preserve_legacy_rows_and_foreign_key_state(
         )
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    engine.dispose()
+
+
+def test_promotion_identity_partial_index_survives_migration_cycle(tmp_path: Path) -> None:
+    path = tmp_path / "promotion-index-cycle.sqlite3"
+    engine = _upgrade(path)
+    with engine.connect() as connection:
+        index_sql = connection.execute(
+            text(
+                "SELECT sql FROM sqlite_master WHERE type='index' "
+                "AND name='uq_backtest_scenarios_promotion_identity'"
+            )
+        ).scalar_one()
+        assert "UNIQUE INDEX uq_backtest_scenarios_promotion_identity" in index_sql
+        assert "(backtest_id, scenario) WHERE protocol = 'promotion'" in index_sql
+    engine.dispose()
+
+    command.downgrade(_config(path), PREVIOUS_REVISION)
+    command.upgrade(_config(path), "head")
+    engine = _engine(path)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' "
+                    "AND name='uq_backtest_scenarios_promotion_identity'"
+                )
+            ).scalar_one()
+            == 1
+        )
     engine.dispose()
 
 

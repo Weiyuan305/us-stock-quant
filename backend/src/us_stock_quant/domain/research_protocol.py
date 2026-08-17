@@ -548,7 +548,17 @@ class FactorGate:
                 raise ValueError("gate hard flag must match factor-promotion-v1")
             return
         if self.actual is None:
-            if self.state != "failed" or not definition.hard:
+            if not definition.hard:
+                if (
+                    code != "optional_source_coverage"
+                    or self.state != "warning"
+                    or self.threshold != definition.threshold
+                    or self.hard != definition.hard
+                    or self.reason != definition.missing_reason
+                ):
+                    raise ValueError("only missing optional source coverage may be a warning")
+                return
+            if self.state != "failed":
                 raise ValueError("only a missing hard gate actual may be null")
             if self.threshold != definition.threshold:
                 raise ValueError("gate threshold must match factor-promotion-v1")
@@ -558,6 +568,8 @@ class FactorGate:
                 raise ValueError("gate reason must be a fixed safe message")
             return
         actual = _require_finite(self.actual, field="gate actual")
+        if code == "optional_source_coverage" and actual == 0:
+            raise ValueError("optional source coverage actual must not use zero")
         if type(definition.threshold) is int and type(actual) is not int:
             raise ValueError("count gate actual must be an integer")
         if type(definition.threshold) is float:

@@ -418,6 +418,13 @@ def upgrade() -> None:
     )
     for index_name, table_name, columns in _STANDARD_INDEXES:
         op.create_index(index_name, table_name, list(columns))
+    op.create_index(
+        "uq_backtest_scenarios_promotion_identity",
+        "backtest_scenarios",
+        ["backtest_id", "scenario"],
+        unique=True,
+        sqlite_where=sa.text("protocol = 'promotion'"),
+    )
     bootstrap_factor_research_schema_v0011(
         bind,
         allow_unseeded=True,
@@ -438,6 +445,7 @@ def downgrade() -> None:
         op.drop_table("strategy_activations")
         op.drop_table("strategy_version_events")
         op.drop_table("backtest_rejections")
+        op.drop_index("uq_backtest_scenarios_promotion_identity", table_name="backtest_scenarios")
         op.drop_table("backtest_scenarios")
         op.drop_table("strategy_version_factors")
         op.drop_table("factor_evaluations")

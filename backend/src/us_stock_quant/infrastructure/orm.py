@@ -546,6 +546,13 @@ class BacktestScenarioORM(Base):
     __tablename__ = "backtest_scenarios"
     __table_args__ = (
         UniqueConstraint("checksum", name="uq_backtest_scenario_checksum"),
+        Index(
+            "uq_backtest_scenarios_promotion_identity",
+            "backtest_id",
+            "scenario",
+            unique=True,
+            sqlite_where=text("protocol = 'promotion'"),
+        ),
         CheckConstraint(
             "protocol IN ('exploration', 'promotion')",
             name="ck_backtest_scenario_protocol",

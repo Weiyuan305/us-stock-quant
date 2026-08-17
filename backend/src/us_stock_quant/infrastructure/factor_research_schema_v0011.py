@@ -495,6 +495,14 @@ def _build_v0011_metadata() -> sa.MetaData:
         unique=True,
         sqlite_where=sa.text("state = 'pending'"),
     )
+    scenario_table = metadata.tables["backtest_scenarios"]
+    sa.Index(
+        "uq_backtest_scenarios_promotion_identity",
+        scenario_table.c.backtest_id,
+        scenario_table.c.scenario,
+        unique=True,
+        sqlite_where=sa.text("protocol = 'promotion'"),
+    )
     return metadata
 
 

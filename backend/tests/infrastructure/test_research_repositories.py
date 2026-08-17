@@ -554,6 +554,50 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
     assert isinstance(detail.evaluations[0].metrics_json, MappingProxyType)
 
 
+def test_missing_optional_source_coverage_round_trips_as_limited(database: Database) -> None:
+    _add_research_contexts(database)
+    version = _factor_record()
+    recipe = version.to_domain().recipe
+    metrics, gates = _qualified_evidence(recipe)
+    definition = FACTOR_GATE_REGISTRY_V1[-1]
+    optional_index = next(index for index, gate in enumerate(gates) if gate.code == definition.code)
+    optional_gate = FactorGate(
+        definition.code,
+        "warning",
+        None,
+        definition.threshold,
+        definition.hard,
+        definition.missing_reason,
+    )
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-optional-missing",
+        factor_version_id=version.id,
+        context_snapshot_id="context-1",
+        data_manifest_checksum=SHA_A,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics={
+            **metrics,
+            "optional_source_dependencies": (FactorSource.NEWS_AI.value,),
+            definition.code: None,
+        },
+        gates=(*gates[:optional_index], optional_gate, *gates[optional_index + 1 :]),
+        artifacts={},
+        verdict="limited",
+        created_at=NOW,
+    )
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(version)
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
+        unit.commit()
+
+    with ResearchUnitOfWork(database) as unit:
+        stored = unit.factors.get_evaluation(evaluation.id)
+    assert stored is not None
+    assert stored.to_domain().verdict == "limited"
+    assert stored.to_domain().metrics[definition.code] is None
+
+
 def test_factor_evaluation_read_revalidates_hostile_orm_json(database: Database) -> None:
     _add_research_contexts(database)
     version = _factor_record()
@@ -703,6 +747,51 @@ def test_single_scenario_api_rejects_promotion_and_aggregate_requires_exact_set(
         assert all(unit.backtests.get_scenario(record.id) == record for record in records)
 
 
+def test_promotion_aggregate_is_idempotent_by_canonical_set_not_submission_metadata(
+    database: Database,
+) -> None:
+    _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
+    records = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
+    with ResearchUnitOfWork(database) as unit:
+        assert unit.backtests.add_promotion_scenarios(records) == records
+        unit.commit()
+
+    retry = tuple(
+        dataclasses.replace(
+            record,
+            id=f"retry-{record.scenario}",
+            created_at=NOW + timedelta(seconds=1),
+        )
+        for record in records
+    )
+    altered: list[BacktestScenarioRecord] = []
+    for record in retry:
+        if record.scenario != "cost_50":
+            altered.append(record)
+            continue
+        metrics = {**dict(record.metrics_json), "holdout_sharpe": 0.81}
+        altered.append(
+            dataclasses.replace(
+                record,
+                id="conflict-cost_50",
+                metrics_json=metrics,
+                checksum=canonical_checksum(
+                    {**_scenario_payload_for_test(record), "metrics_json": metrics}
+                ),
+            )
+        )
+    with ResearchUnitOfWork(database) as unit:
+        resolved = unit.backtests.add_promotion_scenarios(retry)
+        assert tuple(item.id for item in resolved) == tuple(item.id for item in records)
+        with pytest.raises(ImmutableRecordConflictError, match="promotion scenario set"):
+            unit.backtests.add_promotion_scenarios(tuple(altered))
+        assert unit.backtests.get_scenario("conflict-cost_50") is None
+        unit.commit()
+
+
 def test_promotion_aggregate_rolls_back_all_new_rows_on_late_conflict(database: Database) -> None:
     _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
     scenarios = tuple(
@@ -739,6 +828,28 @@ def test_promotion_aggregate_rolls_back_all_new_rows_on_late_conflict(database: 
             for record in attempted
             if record.id.startswith("attempt-")
         )
+
+
+def test_promotion_aggregate_late_integrity_error_is_atomic_and_keeps_uow_usable(
+    database: Database,
+) -> None:
+    _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
+    records = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
+    shared_rejection = _rejection_record(
+        rejection_id="duplicate-rejection", ticker="AAPL", offset=0
+    )
+    rejections = {
+        records[0].id: (dataclasses.replace(shared_rejection, scenario_id=records[0].id),),
+        records[-1].id: (dataclasses.replace(shared_rejection, scenario_id=records[-1].id),),
+    }
+    with ResearchUnitOfWork(database) as unit:
+        with pytest.raises(ImmutableRecordConflictError, match="promotion scenario set"):
+            unit.backtests.add_promotion_scenarios(records, rejections)
+        assert all(unit.backtests.get_scenario(record.id) is None for record in records)
+        unit.commit()
 
 
 def test_promotion_protocol_requires_exact_ordered_holdout_and_purged_fold_structure() -> None:

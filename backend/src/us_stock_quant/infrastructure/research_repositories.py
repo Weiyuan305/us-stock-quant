@@ -1713,7 +1713,7 @@ class BacktestRepository:
         self,
         records: Sequence[BacktestScenarioRecord],
         rejections: Mapping[str, Sequence[BacktestRejectionRecord]] | None = None,
-    ) -> None:
+    ) -> tuple[BacktestScenarioRecord, ...]:
         self.token.assert_active()
         ordered = tuple(records)
         expected = frozenset(_PROMOTION_SCENARIOS)
@@ -1741,9 +1741,48 @@ class BacktestRepository:
         rejection_map = {} if rejections is None else dict(rejections)
         if set(rejection_map) - {record.id for record in ordered}:
             raise ValueError("promotion rejection mapping contains an unknown scenario")
-        with self.session.begin_nested():
-            for record in sorted(ordered, key=lambda item: item.scenario):
-                self._add_scenario(record, rejection_map.get(record.id, ()))
+        existing = self._resolve_promotion_scenario_set(first.backtest_id, ordered)
+        if existing is not None:
+            return existing
+        try:
+            with self.session.begin_nested():
+                for record in sorted(ordered, key=lambda item: item.scenario):
+                    self._add_scenario(record, rejection_map.get(record.id, ()))
+        except IntegrityError as error:
+            existing = self._resolve_promotion_scenario_set(first.backtest_id, ordered)
+            if existing is not None:
+                return existing
+            raise _conflict("promotion scenario set", first.backtest_id) from error
+        return ordered
+
+    def _resolve_promotion_scenario_set(
+        self,
+        backtest_id: str,
+        proposed: tuple[BacktestScenarioRecord, ...],
+    ) -> tuple[BacktestScenarioRecord, ...] | None:
+        rows = tuple(
+            self.session.scalars(
+                select(BacktestScenarioORM)
+                .where(
+                    BacktestScenarioORM.backtest_id == backtest_id,
+                    BacktestScenarioORM.protocol == "promotion",
+                )
+                .order_by(BacktestScenarioORM.scenario)
+            ).all()
+        )
+        if not rows:
+            return None
+        stored = {row.scenario: _scenario_from_row(row) for row in rows}
+        expected = frozenset(_PROMOTION_SCENARIOS)
+        proposed_by_scenario = {record.scenario: record for record in proposed}
+        if set(stored) != expected or set(proposed_by_scenario) != expected:
+            raise _conflict("promotion scenario set", backtest_id)
+        if any(
+            stored[scenario].checksum != proposed_by_scenario[scenario].checksum
+            for scenario in expected
+        ):
+            raise _conflict("promotion scenario set", backtest_id)
+        return tuple(stored[scenario] for scenario in _PROMOTION_SCENARIOS)
 
     def _add_scenario(
         self,
@@ -1809,6 +1848,7 @@ class BacktestRepository:
                     created_at=item.created_at,
                 )
             )
+        self.session.flush()
 
     def get_scenario(self, scenario_id: str) -> BacktestScenarioRecord | None:
         self.token.assert_active()

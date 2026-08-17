@@ -507,6 +507,87 @@ def test_only_fixed_optional_unused_source_warning_can_make_verdict_limited() ->
         )
 
 
+def test_missing_declared_optional_source_coverage_is_a_fixed_limited_gate() -> None:
+    recipe = _recipe()
+    metrics, gates = _source_aware_evidence(recipe, optional_sources=(FactorSource.SEC,))
+    definition = FACTOR_GATE_REGISTRY_V1[-1]
+    optional_index = next(index for index, gate in enumerate(gates) if gate.code == definition.code)
+    missing = FactorGate(
+        definition.code,
+        "warning",
+        None,
+        definition.threshold,
+        definition.hard,
+        definition.missing_reason,
+    )
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-optional-source-missing",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics={**metrics, definition.code: None},
+        gates=(*gates[:optional_index], missing, *gates[optional_index + 1 :]),
+        artifacts={},
+        verdict="limited",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+
+    assert evaluation.metrics[definition.code] is None
+    assert evaluation.gates[optional_index].reason == definition.missing_reason
+
+    with pytest.raises(ValueError, match="optional source coverage"):
+        FactorGate(
+            definition.code,
+            "passed",
+            None,
+            definition.threshold,
+            definition.hard,
+            definition.missing_reason,
+        )
+    with pytest.raises(ValueError, match="optional source coverage"):
+        FactorGate(
+            definition.code,
+            "warning",
+            None,
+            definition.threshold,
+            definition.hard,
+            "The optional provider was unavailable.",
+        )
+    with pytest.raises(ValueError, match="zero"):
+        FactorGate(
+            definition.code,
+            "warning",
+            0.0,
+            definition.threshold,
+            definition.hard,
+            definition.reason,
+        )
+    with pytest.raises(ValueError, match="applicability"):
+        not_applicable = FactorGate(
+            definition.code,
+            "not_applicable",
+            None,
+            None,
+            definition.hard,
+            definition.not_applicable_reason,
+        )
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-optional-source-not-applicable",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics={**metrics, definition.code: None},
+            gates=(*gates[:optional_index], not_applicable, *gates[optional_index + 1 :]),
+            artifacts={},
+            verdict="limited",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
 @pytest.mark.parametrize(
     "artifacts",
     [
