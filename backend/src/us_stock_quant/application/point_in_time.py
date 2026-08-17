@@ -154,6 +154,66 @@ class ResearchPanel:
         }
         if outputs != expected_outputs:
             raise ValueError("manifest output identity is stale")
+        partitions = materialized_manifest.get("partitions")
+        if not isinstance(partitions, dict) or set(partitions) != {
+            "development_sessions",
+            "holdout_sessions",
+        }:
+            raise ValueError("manifest partition identity is invalid")
+
+        def partition_sessions(name: str) -> tuple[date, ...]:
+            values = partitions[name]
+            if not isinstance(values, list) or not all(type(value) is str for value in values):
+                raise ValueError("manifest partition identity is invalid")
+            try:
+                parsed = tuple(date.fromisoformat(value) for value in values)
+            except ValueError as error:
+                raise ValueError("manifest partition identity is invalid") from error
+            if [value.isoformat() for value in parsed] != values or tuple(
+                sorted(set(parsed))
+            ) != parsed:
+                raise ValueError("manifest partition identity is not canonical")
+            return parsed
+
+        manifest_development = partition_sessions("development_sessions")
+        manifest_holdout = partition_sessions("holdout_sessions")
+        if manifest_development != tuple(development_sessions):
+            raise ValueError("manifest development partition is stale")
+        agent_visible = materialized_manifest.get("agent_visible")
+        if type(agent_visible) is not bool:
+            raise ValueError("manifest authority is invalid")
+        if len(manifest_holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
+            raise ValueError("manifest holdout partition does not match policy")
+        if manifest_development + manifest_holdout != tuple(
+            sorted((*manifest_development, *manifest_holdout))
+        ):
+            raise ValueError("manifest partitions overlap or are unordered")
+        expected_visible = (
+            manifest_development if agent_visible else manifest_development + manifest_holdout
+        )
+        if agent_visible:
+            if holdout_sessions:
+                raise ValueError("Agent holdout must remain hidden")
+        elif tuple(holdout_sessions) != manifest_holdout:
+            raise ValueError("Judge holdout partition is stale")
+        for name, frame in (("features", features), ("universe", universe)):
+            if (
+                "session" not in frame
+                or tuple(sorted(frame["session"].unique())) != expected_visible
+            ):
+                raise ValueError(f"{name} partition identity is stale")
+        if "session" not in forward_returns:
+            raise ValueError("forward return partition identity is stale")
+        forward_sessions = set(forward_returns["session"])
+        if not forward_sessions <= set(expected_visible):
+            raise ValueError("forward return partition identity is stale")
+        full_axis = set(manifest_development + manifest_holdout)
+        for column in (name for name in forward_returns if name.startswith("outcome_session_")):
+            outcomes = set(forward_returns[column].dropna())
+            if not outcomes <= full_axis or (
+                agent_visible and not outcomes <= set(manifest_development)
+            ):
+                raise ValueError("forward outcome reaches the hidden holdout")
         object.__setattr__(self, "factor_version_id", factor_version_id)
         object.__setattr__(self, "context_snapshot_id", context_snapshot_id)
         object.__setattr__(self, "_features", _deep_frame(features))
@@ -380,7 +440,7 @@ class PointInTimePanelBuilder:
         )
         context = self._context_manifest(context_row)
         mode = self._mode(context)
-        required_names = {"bars", "universe_history"}
+        required_names = {"universe_history"}
         if FactorSource.MARKET in recipe.source_dependencies:
             required_names.add("market")
         if FactorSource.SEC in recipe.source_dependencies:
@@ -389,14 +449,16 @@ class PointInTimePanelBuilder:
             mode, str(context["snapshot_id"]), context, required_names
         )
 
-        prices, benchmark, context_inputs = self._context_prices(context_row, context)
+        prices, benchmark, expected_sessions, context_inputs = self._context_prices(
+            context_row, context
+        )
         source_frames, source_inputs = self._source_frames(
             source_manifest, recipe, validated_frames
         )
         universe = self._universe(
             prices,
             source_frames.get("universe_history"),
-            sessions=tuple(benchmark.index),
+            sessions=expected_sessions,
         )
         features = self._price_features(prices, universe, benchmark)
         features = self._market_features(features, source_frames.get("market"))
@@ -404,13 +466,10 @@ class PointInTimePanelBuilder:
         frozen_news = self._context_news_evidence(context_row, context)
         features, news_evidence = self._news_features(features, frozen_news)
         forward_returns = self._forward_returns(prices, universe)
-        eligible_sessions = tuple(sorted(forward_returns["session"].unique()))
-        if len(eligible_sessions) <= FACTOR_PROMOTION_V1.holdout_sessions:
+        if len(expected_sessions) <= FACTOR_PROMOTION_V1.holdout_sessions:
             raise ValueError("insufficient sessions for the final holdout")
-        holdout = eligible_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
-        development = eligible_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
-        features = features.loc[features["session"].isin(eligible_sessions)].reset_index(drop=True)
-        universe = universe.loc[universe["session"].isin(eligible_sessions)].reset_index(drop=True)
+        holdout = expected_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
+        development = expected_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
 
         visible_holdout: tuple[date, ...]
         if agent_visible:
@@ -454,6 +513,10 @@ class PointInTimePanelBuilder:
             "mode": mode.value,
             "agent_visible": agent_visible,
             "policy": asdict(FACTOR_PROMOTION_V1),
+            "partitions": {
+                "development_sessions": [session.isoformat() for session in development],
+                "holdout_sessions": [session.isoformat() for session in holdout],
+            },
             "coverage": _coverage_identity(coverage),
             "inputs": {**context_inputs, **source_inputs},
             "outputs": {
@@ -537,9 +600,9 @@ class PointInTimePanelBuilder:
             expected_snapshot_id=snapshot_id,
         )
         available = set(source_manifest["files"])
-        if not required_names <= available:
+        if "universe_history" not in available:
             raise SnapshotValidationError("source snapshot is missing required research frames")
-        validated_frames = self.store.read_frames(source_manifest, required_names)
+        validated_frames = self.store.read_frames(source_manifest, required_names & available)
         return source_manifest, validated_frames
 
     def _context_manifest(self, row: ResearchContextSnapshotORM) -> dict[str, Any]:
@@ -569,7 +632,7 @@ class PointInTimePanelBuilder:
 
     def _context_prices(
         self, row: ResearchContextSnapshotORM, context: Mapping[str, Any]
-    ) -> tuple[pd.DataFrame, pd.Series, dict[str, dict[str, Any]]]:
+    ) -> tuple[pd.DataFrame, pd.Series, tuple[date, ...], dict[str, dict[str, Any]]]:
         manifest_path = _safe_path(self.context_root, row.relative_path)
         root = manifest_path.parent
         records = context.get("files")
@@ -665,6 +728,36 @@ class PointInTimePanelBuilder:
         if (benchmark["close"] <= 0).any():
             raise ValueError("benchmark identity inputs must be positive")
         benchmark_close = benchmark.set_index("session")["close"].astype(float).sort_index()
+        market_data = context.get("market_data")
+        expected_values = (
+            market_data.get("expected_sessions") if isinstance(market_data, dict) else None
+        )
+        if (
+            not isinstance(market_data, dict)
+            or market_data.get("calendar") != "XNYS"
+            or not isinstance(expected_values, list)
+            or not expected_values
+            or not all(type(value) is str for value in expected_values)
+        ):
+            raise ValueError("context expected-session evidence is invalid")
+        try:
+            expected_sessions = tuple(date.fromisoformat(value) for value in expected_values)
+        except ValueError as error:
+            raise ValueError("context expected-session evidence is invalid") from error
+        if [session.isoformat() for session in expected_sessions] != expected_values:
+            raise ValueError("context expected-session evidence is not canonical")
+        calendar = self._calendar()
+        canonical_sessions = tuple(
+            timestamp.date()
+            for timestamp in calendar.sessions_in_range(expected_sessions[0], expected_sessions[-1])
+        )
+        if (
+            expected_sessions != canonical_sessions
+            or tuple(benchmark_close.index) != expected_sessions
+        ):
+            raise ValueError("context benchmark and expected XNYS sessions disagree")
+        if not set(prices["session"]) <= set(expected_sessions):
+            raise ValueError("context prices fall outside expected sessions")
         context_schema = {
             "ticker": "string",
             "session": "date",
@@ -681,6 +774,7 @@ class PointInTimePanelBuilder:
         return (
             prices.sort_values(["session", "ticker"], kind="stable"),
             benchmark_close,
+            expected_sessions,
             inputs,
         )
 
@@ -901,17 +995,25 @@ class PointInTimePanelBuilder:
         files = manifest.get("files")
         if not isinstance(files, dict):
             raise SnapshotValidationError("source snapshot files are invalid")
-        required_names = {"bars", "universe_history"}
+        required_names = {"universe_history"}
         if FactorSource.MARKET in recipe.source_dependencies:
             required_names.add("market")
         if FactorSource.SEC in recipe.source_dependencies:
             required_names.add("sec_facts")
         for name in sorted(required_names):
             if name not in files:
+                inputs[name] = {
+                    "available": False,
+                    "path": None,
+                    "rows": 0,
+                    "sha256": None,
+                    "schema": None,
+                }
                 continue
             frame = validated_frames[name].copy(deep=True)
             frames[name] = frame
             inputs[name] = {
+                "available": True,
                 "path": files[name]["path"],
                 "rows": files[name]["rows"],
                 "sha256": files[name]["sha256"],
@@ -962,8 +1064,15 @@ class PointInTimePanelBuilder:
         decision_by_session = {
             session: self._decision_at(session) for session in sorted(universe["session"].unique())
         }
-        for _ticker, group in prices.groupby("ticker", sort=True):
-            ordered = group.sort_values("session", kind="stable").copy()
+        expected_sessions = tuple(sorted(universe["session"].unique()))
+        for ticker in sorted(universe["ticker"].unique()):
+            ordered = pd.DataFrame({"session": expected_sessions}).merge(
+                prices.loc[prices["ticker"].eq(ticker)],
+                on="session",
+                how="left",
+                validate="one_to_one",
+            )
+            ordered["ticker"] = ticker
             close = ordered.set_index("session")["adjusted_close"].astype(float)
             returns = close.pct_change(fill_method=None)
             benchmark_returns = benchmark_close.reindex(close.index).pct_change(fill_method=None)
@@ -1079,15 +1188,13 @@ class PointInTimePanelBuilder:
                     continue
                 latest_period = visible["period_end"].max()
                 period_rows = visible.loc[visible["period_end"].eq(latest_period)]
-                terminal = period_rows.sort_values(["filed_at", "accession"], kind="stable").iloc[
-                    -1
-                ]
+                latest_filed_at = period_rows["filed_at"].max()
                 terminal_identity = period_rows.loc[
-                    period_rows["filed_at"].eq(terminal["filed_at"])
-                    & period_rows["accession"].eq(terminal["accession"])
-                ]
-                if len(terminal_identity.drop_duplicates(list(_SEC_COLUMNS))) != 1:
+                    period_rows["filed_at"].eq(latest_filed_at)
+                ].drop_duplicates(list(_SEC_COLUMNS))
+                if len(terminal_identity) != 1:
                     raise ValueError("SEC period selection is ambiguous")
+                terminal = terminal_identity.iloc[0]
                 selected_rows.append(
                     {
                         "session": decision.session,
@@ -1150,49 +1257,49 @@ class PointInTimePanelBuilder:
             _require_aware(value, "decision_at") for value in decisions["decision_at"]
         ]
         sessions = decisions["session"].tolist()
-        terminal_by_session: dict[tuple[date, str], dict[str, Any]] = {}
+        terminal_by_session: dict[tuple[date, str, str], dict[str, Any]] = {}
         for record in provider_runs:
             completed = self._evidence_time(record["completed_at"], "completed_at")
             index = bisect_left(decision_times, completed)
             if index == len(decision_times):
                 continue
-            key = (sessions[index], record["provider"])
-            current = terminal_by_session.get(key)
-            identity = (completed, record["run_id"])
-            if current is None or identity > (
-                self._evidence_time(current["completed_at"], "completed_at"),
-                current["run_id"],
-            ):
-                terminal_by_session[key] = record
+            for ticker in record["universe_tickers"]:
+                key = (sessions[index], record["provider"], ticker)
+                current = terminal_by_session.get(key)
+                identity = (completed, record["run_id"])
+                if current is None or identity > (
+                    self._evidence_time(current["completed_at"], "completed_at"),
+                    current["run_id"],
+                ):
+                    terminal_by_session[key] = record
         healthy: dict[tuple[date, str], dict[str, dict[str, Any]]] = {}
         evidence_records: list[dict[str, Any]] = []
-        for (session_date, provider), terminal in sorted(terminal_by_session.items()):
+        for (session_date, provider, ticker), terminal in sorted(terminal_by_session.items()):
             exact_success = bool(terminal["exact_universe_coverage"])
-            for ticker in terminal["universe_tickers"]:
-                evidence_records.append(
-                    {
-                        "kind": "health",
-                        "session": session_date,
-                        "ticker": ticker,
-                        "provider": provider,
-                        "status": terminal["provider_status"],
-                        "run_id": terminal["run_id"],
-                        "run_completed_at": self._evidence_time(
-                            terminal["completed_at"], "completed_at"
-                        ),
-                        "source_id": None,
-                        "analysis_id": None,
-                        "event_id": None,
-                        "event_version": None,
-                        "cluster_id": None,
-                        "published_at": None,
-                        "analysis_created_at": None,
-                        "impact_direction": None,
-                        "healthy": exact_success,
-                    }
-                )
-                if exact_success:
-                    healthy.setdefault((session_date, ticker), {})[provider] = terminal
+            evidence_records.append(
+                {
+                    "kind": "health",
+                    "session": session_date,
+                    "ticker": ticker,
+                    "provider": provider,
+                    "status": terminal["provider_status"],
+                    "run_id": terminal["run_id"],
+                    "run_completed_at": self._evidence_time(
+                        terminal["completed_at"], "completed_at"
+                    ),
+                    "source_id": None,
+                    "analysis_id": None,
+                    "event_id": None,
+                    "event_version": None,
+                    "cluster_id": None,
+                    "published_at": None,
+                    "analysis_created_at": None,
+                    "impact_direction": None,
+                    "healthy": exact_success,
+                }
+            )
+            if exact_success:
+                healthy.setdefault((session_date, ticker), {})[provider] = terminal
 
         for session_date, ticker in sorted(healthy):
             mask = result["session"].eq(session_date) & result["ticker"].eq(ticker)
@@ -1209,22 +1316,23 @@ class PointInTimePanelBuilder:
             ticker_rows = result.loc[result["ticker"].eq(ticker)].sort_values(
                 "decision_at", kind="stable"
             )
-            selected: tuple[pd.Series, list[dict[str, Any]]] | None = None
-            for _, row in ticker_rows.iterrows():
-                if _require_aware(row["decision_at"], "decision_at") < available:
-                    continue
-                health = healthy.get((row["session"], ticker), {})
-                linked = [
-                    {**source, "run_id": health[source["provider"]]["run_id"]}
-                    for source in event["sources"]
-                    if source["provider"] in health
+            eligible = ticker_rows.loc[
+                [
+                    _require_aware(value, "decision_at") >= available
+                    for value in ticker_rows["decision_at"]
                 ]
-                if linked:
-                    selected = (row, linked)
-                    break
-            if selected is None:
+            ]
+            if eligible.empty:
                 continue
-            row, linked = selected
+            row = eligible.iloc[0]
+            health = healthy.get((row["session"], ticker), {})
+            linked = [
+                {**source, "run_id": health[source["provider"]]["run_id"]}
+                for source in event["sources"]
+                if source["provider"] in health
+            ]
+            if not linked:
+                continue
             candidate = {
                 "analysis_id": event["analysis_id"],
                 "event_id": event["event_id"],

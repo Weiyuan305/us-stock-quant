@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
@@ -32,7 +33,8 @@ from us_stock_quant.infrastructure.orm import (
 
 
 def bars() -> pd.DataFrame:
-    sessions = pd.bdate_range("2024-01-02", periods=260)
+    calendar = xcals.get_calendar("XNYS")
+    sessions = calendar.sessions_in_range("2023-01-01", "2024-12-30")[-260:]
     rows: list[dict[str, object]] = []
     for offset, ticker in enumerate(("AAPL", "AMD", "MSFT", "NVDA", "COST", "SPY")):
         close = 100 + offset * 10 + np.arange(len(sessions), dtype=float) * (0.1 + offset * 0.01)
@@ -163,6 +165,10 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert manifest["trading_reports"][0]["result_id"] == "ai-" + "1" * 32
     assert manifest["trading_reports"][0]["report_excerpt"] == ("Saved TradingAgents evidence.")
     assert manifest["market_data"]["common_sessions"] == 260
+    assert manifest["market_data"]["expected_sessions"] == [
+        item.date().isoformat()
+        for item in xcals.get_calendar("XNYS").sessions_in_range("2023-01-01", "2024-12-30")[-260:]
+    ]
     assert manifest["market_data"]["benchmark_source"] == "snapshot.market.SPY.adjusted_close"
     assert [item["symbol"] for item in package["assets"]] == [
         "AAPL",
@@ -190,6 +196,45 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "volume",
     ]
     assert "demo" not in json.dumps(manifest).lower()
+
+
+def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
+    tmp_path: Path,
+) -> None:
+    missing_session = bars().loc[lambda frame: frame["ticker"].eq("AAPL"), "session"].iloc[200]
+
+    class SparseData(Data):
+        def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+            frame = super().read_frame(kind, mode)
+            if kind == "bars":
+                frame = frame.loc[
+                    ~(frame["ticker"].eq("AAPL") & frame["session"].eq(missing_session))
+                ]
+            return frame
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=SparseData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-sparse",
+        question="Preserve canonical sessions.",
+        include_trading_reports=False,
+    )
+
+    root = tmp_path / "runs" / "quant-run-sparse" / "context"
+    expected = artifact.manifest["market_data"]["expected_sessions"]
+    aapl = pd.read_csv(root / "ohlcv" / "AAPL.csv")
+    benchmark = pd.read_csv(root / "benchmarks" / "SPY.csv")
+    assert len(expected) == 260
+    assert len(aapl) == 259
+    assert missing_session.isoformat() in expected
+    assert missing_session.isoformat() not in set(aapl["date"])
+    assert benchmark["date"].tolist() == expected
 
 
 def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Path) -> None:

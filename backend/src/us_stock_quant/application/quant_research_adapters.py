@@ -14,7 +14,7 @@ from typing import Any
 
 import exchange_calendars as xcals
 import pandas as pd
-from sqlalchemy import and_, select
+from sqlalchemy import and_, or_, select
 
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.models import DataMode
@@ -156,7 +156,12 @@ def build_frozen_news_evidence(
             )
         )
         if first_bound is not None:
-            event_query = event_query.where(NewsEventORM.published_at >= first_bound)
+            event_query = event_query.where(
+                or_(
+                    NewsEventORM.published_at >= first_bound,
+                    NewsAiAnalysisORM.created_at >= first_bound,
+                )
+            )
         if last_bound is not None:
             event_query = event_query.where(
                 NewsEventORM.published_at <= last_bound,
@@ -377,13 +382,24 @@ class NorthstarResearchContextExporter:
         frame = frame.loc[frame["ticker"].isin(screening_symbols)].copy()
         frame["session"] = pd.to_datetime(frame["session"]).dt.date
         spy["session"] = pd.to_datetime(spy["session"]).dt.date
-        spy = spy.drop_duplicates("session", keep="last")
+        if spy.duplicated("session").any():
+            raise ValueError("LIVE research benchmark SPY has duplicate sessions")
+        spy = spy.sort_values("session", kind="stable")
+        calendar = xcals.get_calendar("XNYS")
+        expected_sessions = tuple(
+            timestamp.date()
+            for timestamp in calendar.sessions_in_range(
+                spy["session"].iloc[0], spy["session"].iloc[-1]
+            )
+        )
+        if tuple(spy["session"]) != expected_sessions:
+            raise ValueError("LIVE research benchmark SPY is not a complete XNYS session axis")
         counts = frame.groupby("session")["ticker"].nunique()
         prediction_sessions = set(counts[counts == len(screening_symbols)].index)
-        common_sessions = sorted(prediction_sessions.intersection(spy["session"]))
+        common_sessions = sorted(prediction_sessions.intersection(expected_sessions))
         if len(common_sessions) < MIN_COMMON_SESSIONS:
             raise ValueError("LIVE research history has fewer than 240 common sessions")
-        frame = frame.loc[frame["session"].isin(common_sessions)].copy()
+        frame = frame.loc[frame["session"].isin(expected_sessions)].copy()
 
         context_root = self.runtime_root / "runs" / run_id / "context"
         context_root.mkdir(parents=True, exist_ok=False)
@@ -392,14 +408,13 @@ class NorthstarResearchContextExporter:
         assets: list[dict[str, str]] = []
         file_records: list[dict[str, object]] = []
         if self.database is not None:
-            calendar = xcals.get_calendar("XNYS")
-            previous = calendar.previous_session(pd.Timestamp(common_sessions[0]))
+            previous = calendar.previous_session(pd.Timestamp(expected_sessions[0]))
             news_evidence = build_frozen_news_evidence(
                 self.database,
                 symbols,
                 first_available_at=calendar.session_close(previous).to_pydatetime(),
                 last_available_at=calendar.session_close(
-                    pd.Timestamp(common_sessions[-1])
+                    pd.Timestamp(expected_sessions[-1])
                 ).to_pydatetime(),
             )
             news_path = context_root / "news-evidence.json"
@@ -435,7 +450,7 @@ class NorthstarResearchContextExporter:
 
         benchmark_root = context_root / "benchmarks"
         benchmark_root.mkdir()
-        benchmark = self._benchmark_close_frame(spy.loc[spy["session"].isin(common_sessions)])
+        benchmark = self._benchmark_close_frame(spy)
         benchmark_path = benchmark_root / "SPY.csv"
         benchmark.to_csv(benchmark_path, index=False, lineterminator="\n")
         file_records.append(
@@ -561,8 +576,10 @@ class NorthstarResearchContextExporter:
                 "prediction_assets": prediction_assets,
                 "benchmark": "SPY",
                 "common_sessions": len(common_sessions),
-                "first_session": str(common_sessions[0]),
-                "last_session": str(common_sessions[-1]),
+                "calendar": "XNYS",
+                "expected_sessions": [session.isoformat() for session in expected_sessions],
+                "first_session": str(expected_sessions[0]),
+                "last_session": str(expected_sessions[-1]),
                 "price_adjustment": "split-and-dividend-adjusted",
                 "benchmark_source": "snapshot.market.SPY.adjusted_close",
             },

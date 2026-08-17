@@ -59,7 +59,7 @@ def _sessions(count: int = 620) -> tuple[date, ...]:
     calendar = xcals.get_calendar("XNYS")
     return tuple(
         timestamp.date()
-        for timestamp in calendar.sessions_in_range("2022-01-03", "2027-08-17")[:count]
+        for timestamp in calendar.sessions_in_range("2020-01-02", "2027-08-17")[:count]
     )
 
 
@@ -129,6 +129,7 @@ def _write_context(
     price_delta: float = 0.0,
     news_evidence: dict[str, object] | None = None,
     tickers: tuple[str, ...] = ("AAPL", "MSFT"),
+    missing_sessions_by_ticker: dict[str, set[date]] | None = None,
 ) -> None:
     run_id = f"run-{context_id}"
     context_root = root / "runs" / run_id / "context"
@@ -140,6 +141,8 @@ def _write_context(
     for ticker, offset in ((ticker, index * 20.0) for index, ticker in enumerate(tickers)):
         path = ohlcv_root / f"{ticker}.csv"
         frame = _bars(sessions, ticker, offset)
+        missing = (missing_sessions_by_ticker or {}).get(ticker, set())
+        frame = frame.loc[~frame["date"].isin({item.isoformat() for item in missing})]
         if ticker == "AAPL" and price_delta:
             frame.loc[0, "close"] += price_delta
         frame.to_csv(path, index=False, lineterminator="\n")
@@ -187,6 +190,10 @@ def _write_context(
         "snapshot_id": snapshot_manifest["snapshot_id"],
         "snapshot_checksum": snapshot_manifest["checksum"],
         "latest_session": sessions[-1].isoformat(),
+        "market_data": {
+            "calendar": "XNYS",
+            "expected_sessions": [session.isoformat() for session in sessions],
+        },
         "files": files,
     }
     manifest = {**base_manifest, "context_checksum": canonical_checksum(base_manifest)}
@@ -233,6 +240,9 @@ def _source_snapshot(
     *,
     snapshot_id: str,
     margin: float = 0.25,
+    include_market: bool = True,
+    include_sec: bool = True,
+    include_bars: bool = True,
 ) -> dict[str, Any]:
     calendar = xcals.get_calendar("XNYS")
     first_filed_session = sessions[300]
@@ -300,18 +310,21 @@ def _source_snapshot(
         ]
     )
     frames = {
-        "bars": pd.DataFrame(
+        "universe_history": universe,
+        "fundamentals": current,
+    }
+    if include_bars:
+        frames["bars"] = pd.DataFrame(
             [
                 {"session": session, "ticker": ticker, "adjusted_close": 100.0 + index}
                 for index, session in enumerate(sessions)
                 for ticker in ("AAPL", "MSFT")
             ]
-        ),
-        "sec_facts": facts,
-        "market": market,
-        "universe_history": universe,
-        "fundamentals": current,
-    }
+        )
+    if include_sec:
+        frames["sec_facts"] = facts
+    if include_market:
+        frames["market"] = market
     staged = store.stage(snapshot_id, DataMode.LIVE, frames, {"provider": "test"})
     return store.promote(staged)
 
@@ -521,6 +534,38 @@ def test_sec_newer_period_is_not_overridden_by_late_older_period_amendment(
     assert result.loc[0, "sec_margin_period_end"] == date(2025, 6, 30)
 
 
+def test_sec_same_period_and_filed_at_with_different_accessions_fails_closed(
+    panel_setup: dict[str, Any],
+) -> None:
+    decision = datetime(2025, 8, 2, 20, tzinfo=UTC)
+    features = pd.DataFrame(
+        [{"session": date(2025, 8, 2), "ticker": "AAPL", "decision_at": decision}]
+    )
+    base = {
+        "ticker": "AAPL",
+        "tag": "margin",
+        "unit": "ratio",
+        "period_start": date(2025, 4, 1),
+        "period_end": date(2025, 6, 30),
+        "fiscal_year": 2025,
+        "fiscal_period": "Q2",
+        "form": "10-Q",
+        "filed_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
+    }
+    facts = pd.DataFrame(
+        [
+            {**base, "value": 0.30, "accession": "accession-a"},
+            {**base, "value": 0.31, "accession": "accession-b"},
+        ],
+        columns=_SEC_COLUMNS,
+    )
+
+    with pytest.raises(ValueError, match="ambiguous"):
+        panel_setup["builder"]._sec_features(
+            features, facts, _recipe(FactorSource.SEC, "sec_margin")
+        )
+
+
 def test_panel_keeps_missing_whole_ticker_rows_from_historical_universe(
     panel_setup: dict[str, Any],
 ) -> None:
@@ -546,6 +591,44 @@ def test_panel_keeps_missing_whole_ticker_rows_from_historical_universe(
         panel.forward_returns.loc[panel.forward_returns["ticker"].eq("AAPL")]
     )
     assert missing_outcomes["forward_return_20d"].isna().all()
+
+
+def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_path: Path) -> None:
+    sessions = _sessions(1513)
+    missing_session = sessions[1300]
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    store = SnapshotStore(tmp_path / "snapshots")
+    pinned = _source_snapshot(store, sessions, snapshot_id="snapshot-long")
+    _persist_source_snapshot(database, pinned, sessions[-1], active=True)
+    context_root = tmp_path / "quant-research"
+    _write_context(
+        context_root,
+        database,
+        context_id="context-long-sparse",
+        snapshot_manifest=pinned,
+        sessions=sessions,
+        missing_sessions_by_ticker={"AAPL": {missing_session}},
+    )
+    factor_id = _add_factor(database, _recipe(FactorSource.PRICE_VOLUME, "momentum_12_1"))
+
+    panel = PointInTimePanelBuilder(database, store, context_root).build(
+        factor_id, "context-long-sparse", agent_visible=False
+    )
+
+    expected_holdout = sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
+    missing = panel.features.loc[
+        panel.features["session"].eq(missing_session) & panel.features["ticker"].eq("AAPL")
+    ]
+    preceding = panel.forward_returns.loc[
+        panel.forward_returns["session"].eq(sessions[1299])
+        & panel.forward_returns["ticker"].eq("AAPL")
+    ]
+    assert panel.holdout_sessions == expected_holdout
+    assert len(panel.development_sessions) == len(sessions) - len(expected_holdout)
+    assert len(missing) == 1 and missing["adjusted_close"].isna().all()
+    assert preceding["outcome_session_1d"].tolist() == [missing_session]
+    assert preceding["forward_return_1d"].isna().all()
 
 
 def test_agent_panel_excludes_holdout_and_returns_that_depend_on_it(
@@ -620,6 +703,12 @@ def test_manifest_is_deterministic_and_covers_schema_factor_context_and_policy(
     assert first.manifest["factor_version_id"] == panel_setup["price_factor"]
     assert first.manifest["context_snapshot_id"] == "context-pinned"
     assert first.manifest["policy"] == asdict(FACTOR_PROMOTION_V1)
+    assert first.manifest["partitions"]["development_sessions"] == [
+        session.isoformat() for session in first.development_sessions
+    ]
+    assert first.manifest["partitions"]["holdout_sessions"] == [
+        session.isoformat() for session in first.holdout_sessions
+    ]
     assert set(first.manifest["inputs"]) >= {"context", "market", "universe_history"}
     assert "sec_facts" not in first.manifest["inputs"]
     assert all("schema" in item and "sha256" in item for item in first.manifest["inputs"].values())
@@ -688,6 +777,30 @@ def test_research_panel_rejects_stale_manifest_identity_and_outputs(
         )
 
 
+def test_research_panel_rejects_semantically_invalid_partition_identity(
+    panel_setup: dict[str, Any],
+) -> None:
+    built = panel_setup["builder"].build(
+        panel_setup["price_factor"], "context-pinned", agent_visible=False
+    )
+    manifest = json.loads(json.dumps(dict(built.manifest)))
+    manifest["partitions"]["holdout_sessions"] = manifest["partitions"]["holdout_sessions"][:-1]
+
+    with pytest.raises(ValueError, match="partition|holdout"):
+        ResearchPanel(
+            factor_version_id=built.factor_version_id,
+            context_snapshot_id=built.context_snapshot_id,
+            features=built.features,
+            forward_returns=built.forward_returns,
+            universe=built.universe,
+            coverage=built.coverage,
+            manifest_checksum=canonical_checksum(manifest),
+            development_sessions=built.development_sessions,
+            holdout_sessions=built.holdout_sessions,
+            manifest=manifest,
+        )
+
+
 def test_builder_does_not_read_or_validate_unrequired_snapshot_frames(
     panel_setup: dict[str, Any],
 ) -> None:
@@ -704,6 +817,59 @@ def test_builder_does_not_read_or_validate_unrequired_snapshot_frames(
     )
 
     assert not panel.features.empty
+
+
+@pytest.mark.parametrize(
+    ("factor_source", "column", "missing_input"),
+    [
+        (FactorSource.PRICE_VOLUME, "momentum_12_1", "market"),
+        (FactorSource.SEC, "sec_margin", "sec_facts"),
+    ],
+)
+def test_builder_records_absent_declared_optional_source_without_loading_unused_bars(
+    tmp_path: Path,
+    factor_source: FactorSource,
+    column: str,
+    missing_input: str,
+) -> None:
+    sessions = _sessions()
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    store = SnapshotStore(tmp_path / "snapshots")
+    manifest = _source_snapshot(
+        store,
+        sessions,
+        snapshot_id=f"snapshot-no-{missing_input}",
+        include_market=False,
+        include_sec=False,
+        include_bars=False,
+    )
+    _persist_source_snapshot(database, manifest, sessions[-1], active=True)
+    context_root = tmp_path / "quant-research"
+    _write_context(
+        context_root,
+        database,
+        context_id=f"context-no-{missing_input}",
+        snapshot_manifest=manifest,
+        sessions=sessions,
+    )
+    factor_id = _add_factor(database, _recipe(factor_source, column))
+
+    panel = PointInTimePanelBuilder(database, store, context_root).build(
+        factor_id, f"context-no-{missing_input}", agent_visible=False
+    )
+
+    assert panel.manifest["inputs"][missing_input] == {
+        "available": False,
+        "path": None,
+        "rows": 0,
+        "sha256": None,
+        "schema": None,
+    }
+    assert "bars" not in panel.manifest["inputs"]
+    assert panel.coverage.source_qualified[missing_input.removesuffix("_facts")] is False
+    if factor_source is FactorSource.SEC:
+        assert panel.features[column].isna().all()
 
 
 def test_research_panel_returns_defensive_frame_copies(panel_setup: dict[str, Any]) -> None:
@@ -1246,6 +1412,96 @@ def test_same_provider_session_uses_last_completed_terminal_run(
         "news_ai_impact",
     ].iloc[0]
     assert pd.isna(value)
+
+
+def test_news_terminal_selection_is_exact_per_session_provider_and_ticker(
+    panel_setup: dict[str, Any],
+) -> None:
+    sessions = panel_setup["sessions"]
+    close = xcals.get_calendar("XNYS").session_close(pd.Timestamp(sessions[302])).to_pydatetime()
+    _add_news_run(
+        panel_setup["database"],
+        run_id="news-run-aapl-success",
+        session_date=sessions[302],
+        tickers=("AAPL",),
+        provider_status="succeeded",
+        completed_at=close - timedelta(minutes=10),
+    )
+    _add_news_run(
+        panel_setup["database"],
+        run_id="news-run-msft-failed",
+        session_date=sessions[302],
+        tickers=("MSFT",),
+        provider_status="failed",
+        completed_at=close - timedelta(minutes=5),
+    )
+    factor_id = _add_factor(
+        panel_setup["database"], _recipe(FactorSource.NEWS_AI, "news_ai_impact")
+    )
+    context_id = _freeze_news_context(panel_setup, "context-news-exact-ticker-terminal")
+
+    panel = panel_setup["builder"].build(factor_id, context_id, agent_visible=False)
+
+    target = panel.features.loc[panel.features["session"].eq(sessions[302])].set_index("ticker")
+    assert target.loc["AAPL", "news_ai_impact"] == 0.0
+    assert pd.isna(target.loc["MSFT", "news_ai_impact"])
+
+
+def test_news_event_is_not_deferred_past_first_available_decision_without_health(
+    panel_setup: dict[str, Any],
+) -> None:
+    sessions = panel_setup["sessions"]
+    calendar = xcals.get_calendar("XNYS")
+    first_close = calendar.session_close(pd.Timestamp(sessions[302])).to_pydatetime()
+    _add_news_run(
+        panel_setup["database"],
+        run_id="news-run-too-late-for-event",
+        session_date=sessions[303],
+        tickers=("AAPL",),
+        provider_status="succeeded",
+    )
+    _add_news_event(
+        panel_setup["database"],
+        event_id="event-without-first-session-health",
+        ticker="AAPL",
+        published_at=first_close - timedelta(hours=2),
+        analysis_at=first_close - timedelta(hours=1),
+    )
+    factor_id = _add_factor(
+        panel_setup["database"], _recipe(FactorSource.NEWS_AI, "news_ai_impact")
+    )
+    context_id = _freeze_news_context(panel_setup, "context-news-no-deferred-event")
+
+    panel = panel_setup["builder"].build(factor_id, context_id, agent_visible=False)
+
+    later = panel.features.loc[
+        panel.features["session"].eq(sessions[303]) & panel.features["ticker"].eq("AAPL")
+    ]
+    assert later["news_ai_impact"].tolist() == [0.0]
+    assert later["news_event_count"].tolist() == [0]
+
+
+def test_frozen_news_lower_bound_uses_maximum_event_availability(
+    panel_setup: dict[str, Any],
+) -> None:
+    sessions = panel_setup["sessions"]
+    close = xcals.get_calendar("XNYS").session_close(pd.Timestamp(sessions[302])).to_pydatetime()
+    _add_news_event(
+        panel_setup["database"],
+        event_id="event-published-before-window",
+        ticker="AAPL",
+        published_at=close - timedelta(days=2),
+        analysis_at=close - timedelta(minutes=1),
+    )
+
+    evidence = build_frozen_news_evidence(
+        panel_setup["database"],
+        ["AAPL"],
+        first_available_at=close - timedelta(hours=1),
+        last_available_at=close,
+    )
+
+    assert [event["event_id"] for event in evidence["events"]] == ["event-published-before-window"]
 
 
 def test_news_scope_counts_one_healthy_session_across_tickers() -> None:
