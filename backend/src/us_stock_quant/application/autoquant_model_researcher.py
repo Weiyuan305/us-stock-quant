@@ -10,15 +10,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
-ALLOWED_RECIPES = frozenset(
-    {
-        "momentum",
-        "reversal",
-        "volatility_adjusted_momentum",
-        "relative_volume",
-        "low_volatility",
-    }
-)
+from us_stock_quant.application.strategy_compiler import decode_agent_proposal
+from us_stock_quant.domain.research_protocol import FactorSource, canonical_factor_id
+
 MAX_NORTHSTAR_CONTEXT_BYTES = 256 * 1024
 NORTHSTAR_CONTEXT_KEYS = (
     "mode",
@@ -31,6 +25,22 @@ NORTHSTAR_CONTEXT_KEYS = (
     "portfolio",
     "trading_reports",
 )
+
+
+def _without_holdout(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            key: sanitized
+            for key, item in value.items()
+            if type(key) is str
+            and "holdout" not in key.casefold()
+            and (sanitized := _without_holdout(item)) is not None
+        }
+    if isinstance(value, (tuple, list)):
+        return [sanitized for item in value if (sanitized := _without_holdout(item)) is not None]
+    if isinstance(value, str) and "holdout" in value.casefold():
+        return None
+    return value
 
 
 @dataclass(frozen=True)
@@ -103,7 +113,16 @@ def with_northstar_context(
         raise ValueError("researcher_input_error") from None
     if not isinstance(manifest, dict) or manifest.get("mode") != "live":
         raise ValueError("researcher_input_error")
-    context = {key: manifest[key] for key in NORTHSTAR_CONTEXT_KEYS if key in manifest}
+    context = {
+        key: _without_holdout(manifest[key])
+        for key in NORTHSTAR_CONTEXT_KEYS
+        if key in manifest and key != "trading_reports"
+    }
+    context["trading_reports"] = (
+        _without_holdout(manifest.get("trading_reports", []))
+        if manifest.get("include_trading_reports") is True
+        else []
+    )
     return {**brief, "northstar_context": context}
 
 
@@ -128,13 +147,13 @@ def _model_payload(
             {
                 "role": "system",
                 "content": (
-                    "You are a bounded quantitative factor researcher. Use only the supplied "
-                    "AutoQuant brief. Never trade, change the universe, change the Judge, use "
-                    "network tools, or write arbitrary Python. Return one JSON object. Either "
-                    "stop with {action:'stop', reason}, or propose one recipe from momentum, "
-                    "reversal, volatility_adjusted_momentum, relative_volume, low_volatility. "
-                    "A proposal has action, recipe, lookback (5..252), optional "
-                    "volatility_window (5..126), hypothesis, expected_effect."
+                    "You are a bounded quantitative factor researcher. Use only development and "
+                    "walk-forward evidence supplied in the AutoQuant brief. Never trade, change "
+                    "risk, change the fixed Judge, inspect the final holdout, use network tools, "
+                    "or write Python. Return exactly one JSON object with only factor_recipes, "
+                    "factor_weights, target_size, rebalance_rule, and conclusion. Factor recipes "
+                    "must use the documented bounded expression AST and fixed null observation "
+                    "policy. Do not return actions, orders, broker fields, model fields, or code."
                 ),
             },
             {"role": "user", "content": bounded_brief},
@@ -169,81 +188,6 @@ def _request_openai(configuration: ResearcherConfiguration, payload: dict[str, A
     return content
 
 
-def _safe_text(value: object, maximum: int = 500) -> str:
-    if type(value) is not str:
-        raise ValueError("researcher_response_error")
-    normalized = " ".join(value.split())
-    if not normalized or len(normalized) > maximum:
-        raise ValueError("researcher_response_error")
-    return normalized
-
-
-def _strict_integer(value: object, *, minimum: int, maximum: int) -> int:
-    if type(value) is not int or not minimum <= value <= maximum:
-        raise ValueError("researcher_response_error")
-    return value
-
-
-def _render_candidate(recipe: str, lookback: int, volatility_window: int) -> str:
-    expressions = {
-        "momentum": (
-            f'return panel.groupby("asset", sort=False)["close"].pct_change({lookback}, '
-            "fill_method=None)"
-        ),
-        "reversal": (
-            f'return -panel.groupby("asset", sort=False)["close"].pct_change({lookback}, '
-            "fill_method=None)"
-        ),
-        "relative_volume": (
-            'volume = panel.groupby("asset", sort=False)["volume"]\n'
-            f"    baseline = volume.transform(lambda values: values.rolling({lookback}, "
-            "min_periods="
-            f"{lookback}).mean())\n"
-            "    return volume / baseline - 1.0"
-        ),
-        "low_volatility": (
-            'returns = panel.groupby("asset", sort=False)["close"].pct_change('
-            "fill_method=None)\n"
-            f'    return -returns.groupby(panel["asset"], sort=False).transform(lambda values: '
-            f"values.rolling({lookback}, min_periods={lookback}).std())"
-        ),
-        "volatility_adjusted_momentum": (
-            'close = panel.groupby("asset", sort=False)["close"]\n'
-            f"    momentum = close.pct_change({lookback}, fill_method=None)\n"
-            "    daily = close.pct_change(fill_method=None)\n"
-            '    volatility = daily.groupby(panel["asset"], sort=False).transform('
-            "lambda values: "
-            f"values.rolling({volatility_window}, min_periods={volatility_window}).std())\n"
-            "    return momentum / volatility.where(volatility.gt(0))"
-        ),
-    }
-    return (
-        "from __future__ import annotations\n\n"
-        "import pandas as pd\n\n\n"
-        "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
-        f"    {expressions[recipe]}\n"
-    )
-
-
-def _write_candidate(worktree: Path, source: str) -> None:
-    root = worktree.resolve()
-    candidate = root / "factors" / "candidate.py"
-    if candidate.is_symlink() or not candidate.parent.is_dir():
-        raise ValueError("researcher_workspace_error")
-    resolved_parent = candidate.parent.resolve()
-    if resolved_parent != root / "factors":
-        raise ValueError("researcher_workspace_error")
-    temporary = candidate.with_name(f".{candidate.name}.tmp")
-    if temporary.exists() or temporary.is_symlink():
-        raise ValueError("researcher_workspace_error")
-    try:
-        temporary.write_text(source, encoding="utf-8")
-        os.replace(temporary, candidate)
-    finally:
-        if temporary.exists():
-            temporary.unlink()
-
-
 def run_researcher(
     brief: Mapping[str, Any],
     *,
@@ -259,37 +203,76 @@ def run_researcher(
         response = json.loads(content)
     except json.JSONDecodeError:
         raise ValueError("researcher_response_error") from None
-    if not isinstance(response, dict):
-        raise ValueError("researcher_response_error")
-    action = response.get("action")
-    if action == "stop":
-        return {
-            "schema_version": 1,
-            "action": "stop",
-            "reason": _safe_text(response.get("reason"), 500),
-        }
-    if action != "propose":
-        raise ValueError("researcher_response_error")
-    recipe = response.get("recipe")
-    if recipe not in ALLOWED_RECIPES:
-        raise ValueError("researcher_response_error")
-    lookback = _strict_integer(response.get("lookback"), minimum=5, maximum=252)
-    volatility_window = _strict_integer(
-        response.get("volatility_window", 20),
-        minimum=5,
-        maximum=126,
+    try:
+        proposal = decode_agent_proposal(response)
+    except ValueError:
+        raise ValueError("researcher_response_error") from None
+    # Keep the workspace argument for the pinned AutoQuant command contract. The
+    # bounded Agent no longer writes source code into it.
+    if not isinstance(worktree, Path):
+        raise ValueError("researcher_workspace_error")
+    return proposal.to_json()
+
+
+def adapt_proposal_to_autoquant(
+    value: object,
+    worktree: Path,
+) -> dict[str, object]:
+    """Translate the strict proposal into the pinned runtime's legacy envelope.
+
+    The model never supplies Python. The only generated program delegates the
+    already-validated expression AST to the deterministic domain evaluator.
+    """
+
+    try:
+        proposal = decode_agent_proposal(value)
+        if len(proposal.factor_recipes) != 1:
+            raise ValueError
+        recipe = proposal.factor_recipes[0]
+        if recipe.source_dependencies != (FactorSource.PRICE_VOLUME,):
+            raise ValueError
+    except ValueError:
+        raise ValueError("researcher_response_error") from None
+    root = worktree.resolve()
+    candidate = root / "factors" / "candidate.py"
+    if candidate.is_symlink() or not candidate.parent.is_dir():
+        raise ValueError("researcher_workspace_error")
+    if candidate.parent.resolve() != root / "factors":
+        raise ValueError("researcher_workspace_error")
+    serialized = json.dumps(
+        recipe.to_json()["expression"],
+        allow_nan=False,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
     )
-    hypothesis = _safe_text(response.get("hypothesis"), 500)
-    expected_effect = _safe_text(response.get("expected_effect"), 500)
-    _write_candidate(worktree, _render_candidate(recipe, lookback, volatility_window))
-    strategy = f"{recipe}(lookback={lookback}"
-    if recipe == "volatility_adjusted_momentum":
-        strategy += f", volatility_window={volatility_window}"
-    strategy += ")"
+    source = (
+        "from __future__ import annotations\n\n"
+        "import json\n\n"
+        "import pandas as pd\n\n"
+        "from us_stock_quant.domain.factor_judge import evaluate_expression\n\n\n"
+        f"_EXPRESSION = json.loads({serialized!r})\n\n\n"
+        "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
+        "    features = panel.rename(columns={'date': 'session', 'asset': 'ticker'}).copy()\n"
+        "    features['session'] = pd.to_datetime(features['session']).dt.date\n"
+        "    if 'adjusted_close' not in features:\n"
+        "        features['adjusted_close'] = features['close']\n"
+        "    return evaluate_expression(_EXPRESSION, features)\n"
+    )
+    temporary = candidate.with_name(f".{candidate.name}.tmp")
+    if temporary.exists() or temporary.is_symlink():
+        raise ValueError("researcher_workspace_error")
+    try:
+        temporary.write_text(source, encoding="utf-8")
+        os.replace(temporary, candidate)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    factor_id = canonical_factor_id(recipe)
     return {
         "schema_version": 1,
         "action": "propose",
-        "strategy": strategy,
-        "hypothesis": hypothesis,
-        "expected_effect": expected_effect,
+        "strategy": factor_id,
+        "hypothesis": proposal.conclusion,
+        "expected_effect": "Evaluate the validated AST on development-only evidence.",
     }

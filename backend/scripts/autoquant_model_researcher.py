@@ -8,6 +8,7 @@ from pathlib import Path
 
 from us_stock_quant.application.autoquant_model_researcher import (
     ResearcherConfiguration,
+    adapt_proposal_to_autoquant,
     run_researcher,
     with_northstar_context,
 )
@@ -37,6 +38,7 @@ def main() -> int:
             worktree=Path(worktree),
             configuration=configuration,
         )
+        result = adapt_proposal_to_autoquant(result, Path(worktree))
     except (UnicodeError, json.JSONDecodeError, ValueError) as error:
         code = str(error)
         if code not in {

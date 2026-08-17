@@ -18,6 +18,7 @@ from sqlalchemy import and_, or_, select
 
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     NewsAiAnalysisORM,
@@ -34,6 +35,27 @@ from us_stock_quant.infrastructure.orm import (
 MIN_COMMON_SESSIONS = 240
 MAX_ASSETS = 80
 MAX_CLI_BYTES = 4 * 1024 * 1024
+
+
+def _development_only_summary(value: object) -> object:
+    if isinstance(value, dict):
+        if any(type(item) is str and "holdout" in item.casefold() for item in value.values()):
+            return None
+        return {
+            key: sanitized
+            for key, item in value.items()
+            if "holdout" not in str(key).casefold()
+            and (sanitized := _development_only_summary(item)) is not None
+        }
+    if isinstance(value, (tuple, list)):
+        return [
+            sanitized
+            for item in value
+            if (sanitized := _development_only_summary(item)) is not None
+        ]
+    if isinstance(value, str) and "holdout" in value.casefold():
+        return None
+    return value
 
 
 def _canonical_json(value: object) -> str:
@@ -348,6 +370,10 @@ class NorthstarResearchContextExporter:
                 for item in self.research.factor_studies(DataMode.LIVE)  # type: ignore[attr-defined]
                 if item.get("snapshot_id") == snapshot.id
             ]
+            strategy = _development_only_summary(strategy)
+            factors = _development_only_summary(factors)
+            if not isinstance(strategy, dict) or not isinstance(factors, list):
+                raise ValueError("research summaries failed the development-only boundary")
             portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
             trading_reports = (
                 self.trading_reports()
@@ -386,20 +412,27 @@ class NorthstarResearchContextExporter:
             raise ValueError("LIVE research benchmark SPY has duplicate sessions")
         spy = spy.sort_values("session", kind="stable")
         calendar = xcals.get_calendar("XNYS")
-        expected_sessions = tuple(
+        complete_sessions = tuple(
             timestamp.date()
             for timestamp in calendar.sessions_in_range(
                 spy["session"].iloc[0], spy["session"].iloc[-1]
             )
         )
-        if tuple(spy["session"]) != expected_sessions:
+        if tuple(spy["session"]) != complete_sessions:
             raise ValueError("LIVE research benchmark SPY is not a complete XNYS session axis")
+        minimum_total = (
+            FACTOR_PROMOTION_V1.minimum_price_market_sessions + FACTOR_PROMOTION_V1.holdout_sessions
+        )
+        if len(complete_sessions) < minimum_total:
+            raise ValueError("LIVE research history cannot isolate the fixed final sample")
+        expected_sessions = complete_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
         counts = frame.groupby("session")["ticker"].nunique()
         prediction_sessions = set(counts[counts == len(screening_symbols)].index)
         common_sessions = sorted(prediction_sessions.intersection(expected_sessions))
-        if len(common_sessions) < MIN_COMMON_SESSIONS:
-            raise ValueError("LIVE research history has fewer than 240 common sessions")
+        if len(common_sessions) < FACTOR_PROMOTION_V1.minimum_price_market_sessions:
+            raise ValueError("LIVE research development history is below the fixed minimum")
         frame = frame.loc[frame["session"].isin(expected_sessions)].copy()
+        spy = spy.loc[spy["session"].isin(expected_sessions)].copy()
 
         context_root = self.runtime_root / "runs" / run_id / "context"
         context_root.mkdir(parents=True, exist_ok=False)
@@ -466,7 +499,7 @@ class NorthstarResearchContextExporter:
             "schemaVersion": 1,
             "kind": "autoquant-ohlcv-dataset-package",
             "id": f"northstar-{snapshot.id}",
-            "version": str(snapshot.latest_session),
+            "version": expected_sessions[-1].isoformat(),
             "assetClass": "equity",
             "frequency": "1d",
             "market": {
@@ -561,7 +594,7 @@ class NorthstarResearchContextExporter:
             "created_at": datetime.now(UTC).isoformat(),
             "snapshot_id": snapshot.id,
             "snapshot_checksum": str(manifest.get("checksum", "")),
-            "latest_session": str(snapshot.latest_session),
+            "latest_session": expected_sessions[-1].isoformat(),
             "screening_id": screening["id"],
             "strategy_id": strategy["strategy"],
             "strategy_status": strategy["status"],

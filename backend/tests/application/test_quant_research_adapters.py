@@ -34,7 +34,7 @@ from us_stock_quant.infrastructure.orm import (
 
 def bars() -> pd.DataFrame:
     calendar = xcals.get_calendar("XNYS")
-    sessions = calendar.sessions_in_range("2023-01-01", "2024-12-30")[-260:]
+    sessions = calendar.sessions_in_range("2018-01-01", "2024-12-30")
     rows: list[dict[str, object]] = []
     for offset, ticker in enumerate(("AAPL", "AMD", "MSFT", "NVDA", "COST", "SPY")):
         close = 100 + offset * 10 + np.arange(len(sessions), dtype=float) * (0.1 + offset * 0.01)
@@ -164,10 +164,11 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert manifest["include_trading_reports"] is True
     assert manifest["trading_reports"][0]["result_id"] == "ai-" + "1" * 32
     assert manifest["trading_reports"][0]["report_excerpt"] == ("Saved TradingAgents evidence.")
-    assert manifest["market_data"]["common_sessions"] == 260
+    all_sessions = xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")
+    development = all_sessions[:-252]
+    assert manifest["market_data"]["common_sessions"] == len(development)
     assert manifest["market_data"]["expected_sessions"] == [
-        item.date().isoformat()
-        for item in xcals.get_calendar("XNYS").sessions_in_range("2023-01-01", "2024-12-30")[-260:]
+        item.date().isoformat() for item in development
     ]
     assert manifest["market_data"]["benchmark_source"] == "snapshot.market.SPY.adjusted_close"
     assert [item["symbol"] for item in package["assets"]] == [
@@ -195,6 +196,11 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "close",
         "volume",
     ]
+    assert len(pd.read_csv(root / "ohlcv" / "AAPL.csv")) == len(development)
+    assert all_sessions[-1].date().isoformat() not in set(
+        pd.read_csv(root / "ohlcv" / "AAPL.csv")["date"]
+    )
+    assert "holdout" not in json.dumps(manifest).lower()
     assert "demo" not in json.dumps(manifest).lower()
 
 
@@ -230,8 +236,11 @@ def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
     expected = artifact.manifest["market_data"]["expected_sessions"]
     aapl = pd.read_csv(root / "ohlcv" / "AAPL.csv")
     benchmark = pd.read_csv(root / "benchmarks" / "SPY.csv")
-    assert len(expected) == 260
-    assert len(aapl) == 259
+    development_count = (
+        len(xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")) - 252
+    )
+    assert len(expected) == development_count
+    assert len(aapl) == development_count - 1
     assert missing_session.isoformat() in expected
     assert missing_session.isoformat() not in set(aapl["date"])
     assert benchmark["date"].tolist() == expected
@@ -240,7 +249,7 @@ def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
 def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Path) -> None:
     database = Database.from_path(tmp_path / "quant.sqlite3")
     database.initialize()
-    completed = datetime(2024, 8, 1, 20, 15, tzinfo=UTC)
+    completed = datetime(2023, 8, 1, 20, 15, tzinfo=UTC)
     published = completed - timedelta(hours=2)
     with database.session_factory.begin() as session:
         session.add(
@@ -514,7 +523,7 @@ def test_context_export_fails_closed_when_common_history_is_insufficient(tmp_pat
             include_trading_reports=False,
         )
     except ValueError as error:
-        assert str(error) == "LIVE research history has fewer than 240 common sessions"
+        assert str(error) == "LIVE research history cannot isolate the fixed final sample"
     else:
         raise AssertionError("insufficient LIVE history must fail closed")
 

@@ -300,6 +300,7 @@ class QuantResearchService:
             question=state["question"],
             include_trading_reports=state["include_trading_reports"],
         )
+        self._require_agent_safe_context(context.manifest)
         now = datetime.now(UTC)
         try:
             with self.database.session_factory.begin() as session:
@@ -337,6 +338,17 @@ class QuantResearchService:
             "context_relative_path": context.relative_path,
             "context_manifest": context.manifest,
         }
+
+    @classmethod
+    def _require_agent_safe_context(cls, value: object) -> None:
+        if isinstance(value, Mapping):
+            for key, item in value.items():
+                if type(key) is not str or "holdout" in key.casefold():
+                    raise ValueError("research context contains final-sample evidence")
+                cls._require_agent_safe_context(item)
+        elif isinstance(value, (tuple, list)):
+            for item in value:
+                cls._require_agent_safe_context(item)
 
     def _diagnose(self, state: QuantResearchState) -> QuantResearchState:
         run_id = state["run_id"]

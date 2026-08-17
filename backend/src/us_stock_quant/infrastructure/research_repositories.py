@@ -1355,6 +1355,27 @@ def _evaluation_from_row(row: FactorEvaluationORM, recipe: FactorRecipe) -> Fact
     )
 
 
+def _judge_output_with_artifacts(
+    expected: FactorEvaluation,
+    artifacts: Mapping[str, Mapping[str, object]],
+) -> FactorEvaluation:
+    """Bind storage-only artifacts without allowing changes to Judge evidence."""
+
+    return FactorEvaluation.create(
+        recipe=expected.recipe,
+        id=expected.id,
+        factor_version_id=expected.factor_version_id,
+        context_snapshot_id=expected.context_snapshot_id,
+        data_manifest_checksum=expected.data_manifest_checksum,
+        judge_policy_version=expected.judge_policy_version,
+        metrics=expected.metrics,
+        gates=expected.gates,
+        artifacts=artifacts,
+        verdict=expected.verdict,
+        created_at=expected.created_at,
+    )
+
+
 def _strategy_version_from_row(row: StrategyVersionORM) -> StrategyVersionRecord:
     return StrategyVersionRecord(
         id=row.id,
@@ -2051,7 +2072,10 @@ class FactorRepository:
             from us_stock_quant.domain.factor_judge import _evaluate_with_snapshot
 
             expected_evaluation = _evaluate_with_snapshot(recipe, panel, snapshot)  # type: ignore[arg-type]
-            if record.to_domain() != expected_evaluation:
+            expected_with_artifacts = _judge_output_with_artifacts(
+                expected_evaluation, record.artifacts_manifest_json
+            )
+            if record.to_domain() != expected_with_artifacts:
                 raise ValueError("persisted evaluation conflicts with deterministic Judge output")
             expected_factor_values = self._completion_factor_values(recipe, panel)
         evidence = record.metrics_json["judge_evidence"]
@@ -2402,7 +2426,10 @@ class FactorRepository:
         snapshot = self._validate_attempt_row(self.session, row)
         panel = self._panel_from_evidence(row.panel_evidence_json, row.panel_evidence_checksum)
         expected = _evaluate_with_snapshot(record.recipe, panel, snapshot)  # type: ignore[arg-type]
-        if record.to_domain() != expected:
+        expected_with_artifacts = _judge_output_with_artifacts(
+            expected, record.artifacts_manifest_json
+        )
+        if record.to_domain() != expected_with_artifacts:
             raise ValueError("factor evaluation conflicts with deterministic Judge output")
         return row, panel, snapshot
 

@@ -237,6 +237,49 @@ def test_harness_failure_is_a_fixed_safe_error_and_keeps_context_visible(tmp_pat
         database.engine.dispose()
 
 
+def test_final_sample_evidence_never_reaches_agent_or_harness(tmp_path: Path) -> None:
+    class LeakingExporter(ContextExporter):
+        def freeze(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            artifact = super().freeze(*args, **kwargs)
+            return ResearchContextArtifact(
+                id=artifact.id,
+                checksum=artifact.checksum,
+                relative_path=artifact.relative_path,
+                manifest={**artifact.manifest, "final_holdout": {"rank_ic": 0.12}},
+            )
+
+    database = Database.from_path(tmp_path / "leak.sqlite3")
+    database.initialize()
+    harness = Harness()
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=LeakingExporter(tmp_path / "quant-research"),
+        harness=harness,
+        inline=True,
+    )
+    try:
+        run_id = research.create(
+            question="Do not reveal the final sample to the Agent.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        run = research.get(run_id)
+        assert run is not None
+        assert run["state"] == "failed"
+        assert run["error"] == {
+            "code": "quant_research_failed",
+            "message": "The quantitative research run failed.",
+            "details": {},
+            "retryable": False,
+        }
+        assert harness.calls == []
+        assert "rank_ic" not in str(run["error"])
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
 def test_cancelled_run_never_publishes_a_late_harness_result(tmp_path: Path) -> None:
     started = Event()
     release = Event()
