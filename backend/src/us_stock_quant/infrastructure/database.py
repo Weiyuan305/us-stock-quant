@@ -5,6 +5,11 @@ from pathlib import Path
 from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
+    bootstrap_factor_research_schema_v0011,
+    factor_research_schema_state,
+    prepare_absent_factor_research_schema_v0011,
+)
 from us_stock_quant.infrastructure.orm import Base
 
 IMMUTABLE_TABLES = (
@@ -436,9 +441,24 @@ class Database:
 
     def initialize(self) -> None:
         with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            factor_schema_state = factor_research_schema_state(connection, Base.metadata)
+            if factor_schema_state == "unseeded":
+                bootstrap_factor_research_schema_v0011(
+                    connection,
+                    Base.metadata,
+                    allow_unseeded=False,
+                )
             migrate_legacy_news_universe_state(connection)
             connection.execute(text("PRAGMA journal_mode=WAL"))
-        Base.metadata.create_all(self.engine)
+        with self.engine.begin() as connection:
+            Base.metadata.create_all(connection)
+            if factor_schema_state == "absent":
+                prepare_absent_factor_research_schema_v0011(connection)
+            bootstrap_factor_research_schema_v0011(
+                connection,
+                Base.metadata,
+                allow_unseeded=factor_schema_state == "absent",
+            )
         install_immutable_triggers(self.engine)
         install_market_alert_triggers(self.engine)
         install_news_triggers(self.engine)

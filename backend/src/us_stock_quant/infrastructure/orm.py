@@ -152,7 +152,7 @@ class ScreeningORM(Base):
     session: Mapped[date] = mapped_column(Date)
     strategy: Mapped[str] = mapped_column(String(80))
     strategy_version_id: Mapped[str | None] = mapped_column(
-        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
     idempotency_key: Mapped[str] = mapped_column(String(128))
@@ -371,7 +371,7 @@ class BacktestORM(Base):
     mode: Mapped[str] = mapped_column(String(8))
     strategy: Mapped[str] = mapped_column(String(80))
     strategy_version_id: Mapped[str | None] = mapped_column(
-        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     parameters_json: Mapped[dict[str, Any]] = mapped_column(JSON)
     metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON)
@@ -584,6 +584,14 @@ class BacktestRejectionORM(Base):
             "action IN ('buy', 'sell')",
             name="ck_backtest_rejection_action",
         ),
+        CheckConstraint(
+            "requested_shares > 0",
+            name="ck_backtest_rejection_requested_shares",
+        ),
+        CheckConstraint(
+            "signal_session <= execution_session",
+            name="ck_backtest_rejection_sessions",
+        ),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     scenario_id: Mapped[str] = mapped_column(
@@ -633,6 +641,14 @@ class StrategyActivationORM(Base):
             "state IN ('pending', 'activated', 'failed', 'cancelled', 'superseded')",
             name="ck_strategy_activation_state",
         ),
+        CheckConstraint(
+            "(state = 'pending' AND activated_at IS NULL AND safe_error_json IS NULL) OR "
+            "(state = 'activated' AND activated_at IS NOT NULL AND safe_error_json IS NULL) OR "
+            "(state = 'failed' AND activated_at IS NULL AND safe_error_json IS NOT NULL) OR "
+            "(state IN ('cancelled', 'superseded') AND activated_at IS NULL "
+            "AND safe_error_json IS NULL)",
+            name="ck_strategy_activation_outcome",
+        ),
         Index(
             "uq_strategy_activation_pending_mode",
             "mode",
@@ -667,7 +683,9 @@ class StrategyActivationORM(Base):
     warnings_json: Mapped[list[str]] = mapped_column(JSON)
     note: Mapped[str] = mapped_column(String(2000))
     idempotency_key: Mapped[str] = mapped_column(String(128))
-    safe_error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    safe_error_json: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -753,7 +771,7 @@ class SignalBatchORM(Base):
     batch_key: Mapped[str] = mapped_column(String(64))
     strategy: Mapped[str] = mapped_column(String(80))
     strategy_version_id: Mapped[str | None] = mapped_column(
-        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True, index=True
     )
     session: Mapped[date] = mapped_column(Date)
     snapshot_id: Mapped[str] = mapped_column(ForeignKey("data_snapshots.id"))

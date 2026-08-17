@@ -2,12 +2,16 @@ import threading
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
 from sqlalchemy import Engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 import us_stock_quant.infrastructure.database as database_module
+from alembic import command
+from us_stock_quant.application.container import Container
 from us_stock_quant.infrastructure.database import Database, install_immutable_triggers
 from us_stock_quant.infrastructure.orm import Base
+from us_stock_quant.infrastructure.settings import ProviderSettings
 
 LEGACY_UNIVERSE_TABLE = """
 CREATE TABLE news_universe_snapshots (
@@ -27,6 +31,13 @@ CREATE TABLE news_universe_snapshots (
     FOREIGN KEY(market_snapshot_id) REFERENCES data_snapshots (id) ON DELETE RESTRICT
 )
 """
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _migration_config(path: Path) -> Config:
+    result = Config(str(BACKEND_ROOT / "alembic.ini"))
+    result.set_main_option("sqlalchemy.url", f"sqlite:///{path.resolve()}")
+    return result
 
 
 def _replace_universe_table(
@@ -37,7 +48,7 @@ def _replace_universe_table(
         "CREATE INDEX ix_news_universe_snapshots_created_at ON news_universe_snapshots (created_at)"
     ),
 ) -> None:
-    Base.metadata.create_all(database.engine)
+    database.initialize()
     with database.engine.begin() as connection:
         connection.execute(text("DROP TABLE news_universe_snapshots"))
         connection.execute(text(create_sql))
@@ -188,6 +199,168 @@ def test_database_initialization_enables_sqlite_safety_and_required_tables(tmp_p
     with database.engine.connect() as connection:
         assert connection.execute(text("PRAGMA journal_mode")).scalar_one().lower() == "wal"
         assert connection.execute(text("PRAGMA foreign_keys")).scalar_one() == 1
+        assert connection.execute(
+            text("SELECT strategy_version_id FROM active_strategy WHERE mode='live'")
+        ).scalar_one() == ("strategy-price-baseline-v2")
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+        trigger_names = {
+            row[0]
+            for row in connection.execute(
+                text(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' "
+                    "AND tbl_name IN ('strategy_activations','active_strategy')"
+                )
+            ).all()
+        }
+        assert {
+            "trg_strategy_activations_update_transition",
+            "trg_strategy_activations_delete_immutable",
+            "trg_active_strategy_insert_consistency",
+            "trg_active_strategy_update_consistency",
+        } <= trigger_names
+
+
+def test_initialize_rejects_preexisting_unseeded_0011_schema_without_mutation(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "half-initialized.sqlite3")
+    Base.metadata.create_all(database.engine)
+    with database.engine.connect() as connection:
+        before = (
+            connection.execute(
+                text(
+                    "SELECT type,name,tbl_name,sql FROM sqlite_master "
+                    "WHERE name IN ('factor_versions','active_strategy') "
+                    "OR tbl_name IN ('factor_versions','active_strategy') ORDER BY type,name"
+                )
+            )
+            .tuples()
+            .all()
+        )
+
+    with pytest.raises(RuntimeError, match="factor research schema"):
+        database.initialize()
+
+    with database.engine.connect() as connection:
+        after = (
+            connection.execute(
+                text(
+                    "SELECT type,name,tbl_name,sql FROM sqlite_master "
+                    "WHERE name IN ('factor_versions','active_strategy') "
+                    "OR tbl_name IN ('factor_versions','active_strategy') ORDER BY type,name"
+                )
+            )
+            .tuples()
+            .all()
+        )
+        assert after == before
+        assert connection.execute(text("SELECT COUNT(*) FROM factor_versions")).scalar_one() == 0
+        assert connection.execute(text("SELECT COUNT(*) FROM active_strategy")).scalar_one() == 0
+
+
+def test_initialize_rejects_0011_schema_with_missing_constraint_before_seed(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "missing-constraint.sqlite3")
+    Base.metadata.create_all(database.engine)
+    with database.engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        table_sql = connection.execute(
+            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='backtest_rejections'")
+        ).scalar_one()
+        missing_constraint_sql = table_sql.replace(
+            "CONSTRAINT ck_backtest_rejection_requested_shares CHECK (requested_shares > 0),",
+            "",
+        )
+        assert missing_constraint_sql != table_sql
+        connection.exec_driver_sql("DROP TABLE backtest_rejections")
+        connection.exec_driver_sql(missing_constraint_sql)
+        connection.commit()
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+
+    with pytest.raises(RuntimeError, match="check constraint mismatch"):
+        database.initialize()
+
+    with database.engine.connect() as connection:
+        assert connection.execute(text("SELECT COUNT(*) FROM factor_versions")).scalar_one() == 0
+        assert connection.execute(text("SELECT COUNT(*) FROM active_strategy")).scalar_one() == 0
+
+
+def test_initialize_rejects_canonical_0011_schema_with_missing_trigger(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "missing-trigger.sqlite3")
+    database.initialize()
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql("DROP TRIGGER trg_active_strategy_update_consistency")
+
+    with pytest.raises(RuntimeError, match="canonical seed or triggers"):
+        database.initialize()
+
+    with database.engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT strategy_version_id FROM active_strategy WHERE mode='live'")
+        ).scalar_one() == ("strategy-price-baseline-v2")
+
+
+def test_initialize_upgrades_existing_0010_runtime_without_rewriting_legacy_links(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy-0010.sqlite3"
+    config = _migration_config(path)
+    command.upgrade(config, "head")
+    command.downgrade(config, "20260814_0010")
+    database = Database.from_path(path)
+    with database.engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO data_snapshots "
+            "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+            "('legacy-snapshot','live','fresh','2026-08-17','{}','legacy-snapshot',0,"
+            "'2026-08-17')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO backtests "
+            "(id,snapshot_id,mode,strategy,parameters_json,metrics_json,checksum,created_at) "
+            "VALUES ('legacy-backtest','legacy-snapshot','live','price-baseline-v2','{}','{}',"
+            "'legacy-backtest','2026-08-17')"
+        )
+
+    database.initialize()
+
+    with database.engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT strategy_version_id FROM active_strategy WHERE mode='live'")
+        ).scalar_one() == ("strategy-price-baseline-v2")
+        assert (
+            connection.execute(
+                text("SELECT strategy_version_id FROM backtests WHERE id='legacy-backtest'")
+            ).scalar_one_or_none()
+            is None
+        )
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+
+
+def test_container_demo_uses_canonical_database_initialization(tmp_path: Path) -> None:
+    runtime = tmp_path / "runtime"
+    container = Container.for_demo(
+        runtime,
+        project_root=Path(__file__).resolve().parents[3],
+        provider_settings=ProviderSettings(news_background_enabled=False),
+    )
+
+    with container.database.engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT strategy_version_id FROM active_strategy WHERE mode='live'")
+        ).scalar_one() == ("strategy-price-baseline-v2")
+        assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
+        assert (
+            connection.execute(
+                text(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+                    "AND name='trg_strategy_activations_update_transition'"
+                )
+            ).scalar_one()
+            == 1
+        )
+    container.database.engine.dispose()
 
 
 def test_initialize_migrates_exact_legacy_news_universe_without_data_loss(

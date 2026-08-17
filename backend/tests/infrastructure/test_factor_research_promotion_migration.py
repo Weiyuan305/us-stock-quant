@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import inspect as python_inspect
 import json
 from pathlib import Path
 
@@ -11,13 +13,8 @@ from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from alembic import command
-from us_stock_quant.domain.research_protocol import (
-    FactorRecipe,
-    StrategyFactor,
-    StrategyRecipe,
-    canonical_factor_id,
-    canonical_strategy_content_checksum,
-)
+from us_stock_quant.domain.factors import score_price_strategy
+from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260814_0010"
@@ -117,13 +114,18 @@ EXPECTED_CHECKS = {
         "ck_backtest_scenario_sessions",
         "ck_backtest_scenario_delay",
     },
-    "backtest_rejections": {"ck_backtest_rejection_action"},
+    "backtest_rejections": {
+        "ck_backtest_rejection_action",
+        "ck_backtest_rejection_requested_shares",
+        "ck_backtest_rejection_sessions",
+    },
     "strategy_version_events": {
         "ck_strategy_version_event_live",
         "ck_strategy_version_event_type",
     },
     "strategy_activations": {
         "ck_strategy_activation_live",
+        "ck_strategy_activation_outcome",
         "ck_strategy_activation_state",
     },
     "active_strategy": {"ck_active_strategy_live", "ck_active_strategy_lock_version"},
@@ -169,6 +171,9 @@ EXPECTED_INDEXES = {
         "ix_today_decisions_strategy_version_id",
         "ix_today_decisions_created_at",
     },
+    "backtests": {"ix_backtests_strategy_version_id"},
+    "screenings": {"ix_screenings_strategy_version_id"},
+    "signal_batches": {"ix_signal_batches_strategy_version_id"},
 }
 
 APPEND_ONLY_TABLES = (
@@ -179,9 +184,67 @@ APPEND_ONLY_TABLES = (
     "backtest_scenarios",
     "backtest_rejections",
     "strategy_version_events",
-    "strategy_activations",
     "today_decisions",
 )
+
+MOMENTUM_FACTOR_ID = "f237d05248db7807452b711da717feafcdf7271a81b3716510f26719d08ab02e"
+RISK_FACTOR_ID = "97b462d2271ee42d87f39eb829e49de0a81ec7b41fe9caa99f0048a49b23ba43"
+BASELINE_STRATEGY_CHECKSUM = "e3275ab5421673d4c2b5f938ae79434d0a33e4b3fab6a50dcd77621c6fac2f4f"
+PRICE_STRATEGY_CODE_CHECKSUM = "2f5376c86ac42c9d640bc746b7b5c705e92ed8a49c557ed124c7d20855fa2eb0"
+OBSERVATION_POLICY = {"as_of": "session_close", "lag_sessions": 1, "missing": None}
+MOMENTUM_RECIPE = {
+    "name": "Price momentum",
+    "family": "momentum",
+    "source_dependencies": ["price_volume"],
+    "expression": {
+        "operator": "weighted_sum",
+        "terms": [
+            {"weight": 0.6, "input": {"operator": "column", "name": "momentum_12_1"}},
+            {"weight": 0.4, "input": {"operator": "column", "name": "momentum_6_1"}},
+        ],
+    },
+    "observation_policy": OBSERVATION_POLICY,
+    "expected_direction": 1,
+    "primary_horizon": 20,
+    "parent_factor_version_id": None,
+}
+RISK_RECIPE = {
+    "name": "Price risk",
+    "family": "risk",
+    "source_dependencies": ["price_volume", "market"],
+    "expression": {
+        "operator": "weighted_sum",
+        "terms": [
+            {
+                "weight": 0.4,
+                "input": {"operator": "column", "name": "volatility_63d_score"},
+            },
+            {
+                "weight": 0.35,
+                "input": {"operator": "column", "name": "max_drawdown_252d_score"},
+            },
+            {
+                "weight": 0.25,
+                "input": {"operator": "column", "name": "beta_252d_score"},
+            },
+        ],
+    },
+    "observation_policy": OBSERVATION_POLICY,
+    "expected_direction": 1,
+    "primary_horizon": 20,
+    "parent_factor_version_id": None,
+}
+
+
+def _independent_checksum(payload: object) -> str:
+    canonical = json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _config(path: Path) -> Config:
@@ -209,6 +272,10 @@ def _upgrade(path: Path, revision: str = "head") -> Engine:
             for table in ("backtests", "screenings", "signal_batches"):
                 columns = {column["name"] for column in inspect(connection).get_columns(table)}
                 if "strategy_version_id" in columns:
+                    indexes = {index["name"] for index in inspect(connection).get_indexes(table)}
+                    version_index = f"ix_{table}_strategy_version_id"
+                    if version_index in indexes:
+                        operations.drop_index(version_index, table_name=table)
                     with operations.batch_alter_table(table, recreate="always") as batch:
                         batch.drop_column("strategy_version_id")
             for table in (
@@ -288,6 +355,66 @@ def _seed_candidate_strategy(connection: Connection, suffix: str) -> None:
         ),
         {"id": f"strategy-{suffix}", "checksum": suffix * 64},
     )
+
+
+def _seed_strategy_event(
+    connection: Connection,
+    *,
+    event_id: str,
+    strategy_id: str,
+    event_type: str,
+) -> None:
+    connection.execute(
+        text(
+            "INSERT INTO strategy_version_events "
+            "(id,strategy_version_id,mode,event_type,actor_type,actor_id,payload_json,"
+            "idempotency_key,created_at) VALUES "
+            "(:id,:strategy,'live',:event_type,'user','reviewer','{}',:id,'2026-08-17')"
+        ),
+        {"id": event_id, "strategy": strategy_id, "event_type": event_type},
+    )
+
+
+def _seed_pending_activation(connection: Connection, suffix: str) -> None:
+    _seed_strategy_event(
+        connection,
+        event_id=f"request-{suffix}",
+        strategy_id=f"strategy-{suffix}",
+        event_type="activation_requested",
+    )
+    connection.execute(
+        text(
+            "INSERT INTO strategy_activations "
+            "(id,mode,strategy_version_id,replaced_strategy_version_id,request_event_id,"
+            "approved_by,approved_at,evidence_checksum,effective_snapshot_id,"
+            "effective_signal_batch_id,rollback_of_activation_id,state,warnings_json,note,"
+            "idempotency_key,safe_error_json,created_at,activated_at) VALUES "
+            "(:id,'live',:strategy,'strategy-price-baseline-v2',:request,'reviewer',"
+            "'2026-08-17',:evidence,NULL,NULL,NULL,'pending','[]','approve',:id,NULL,"
+            "'2026-08-17',NULL)"
+        ),
+        {
+            "id": f"pending-{suffix}",
+            "strategy": f"strategy-{suffix}",
+            "request": f"request-{suffix}",
+            "evidence": suffix * 64,
+        },
+    )
+
+
+def _precreate_current_0011_schema(path: Path) -> Engine:
+    engine = _upgrade(path, PREVIOUS_REVISION)
+    Base.metadata.create_all(engine)
+    with engine.begin() as connection:
+        for table in ("backtests", "screenings", "signal_batches"):
+            connection.exec_driver_sql(
+                f'ALTER TABLE "{table}" ADD COLUMN strategy_version_id VARCHAR(64) '
+                "REFERENCES strategy_versions (id) ON DELETE RESTRICT"
+            )
+            connection.exec_driver_sql(
+                f'CREATE INDEX ix_{table}_strategy_version_id ON "{table}" (strategy_version_id)'
+            )
+    return engine
 
 
 def _seed_append_only_graph(connection: Connection) -> None:
@@ -377,7 +504,11 @@ def test_upgrade_builds_every_table_constraint_and_nullable_legacy_link(tmp_path
     for table, expected in EXPECTED_CHECKS.items():
         assert {item["name"] for item in inspector.get_check_constraints(table)} == expected
     for table, expected in EXPECTED_INDEXES.items():
-        assert {item["name"] for item in inspector.get_indexes(table)} == expected
+        actual = {item["name"] for item in inspector.get_indexes(table)}
+        if table in {"backtests", "screenings", "signal_batches"}:
+            assert expected <= actual
+        else:
+            assert actual == expected
 
     for table in ("backtests", "screenings", "signal_batches"):
         column = next(
@@ -422,27 +553,36 @@ def test_upgrade_seeds_exact_live_baseline_recipe_events_activation_and_pointer(
                 text(
                     "SELECT id,name,family,source_dependencies_json,expression_json,"
                     "observation_policy_json,expected_direction,primary_horizon,"
-                    "parent_factor_version_id FROM factor_versions ORDER BY id"
+                    "parent_factor_version_id,code_checksum FROM factor_versions ORDER BY id"
                 )
             )
             .mappings()
             .all()
         )
         assert len(factor_rows) == 2
-        for row in factor_rows:
-            recipe = FactorRecipe.from_json(
-                {
-                    "name": row["name"],
-                    "family": row["family"],
-                    "source_dependencies": json.loads(row["source_dependencies_json"]),
-                    "expression": json.loads(row["expression_json"]),
-                    "observation_policy": json.loads(row["observation_policy_json"]),
-                    "expected_direction": row["expected_direction"],
-                    "primary_horizon": row["primary_horizon"],
-                    "parent_factor_version_id": row["parent_factor_version_id"],
-                }
-            )
-            assert row["id"] == canonical_factor_id(recipe)
+        factor_payloads = {
+            row["id"]: {
+                "name": row["name"],
+                "family": row["family"],
+                "source_dependencies": json.loads(row["source_dependencies_json"]),
+                "expression": json.loads(row["expression_json"]),
+                "observation_policy": json.loads(row["observation_policy_json"]),
+                "expected_direction": row["expected_direction"],
+                "primary_horizon": row["primary_horizon"],
+                "parent_factor_version_id": row["parent_factor_version_id"],
+            }
+            for row in factor_rows
+        }
+        assert factor_payloads == {
+            MOMENTUM_FACTOR_ID: MOMENTUM_RECIPE,
+            RISK_FACTOR_ID: RISK_RECIPE,
+        }
+        assert MOMENTUM_FACTOR_ID == _independent_checksum(MOMENTUM_RECIPE)
+        assert RISK_FACTOR_ID == _independent_checksum(RISK_RECIPE)
+        assert hashlib.sha256(
+            python_inspect.getsource(score_price_strategy).encode("utf-8")
+        ).hexdigest() == (PRICE_STRATEGY_CODE_CHECKSUM)
+        assert {row["code_checksum"] for row in factor_rows} == {PRICE_STRATEGY_CODE_CHECKSUM}
 
         strategy = (
             connection.execute(
@@ -463,19 +603,24 @@ def test_upgrade_seeds_exact_live_baseline_recipe_events_activation_and_pointer(
             .mappings()
             .all()
         )
-        recipe = StrategyRecipe.create(
-            factors=tuple(
-                StrategyFactor(link["factor_version_id"], link["weight"], link["direction"])
+        strategy_payload = {
+            "factors": [
+                {
+                    "factor_version_id": link["factor_version_id"],
+                    "weight": link["weight"],
+                    "direction": link["direction"],
+                }
                 for link in links
-            ),
-            target_size=strategy["target_size"],
-            rebalance_rule=strategy["rebalance_rule"],
-            hard_risk_policy_id=strategy["hard_risk_policy_id"],
-        )
+            ],
+            "target_size": strategy["target_size"],
+            "rebalance_rule": strategy["rebalance_rule"],
+            "hard_risk_policy_id": strategy["hard_risk_policy_id"],
+        }
 
         assert strategy["parent_version_id"] is None
         assert strategy["created_by_run_id"] is None
-        assert strategy["content_checksum"] == canonical_strategy_content_checksum(recipe)
+        assert strategy["content_checksum"] == BASELINE_STRATEGY_CHECKSUM
+        assert BASELINE_STRATEGY_CHECKSUM == _independent_checksum(strategy_payload)
         assert {(row["family"], row["name"]) for row in factor_rows} == {
             ("momentum", "Price momentum"),
             ("risk", "Price risk"),
@@ -608,6 +753,287 @@ def test_unique_checks_pending_pointer_and_today_decision_boundaries(tmp_path: P
             "(id,snapshot_id,strategy_version_id,mode,session,decision_json,checksum,created_at) "
             "VALUES ('today-duplicate','new-snapshot','strategy-a','live','2026-08-17','{}',"
             "'today-duplicate','2026-08-17')"
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("state", "outcome_sql"),
+    [
+        ("activated", ", activated_at='2026-08-17 01:00:00'"),
+        ("failed", ', safe_error_json=\'{"code":"activation_conflict"}\''),
+        ("cancelled", ""),
+        ("superseded", ""),
+    ],
+)
+def test_pending_activation_can_reach_one_terminal_state_and_release_pending_slot(
+    tmp_path: Path,
+    state: str,
+    outcome_sql: str,
+) -> None:
+    engine = _upgrade(tmp_path / f"activation-{state}.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_candidate_strategy(connection, "b")
+        _seed_pending_activation(connection, "a")
+        connection.exec_driver_sql(
+            f"UPDATE strategy_activations SET state='{state}'{outcome_sql} WHERE id='pending-a'"
+        )
+        _seed_pending_activation(connection, "b")
+        assert (
+            connection.exec_driver_sql(
+                "SELECT state FROM strategy_activations WHERE id='pending-a'"
+            ).scalar_one()
+            == state
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+        connection.exec_driver_sql("DELETE FROM strategy_activations WHERE id='pending-a'")
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "set_clause",
+    [
+        "state='activated'",
+        "state='failed'",
+        "state='cancelled', activated_at='2026-08-17 01:00:00'",
+        "state='superseded', safe_error_json='{\"code\":\"activation_conflict\"}'",
+        "state='activated', activated_at='2026-08-17 01:00:00', note='rewritten'",
+        "state='pending'",
+    ],
+)
+def test_activation_transition_rejects_missing_wrong_or_unrelated_mutations(
+    tmp_path: Path,
+    set_clause: str,
+) -> None:
+    engine = _upgrade(tmp_path / "activation-invalid.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
+    with engine.begin() as connection, pytest.raises(IntegrityError):
+        connection.exec_driver_sql(
+            f"UPDATE strategy_activations SET {set_clause} WHERE id='pending-a'"
+        )
+    engine.dispose()
+
+
+def test_activation_terminal_state_cannot_transition_or_fill_outcomes_twice(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "activation-terminal.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated', "
+            "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
+        )
+    for statement in (
+        "UPDATE strategy_activations SET state='failed', "
+        'safe_error_json=\'{"code":"activation_conflict"}\', activated_at=NULL '
+        "WHERE id='pending-a'",
+        "UPDATE strategy_activations SET activated_at='2026-08-17 02:00:00' WHERE id='pending-a'",
+    ):
+        with engine.begin() as connection, pytest.raises(IntegrityError, match="transition"):
+            connection.exec_driver_sql(statement)
+    engine.dispose()
+
+
+def test_active_pointer_requires_matching_activated_or_reactivated_event(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "active-pointer-links.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_candidate_strategy(connection, "b")
+        _seed_strategy_event(
+            connection,
+            event_id="activated-a",
+            strategy_id="strategy-a",
+            event_type="activated",
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="reactivated-a",
+            strategy_id="strategy-a",
+            event_type="reactivated",
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="created-a",
+            strategy_id="strategy-a",
+            event_type="created",
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="activated-b",
+            strategy_id="strategy-b",
+            event_type="activated",
+        )
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET strategy_version_id='strategy-a', "
+            "activation_event_id='activated-a', lock_version=2 WHERE mode='live'"
+        )
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET activation_event_id='reactivated-a', lock_version=3 "
+            "WHERE mode='live'"
+        )
+    for event_id in ("created-a", "activated-b"):
+        with engine.begin() as connection, pytest.raises(IntegrityError, match="active strategy"):
+            connection.execute(
+                text(
+                    "UPDATE active_strategy SET activation_event_id=:event, lock_version=4 "
+                    "WHERE mode='live'"
+                ),
+                {"event": event_id},
+            )
+    engine.dispose()
+
+
+@pytest.mark.parametrize("bad_link", ["strategy", "event_type"])
+def test_activation_request_requires_matching_activation_requested_event(
+    tmp_path: Path,
+    bad_link: str,
+) -> None:
+    engine = _upgrade(tmp_path / f"activation-request-{bad_link}.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_candidate_strategy(connection, "b")
+        _seed_strategy_event(
+            connection,
+            event_id="request",
+            strategy_id="strategy-b" if bad_link == "strategy" else "strategy-a",
+            event_type="activation_requested" if bad_link == "strategy" else "created",
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="request event"):
+        connection.exec_driver_sql(
+            "INSERT INTO strategy_activations "
+            "(id,mode,strategy_version_id,replaced_strategy_version_id,request_event_id,"
+            "approved_by,approved_at,evidence_checksum,effective_snapshot_id,"
+            "effective_signal_batch_id,rollback_of_activation_id,state,warnings_json,note,"
+            "idempotency_key,safe_error_json,created_at,activated_at) VALUES "
+            "('pending','live','strategy-a','strategy-price-baseline-v2','request','reviewer',"
+            "'2026-08-17','evidence',NULL,NULL,NULL,'pending','[]','approve','pending',NULL,"
+            "'2026-08-17',NULL)"
+        )
+    engine.dispose()
+
+
+def test_formal_links_require_live_records_and_matching_strategy(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "formal-live-links.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_candidate_strategy(connection, "b")
+        _seed_strategy_event(
+            connection,
+            event_id="request-a",
+            strategy_id="strategy-a",
+            event_type="activation_requested",
+        )
+        for mode in ("demo", "live"):
+            connection.execute(
+                text(
+                    "INSERT INTO data_snapshots "
+                    "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) "
+                    "VALUES (:id,:mode,'fresh','2026-08-17','{}',:id,0,'2026-08-17')"
+                ),
+                {"id": f"{mode}-snapshot", "mode": mode},
+            )
+        connection.exec_driver_sql(
+            "INSERT INTO signal_batches "
+            "(id,batch_key,strategy,strategy_version_id,session,snapshot_id,mode,"
+            "parameters_checksum,created_at) VALUES "
+            "('demo-batch','demo-batch','price-baseline-v2','strategy-a','2026-08-17',"
+            "'demo-snapshot','demo','demo','2026-08-17'),"
+            "('wrong-strategy-batch','wrong-strategy-batch','price-baseline-v2','strategy-b',"
+            "'2026-08-17','live-snapshot','live','wrong','2026-08-17')"
+        )
+
+    activation_template = (
+        "INSERT INTO strategy_activations "
+        "(id,mode,strategy_version_id,replaced_strategy_version_id,request_event_id,"
+        "approved_by,approved_at,evidence_checksum,effective_snapshot_id,"
+        "effective_signal_batch_id,rollback_of_activation_id,state,warnings_json,note,"
+        "idempotency_key,safe_error_json,created_at,activated_at) VALUES "
+        "(:id,'live','strategy-a','strategy-price-baseline-v2','request-a','reviewer',"
+        "'2026-08-17','evidence',:snapshot,:batch,NULL,'pending','[]','approve',:id,NULL,"
+        "'2026-08-17',NULL)"
+    )
+    for case, snapshot, batch in (
+        ("demo-snapshot", "demo-snapshot", None),
+        ("demo-batch", None, "demo-batch"),
+        ("wrong-strategy", None, "wrong-strategy-batch"),
+    ):
+        with engine.begin() as connection, pytest.raises(IntegrityError, match="live strategy"):
+            connection.execute(
+                text(activation_template),
+                {"id": case, "snapshot": snapshot, "batch": batch},
+            )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="live snapshot"):
+        connection.exec_driver_sql(
+            "INSERT INTO today_decisions "
+            "(id,snapshot_id,strategy_version_id,mode,session,decision_json,checksum,created_at) "
+            "VALUES ('demo-today','demo-snapshot','strategy-a','live','2026-08-17','{}',"
+            "'demo-today','2026-08-17')"
+        )
+    engine.dispose()
+
+
+def test_backtest_scenario_requires_same_formal_strategy_as_backtest(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "scenario-strategy.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_candidate_strategy(connection, "b")
+        connection.exec_driver_sql(
+            "INSERT INTO data_snapshots "
+            "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+            "('snapshot','live','fresh','2026-08-17','{}','snapshot',0,'2026-08-17')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO backtests "
+            "(id,snapshot_id,mode,strategy,strategy_version_id,parameters_json,metrics_json,"
+            "checksum,created_at) VALUES "
+            "('backtest','snapshot','live','price-baseline-v2','strategy-a','{}','{}',"
+            "'backtest','2026-08-17')"
+        )
+    scenario_sql = (
+        "INSERT INTO backtest_scenarios "
+        "(id,backtest_id,strategy_version_id,protocol,scenario,execution_protocol_json,"
+        "start_session,end_session,folds_json,costs_json,delay_sessions,capacity_json,"
+        "metrics_json,checksum,created_at) VALUES "
+        "(:id,'backtest',:strategy,'promotion','base','{}','2026-01-01','2026-08-17','[]',"
+        "'{}',0,'{}','{}',:id,'2026-08-17')"
+    )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="backtest strategy"):
+        connection.execute(text(scenario_sql), {"id": "bad", "strategy": "strategy-b"})
+    with engine.begin() as connection:
+        connection.execute(text(scenario_sql), {"id": "good", "strategy": "strategy-a"})
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("signal_session", "execution_session", "requested_shares"),
+    [("2026-08-18", "2026-08-17", 1), ("2026-08-17", "2026-08-17", 0)],
+)
+def test_backtest_rejection_requires_ordered_sessions_and_positive_shares(
+    tmp_path: Path,
+    signal_session: str,
+    execution_session: str,
+    requested_shares: int,
+) -> None:
+    engine = _upgrade(tmp_path / "rejection-checks.sqlite3")
+    with engine.begin() as connection:
+        _seed_append_only_graph(connection)
+    with engine.begin() as connection, pytest.raises(IntegrityError):
+        connection.execute(
+            text(
+                "INSERT INTO backtest_rejections "
+                "(id,scenario_id,signal_session,execution_session,ticker,action,"
+                "requested_shares,reason_code,details_json,created_at) VALUES "
+                "('bad','immutable-scenario',:signal,:execution,'AAPL','buy',:shares,"
+                "'adv_participation_exceeded','{}','2026-08-17')"
+            ),
+            {
+                "signal": signal_session,
+                "execution": execution_session,
+                "shares": requested_shares,
+            },
         )
     engine.dispose()
 
@@ -785,6 +1211,39 @@ def test_fresh_database_precreated_schema_also_downgrades_and_reupgrades(
     engine.dispose()
 
 
+def test_precreated_schema_with_orphan_fails_before_seed_and_preserves_revision_and_user_data(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "precreated-orphan.sqlite3"
+    engine = _precreate_current_0011_schema(path)
+    with engine.connect() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        connection.exec_driver_sql(
+            "INSERT INTO backtests "
+            "(id,snapshot_id,mode,strategy,parameters_json,metrics_json,checksum,created_at) "
+            "VALUES ('orphan','missing-snapshot','live','price-baseline-v2','{}','{}',"
+            "'orphan','2026-08-17')"
+        )
+        connection.commit()
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+        before = _schema_and_rows(connection, "backtests")
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+    engine.dispose()
+
+    with pytest.raises(RuntimeError, match="foreign key violations"):
+        command.upgrade(_config(path), "head")
+
+    engine = _engine(path)
+    with engine.connect() as connection:
+        assert _schema_and_rows(connection, "backtests") == before
+        assert connection.exec_driver_sql(
+            "SELECT version_num FROM alembic_version"
+        ).scalar_one() == (PREVIOUS_REVISION)
+        assert connection.exec_driver_sql("SELECT COUNT(*) FROM factor_versions").scalar_one() == 0
+        assert connection.exec_driver_sql("SELECT COUNT(*) FROM active_strategy").scalar_one() == 0
+    engine.dispose()
+
+
 @pytest.mark.parametrize("kind", ["table", "column"])
 def test_unknown_preexisting_definition_fails_closed_without_changing_user_data(
     tmp_path: Path, kind: str
@@ -808,7 +1267,7 @@ def test_unknown_preexisting_definition_fails_closed_without_changing_user_data(
             before = _schema_and_rows(connection, "backtests")
     engine.dispose()
 
-    with pytest.raises(RuntimeError, match="unsupported pre-existing factor research schema"):
+    with pytest.raises(RuntimeError, match="unsupported factor research schema"):
         command.upgrade(_config(path), "head")
 
     engine = _engine(path)
