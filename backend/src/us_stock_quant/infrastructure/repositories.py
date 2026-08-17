@@ -25,6 +25,9 @@ from us_stock_quant.infrastructure.orm import (
     MarketAlertORM,
     ScreeningORM,
 )
+from us_stock_quant.infrastructure.research_repositories import (
+    ResearchUnitOfWork as ResearchUnitOfWork,
+)
 
 
 def _aware(value: datetime) -> datetime:
