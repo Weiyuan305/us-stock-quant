@@ -1587,7 +1587,7 @@ def test_complete_manual_promotion_and_rollback(container, qualified_panel) -> N
     second_snapshot = container.live_publication.run(years=10)
     assert second_snapshot.id != first_snapshot.id
     assert container.today.get()["strategy_version_id"] == "strategy-price-baseline-v2"
-    assert rollback.state == "completed"
+    assert container.promotion.get_activation(rollback.id).state == "completed"
 ```
 
 ```typescript
