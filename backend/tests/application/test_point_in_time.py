@@ -566,7 +566,7 @@ def test_sec_same_period_and_filed_at_with_different_accessions_fails_closed(
         )
 
 
-def test_panel_rejects_universe_members_without_mature_price_outcomes(
+def test_panel_keeps_universe_members_without_price_outcomes(
     panel_setup: dict[str, Any],
 ) -> None:
     _write_context(
@@ -578,15 +578,26 @@ def test_panel_rejects_universe_members_without_mature_price_outcomes(
         tickers=("AAPL",),
     )
 
-    with pytest.raises(ValueError, match="insufficient sessions"):
-        panel_setup["builder"].build(
-            panel_setup["price_factor"], "context-aapl-only", agent_visible=False
-        )
+    panel = panel_setup["builder"].build(
+        panel_setup["price_factor"], "context-aapl-only", agent_visible=False
+    )
+
+    aapl = panel.features.loc[panel.features["ticker"].eq("AAPL")]
+    msft = panel.features.loc[panel.features["ticker"].eq("MSFT")]
+    missing_outcomes = panel.forward_returns.loc[panel.forward_returns["ticker"].eq("MSFT")]
+
+    assert len(msft) == len(aapl)
+    assert msft["adjusted_close"].isna().all()
+    assert len(missing_outcomes) == len(
+        panel.forward_returns.loc[panel.forward_returns["ticker"].eq("AAPL")]
+    )
+    assert missing_outcomes["outcome_session_60d"].notna().all()
+    assert missing_outcomes["forward_return_60d"].isna().all()
 
 
 def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_path: Path) -> None:
     sessions = _sessions(1513)
-    missing_session = sessions[1300]
+    missing_session = sessions[1000]
     database = Database.from_path(tmp_path / "quant.sqlite3")
     database.initialize()
     store = SnapshotStore(tmp_path / "snapshots")
@@ -601,34 +612,52 @@ def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_pa
         sessions=sessions,
         missing_sessions_by_ticker={"AAPL": {missing_session}},
     )
+    _write_context(
+        context_root,
+        database,
+        context_id="context-long-complete",
+        snapshot_manifest=pinned,
+        sessions=sessions,
+    )
     factor_id = _add_factor(database, _recipe(FactorSource.PRICE_VOLUME, "momentum_12_1"))
 
     panel = PointInTimePanelBuilder(database, store, context_root).build(
         factor_id, "context-long-sparse", agent_visible=False
     )
+    baseline = PointInTimePanelBuilder(database, store, context_root).build(
+        factor_id, "context-long-complete", agent_visible=False
+    )
 
     mature_sessions = sessions[:-60]
-    missing_outcome_origin = sessions[sessions.index(missing_session) - 60]
-    eligible_sessions = tuple(
-        session
-        for session in mature_sessions
-        if session not in {missing_session, missing_outcome_origin}
-    )
-    expected_holdout = eligible_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
+    expected_holdout = mature_sessions[-FACTOR_PROMOTION_V1.holdout_sessions :]
     missing = panel.features.loc[
         panel.features["session"].eq(missing_session) & panel.features["ticker"].eq("AAPL")
     ]
+    missing_universe = panel.universe.loc[
+        panel.universe["session"].eq(missing_session) & panel.universe["ticker"].eq("AAPL")
+    ]
+    missing_session_index = sessions.index(missing_session)
     preceding = panel.forward_returns.loc[
-        panel.forward_returns["session"].eq(sessions[1299])
+        panel.forward_returns["session"].eq(sessions[missing_session_index - 60])
+        & panel.forward_returns["ticker"].eq("AAPL")
+    ]
+    missing_returns = panel.forward_returns.loc[
+        panel.forward_returns["session"].eq(missing_session)
         & panel.forward_returns["ticker"].eq("AAPL")
     ]
     assert panel.holdout_sessions == expected_holdout
-    assert panel.development_sessions == eligible_sessions[: -len(expected_holdout)]
-    assert set(panel.features["session"]) == set(eligible_sessions)
-    assert missing.empty
+    assert panel.holdout_sessions == baseline.holdout_sessions
+    assert panel.development_sessions == mature_sessions[: -len(expected_holdout)]
+    assert set(panel.features["session"]) == set(mature_sessions)
+    assert set(panel.universe["session"]) == set(mature_sessions)
+    assert len(missing) == 1 and missing["adjusted_close"].isna().all()
+    assert len(missing_universe) == 1
     assert set(sessions[-60:]).isdisjoint(panel.features["session"])
-    assert preceding["outcome_session_1d"].tolist() == [missing_session]
-    assert preceding["forward_return_1d"].isna().all()
+    assert preceding["outcome_session_60d"].tolist() == [missing_session]
+    assert preceding["forward_return_60d"].isna().all()
+    assert missing_returns["outcome_session_60d"].tolist() == [sessions[missing_session_index + 60]]
+    assert missing_returns["forward_return_60d"].isna().all()
+    assert panel.coverage.price_market_sessions == baseline.coverage.price_market_sessions - 1
 
 
 def test_agent_panel_excludes_holdout_and_returns_that_depend_on_it(

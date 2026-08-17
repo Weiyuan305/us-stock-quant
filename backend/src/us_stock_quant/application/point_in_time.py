@@ -1487,8 +1487,7 @@ class PointInTimePanelBuilder:
                     validate="one_to_one",
                 )
             )
-        result = pd.concat(rows, ignore_index=True)
-        result = result.dropna(subset=["outcome_session_60d"]).sort_values(
+        result = pd.concat(rows, ignore_index=True).sort_values(
             ["session", "ticker"], kind="stable"
         )
         return result.reset_index(drop=True)
@@ -1499,7 +1498,7 @@ class PointInTimePanelBuilder:
         universe: pd.DataFrame,
         forward_returns: pd.DataFrame,
     ) -> tuple[date, ...]:
-        required_columns = {"session", "ticker", "forward_return_60d", "outcome_session_60d"}
+        required_columns = {"session", "ticker", "outcome_session_60d"}
         if not required_columns <= set(forward_returns) or not {"session", "ticker"} <= set(
             universe
         ):
@@ -1529,10 +1528,7 @@ class PointInTimePanelBuilder:
                 or tuple(sorted(returns.index.astype(str))) != expected_tickers
             ):
                 continue
-            if (
-                returns["outcome_session_60d"].ne(expected_sessions[index + 60]).any()
-                or returns["forward_return_60d"].isna().any()
-            ):
+            if returns["outcome_session_60d"].ne(expected_sessions[index + 60]).any():
                 continue
             eligible.append(session)
         return tuple(eligible)
