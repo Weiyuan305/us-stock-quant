@@ -568,20 +568,44 @@ def _activation_transition_trigger_sql() -> str:
     """
 
 
-def _activation_insert_consistency_trigger_sql() -> str:
+def _activation_request_link_is_invalid_sql() -> str:
     return """
+        (
+            NEW.rollback_of_activation_id IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM strategy_version_events AS event
+                WHERE event.id = NEW.request_event_id
+                  AND event.strategy_version_id = NEW.strategy_version_id
+                  AND event.event_type = 'activation_requested'
+            )
+        ) OR (
+            NEW.rollback_of_activation_id IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM strategy_version_events AS event
+                JOIN strategy_activations AS original
+                  ON original.id = NEW.rollback_of_activation_id
+                WHERE event.id = NEW.request_event_id
+                  AND event.strategy_version_id = NEW.strategy_version_id
+                  AND event.event_type = 'rollback_requested'
+                  AND original.state = 'activated'
+                  AND original.strategy_version_id = NEW.replaced_strategy_version_id
+                  AND original.replaced_strategy_version_id = NEW.strategy_version_id
+            )
+        )
+    """
+
+
+def _activation_insert_consistency_trigger_sql() -> str:
+    invalid_request_link = _activation_request_link_is_invalid_sql()
+    return f"""
         CREATE TRIGGER trg_strategy_activations_insert_consistency
         BEFORE INSERT ON strategy_activations
         WHEN NEW.state != 'pending'
           OR NEW.request_event_id IS NULL
           OR NEW.effective_snapshot_id IS NOT NULL
           OR NEW.effective_signal_batch_id IS NOT NULL
-          OR NOT EXISTS (
-                SELECT 1 FROM strategy_version_events AS event
-                WHERE event.id = NEW.request_event_id
-                  AND event.strategy_version_id = NEW.strategy_version_id
-                  AND event.event_type = 'activation_requested'
-            )
+          OR ({invalid_request_link})
         BEGIN
             SELECT RAISE(ABORT, 'runtime activation must be pending with exact request event');
         END
@@ -589,15 +613,11 @@ def _activation_insert_consistency_trigger_sql() -> str:
 
 
 def _activation_update_consistency_trigger_sql() -> str:
-    return """
+    invalid_request_link = _activation_request_link_is_invalid_sql()
+    return f"""
         CREATE TRIGGER trg_strategy_activations_update_consistency
         BEFORE UPDATE ON strategy_activations
-        WHEN NOT EXISTS (
-            SELECT 1 FROM strategy_version_events AS event
-            WHERE event.id = NEW.request_event_id
-              AND event.strategy_version_id = NEW.strategy_version_id
-              AND event.event_type = 'activation_requested'
-        ) OR (
+        WHEN ({invalid_request_link}) OR (
             NEW.effective_snapshot_id IS NOT NULL
             AND NOT EXISTS (
                 SELECT 1 FROM data_snapshots AS snapshot
@@ -625,14 +645,30 @@ def _activation_event_payload_trigger_sql() -> str:
         BEFORE INSERT ON strategy_version_events
         WHEN NEW.event_type IN ('activated', 'reactivated')
           AND CASE
-                WHEN json_valid(NEW.payload_json) = 0 THEN 1
-                ELSE json_type(NEW.payload_json) != 'object'
-                  OR json_type(NEW.payload_json, '$.activation_id') != 'text'
-                  OR trim(json_extract(NEW.payload_json, '$.activation_id')) = ''
-                  OR (SELECT COUNT(*) FROM json_each(NEW.payload_json)) != 1
-              END
+              WHEN json_valid(NEW.payload_json) = 0 THEN 1
+              WHEN json_type(NEW.payload_json) != 'object'
+                OR json_type(NEW.payload_json, '$.activation_id') != 'text'
+                OR trim(json_extract(NEW.payload_json, '$.activation_id')) = ''
+                OR (SELECT COUNT(*) FROM json_each(NEW.payload_json)) != 1
+                THEN 1
+              ELSE NOT EXISTS (
+                  SELECT 1 FROM strategy_activations AS activation
+                  WHERE activation.id = json_extract(NEW.payload_json, '$.activation_id')
+                    AND activation.strategy_version_id = NEW.strategy_version_id
+                    AND activation.state = 'activated'
+                    AND (
+                        (NEW.event_type = 'activated'
+                            AND activation.rollback_of_activation_id IS NULL)
+                        OR (NEW.event_type = 'reactivated'
+                            AND activation.rollback_of_activation_id IS NOT NULL)
+                    )
+              )
+          END
         BEGIN
-            SELECT RAISE(ABORT, 'activation event requires exact activation payload');
+            SELECT RAISE(
+                ABORT,
+                'activation event requires exact activation payload and activated relationship'
+            );
         END
     """
 
@@ -650,6 +686,12 @@ def _active_strategy_consistency_trigger_sql(operation: str) -> str:
               AND event.event_type IN ('activated', 'reactivated')
               AND activation.strategy_version_id = NEW.strategy_version_id
               AND activation.state = 'activated'
+              AND (
+                  (event.event_type = 'activated'
+                      AND activation.rollback_of_activation_id IS NULL)
+                  OR (event.event_type = 'reactivated'
+                      AND activation.rollback_of_activation_id IS NOT NULL)
+              )
         )
         BEGIN
             SELECT RAISE(ABORT, 'active strategy requires a matching activated activation');
@@ -704,9 +746,13 @@ def _today_decision_consistency_trigger_sql() -> str:
         WHEN NOT EXISTS (
             SELECT 1 FROM data_snapshots AS snapshot
             WHERE snapshot.id = NEW.snapshot_id AND snapshot.mode = 'live'
+        ) OR NOT EXISTS (
+            SELECT 1 FROM active_strategy AS active
+            WHERE active.mode = 'live'
+              AND active.strategy_version_id = NEW.strategy_version_id
         )
         BEGIN
-            SELECT RAISE(ABORT, 'today decision requires a live snapshot');
+            SELECT RAISE(ABORT, 'today decision requires live snapshot and active strategy');
         END
     """
 
@@ -1175,6 +1221,7 @@ def _baseline_is_canonical(bind: sa.Connection) -> bool:
     ]:
         return False
 
+    pointer_total = bind.exec_driver_sql("SELECT COUNT(*) FROM active_strategy").scalar_one()
     pointer_count = bind.execute(
         sa.text(
             "SELECT COUNT(*) FROM active_strategy AS active "
@@ -1189,10 +1236,14 @@ def _baseline_is_canonical(bind: sa.Connection) -> bool:
             "AND (SELECT COUNT(*) FROM json_each(event.payload_json))=1 "
             "AND activation.strategy_version_id=active.strategy_version_id "
             "AND activation.state='activated' AND active.lock_version >= 1 "
+            "AND ((event.event_type='activated' "
+            "AND activation.rollback_of_activation_id IS NULL) "
+            "OR (event.event_type='reactivated' "
+            "AND activation.rollback_of_activation_id IS NOT NULL)) "
             "AND active.updated_at IS NOT NULL"
         )
     ).scalar_one()
-    return pointer_count == 1
+    return pointer_total == 1 and pointer_count == 1
 
 
 def factor_research_schema_state(bind: sa.Connection) -> str:
