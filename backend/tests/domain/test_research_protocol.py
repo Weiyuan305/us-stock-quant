@@ -100,7 +100,9 @@ def _source_aware_evidence(
             "completed_trial_registry_checksum": "e" * 64,
             "observed_oos_sharpe": 0.50,
             "penalty_floor": 0.25,
-            "dispersion_floor": 0.20,
+            "dispersion_floor": 0.25,
+            "policy_penalty_floor": (FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor),
+            "policy_dispersion_floor": (FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor),
             "available_at": "2026-08-17T00:00:00+00:00",
             "oos": {"session_count": 5, "sessions_checksum": "f" * 64},
             "holdout": holdout,
@@ -185,6 +187,8 @@ def test_promotion_policy_is_exact_and_agent_cannot_override_it() -> None:
     assert FACTOR_PROMOTION_V1.minimum_rank_ic_20d == 0.02
     assert FACTOR_PROMOTION_V1.minimum_icir == 0.30
     assert FACTOR_PROMOTION_V1.maximum_rank_correlation == 0.85
+    assert FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor == 0.25
+    assert FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor == 0.10
     assert FACTOR_PROMOTION_V1.maximum_adv_participation == 0.05
     with pytest.raises(FrozenInstanceError):
         FACTOR_PROMOTION_V1.holdout_sessions = 1  # type: ignore[misc]

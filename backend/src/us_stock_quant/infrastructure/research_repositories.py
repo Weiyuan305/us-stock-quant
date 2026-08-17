@@ -175,6 +175,13 @@ class _UnitOfWorkToken:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class _JudgeAttemptAuthority:
+    snapshot_checksum: str
+    initial_registry_checksum: str
+    context_registry_checksum: str
+
+
 def _nonblank(value: str, field: str, maximum: int | None = None) -> str:
     if type(value) is not str:
         raise ValueError(f"{field} must be a string")
@@ -1423,6 +1430,25 @@ class FactorRepository:
         return RepositoryJudgeEvidenceProvider(self)
 
     @staticmethod
+    def _walk_judge_attempt_lineage(
+        attempts: Sequence[object],
+        validate: Callable[[object | None, object], object],
+    ) -> dict[str, object]:
+        """Validate an ordered lineage once, from its root to its target."""
+
+        result: dict[str, object] = {}
+        previous: object | None = None
+        for expected_sequence, attempt in enumerate(attempts, start=1):
+            if getattr(attempt, "sequence", None) != expected_sequence:
+                raise ValueError("persisted Judge attempt lineage is not contiguous")
+            attempt_id = getattr(attempt, "id", None)
+            if not isinstance(attempt_id, str) or not attempt_id:
+                raise ValueError("persisted Judge attempt lineage identity is invalid")
+            result[attempt_id] = validate(previous, attempt)
+            previous = attempt
+        return result
+
+    @staticmethod
     def _judge_attempt_id(idempotency_key: str, sequence: int) -> str:
         return canonical_checksum(
             {
@@ -1703,12 +1729,16 @@ class FactorRepository:
         )
         return TrialRegistryEvidence(trials, checksum)
 
-    def _validate_attempt_row(self, session: Session, row: FactorJudgeAttemptORM) -> object:
+    def _validate_attempt_envelope(
+        self,
+        session: Session,
+        previous: FactorJudgeAttemptORM | None,
+        row: FactorJudgeAttemptORM,
+        *,
+        materialize_snapshot: bool,
+    ) -> object:
         from us_stock_quant.domain.factor_judge import (
-            ExistingFactorEvidence,
-            ExistingFactorRegistryEvidence,
-            TrialEvidence,
-            TrialRegistryEvidence,
+            _initial_registry_checksum,
             _make_judge_registry_snapshot,
         )
 
@@ -1735,12 +1765,6 @@ class FactorRepository:
                 "context_manifest_checksum": context_manifest_checksum,
             }
         )
-        previous = session.scalar(
-            select(FactorJudgeAttemptORM).where(
-                FactorJudgeAttemptORM.context_snapshot_id == row.context_snapshot_id,
-                FactorJudgeAttemptORM.sequence == row.sequence - 1,
-            )
-        )
         parent_checksum = (
             self._initial_authority_lineage(row.context_snapshot_id, context_row.checksum)
             if row.sequence == 1
@@ -1765,6 +1789,14 @@ class FactorRepository:
             or row.context_checksum != context_row.checksum
             or row.context_manifest_checksum != context_manifest_checksum
             or row.authority_parent_checksum != parent_checksum
+            or not math.isfinite(row.penalty_floor)
+            or not math.isfinite(row.dispersion_floor)
+            or row.penalty_floor < 0
+            or (
+                row.sequence > 1
+                and row.penalty_floor < FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor
+            )
+            or row.dispersion_floor < FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor
             or (
                 previous is not None
                 and (
@@ -1774,22 +1806,122 @@ class FactorRepository:
             )
         ):
             raise ValueError("persisted Judge attempt authority is invalid")
-        if previous is not None:
-            self._validate_attempt_row(session, previous)
+        if not materialize_snapshot:
+            raw_existing = row.existing_factors_json
+            if not isinstance(raw_existing, Mapping) or set(raw_existing) != {
+                "full_key_grid",
+                "factors",
+            }:
+                raise ValueError("persisted existing factor registry is invalid")
+            raw_keys = raw_existing["full_key_grid"]
+            if not isinstance(raw_keys, list):
+                raise ValueError("persisted existing factor registry is invalid")
+            try:
+                full_key_grid = tuple(
+                    (date.fromisoformat(item[0]), item[1])
+                    for item in raw_keys
+                    if isinstance(item, list) and len(item) == 2
+                )
+            except (TypeError, ValueError) as error:
+                raise ValueError("persisted existing factor registry is invalid") from error
+            if len(full_key_grid) != len(raw_keys):
+                raise ValueError("persisted existing factor registry is invalid")
+            initial = _initial_registry_checksum(full_key_grid)
+            context_registry = canonical_checksum(
+                {
+                    "initial_registry_checksum": initial,
+                    "existing_factor_registry_checksum": row.existing_factor_registry_checksum,
+                    "completed_trial_registry_checksum": row.completed_trial_registry_checksum,
+                    "current_attempt_id": row.id,
+                    "current_attempt_sequence": row.sequence,
+                    "data_manifest_checksum": row.panel_manifest_checksum,
+                    "panel_evidence_checksum": row.panel_evidence_checksum,
+                    "factor_recipe_checksum": row.factor_recipe_checksum,
+                    "judge_policy_version": row.judge_policy_version,
+                    "judge_policy_checksum": row.judge_policy_checksum,
+                    "context_checksum": row.context_checksum,
+                    "context_manifest_checksum": row.context_manifest_checksum,
+                    "authority_lineage_checksum": row.authority_parent_checksum,
+                }
+            )
+            snapshot_checksum = canonical_checksum(
+                {
+                    "context_snapshot_id": row.context_snapshot_id,
+                    "factor_version_id": row.factor_version_id,
+                    "context_registry_checksum": context_registry,
+                    "penalty_floor": float(row.penalty_floor),
+                    "dispersion_floor": float(row.dispersion_floor),
+                    "data_manifest_checksum": row.panel_manifest_checksum,
+                    "panel_evidence_checksum": row.panel_evidence_checksum,
+                    "factor_recipe_checksum": row.factor_recipe_checksum,
+                    "judge_policy_version": row.judge_policy_version,
+                    "judge_policy_checksum": row.judge_policy_checksum,
+                    "context_checksum": row.context_checksum,
+                    "context_manifest_checksum": row.context_manifest_checksum,
+                    "authority_lineage_checksum": row.authority_parent_checksum,
+                }
+            )
+            if snapshot_checksum != row.reservation_checksum:
+                raise ValueError("persisted Judge attempt checksum is invalid")
+            return _JudgeAttemptAuthority(snapshot_checksum, initial, context_registry)
         existing = self._existing_registry_from_json(
             row.existing_factors_json, row.existing_factor_registry_checksum
         )
         trials = self._trial_registry_from_json(
             row.completed_trials_json, row.completed_trial_registry_checksum
         )
-        prior_attempts = session.scalars(
+        snapshot = _make_judge_registry_snapshot(
+            context_snapshot_id=row.context_snapshot_id,
+            factor_version_id=row.factor_version_id,
+            existing_factors=existing,
+            completed_trials=trials,
+            current_attempt_id=row.id,
+            current_attempt_sequence=row.sequence,
+            penalty_floor=row.penalty_floor,
+            dispersion_floor=row.dispersion_floor,
+            data_manifest_checksum=row.panel_manifest_checksum,
+            panel_evidence_checksum=row.panel_evidence_checksum,
+            factor_recipe_checksum=row.factor_recipe_checksum,
+            judge_policy_version=row.judge_policy_version,
+            judge_policy_checksum=row.judge_policy_checksum,
+            context_checksum=row.context_checksum,
+            context_manifest_checksum=row.context_manifest_checksum,
+            authority_lineage_checksum=row.authority_parent_checksum,
+        )
+        if snapshot.snapshot_checksum != row.reservation_checksum:
+            raise ValueError("persisted Judge attempt checksum is invalid")
+        return snapshot
+
+    def _validate_attempt_row(self, session: Session, row: FactorJudgeAttemptORM) -> object:
+        from us_stock_quant.domain.factor_judge import (
+            ExistingFactorEvidence,
+            ExistingFactorRegistryEvidence,
+            TrialEvidence,
+            TrialRegistryEvidence,
+        )
+
+        attempts = session.scalars(
             select(FactorJudgeAttemptORM)
             .where(
                 FactorJudgeAttemptORM.context_snapshot_id == row.context_snapshot_id,
-                FactorJudgeAttemptORM.sequence < row.sequence,
+                FactorJudgeAttemptORM.sequence <= row.sequence,
             )
             .order_by(FactorJudgeAttemptORM.sequence)
         ).all()
+        if not attempts or attempts[-1].id != row.id:
+            raise ValueError("persisted Judge attempt lineage target is invalid")
+        snapshots = self._walk_judge_attempt_lineage(
+            attempts,
+            lambda previous, current: self._validate_attempt_envelope(
+                session,
+                previous,  # type: ignore[arg-type]
+                current,  # type: ignore[arg-type]
+                materialize_snapshot=current is row,
+            ),
+        )
+        snapshot = snapshots[row.id]
+        existing = snapshot.existing_factors  # type: ignore[attr-defined]
+        trials = snapshot.completed_trials  # type: ignore[attr-defined]
         completed: list[
             tuple[
                 FactorJudgeAttemptORM,
@@ -1797,12 +1929,23 @@ class FactorRepository:
                 FactorEvaluationRecord,
             ]
         ] = []
-        for prior in prior_attempts:
+        for prior in attempts[:-1]:
             completion = session.get(FactorJudgeAttemptCompletionORM, prior.id)
-            if completion is not None:
-                completed.append(
-                    (prior, completion, self._validate_completion_row(session, prior, completion))
+            if completion is None:
+                raise ValueError("persisted Judge attempt lineage contains an open prior attempt")
+            completed.append(
+                (
+                    prior,
+                    completion,
+                    self._validate_completion_binding(
+                        session,
+                        prior,
+                        completion,
+                        snapshots[prior.id],
+                        verify_output=False,
+                    ),
                 )
+            )
         expected_trials = TrialRegistryEvidence.create(
             tuple(
                 TrialEvidence.create(
@@ -1843,26 +1986,6 @@ class FactorRepository:
         )
         if trials != expected_trials or existing != expected_existing:
             raise ValueError("persisted Judge registries do not match prior durable evidence")
-        snapshot = _make_judge_registry_snapshot(
-            context_snapshot_id=row.context_snapshot_id,
-            factor_version_id=row.factor_version_id,
-            existing_factors=existing,
-            completed_trials=trials,
-            current_attempt_id=row.id,
-            current_attempt_sequence=row.sequence,
-            penalty_floor=row.penalty_floor,
-            dispersion_floor=row.dispersion_floor,
-            data_manifest_checksum=row.panel_manifest_checksum,
-            panel_evidence_checksum=row.panel_evidence_checksum,
-            factor_recipe_checksum=row.factor_recipe_checksum,
-            judge_policy_version=row.judge_policy_version,
-            judge_policy_checksum=row.judge_policy_checksum,
-            context_checksum=row.context_checksum,
-            context_manifest_checksum=row.context_manifest_checksum,
-            authority_lineage_checksum=row.authority_parent_checksum,
-        )
-        if snapshot.snapshot_checksum != row.reservation_checksum:
-            raise ValueError("persisted Judge attempt checksum is invalid")
         return snapshot
 
     @staticmethod
@@ -1901,21 +2024,36 @@ class FactorRepository:
         completion: FactorJudgeAttemptCompletionORM,
     ) -> FactorEvaluationRecord:
         snapshot = self._validate_attempt_row(session, attempt)
+        return self._validate_completion_binding(
+            session, attempt, completion, snapshot, verify_output=True
+        )
+
+    def _validate_completion_binding(
+        self,
+        session: Session,
+        attempt: FactorJudgeAttemptORM,
+        completion: FactorJudgeAttemptCompletionORM,
+        snapshot: object,
+        *,
+        verify_output: bool,
+    ) -> FactorEvaluationRecord:
         evaluation_row = session.get(FactorEvaluationORM, completion.evaluation_id)
         factor_row = session.get(FactorVersionORM, attempt.factor_version_id)
         if evaluation_row is None or factor_row is None:
             raise ValueError("Judge completion lost its persisted evaluation")
         recipe = _factor_version_from_row(factor_row).to_domain().recipe
         record = _evaluation_from_row(evaluation_row, recipe)
-        panel = self._panel_from_evidence(
-            attempt.panel_evidence_json, attempt.panel_evidence_checksum
-        )
-        from us_stock_quant.domain.factor_judge import _evaluate_with_snapshot
+        expected_factor_values: list[list[object]] | None = None
+        if verify_output:
+            panel = self._panel_from_evidence(
+                attempt.panel_evidence_json, attempt.panel_evidence_checksum
+            )
+            from us_stock_quant.domain.factor_judge import _evaluate_with_snapshot
 
-        expected_evaluation = _evaluate_with_snapshot(recipe, panel, snapshot)
-        if record.to_domain() != expected_evaluation:
-            raise ValueError("persisted evaluation conflicts with deterministic Judge output")
-        expected_factor_values = self._completion_factor_values(recipe, panel)
+            expected_evaluation = _evaluate_with_snapshot(recipe, panel, snapshot)  # type: ignore[arg-type]
+            if record.to_domain() != expected_evaluation:
+                raise ValueError("persisted evaluation conflicts with deterministic Judge output")
+            expected_factor_values = self._completion_factor_values(recipe, panel)
         evidence = record.metrics_json["judge_evidence"]
         if not isinstance(evidence, Mapping):
             raise ValueError("persisted Judge completion evidence is invalid")
@@ -1966,7 +2104,10 @@ class FactorRepository:
             or completion.metrics_checksum != metrics_checksum
             or completion.gates_checksum != gates_checksum
             or completion.holdout_checksum != holdout["evidence_checksum"]
-            or completion.factor_values_json != expected_factor_values
+            or (
+                expected_factor_values is not None
+                and completion.factor_values_json != expected_factor_values
+            )
             or completion.factor_values_checksum != factor_values_checksum
             or completion.observed_oos_sharpe != evidence["observed_oos_sharpe"]
             or evidence["available_at"] != record.created_at.isoformat()
@@ -1988,16 +2129,34 @@ class FactorRepository:
             .where(FactorJudgeAttemptORM.context_snapshot_id == context_snapshot_id)
             .order_by(FactorJudgeAttemptORM.sequence)
         ).all()
+        if not attempts:
+            return ()
+        latest = attempts[-1]
+        latest_snapshot = self._validate_attempt_row(session, latest)
         result = []
         for attempt in attempts:
-            self._validate_attempt_row(session, attempt)
             completion = session.get(FactorJudgeAttemptCompletionORM, attempt.id)
             if completion is not None:
+                if attempt is latest:
+                    record = self._validate_completion_binding(
+                        session,
+                        attempt,
+                        completion,
+                        latest_snapshot,
+                        verify_output=True,
+                    )
+                else:
+                    factor_row = session.get(FactorVersionORM, attempt.factor_version_id)
+                    evaluation_row = session.get(FactorEvaluationORM, completion.evaluation_id)
+                    if factor_row is None or evaluation_row is None:
+                        raise ValueError("Judge completion lost its persisted evaluation")
+                    recipe = _factor_version_from_row(factor_row).to_domain().recipe
+                    record = _evaluation_from_row(evaluation_row, recipe)
                 result.append(
                     (
                         attempt,
                         completion,
-                        self._validate_completion_row(session, attempt, completion),
+                        record,
                     )
                 )
         return tuple(result)
@@ -2122,8 +2281,19 @@ class FactorRepository:
                         )
                         .order_by(FactorJudgeAttemptORM.sequence)
                     ).all()
-                    for attempt in attempts:
-                        self._validate_attempt_row(locked, attempt)
+                    open_attempt = next(
+                        (
+                            attempt
+                            for attempt in attempts
+                            if locked.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
+                        ),
+                        None,
+                    )
+                    if open_attempt is not None:
+                        raise ValueError(
+                            "an open Judge attempt must be deterministically recovered and "
+                            "completed before reserving a different candidate"
+                        )
                     sequence = len(attempts) + 1
                     parent_checksum = (
                         self._initial_authority_lineage(

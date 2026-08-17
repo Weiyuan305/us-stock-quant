@@ -241,6 +241,8 @@ class PromotionPolicy:
     maximum_rank_correlation: float
     minimum_ablation_sharpe_gain: float
     minimum_deflated_sharpe_probability: float
+    dsr_annualized_sharpe_dispersion_floor: float
+    dsr_annualized_sharpe_penalty_floor: float
     minimum_holdout_sharpe: float
     minimum_holdout_sharpe_gain: float
     minimum_holdout_net_return_gain: float
@@ -285,6 +287,8 @@ FACTOR_PROMOTION_V1 = PromotionPolicy(
     maximum_rank_correlation=0.85,
     minimum_ablation_sharpe_gain=0.10,
     minimum_deflated_sharpe_probability=0.95,
+    dsr_annualized_sharpe_dispersion_floor=0.25,
+    dsr_annualized_sharpe_penalty_floor=0.10,
     minimum_holdout_sharpe=0.0,
     minimum_holdout_sharpe_gain=0.10,
     minimum_holdout_net_return_gain=0.0,
@@ -380,6 +384,8 @@ _JUDGE_EVIDENCE_KEYS = frozenset(
         "observed_oos_sharpe",
         "penalty_floor",
         "dispersion_floor",
+        "policy_penalty_floor",
+        "policy_dispersion_floor",
         "available_at",
         "oos",
         "holdout",
@@ -447,6 +453,19 @@ def _validate_judge_evidence(value: object) -> Mapping[str, object]:
     for key in ("penalty_floor", "dispersion_floor"):
         if _require_finite(value[key], field=key.replace("_", " ")) < 0:
             raise ValueError("Judge penalty and dispersion floors must be nonnegative")
+    if (
+        value["policy_penalty_floor"] != FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor
+        or value["policy_dispersion_floor"]
+        != FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor
+    ):
+        raise ValueError("Judge DSR floors must match the fixed promotion policy")
+    if value["dispersion_floor"] < FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor:
+        raise ValueError("Judge DSR dispersion must honor the fixed promotion floor")
+    if (
+        value["current_attempt_sequence"] > 1
+        and value["penalty_floor"] < FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor
+    ):
+        raise ValueError("multiple Judge attempts must honor the fixed DSR penalty floor")
     available_at = value["available_at"]
     if not isinstance(available_at, str):
         raise ValueError("Judge evidence available_at must be an aware timestamp")

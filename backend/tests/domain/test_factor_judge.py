@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import exchange_calendars as xcals
 import numpy as np
@@ -59,6 +60,7 @@ from us_stock_quant.infrastructure.orm import (
 )
 from us_stock_quant.infrastructure.research_repositories import (
     FactorEvaluationRecord,
+    FactorRepository,
     FactorVersionRecord,
     ResearchUnitOfWork,
 )
@@ -683,7 +685,7 @@ def test_repository_provider_roundtrip_preserves_history_floors_and_restart_safe
                     TrialRegistryEvidence.empty().registry_checksum
                 ),
                 "penalty_floor": 0.0,
-                "dispersion_floor": 0.0,
+                "dispersion_floor": 0.25,
             }
         )
         forged = FactorEvaluationRecord.from_domain(
@@ -715,7 +717,7 @@ def test_repository_provider_roundtrip_preserves_history_floors_and_restart_safe
         )
 
 
-def test_repository_issues_one_append_slot_for_concurrent_factors(
+def test_repository_allows_only_one_open_attempt_per_context_under_concurrency(
     golden_frame: pd.DataFrame,
     tmp_path: Path,
 ) -> None:
@@ -737,16 +739,24 @@ def test_repository_issues_one_append_slot_for_concurrent_factors(
     with ThreadPoolExecutor(max_workers=2) as executor:
         first_future = executor.submit(reserve, first_recipe)
         second_future = executor.submit(reserve, second_recipe)
-        first = first_future.result()
-        second = second_future.result()
+        outcomes: list[JudgeRegistrySnapshot | Exception] = []
+        for future in (first_future, second_future):
+            try:
+                outcomes.append(future.result())
+            except Exception as error:  # noqa: BLE001 - assert the concurrent loser below
+                outcomes.append(error)
 
-    assert {first.current_attempt_sequence, second.current_attempt_sequence} == {1, 2}
-    assert first.current_attempt_id != second.current_attempt_id
+    reservations = [item for item in outcomes if isinstance(item, JudgeRegistrySnapshot)]
+    failures = [item for item in outcomes if isinstance(item, Exception)]
+    assert len(reservations) == 1
+    assert reservations[0].current_attempt_sequence == 1
+    assert len(failures) == 1
+    assert "open Judge attempt" in str(failures[0])
     with database.session_factory() as session:
-        assert session.execute(text("SELECT COUNT(*) FROM factor_judge_attempts")).scalar_one() == 2
+        assert session.execute(text("SELECT COUNT(*) FROM factor_judge_attempts")).scalar_one() == 1
 
 
-def test_abandoned_reservation_survives_rollback_and_restart(
+def test_open_reservation_restarts_exactly_and_blocks_a_different_candidate_until_completion(
     golden_frame: pd.DataFrame,
     tmp_path: Path,
 ) -> None:
@@ -768,6 +778,27 @@ def test_abandoned_reservation_survives_rollback_and_restart(
     restarted = Database.from_path(tmp_path / "judge.sqlite3")
     restarted.initialize()
     with ResearchUnitOfWork(restarted) as unit:
+        retry = unit.factors.judge_evidence_provider().load_snapshot(
+            recipe=first_recipe,
+            panel=_panel_from_frame(golden_frame, recipe=first_recipe),
+        )
+        assert retry == first
+        with pytest.raises(ValueError, match="open Judge attempt"):
+            unit.factors.judge_evidence_provider().load_snapshot(
+                recipe=second_recipe,
+                panel=_panel_from_frame(golden_frame, recipe=second_recipe),
+            )
+
+    with ResearchUnitOfWork(restarted) as unit:
+        completed = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+            first_recipe,
+            _panel_from_frame(golden_frame, recipe=first_recipe),
+        )
+        assert completed.id == first.current_attempt_id
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(completed))
+        unit.commit()
+
+    with ResearchUnitOfWork(restarted) as unit:
         second = unit.factors.judge_evidence_provider().load_snapshot(
             recipe=second_recipe,
             panel=_panel_from_frame(golden_frame, recipe=second_recipe),
@@ -776,6 +807,97 @@ def test_abandoned_reservation_survives_rollback_and_restart(
     assert first.current_attempt_sequence == 1
     assert second.current_attempt_sequence == 2
     assert first.current_attempt_id != second.current_attempt_id
+
+
+def test_completed_evaluation_remains_valid_after_a_later_completion(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    first_recipe = _recipe(name="Stable old read A")
+    second_recipe = _recipe(name="Stable old read B")
+    first_panel = _panel_from_frame(golden_frame, recipe=first_recipe)
+    second_panel = _panel_from_frame(golden_frame, recipe=second_recipe)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(first_recipe))
+        unit.factors.add_version(_factor_record(second_recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        first = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+            first_recipe, first_panel
+        )
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(first))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        before = unit.factors.get_evaluation(first.id)
+        second = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+            second_recipe, second_panel
+        )
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(second))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        assert unit.factors.get_evaluation(first.id) == before
+
+
+def test_null_sharpe_attempts_cannot_reset_the_fixed_monotone_dsr_penalty(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    null_frame = golden_frame.assign(signal=1.0)
+    recipes = tuple(_recipe(name=f"Null Sharpe {index}") for index in range(1, 4))
+    with ResearchUnitOfWork(database) as unit:
+        for recipe in recipes:
+            unit.factors.add_version(_factor_record(recipe))
+        unit.commit()
+
+    penalties: list[float] = []
+    for recipe in recipes[:2]:
+        restarted = Database.from_path(tmp_path / "judge.sqlite3")
+        restarted.initialize()
+        with ResearchUnitOfWork(restarted) as unit:
+            evaluation = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+                recipe, _panel_from_frame(null_frame, recipe=recipe)
+            )
+            evidence = evaluation.metrics["judge_evidence"]
+            assert evidence["observed_oos_sharpe"] is None
+            assert evidence["policy_dispersion_floor"] == 0.25
+            assert evidence["policy_penalty_floor"] == 0.10
+            penalties.append(float(evidence["penalty_floor"]))
+            unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
+            unit.commit()
+
+    restarted = Database.from_path(tmp_path / "judge.sqlite3")
+    restarted.initialize()
+    with ResearchUnitOfWork(restarted) as unit:
+        snapshot = unit.factors.judge_evidence_provider().load_snapshot(
+            recipe=recipes[2], panel=_panel_from_frame(golden_frame, recipe=recipes[2])
+        )
+
+    assert snapshot.current_attempt_sequence == 3
+    assert len(snapshot.completed_trials.trials) == 2
+    assert all(trial.oos_sharpe is None for trial in snapshot.completed_trials.trials)
+    assert penalties[0] == 0.0
+    assert penalties[1] > 0.0
+    assert snapshot.penalty_floor >= penalties[1]
+    assert snapshot.dispersion_floor >= 0.25
+
+
+def test_attempt_lineage_walk_is_topological_and_linear_for_one_hundred_attempts() -> None:
+    rows = tuple(SimpleNamespace(id=f"attempt-{index}", sequence=index) for index in range(1, 101))
+    calls: list[tuple[int | None, int]] = []
+
+    result = FactorRepository._walk_judge_attempt_lineage(
+        rows,
+        lambda previous, current: (
+            calls.append((None if previous is None else previous.sequence, current.sequence))
+            or current.sequence
+        ),
+    )
+
+    assert len(calls) == 100
+    assert calls == [(None, 1), *((index - 1, index) for index in range(2, 101))]
+    assert result["attempt-100"] == 100
 
 
 def test_repository_recomputes_exact_judge_output_before_completion(

@@ -6,7 +6,9 @@ Sharpe is estimated from the registry's OOS Sharpe dispersion and the
 Euler-Mascheroni weighted normal quantiles.  The observed non-overlapping
 horizon return Sharpe is standardized with effective sample size, skewness,
 and Pearson kurtosis before applying the standard normal CDF.  No random
-simulation or request-provided trial count is used.
+simulation or request-provided trial count is used.  The fixed promotion
+policy applies a 0.25 annualized Sharpe dispersion floor and, from the second
+issued attempt onward, a 0.10 annualized penalty floor.
 """
 
 from __future__ import annotations
@@ -1285,7 +1287,11 @@ def _trial_penalty(snapshot: JudgeRegistrySnapshot, *, horizon: int) -> tuple[fl
         if trial.oos_sharpe is not None
     ]
     estimated_dispersion = float(np.std(trial_values, ddof=1)) if len(trial_values) >= 2 else 0.0
-    dispersion = max(snapshot.dispersion_floor, estimated_dispersion)
+    dispersion = max(
+        snapshot.dispersion_floor,
+        FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor,
+        estimated_dispersion,
+    )
     trial_count = snapshot.current_attempt_sequence
     estimated_penalty = 0.0
     if trial_count > 1 and dispersion > 0:
@@ -1294,7 +1300,10 @@ def _trial_penalty(snapshot: JudgeRegistrySnapshot, *, horizon: int) -> tuple[fl
             (1.0 - _EULER_MASCHERONI) * normal.inv_cdf(1.0 - 1.0 / trial_count)
             + _EULER_MASCHERONI * normal.inv_cdf(1.0 - 1.0 / (trial_count * math.e))
         )
-    return max(snapshot.penalty_floor, estimated_penalty), dispersion
+    policy_penalty_floor = (
+        FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor if trial_count > 1 else 0.0
+    )
+    return max(snapshot.penalty_floor, policy_penalty_floor, estimated_penalty), dispersion
 
 
 def _annualized_sharpe(returns: pd.Series, *, horizon: int) -> float | None:
@@ -1724,6 +1733,8 @@ def _evaluation_evidence(
             "observed_oos_sharpe": metrics.observed_oos_sharpe,
             "penalty_floor": metrics.dsr_penalty,
             "dispersion_floor": metrics.dsr_dispersion,
+            "policy_penalty_floor": (FACTOR_PROMOTION_V1.dsr_annualized_sharpe_penalty_floor),
+            "policy_dispersion_floor": (FACTOR_PROMOTION_V1.dsr_annualized_sharpe_dispersion_floor),
             "available_at": metrics.evidence_available_at.isoformat(),
             "oos": {
                 "session_count": len(metrics.oos_sessions),
