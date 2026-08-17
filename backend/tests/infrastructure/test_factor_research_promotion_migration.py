@@ -3,9 +3,11 @@ from __future__ import annotations
 import hashlib
 import inspect as python_inspect
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
@@ -13,7 +15,10 @@ from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from alembic import command
-from us_stock_quant.domain.factors import score_price_strategy
+from us_stock_quant.domain import factors as factor_module
+from us_stock_quant.domain import statistics as statistics_module
+from us_stock_quant.infrastructure import factor_research_schema_v0011 as schema_v0011
+from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
@@ -190,7 +195,7 @@ APPEND_ONLY_TABLES = (
 MOMENTUM_FACTOR_ID = "f237d05248db7807452b711da717feafcdf7271a81b3716510f26719d08ab02e"
 RISK_FACTOR_ID = "97b462d2271ee42d87f39eb829e49de0a81ec7b41fe9caa99f0048a49b23ba43"
 BASELINE_STRATEGY_CHECKSUM = "e3275ab5421673d4c2b5f938ae79434d0a33e4b3fab6a50dcd77621c6fac2f4f"
-PRICE_STRATEGY_CODE_CHECKSUM = "2f5376c86ac42c9d640bc746b7b5c705e92ed8a49c557ed124c7d20855fa2eb0"
+PRICE_STRATEGY_CODE_CHECKSUM = "b76a00a57159d12799dbb55abb0766558965745b4a74b50d7f0e082d488be759"
 OBSERVATION_POLICY = {"as_of": "session_close", "lag_sessions": 1, "missing": None}
 MOMENTUM_RECIPE = {
     "name": "Price momentum",
@@ -363,15 +368,21 @@ def _seed_strategy_event(
     event_id: str,
     strategy_id: str,
     event_type: str,
+    payload_json: str = "{}",
 ) -> None:
     connection.execute(
         text(
             "INSERT INTO strategy_version_events "
             "(id,strategy_version_id,mode,event_type,actor_type,actor_id,payload_json,"
             "idempotency_key,created_at) VALUES "
-            "(:id,:strategy,'live',:event_type,'user','reviewer','{}',:id,'2026-08-17')"
+            "(:id,:strategy,'live',:event_type,'user','reviewer',:payload,:id,'2026-08-17')"
         ),
-        {"id": event_id, "strategy": strategy_id, "event_type": event_type},
+        {
+            "id": event_id,
+            "strategy": strategy_id,
+            "event_type": event_type,
+            "payload": payload_json,
+        },
     )
 
 
@@ -398,6 +409,31 @@ def _seed_pending_activation(connection: Connection, suffix: str) -> None:
             "strategy": f"strategy-{suffix}",
             "request": f"request-{suffix}",
             "evidence": suffix * 64,
+        },
+    )
+
+
+def _seed_live_activation_graph(connection: Connection, suffix: str) -> None:
+    connection.execute(
+        text(
+            "INSERT INTO data_snapshots "
+            "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+            "(:snapshot,'live','fresh','2026-08-17','{}',:snapshot,0,'2026-08-17')"
+        ),
+        {"snapshot": f"snapshot-{suffix}"},
+    )
+    connection.execute(
+        text(
+            "INSERT INTO signal_batches "
+            "(id,batch_key,strategy,strategy_version_id,session,snapshot_id,mode,"
+            "parameters_checksum,created_at) VALUES "
+            "(:batch,:batch,'price-baseline-v2',:strategy,'2026-08-17',:snapshot,'live',"
+            ":batch,'2026-08-17')"
+        ),
+        {
+            "batch": f"batch-{suffix}",
+            "strategy": f"strategy-{suffix}",
+            "snapshot": f"snapshot-{suffix}",
         },
     )
 
@@ -579,9 +615,6 @@ def test_upgrade_seeds_exact_live_baseline_recipe_events_activation_and_pointer(
         }
         assert MOMENTUM_FACTOR_ID == _independent_checksum(MOMENTUM_RECIPE)
         assert RISK_FACTOR_ID == _independent_checksum(RISK_RECIPE)
-        assert hashlib.sha256(
-            python_inspect.getsource(score_price_strategy).encode("utf-8")
-        ).hexdigest() == (PRICE_STRATEGY_CODE_CHECKSUM)
         assert {row["code_checksum"] for row in factor_rows} == {PRICE_STRATEGY_CODE_CHECKSUM}
 
         strategy = (
@@ -664,6 +697,133 @@ def test_upgrade_seeds_exact_live_baseline_recipe_events_activation_and_pointer(
         assert connection.exec_driver_sql("SELECT COUNT(*) FROM active_strategy").scalar_one() == 1
         assert connection.exec_driver_sql("SELECT COUNT(*) FROM today_decisions").scalar_one() == 0
     engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "table_name",
+    [
+        "factor_versions",
+        "strategy_versions",
+        "strategy_version_factors",
+        "strategy_version_events",
+        "strategy_activations",
+    ],
+)
+def test_canonical_seed_audit_rejects_tamper_of_every_immutable_column(
+    tmp_path: Path, table_name: str
+) -> None:
+    probe_engine = _upgrade(tmp_path / f"seed-columns-{table_name}.sqlite3")
+    with probe_engine.connect() as connection:
+        table = sa.Table(table_name, sa.MetaData(), autoload_with=connection)
+        column_names = [column.name for column in table.columns]
+    probe_engine.dispose()
+
+    for column_name in column_names:
+        path = tmp_path / f"seed-tamper-{table_name}-{column_name}.sqlite3"
+        engine = _upgrade(path)
+        with engine.connect() as connection:
+            connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+            connection.exec_driver_sql(f"DROP TRIGGER IF EXISTS trg_{table_name}_update_immutable")
+            if table_name == "strategy_activations":
+                connection.exec_driver_sql(
+                    "DROP TRIGGER IF EXISTS trg_strategy_activations_update_transition"
+                )
+                connection.exec_driver_sql(
+                    "DROP TRIGGER IF EXISTS trg_strategy_activations_update_consistency"
+                )
+            table = sa.Table(table_name, sa.MetaData(), autoload_with=connection)
+            row = connection.execute(sa.select(table).limit(1)).mappings().one()
+            column = table.c[column_name]
+            current = row[column_name]
+            if isinstance(column.type, sa.JSON):
+                tampered: object = ["tampered"] if isinstance(current, list) else {"tampered": True}
+            elif isinstance(column.type, sa.DateTime):
+                tampered = datetime(2026, 8, 18, 12, 0, 0)
+            elif isinstance(column.type, sa.Float):
+                tampered = float(current or 0) + 0.125
+            elif isinstance(column.type, sa.Integer):
+                tampered = int(current or 0) + 100
+            else:
+                tampered = f"{current or ''}tampered"
+            primary_key = {key.name: row[key.name] for key in table.primary_key.columns}
+            where = sa.and_(*(table.c[key] == value for key, value in primary_key.items()))
+            connection.execute(table.update().where(where).values({column_name: tampered}))
+            connection.commit()
+            assert not schema_v0011._baseline_is_canonical(connection), (
+                table_name,
+                column_name,
+            )
+        engine.dispose()
+
+        with pytest.raises(RuntimeError, match="factor research schema"):
+            Database.from_path(path).initialize()
+
+
+def test_price_strategy_checksum_covers_frozen_implementation_dependency_manifest() -> None:
+    implementation_manifest = {
+        "manifest_version": 1,
+        "functions": {
+            "factors._score_column": python_inspect.getsource(factor_module._score_column),
+            "factors.score_price_strategy": python_inspect.getsource(
+                factor_module.score_price_strategy
+            ),
+            "statistics.percentile_score": python_inspect.getsource(
+                statistics_module.percentile_score
+            ),
+            "statistics.weighted_available_score": python_inspect.getsource(
+                statistics_module.weighted_available_score
+            ),
+            "statistics.winsorize_series": python_inspect.getsource(
+                statistics_module.winsorize_series
+            ),
+        },
+        "constants": {
+            "MOMENTUM_WEIGHTS": factor_module.MOMENTUM_WEIGHTS,
+            "RISK_WEIGHTS": factor_module.RISK_WEIGHTS,
+        },
+    }
+    assert schema_v0011.PRICE_STRATEGY_IMPLEMENTATION_MANIFEST_V1 == {
+        "manifest_version": 1,
+        "functions": tuple(implementation_manifest["functions"]),
+        "constants": tuple(implementation_manifest["constants"]),
+    }
+    derived = _independent_checksum(implementation_manifest)
+    assert derived == PRICE_STRATEGY_CODE_CHECKSUM
+
+    implementation_manifest["functions"]["statistics.percentile_score"] += "\n# changed"
+    assert _independent_checksum(implementation_manifest) != PRICE_STRATEGY_CODE_CHECKSUM
+
+
+def test_historical_0011_uses_frozen_schema_when_current_orm_has_future_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "frozen-v0011.sqlite3"
+    command.upgrade(_config(path), PREVIOUS_REVISION)
+
+    future_metadata = sa.MetaData()
+    for table in Base.metadata.sorted_tables:
+        table.to_metadata(future_metadata)
+    future_metadata.tables["factor_versions"].append_column(
+        sa.Column("future_runtime_note", sa.String(32), nullable=True)
+    )
+    monkeypatch.setattr(Base, "metadata", future_metadata)
+
+    command.upgrade(_config(path), "head")
+    engine = _engine(path)
+    assert "future_runtime_note" not in {
+        column["name"] for column in inspect(engine).get_columns("factor_versions")
+    }
+    engine.dispose()
+
+    with pytest.raises(RuntimeError, match="current ORM parity"):
+        Database.from_path(path).initialize()
+
+    migration_source = (
+        BACKEND_ROOT / "alembic/versions/20260817_0011_factor_research_promotion.py"
+    ).read_text(encoding="utf-8")
+    assert "infrastructure.orm import Base" not in migration_source
 
 
 def test_unique_checks_pending_pointer_and_today_decision_boundaries(tmp_path: Path) -> None:
@@ -760,7 +920,11 @@ def test_unique_checks_pending_pointer_and_today_decision_boundaries(tmp_path: P
 @pytest.mark.parametrize(
     ("state", "outcome_sql"),
     [
-        ("activated", ", activated_at='2026-08-17 01:00:00'"),
+        (
+            "activated",
+            ", effective_snapshot_id='snapshot-a',effective_signal_batch_id='batch-a',"
+            " activated_at='2026-08-17 01:00:00'",
+        ),
         ("failed", ', safe_error_json=\'{"code":"activation_conflict"}\''),
         ("cancelled", ""),
         ("superseded", ""),
@@ -776,6 +940,8 @@ def test_pending_activation_can_reach_one_terminal_state_and_release_pending_slo
         _seed_candidate_strategy(connection, "a")
         _seed_candidate_strategy(connection, "b")
         _seed_pending_activation(connection, "a")
+        if state == "activated":
+            _seed_live_activation_graph(connection, "a")
         connection.exec_driver_sql(
             f"UPDATE strategy_activations SET state='{state}'{outcome_sql} WHERE id='pending-a'"
         )
@@ -822,8 +988,10 @@ def test_activation_terminal_state_cannot_transition_or_fill_outcomes_twice(tmp_
     with engine.begin() as connection:
         _seed_candidate_strategy(connection, "a")
         _seed_pending_activation(connection, "a")
+        _seed_live_activation_graph(connection, "a")
         connection.exec_driver_sql(
             "UPDATE strategy_activations SET state='activated', "
+            "effective_snapshot_id='snapshot-a',effective_signal_batch_id='batch-a',"
             "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
         )
     for statement in (
@@ -837,22 +1005,155 @@ def test_activation_terminal_state_cannot_transition_or_fill_outcomes_twice(tmp_
     engine.dispose()
 
 
-def test_active_pointer_requires_matching_activated_or_reactivated_event(tmp_path: Path) -> None:
-    engine = _upgrade(tmp_path / "active-pointer-links.sqlite3")
+@pytest.mark.parametrize(
+    ("state", "request_event_id", "activated_at"),
+    [
+        ("pending", None, None),
+        ("activated", None, "2026-08-17 01:00:00"),
+        ("failed", None, None),
+    ],
+)
+def test_post_bootstrap_activation_insert_requires_pending_state_and_exact_request(
+    tmp_path: Path,
+    state: str,
+    request_event_id: str | None,
+    activated_at: str | None,
+) -> None:
+    engine = _upgrade(tmp_path / f"activation-insert-{state}.sqlite3")
     with engine.begin() as connection:
         _seed_candidate_strategy(connection, "a")
-        _seed_candidate_strategy(connection, "b")
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="pending"):
+        connection.execute(
+            text(
+                "INSERT INTO strategy_activations "
+                "(id,mode,strategy_version_id,replaced_strategy_version_id,request_event_id,"
+                "approved_by,approved_at,evidence_checksum,effective_snapshot_id,"
+                "effective_signal_batch_id,rollback_of_activation_id,state,warnings_json,note,"
+                "idempotency_key,safe_error_json,created_at,activated_at) VALUES "
+                "('runtime','live','strategy-a','strategy-price-baseline-v2',:request,'reviewer',"
+                "'2026-08-17',:evidence,NULL,NULL,NULL,:state,'[]','approve','runtime',:error,"
+                "'2026-08-17',:activated_at)"
+            ),
+            {
+                "request": request_event_id,
+                "evidence": "a" * 64,
+                "state": state,
+                "error": '{"code":"activation_failed"}' if state == "failed" else None,
+                "activated_at": activated_at,
+            },
+        )
+    engine.dispose()
+
+
+def test_pending_activation_can_publish_exact_live_snapshot_and_signal_once(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "activation-publication.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
+        connection.exec_driver_sql(
+            "INSERT INTO data_snapshots "
+            "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+            "('live-a','live','fresh','2026-08-17','{}','live-a',0,'2026-08-17')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO signal_batches "
+            "(id,batch_key,strategy,strategy_version_id,session,snapshot_id,mode,"
+            "parameters_checksum,created_at) VALUES "
+            "('batch-a','batch-a','price-baseline-v2','strategy-a','2026-08-17','live-a',"
+            "'live','batch-a','2026-08-17')"
+        )
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated',"
+            "effective_snapshot_id='live-a',effective_signal_batch_id='batch-a',"
+            "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
+        )
+        assert connection.exec_driver_sql(
+            "SELECT state,effective_snapshot_id,effective_signal_batch_id,activated_at "
+            "FROM strategy_activations WHERE id='pending-a'"
+        ).one() == ("activated", "live-a", "batch-a", "2026-08-17 01:00:00")
+
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="transition"):
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET effective_snapshot_id='live-a' WHERE id='pending-a'"
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "payload_json",
+    [
+        "{}",
+        '{"activation_id":""}',
+        '{"activation_id":"pending-a","extra":true}',
+        "[]",
+    ],
+)
+@pytest.mark.parametrize("event_type", ["activated", "reactivated"])
+def test_runtime_activation_event_requires_exact_activated_activation_payload(
+    tmp_path: Path, payload_json: str, event_type: str
+) -> None:
+    engine = _upgrade(tmp_path / "activation-event-payload.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="activation payload"):
+        _seed_strategy_event(
+            connection,
+            event_id="activated-a",
+            strategy_id="strategy-a",
+            event_type=event_type,
+            payload_json=payload_json,
+        )
+    engine.dispose()
+
+
+def test_active_pointer_requires_event_joined_to_matching_activated_activation(
+    tmp_path: Path,
+) -> None:
+    engine = _upgrade(tmp_path / "active-pointer-activation.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
         _seed_strategy_event(
             connection,
             event_id="activated-a",
             strategy_id="strategy-a",
             event_type="activated",
+            payload_json='{"activation_id":"pending-a"}',
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="activated activation"):
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET strategy_version_id='strategy-a',"
+            "activation_event_id='activated-a',lock_version=2 WHERE mode='live'"
+        )
+    engine.dispose()
+
+
+def test_active_pointer_requires_matching_activated_or_reactivated_event(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "active-pointer-links.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_candidate_strategy(connection, "b")
+        _seed_pending_activation(connection, "a")
+        _seed_live_activation_graph(connection, "a")
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated',"
+            "effective_snapshot_id='snapshot-a',effective_signal_batch_id='batch-a',"
+            "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="activated-a",
+            strategy_id="strategy-a",
+            event_type="activated",
+            payload_json='{"activation_id":"pending-a"}',
         )
         _seed_strategy_event(
             connection,
             event_id="reactivated-a",
             strategy_id="strategy-a",
             event_type="reactivated",
+            payload_json='{"activation_id":"pending-a"}',
         )
         _seed_strategy_event(
             connection,
@@ -865,6 +1166,7 @@ def test_active_pointer_requires_matching_activated_or_reactivated_event(tmp_pat
             event_id="activated-b",
             strategy_id="strategy-b",
             event_type="activated",
+            payload_json='{"activation_id":"pending-a"}',
         )
         connection.exec_driver_sql(
             "UPDATE active_strategy SET strategy_version_id='strategy-a', "
@@ -920,12 +1222,6 @@ def test_formal_links_require_live_records_and_matching_strategy(tmp_path: Path)
     with engine.begin() as connection:
         _seed_candidate_strategy(connection, "a")
         _seed_candidate_strategy(connection, "b")
-        _seed_strategy_event(
-            connection,
-            event_id="request-a",
-            strategy_id="strategy-a",
-            event_type="activation_requested",
-        )
         for mode in ("demo", "live"):
             connection.execute(
                 text(
@@ -935,6 +1231,7 @@ def test_formal_links_require_live_records_and_matching_strategy(tmp_path: Path)
                 ),
                 {"id": f"{mode}-snapshot", "mode": mode},
             )
+        connection.exec_driver_sql("DROP TRIGGER trg_signal_batches_insert_live_version")
         connection.exec_driver_sql(
             "INSERT INTO signal_batches "
             "(id,batch_key,strategy,strategy_version_id,session,snapshot_id,mode,"
@@ -944,26 +1241,21 @@ def test_formal_links_require_live_records_and_matching_strategy(tmp_path: Path)
             "('wrong-strategy-batch','wrong-strategy-batch','price-baseline-v2','strategy-b',"
             "'2026-08-17','live-snapshot','live','wrong','2026-08-17')"
         )
+        _seed_pending_activation(connection, "a")
 
     activation_template = (
-        "INSERT INTO strategy_activations "
-        "(id,mode,strategy_version_id,replaced_strategy_version_id,request_event_id,"
-        "approved_by,approved_at,evidence_checksum,effective_snapshot_id,"
-        "effective_signal_batch_id,rollback_of_activation_id,state,warnings_json,note,"
-        "idempotency_key,safe_error_json,created_at,activated_at) VALUES "
-        "(:id,'live','strategy-a','strategy-price-baseline-v2','request-a','reviewer',"
-        "'2026-08-17','evidence',:snapshot,:batch,NULL,'pending','[]','approve',:id,NULL,"
-        "'2026-08-17',NULL)"
+        "UPDATE strategy_activations SET state='activated',effective_snapshot_id=:snapshot,"
+        "effective_signal_batch_id=:batch,activated_at='2026-08-17 01:00:00' "
+        "WHERE id='pending-a'"
     )
-    for case, snapshot, batch in (
-        ("demo-snapshot", "demo-snapshot", None),
-        ("demo-batch", None, "demo-batch"),
-        ("wrong-strategy", None, "wrong-strategy-batch"),
+    for snapshot, batch in (
+        ("demo-snapshot", "demo-batch"),
+        ("live-snapshot", "wrong-strategy-batch"),
     ):
         with engine.begin() as connection, pytest.raises(IntegrityError, match="live strategy"):
             connection.execute(
                 text(activation_template),
-                {"id": case, "snapshot": snapshot, "batch": batch},
+                {"snapshot": snapshot, "batch": batch},
             )
     with engine.begin() as connection, pytest.raises(IntegrityError, match="live snapshot"):
         connection.exec_driver_sql(
@@ -1004,6 +1296,124 @@ def test_backtest_scenario_requires_same_formal_strategy_as_backtest(tmp_path: P
         connection.execute(text(scenario_sql), {"id": "bad", "strategy": "strategy-b"})
     with engine.begin() as connection:
         connection.execute(text(scenario_sql), {"id": "good", "strategy": "strategy-a"})
+    engine.dispose()
+
+
+@pytest.mark.parametrize("table", ["backtests", "screenings", "signal_batches"])
+def test_nonnull_strategy_version_links_require_live_row_and_live_snapshot(
+    tmp_path: Path, table: str
+) -> None:
+    engine = _upgrade(tmp_path / f"live-version-link-{table}.sqlite3")
+    insert_sql = {
+        "backtests": (
+            "INSERT INTO backtests "
+            "(id,snapshot_id,mode,strategy,strategy_version_id,parameters_json,metrics_json,"
+            "checksum,created_at) VALUES "
+            "('row','demo-snapshot','demo','price-baseline-v2','strategy-a','{}','{}','row',"
+            "'2026-08-17')"
+        ),
+        "screenings": (
+            "INSERT INTO screenings "
+            "(id,snapshot_id,mode,session,strategy,strategy_version_id,payload_json,"
+            "idempotency_key,created_at) VALUES "
+            "('row','demo-snapshot','demo','2026-08-17','price-baseline-v2','strategy-a','{}',"
+            "'row','2026-08-17')"
+        ),
+        "signal_batches": (
+            "INSERT INTO signal_batches "
+            "(id,batch_key,strategy,strategy_version_id,session,snapshot_id,mode,"
+            "parameters_checksum,created_at) VALUES "
+            "('row','row','price-baseline-v2','strategy-a','2026-08-17','demo-snapshot','demo',"
+            "'row','2026-08-17')"
+        ),
+    }[table]
+    legacy_insert_sql = insert_sql.replace("'strategy-a'", "NULL")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        connection.exec_driver_sql(
+            "INSERT INTO data_snapshots "
+            "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+            "('demo-snapshot','demo','fresh','2026-08-17','{}','demo-snapshot',0,'2026-08-17')"
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="live snapshot"):
+        connection.exec_driver_sql(insert_sql)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(legacy_insert_sql)
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="live snapshot"):
+        connection.exec_driver_sql(
+            f"UPDATE {table} SET strategy_version_id='strategy-a' WHERE id='row'"
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize("parent_mode", ["demo", "live-demo-snapshot"])
+def test_backtest_scenario_requires_live_parent_and_live_parent_snapshot(
+    tmp_path: Path, parent_mode: str
+) -> None:
+    engine = _upgrade(tmp_path / f"scenario-live-parent-{parent_mode}.sqlite3")
+    snapshot_mode = "demo"
+    backtest_mode = "live" if parent_mode == "live-demo-snapshot" else "demo"
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        connection.execute(
+            text(
+                "INSERT INTO data_snapshots "
+                "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+                "('parent-snapshot',:snapshot_mode,'fresh','2026-08-17','{}','parent-snapshot',0,"
+                "'2026-08-17')"
+            ),
+            {"snapshot_mode": snapshot_mode},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO backtests "
+                "(id,snapshot_id,mode,strategy,strategy_version_id,parameters_json,metrics_json,"
+                "checksum,created_at) VALUES "
+                "('parent','parent-snapshot',:mode,'price-baseline-v2',NULL,'{}','{}','parent',"
+                "'2026-08-17')"
+            ),
+            {"mode": backtest_mode},
+        )
+        connection.exec_driver_sql("DROP TRIGGER IF EXISTS trg_backtests_update_live_version")
+        connection.exec_driver_sql(
+            "UPDATE backtests SET strategy_version_id='strategy-a' WHERE id='parent'"
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="live parent"):
+        connection.exec_driver_sql(
+            "INSERT INTO backtest_scenarios "
+            "(id,backtest_id,strategy_version_id,protocol,scenario,execution_protocol_json,"
+            "start_session,end_session,folds_json,costs_json,delay_sessions,capacity_json,"
+            "metrics_json,checksum,created_at) VALUES "
+            "('scenario','parent','strategy-a','promotion','base','{}','2026-01-01',"
+            "'2026-08-17','[]','{}',0,'{}','{}','scenario','2026-08-17')"
+        )
+    engine.dispose()
+
+
+def test_activation_publication_rejects_cross_snapshot_signal_batch(tmp_path: Path) -> None:
+    engine = _upgrade(tmp_path / "activation-cross-snapshot.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
+        connection.exec_driver_sql(
+            "INSERT INTO data_snapshots "
+            "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+            "('live-a','live','fresh','2026-08-17','{}','live-a',0,'2026-08-17'),"
+            "('live-b','live','fresh','2026-08-17','{}','live-b',0,'2026-08-17')"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO signal_batches "
+            "(id,batch_key,strategy,strategy_version_id,session,snapshot_id,mode,"
+            "parameters_checksum,created_at) VALUES "
+            "('batch-b','batch-b','price-baseline-v2','strategy-a','2026-08-17','live-b',"
+            "'live','batch-b','2026-08-17')"
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="live strategy"):
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated',"
+            "effective_snapshot_id='live-a',effective_signal_batch_id='batch-b',"
+            "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
+        )
     engine.dispose()
 
 

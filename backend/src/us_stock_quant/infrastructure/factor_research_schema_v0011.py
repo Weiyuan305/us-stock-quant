@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from sqlalchemy.dialects import sqlite
 from sqlalchemy.schema import CreateIndex
 
 FACTOR_RESEARCH_TABLES = {
@@ -19,6 +19,7 @@ FACTOR_RESEARCH_TABLES = {
     "today_decisions",
 }
 VERSION_LINK_TABLES = ("backtests", "screenings", "signal_batches")
+TRIGGER_TABLES = FACTOR_RESEARCH_TABLES | set(VERSION_LINK_TABLES)
 APPEND_ONLY_TABLES = (
     "factor_versions",
     "factor_evaluations",
@@ -34,7 +35,18 @@ BASELINE_ID = "strategy-price-baseline-v2"
 MOMENTUM_FACTOR_ID = "f237d05248db7807452b711da717feafcdf7271a81b3716510f26719d08ab02e"
 RISK_FACTOR_ID = "97b462d2271ee42d87f39eb829e49de0a81ec7b41fe9caa99f0048a49b23ba43"
 BASELINE_CONTENT_CHECKSUM = "e3275ab5421673d4c2b5f938ae79434d0a33e4b3fab6a50dcd77621c6fac2f4f"
-PRICE_STRATEGY_CODE_CHECKSUM = "2f5376c86ac42c9d640bc746b7b5c705e92ed8a49c557ed124c7d20855fa2eb0"
+PRICE_STRATEGY_IMPLEMENTATION_MANIFEST_V1 = {
+    "manifest_version": 1,
+    "functions": (
+        "factors._score_column",
+        "factors.score_price_strategy",
+        "statistics.percentile_score",
+        "statistics.weighted_available_score",
+        "statistics.winsorize_series",
+    ),
+    "constants": ("MOMENTUM_WEIGHTS", "RISK_WEIGHTS"),
+}
+PRICE_STRATEGY_CODE_CHECKSUM = "b76a00a57159d12799dbb55abb0766558965745b4a74b50d7f0e082d488be759"
 CREATED_EVENT_ID = "event-price-baseline-v2-created"
 ACTIVATED_EVENT_ID = "event-price-baseline-v2-activated"
 BOOTSTRAP_ACTIVATION_ID = "activation-price-baseline-v2-bootstrap"
@@ -85,6 +97,409 @@ RISK_RECIPE = {
     "parent_factor_version_id": None,
 }
 
+V0011_STANDARD_INDEXES = (
+    ("ix_factor_versions_family", "factor_versions", ("family",)),
+    ("ix_factor_versions_created_at", "factor_versions", ("created_at",)),
+    ("ix_factor_evaluations_factor_version_id", "factor_evaluations", ("factor_version_id",)),
+    (
+        "ix_factor_evaluations_context_snapshot_id",
+        "factor_evaluations",
+        ("context_snapshot_id",),
+    ),
+    ("ix_factor_evaluations_verdict", "factor_evaluations", ("verdict",)),
+    ("ix_factor_evaluations_created_at", "factor_evaluations", ("created_at",)),
+    ("ix_strategy_versions_created_at", "strategy_versions", ("created_at",)),
+    (
+        "ix_strategy_version_factors_strategy_version_id",
+        "strategy_version_factors",
+        ("strategy_version_id",),
+    ),
+    (
+        "ix_strategy_version_factors_factor_version_id",
+        "strategy_version_factors",
+        ("factor_version_id",),
+    ),
+    ("ix_backtest_scenarios_backtest_id", "backtest_scenarios", ("backtest_id",)),
+    (
+        "ix_backtest_scenarios_strategy_version_id",
+        "backtest_scenarios",
+        ("strategy_version_id",),
+    ),
+    ("ix_backtest_scenarios_created_at", "backtest_scenarios", ("created_at",)),
+    ("ix_backtest_rejections_scenario_id", "backtest_rejections", ("scenario_id",)),
+    (
+        "ix_strategy_version_events_strategy_version_id",
+        "strategy_version_events",
+        ("strategy_version_id",),
+    ),
+    ("ix_strategy_version_events_event_type", "strategy_version_events", ("event_type",)),
+    ("ix_strategy_version_events_created_at", "strategy_version_events", ("created_at",)),
+    (
+        "ix_strategy_activations_strategy_version_id",
+        "strategy_activations",
+        ("strategy_version_id",),
+    ),
+    ("ix_strategy_activations_state", "strategy_activations", ("state",)),
+    ("ix_strategy_activations_created_at", "strategy_activations", ("created_at",)),
+    ("ix_today_decisions_snapshot_id", "today_decisions", ("snapshot_id",)),
+    (
+        "ix_today_decisions_strategy_version_id",
+        "today_decisions",
+        ("strategy_version_id",),
+    ),
+    ("ix_today_decisions_created_at", "today_decisions", ("created_at",)),
+)
+
+
+def _build_v0011_metadata() -> sa.MetaData:
+    metadata = sa.MetaData()
+    for table_name in (
+        "quant_research_runs",
+        "research_context_snapshots",
+        "data_snapshots",
+        "backtests",
+        "signal_batches",
+    ):
+        sa.Table(
+            table_name,
+            metadata,
+            sa.Column("id", sa.String(64), primary_key=True),
+            info={"v0011_external_stub": True},
+        )
+
+    sa.Table(
+        "factor_versions",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column("name", sa.String(120), nullable=False),
+        sa.Column("family", sa.String(80), nullable=False),
+        sa.Column("source_dependencies_json", sa.JSON(), nullable=False),
+        sa.Column("expression_json", sa.JSON(), nullable=False),
+        sa.Column("observation_policy_json", sa.JSON(), nullable=False),
+        sa.Column("expected_direction", sa.Integer(), nullable=False),
+        sa.Column("primary_horizon", sa.Integer(), nullable=False),
+        sa.Column("code_checksum", sa.String(64), nullable=False),
+        sa.Column(
+            "parent_factor_version_id",
+            sa.String(64),
+            sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column(
+            "created_by_run_id",
+            sa.String(64),
+            sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("expected_direction IN (-1, 1)", name="ck_factor_version_direction"),
+        sa.CheckConstraint("primary_horizon IN (1, 5, 20, 60)", name="ck_factor_version_horizon"),
+    )
+    sa.Table(
+        "factor_evaluations",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column(
+            "factor_version_id",
+            sa.String(64),
+            sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "context_snapshot_id",
+            sa.String(64),
+            sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("data_manifest_checksum", sa.String(64), nullable=False),
+        sa.Column("judge_policy_version", sa.String(64), nullable=False),
+        sa.Column("metrics_json", sa.JSON(), nullable=False),
+        sa.Column("gates_json", sa.JSON(), nullable=False),
+        sa.Column("artifacts_manifest_json", sa.JSON(), nullable=False),
+        sa.Column("verdict", sa.String(16), nullable=False),
+        sa.Column("checksum", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "verdict IN ('blocked', 'failed', 'limited', 'qualified')",
+            name="ck_factor_evaluation_verdict",
+        ),
+        sa.UniqueConstraint("checksum", name="uq_factor_evaluation_checksum"),
+    )
+    sa.Table(
+        "strategy_versions",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column(
+            "parent_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column("target_size", sa.Integer(), nullable=False),
+        sa.Column("rebalance_rule", sa.String(16), nullable=False),
+        sa.Column("hard_risk_policy_id", sa.String(64), nullable=False),
+        sa.Column(
+            "created_by_run_id",
+            sa.String(64),
+            sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column("content_checksum", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "target_size >= 5 AND target_size <= 40", name="ck_strategy_version_target_size"
+        ),
+        sa.CheckConstraint(
+            "rebalance_rule IN ('weekly', 'biweekly', 'monthly')",
+            name="ck_strategy_version_rebalance_rule",
+        ),
+        sa.CheckConstraint(
+            "hard_risk_policy_id = 'northstar-hard-risk-v1'",
+            name="ck_strategy_version_hard_risk",
+        ),
+        sa.UniqueConstraint("content_checksum", name="uq_strategy_version_content_checksum"),
+    )
+    sa.Table(
+        "strategy_version_factors",
+        metadata,
+        sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
+        sa.Column(
+            "strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "factor_version_id",
+            sa.String(64),
+            sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("weight", sa.Float(), nullable=False),
+        sa.Column("direction", sa.Integer(), nullable=False),
+        sa.Column("transform_json", sa.JSON(), nullable=False),
+        sa.Column("missing_policy_json", sa.JSON(), nullable=False),
+        sa.CheckConstraint("weight > 0 AND weight <= 1", name="ck_strategy_factor_weight"),
+        sa.CheckConstraint("direction IN (-1, 1)", name="ck_strategy_factor_direction"),
+        sa.UniqueConstraint(
+            "strategy_version_id", "factor_version_id", name="uq_strategy_version_factor"
+        ),
+    )
+    sa.Table(
+        "backtest_scenarios",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column(
+            "backtest_id",
+            sa.String(64),
+            sa.ForeignKey("backtests.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("protocol", sa.String(16), nullable=False),
+        sa.Column("scenario", sa.String(64), nullable=False),
+        sa.Column("execution_protocol_json", sa.JSON(), nullable=False),
+        sa.Column("start_session", sa.Date(), nullable=False),
+        sa.Column("end_session", sa.Date(), nullable=False),
+        sa.Column("folds_json", sa.JSON(), nullable=False),
+        sa.Column("costs_json", sa.JSON(), nullable=False),
+        sa.Column("delay_sessions", sa.Integer(), nullable=False),
+        sa.Column("capacity_json", sa.JSON(), nullable=False),
+        sa.Column("metrics_json", sa.JSON(), nullable=False),
+        sa.Column("checksum", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint(
+            "protocol IN ('exploration', 'promotion')", name="ck_backtest_scenario_protocol"
+        ),
+        sa.CheckConstraint("start_session <= end_session", name="ck_backtest_scenario_sessions"),
+        sa.CheckConstraint("delay_sessions >= 0", name="ck_backtest_scenario_delay"),
+        sa.UniqueConstraint("checksum", name="uq_backtest_scenario_checksum"),
+    )
+    sa.Table(
+        "backtest_rejections",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column(
+            "scenario_id",
+            sa.String(64),
+            sa.ForeignKey("backtest_scenarios.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("signal_session", sa.Date(), nullable=False),
+        sa.Column("execution_session", sa.Date(), nullable=False),
+        sa.Column("ticker", sa.String(16), nullable=False),
+        sa.Column("action", sa.String(8), nullable=False),
+        sa.Column("requested_shares", sa.Float(), nullable=False),
+        sa.Column("reason_code", sa.String(64), nullable=False),
+        sa.Column("details_json", sa.JSON(), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("action IN ('buy', 'sell')", name="ck_backtest_rejection_action"),
+        sa.CheckConstraint("requested_shares > 0", name="ck_backtest_rejection_requested_shares"),
+        sa.CheckConstraint(
+            "signal_session <= execution_session", name="ck_backtest_rejection_sessions"
+        ),
+    )
+    sa.Table(
+        "strategy_version_events",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column(
+            "strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("mode", sa.String(8), nullable=False),
+        sa.Column("event_type", sa.String(32), nullable=False),
+        sa.Column("actor_type", sa.String(16), nullable=False),
+        sa.Column("actor_id", sa.String(128), nullable=True),
+        sa.Column("payload_json", sa.JSON(), nullable=False),
+        sa.Column("idempotency_key", sa.String(128), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("mode = 'live'", name="ck_strategy_version_event_live"),
+        sa.CheckConstraint(
+            "event_type IN ('created', 'validation_started', 'validation_failed', "
+            "'shadow_started', 'paper_ready', 'activation_requested', 'activated', "
+            "'superseded', 'rejected', 'rollback_requested', 'reactivated')",
+            name="ck_strategy_version_event_type",
+        ),
+        sa.UniqueConstraint("idempotency_key", name="uq_strategy_version_event_idempotency"),
+    )
+    sa.Table(
+        "strategy_activations",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column("mode", sa.String(8), nullable=False),
+        sa.Column(
+            "strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "replaced_strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column(
+            "request_event_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_version_events.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column("approved_by", sa.String(128), nullable=False),
+        sa.Column("approved_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("evidence_checksum", sa.String(64), nullable=False),
+        sa.Column(
+            "effective_snapshot_id",
+            sa.String(64),
+            sa.ForeignKey("data_snapshots.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column(
+            "effective_signal_batch_id",
+            sa.String(64),
+            sa.ForeignKey("signal_batches.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column(
+            "rollback_of_activation_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_activations.id", ondelete="RESTRICT"),
+            nullable=True,
+        ),
+        sa.Column("state", sa.String(16), nullable=False),
+        sa.Column("warnings_json", sa.JSON(), nullable=False),
+        sa.Column("note", sa.String(2000), nullable=False),
+        sa.Column("idempotency_key", sa.String(128), nullable=False),
+        sa.Column("safe_error_json", sa.JSON(none_as_null=True), nullable=True),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("activated_at", sa.DateTime(timezone=True), nullable=True),
+        sa.CheckConstraint("mode = 'live'", name="ck_strategy_activation_live"),
+        sa.CheckConstraint(
+            "state IN ('pending', 'activated', 'failed', 'cancelled', 'superseded')",
+            name="ck_strategy_activation_state",
+        ),
+        sa.CheckConstraint(
+            "(state = 'pending' AND activated_at IS NULL AND safe_error_json IS NULL) OR "
+            "(state = 'activated' AND activated_at IS NOT NULL AND safe_error_json IS NULL) OR "
+            "(state = 'failed' AND activated_at IS NULL AND safe_error_json IS NOT NULL) OR "
+            "(state IN ('cancelled', 'superseded') AND activated_at IS NULL "
+            "AND safe_error_json IS NULL)",
+            name="ck_strategy_activation_outcome",
+        ),
+        sa.UniqueConstraint("idempotency_key", name="uq_strategy_activation_idempotency"),
+    )
+    sa.Table(
+        "active_strategy",
+        metadata,
+        sa.Column("mode", sa.String(8), primary_key=True),
+        sa.Column(
+            "strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "activation_event_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_version_events.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("lock_version", sa.Integer(), nullable=False),
+        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("mode = 'live'", name="ck_active_strategy_live"),
+        sa.CheckConstraint("lock_version >= 1", name="ck_active_strategy_lock_version"),
+    )
+    sa.Table(
+        "today_decisions",
+        metadata,
+        sa.Column("id", sa.String(64), primary_key=True),
+        sa.Column(
+            "snapshot_id",
+            sa.String(64),
+            sa.ForeignKey("data_snapshots.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column(
+            "strategy_version_id",
+            sa.String(64),
+            sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+            nullable=False,
+        ),
+        sa.Column("mode", sa.String(8), nullable=False),
+        sa.Column("session", sa.Date(), nullable=False),
+        sa.Column("decision_json", sa.JSON(), nullable=False),
+        sa.Column("checksum", sa.String(64), nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("mode = 'live'", name="ck_today_decision_live"),
+        sa.UniqueConstraint(
+            "snapshot_id", "strategy_version_id", name="uq_today_decision_identity"
+        ),
+        sa.UniqueConstraint("checksum", name="uq_today_decision_checksum"),
+    )
+
+    for index_name, table_name, columns in V0011_STANDARD_INDEXES:
+        table = metadata.tables[table_name]
+        sa.Index(index_name, *(table.c[column] for column in columns))
+    activation_table = metadata.tables["strategy_activations"]
+    sa.Index(
+        "uq_strategy_activation_pending_mode",
+        activation_table.c.mode,
+        unique=True,
+        sqlite_where=sa.text("state = 'pending'"),
+    )
+    return metadata
+
+
+V0011_METADATA = _build_v0011_metadata()
+
 _IMMUTABLE_ACTIVATION_COLUMNS = (
     "id",
     "mode",
@@ -94,8 +509,6 @@ _IMMUTABLE_ACTIVATION_COLUMNS = (
     "approved_by",
     "approved_at",
     "evidence_checksum",
-    "effective_snapshot_id",
-    "effective_signal_batch_id",
     "rollback_of_activation_id",
     "warnings_json",
     "note",
@@ -132,11 +545,19 @@ def _activation_transition_trigger_sql() -> str:
             AND (
                 (NEW.state = 'activated'
                     AND OLD.activated_at IS NULL AND NEW.activated_at IS NOT NULL
+                    AND OLD.effective_snapshot_id IS NULL
+                    AND NEW.effective_snapshot_id IS NOT NULL
+                    AND OLD.effective_signal_batch_id IS NULL
+                    AND NEW.effective_signal_batch_id IS NOT NULL
                     AND NEW.safe_error_json IS OLD.safe_error_json)
                 OR (NEW.state = 'failed'
                     AND OLD.safe_error_json IS NULL AND NEW.safe_error_json IS NOT NULL
+                    AND NEW.effective_snapshot_id IS OLD.effective_snapshot_id
+                    AND NEW.effective_signal_batch_id IS OLD.effective_signal_batch_id
                     AND NEW.activated_at IS OLD.activated_at)
                 OR (NEW.state IN ('cancelled', 'superseded')
+                    AND NEW.effective_snapshot_id IS OLD.effective_snapshot_id
+                    AND NEW.effective_signal_batch_id IS OLD.effective_signal_batch_id
                     AND NEW.activated_at IS OLD.activated_at
                     AND NEW.safe_error_json IS OLD.safe_error_json)
             )
@@ -147,18 +568,35 @@ def _activation_transition_trigger_sql() -> str:
     """
 
 
-def _activation_consistency_trigger_sql(operation: str) -> str:
-    return f"""
-        CREATE TRIGGER trg_strategy_activations_{operation.lower()}_consistency
-        BEFORE {operation} ON strategy_activations
-        WHEN (
-            NEW.request_event_id IS NOT NULL
-            AND NOT EXISTS (
+def _activation_insert_consistency_trigger_sql() -> str:
+    return """
+        CREATE TRIGGER trg_strategy_activations_insert_consistency
+        BEFORE INSERT ON strategy_activations
+        WHEN NEW.state != 'pending'
+          OR NEW.request_event_id IS NULL
+          OR NEW.effective_snapshot_id IS NOT NULL
+          OR NEW.effective_signal_batch_id IS NOT NULL
+          OR NOT EXISTS (
                 SELECT 1 FROM strategy_version_events AS event
                 WHERE event.id = NEW.request_event_id
                   AND event.strategy_version_id = NEW.strategy_version_id
                   AND event.event_type = 'activation_requested'
             )
+        BEGIN
+            SELECT RAISE(ABORT, 'runtime activation must be pending with exact request event');
+        END
+    """
+
+
+def _activation_update_consistency_trigger_sql() -> str:
+    return """
+        CREATE TRIGGER trg_strategy_activations_update_consistency
+        BEFORE UPDATE ON strategy_activations
+        WHEN NOT EXISTS (
+            SELECT 1 FROM strategy_version_events AS event
+            WHERE event.id = NEW.request_event_id
+              AND event.strategy_version_id = NEW.strategy_version_id
+              AND event.event_type = 'activation_requested'
         ) OR (
             NEW.effective_snapshot_id IS NOT NULL
             AND NOT EXISTS (
@@ -172,10 +610,29 @@ def _activation_consistency_trigger_sql(operation: str) -> str:
                 WHERE batch.id = NEW.effective_signal_batch_id
                   AND batch.mode = 'live'
                   AND batch.strategy_version_id = NEW.strategy_version_id
+                  AND batch.snapshot_id = NEW.effective_snapshot_id
             )
         )
         BEGIN
             SELECT RAISE(ABORT, 'activation request event or live strategy link mismatch');
+        END
+    """
+
+
+def _activation_event_payload_trigger_sql() -> str:
+    return """
+        CREATE TRIGGER trg_strategy_version_events_insert_activation_payload
+        BEFORE INSERT ON strategy_version_events
+        WHEN NEW.event_type IN ('activated', 'reactivated')
+          AND CASE
+                WHEN json_valid(NEW.payload_json) = 0 THEN 1
+                ELSE json_type(NEW.payload_json) != 'object'
+                  OR json_type(NEW.payload_json, '$.activation_id') != 'text'
+                  OR trim(json_extract(NEW.payload_json, '$.activation_id')) = ''
+                  OR (SELECT COUNT(*) FROM json_each(NEW.payload_json)) != 1
+              END
+        BEGIN
+            SELECT RAISE(ABORT, 'activation event requires exact activation payload');
         END
     """
 
@@ -186,12 +643,16 @@ def _active_strategy_consistency_trigger_sql(operation: str) -> str:
         BEFORE {operation} ON active_strategy
         WHEN NOT EXISTS (
             SELECT 1 FROM strategy_version_events AS event
+            JOIN strategy_activations AS activation
+              ON activation.id = json_extract(event.payload_json, '$.activation_id')
             WHERE event.id = NEW.activation_event_id
               AND event.strategy_version_id = NEW.strategy_version_id
               AND event.event_type IN ('activated', 'reactivated')
+              AND activation.strategy_version_id = NEW.strategy_version_id
+              AND activation.state = 'activated'
         )
         BEGIN
-            SELECT RAISE(ABORT, 'active strategy requires a matching activation event');
+            SELECT RAISE(ABORT, 'active strategy requires a matching activated activation');
         END
     """
 
@@ -204,9 +665,34 @@ def _backtest_scenario_consistency_trigger_sql() -> str:
             SELECT 1 FROM backtests AS backtest
             WHERE backtest.id = NEW.backtest_id
               AND backtest.strategy_version_id = NEW.strategy_version_id
+              AND backtest.mode = 'live'
+              AND EXISTS (
+                  SELECT 1 FROM data_snapshots AS snapshot
+                  WHERE snapshot.id = backtest.snapshot_id
+                    AND snapshot.mode = 'live'
+              )
         )
         BEGIN
-            SELECT RAISE(ABORT, 'backtest strategy does not match scenario strategy');
+            SELECT RAISE(ABORT, 'backtest strategy requires matching live parent and snapshot');
+        END
+    """
+
+
+def _version_link_live_trigger_sql(table: str, operation: str) -> str:
+    return f"""
+        CREATE TRIGGER trg_{table}_{operation.lower()}_live_version
+        BEFORE {operation} ON {table}
+        WHEN NEW.strategy_version_id IS NOT NULL
+          AND (
+              NEW.mode != 'live'
+              OR NOT EXISTS (
+                  SELECT 1 FROM data_snapshots AS snapshot
+                  WHERE snapshot.id = NEW.snapshot_id
+                    AND snapshot.mode = 'live'
+              )
+          )
+        BEGIN
+            SELECT RAISE(ABORT, '{table} formal strategy requires live row and live snapshot');
         END
     """
 
@@ -233,8 +719,12 @@ def _trigger_sql() -> dict[str, tuple[str, ...]]:
     result["strategy_activations"] = (
         _activation_transition_trigger_sql(),
         _immutable_trigger_sql("strategy_activations", "DELETE"),
-        _activation_consistency_trigger_sql("INSERT"),
-        _activation_consistency_trigger_sql("UPDATE"),
+        _activation_insert_consistency_trigger_sql(),
+        _activation_update_consistency_trigger_sql(),
+    )
+    result["strategy_version_events"] = (
+        *result["strategy_version_events"],
+        _activation_event_payload_trigger_sql(),
     )
     result["active_strategy"] = (
         _active_strategy_consistency_trigger_sql("INSERT"),
@@ -248,6 +738,10 @@ def _trigger_sql() -> dict[str, tuple[str, ...]]:
         *result["today_decisions"],
         _today_decision_consistency_trigger_sql(),
     )
+    for table in VERSION_LINK_TABLES:
+        result[table] = tuple(
+            _version_link_live_trigger_sql(table, operation) for operation in ("INSERT", "UPDATE")
+        )
     return result
 
 
@@ -264,7 +758,82 @@ def _assert_no_foreign_key_violations(bind: sa.Connection, *, phase: str) -> Non
         raise _raise_unsupported(f"foreign key violations {phase}")
 
 
-def _structure_state(bind: sa.Connection, metadata: sa.MetaData) -> str:
+def _metadata_table_signature(table: sa.Table) -> tuple[object, ...]:
+    dialect = sqlite.dialect()
+    columns = tuple(
+        (
+            column.name,
+            _normalize_sql(column.type.compile(dialect=dialect)),
+            column.nullable,
+            None if column.server_default is None else str(column.server_default.arg),
+        )
+        for column in table.columns
+    )
+    primary_key = (table.primary_key.name, tuple(column.name for column in table.primary_key))
+    checks = frozenset(
+        (constraint.name, _normalize_sql(str(constraint.sqltext)))
+        for constraint in table.constraints
+        if isinstance(constraint, sa.CheckConstraint)
+    )
+    uniques = frozenset(
+        (constraint.name, tuple(column.name for column in constraint.columns))
+        for constraint in table.constraints
+        if isinstance(constraint, sa.UniqueConstraint)
+    )
+    foreign_keys = frozenset(
+        (
+            constraint.name,
+            tuple(element.parent.name for element in constraint.elements),
+            constraint.elements[0].column.table.name,
+            tuple(element.column.name for element in constraint.elements),
+            constraint.ondelete,
+        )
+        for constraint in table.constraints
+        if isinstance(constraint, sa.ForeignKeyConstraint)
+    )
+    indexes = frozenset(
+        _normalize_sql(str(CreateIndex(index).compile(dialect=dialect))) for index in table.indexes
+    )
+    return columns, primary_key, checks, uniques, foreign_keys, indexes
+
+
+def assert_current_factor_research_orm_parity(metadata: sa.MetaData) -> None:
+    for table_name in FACTOR_RESEARCH_TABLES:
+        current = metadata.tables.get(table_name)
+        if current is None or _metadata_table_signature(current) != _metadata_table_signature(
+            V0011_METADATA.tables[table_name]
+        ):
+            raise _raise_unsupported(f"current ORM parity mismatch: {table_name}")
+    for table_name in VERSION_LINK_TABLES:
+        current = metadata.tables.get(table_name)
+        if current is None or "strategy_version_id" not in current.c:
+            raise _raise_unsupported(f"current ORM parity mismatch: {table_name}")
+        column = current.c.strategy_version_id
+        foreign_keys = [
+            constraint
+            for constraint in current.foreign_key_constraints
+            if tuple(element.parent.name for element in constraint.elements)
+            == ("strategy_version_id",)
+        ]
+        indexes = [
+            index
+            for index in current.indexes
+            if tuple(item.name for item in index.columns) == ("strategy_version_id",)
+        ]
+        if (
+            _normalize_sql(column.type.compile(dialect=sqlite.dialect())) != "varchar(64)"
+            or column.nullable is not True
+            or column.server_default is not None
+            or len(foreign_keys) != 1
+            or foreign_keys[0].elements[0].column.table.name != "strategy_versions"
+            or foreign_keys[0].elements[0].column.name != "id"
+            or foreign_keys[0].ondelete != "RESTRICT"
+            or [index.name for index in indexes] != [f"ix_{table_name}_strategy_version_id"]
+        ):
+            raise _raise_unsupported(f"current ORM parity mismatch: {table_name}")
+
+
+def _structure_state(bind: sa.Connection) -> str:
     inspector = sa.inspect(bind)
     existing_tables = set(inspector.get_table_names())
     table_collisions = sorted(FACTOR_RESEARCH_TABLES.intersection(existing_tables))
@@ -283,7 +852,7 @@ def _structure_state(bind: sa.Connection, metadata: sa.MetaData) -> str:
         raise _raise_unsupported(f"partial structures: {details}")
 
     for table_name in FACTOR_RESEARCH_TABLES:
-        expected_table = metadata.tables[table_name]
+        expected_table = V0011_METADATA.tables[table_name]
         actual_columns = [
             (
                 column["name"],
@@ -405,25 +974,31 @@ def _structure_state(bind: sa.Connection, metadata: sa.MetaData) -> str:
 
 
 def _actual_trigger_sql(bind: sa.Connection) -> dict[str, set[str]]:
-    return {
-        table: {
+    result: dict[str, set[str]] = {}
+    for table in TRIGGER_TABLES:
+        expected_names = {
+            statement.split("CREATE TRIGGER ", 1)[1].split(None, 1)[0]
+            for statement in TRIGGER_SQL.get(table, ())
+        }
+        found = {
             _normalize_sql(sql or "")
-            for (sql,) in bind.execute(
+            for name, sql in bind.execute(
                 sa.text(
-                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "SELECT name,sql FROM sqlite_master WHERE type='trigger' "
                     "AND tbl_name=:table ORDER BY name"
                 ),
                 {"table": table},
             ).tuples()
+            if table in FACTOR_RESEARCH_TABLES or name in expected_names
         }
-        for table in FACTOR_RESEARCH_TABLES
-    }
+        result[table] = found
+    return result
 
 
 def _expected_trigger_sql() -> dict[str, set[str]]:
     return {
         table: {_normalize_sql(sql) for sql in TRIGGER_SQL.get(table, ())}
-        for table in FACTOR_RESEARCH_TABLES
+        for table in TRIGGER_TABLES
     }
 
 
@@ -435,131 +1010,193 @@ def _new_tables_are_empty(bind: sa.Connection) -> bool:
 
 
 def _baseline_is_canonical(bind: sa.Connection) -> bool:
-    factor_rows = (
-        bind.execute(
-            sa.text(
-                "SELECT id,name,family,source_dependencies_json,expression_json,"
-                "observation_policy_json,expected_direction,primary_horizon,code_checksum,"
-                "parent_factor_version_id,created_by_run_id FROM factor_versions "
-                "WHERE id IN (:momentum,:risk) ORDER BY id"
-            ),
-            {"momentum": MOMENTUM_FACTOR_ID, "risk": RISK_FACTOR_ID},
+    metadata = sa.MetaData()
+    tables = {
+        name: sa.Table(name, metadata, autoload_with=bind)
+        for name in (
+            "factor_versions",
+            "strategy_versions",
+            "strategy_version_factors",
+            "strategy_version_events",
+            "strategy_activations",
         )
-        .mappings()
-        .all()
-    )
-    if len(factor_rows) != 2:
+    }
+    seeded_at = SEEDED_AT.replace(tzinfo=None)
+    activated_at = ACTIVATED_AT.replace(tzinfo=None)
+
+    factor_rows = [
+        dict(row)
+        for row in bind.execute(
+            sa.select(tables["factor_versions"])
+            .where(tables["factor_versions"].c.id.in_((MOMENTUM_FACTOR_ID, RISK_FACTOR_ID)))
+            .order_by(tables["factor_versions"].c.id)
+        ).mappings()
+    ]
+    expected_factors = []
+    for factor_id, recipe in sorted(
+        ((MOMENTUM_FACTOR_ID, MOMENTUM_RECIPE), (RISK_FACTOR_ID, RISK_RECIPE))
+    ):
+        expected_factors.append(
+            {
+                "id": factor_id,
+                "name": recipe["name"],
+                "family": recipe["family"],
+                "source_dependencies_json": recipe["source_dependencies"],
+                "expression_json": recipe["expression"],
+                "observation_policy_json": recipe["observation_policy"],
+                "expected_direction": recipe["expected_direction"],
+                "primary_horizon": recipe["primary_horizon"],
+                "code_checksum": PRICE_STRATEGY_CODE_CHECKSUM,
+                "parent_factor_version_id": None,
+                "created_by_run_id": None,
+                "created_at": seeded_at,
+            }
+        )
+    if factor_rows != expected_factors:
         return False
-    expected_recipes = {MOMENTUM_FACTOR_ID: MOMENTUM_RECIPE, RISK_FACTOR_ID: RISK_RECIPE}
-    for row in factor_rows:
-        recipe = expected_recipes[row["id"]]
-        if (
-            row["name"] != recipe["name"]
-            or row["family"] != recipe["family"]
-            or json.loads(row["source_dependencies_json"]) != recipe["source_dependencies"]
-            or json.loads(row["expression_json"]) != recipe["expression"]
-            or json.loads(row["observation_policy_json"]) != recipe["observation_policy"]
-            or row["expected_direction"] != recipe["expected_direction"]
-            or row["primary_horizon"] != recipe["primary_horizon"]
-            or row["code_checksum"] != PRICE_STRATEGY_CODE_CHECKSUM
-            or row["parent_factor_version_id"] is not None
-            or row["created_by_run_id"] is not None
-        ):
-            return False
-    strategy = (
-        bind.execute(
-            sa.text(
-                "SELECT target_size,rebalance_rule,hard_risk_policy_id,content_checksum,"
-                "parent_version_id,created_by_run_id FROM strategy_versions WHERE id=:id"
-            ),
-            {"id": BASELINE_ID},
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if strategy is None or dict(strategy) != {
-        "target_size": 20,
-        "rebalance_rule": "monthly",
-        "hard_risk_policy_id": "northstar-hard-risk-v1",
-        "content_checksum": BASELINE_CONTENT_CHECKSUM,
-        "parent_version_id": None,
-        "created_by_run_id": None,
-    }:
-        return False
-    links = (
-        bind.execute(
-            sa.text(
-                "SELECT factor_version_id,weight,direction,transform_json,missing_policy_json "
-                "FROM strategy_version_factors WHERE strategy_version_id=:id "
-                "ORDER BY factor_version_id"
-            ),
-            {"id": BASELINE_ID},
-        )
-        .mappings()
-        .all()
-    )
-    if [
-        (
-            row["factor_version_id"],
-            row["weight"],
-            row["direction"],
-            json.loads(row["transform_json"]),
-            json.loads(row["missing_policy_json"]),
-        )
-        for row in links
-    ] != [
-        (RISK_FACTOR_ID, 0.35, 1, {"operator": "identity"}, {"missing": None}),
-        (MOMENTUM_FACTOR_ID, 0.65, 1, {"operator": "identity"}, {"missing": None}),
+
+    strategy_rows = [
+        dict(row)
+        for row in bind.execute(
+            sa.select(tables["strategy_versions"]).where(
+                tables["strategy_versions"].c.id == BASELINE_ID
+            )
+        ).mappings()
+    ]
+    if strategy_rows != [
+        {
+            "id": BASELINE_ID,
+            "parent_version_id": None,
+            "target_size": 20,
+            "rebalance_rule": "monthly",
+            "hard_risk_policy_id": "northstar-hard-risk-v1",
+            "created_by_run_id": None,
+            "content_checksum": BASELINE_CONTENT_CHECKSUM,
+            "created_at": seeded_at,
+        }
     ]:
         return False
-    events = (
-        bind.execute(
-            sa.text(
-                "SELECT id,event_type,strategy_version_id FROM strategy_version_events "
-                "WHERE id IN (:created,:activated) ORDER BY id"
-            ),
-            {"created": CREATED_EVENT_ID, "activated": ACTIVATED_EVENT_ID},
-        )
-        .tuples()
-        .all()
-    )
-    if set(events) != {
-        (CREATED_EVENT_ID, "created", BASELINE_ID),
-        (ACTIVATED_EVENT_ID, "activated", BASELINE_ID),
-    }:
+
+    link_rows = [
+        dict(row)
+        for row in bind.execute(
+            sa.select(tables["strategy_version_factors"])
+            .where(tables["strategy_version_factors"].c.strategy_version_id == BASELINE_ID)
+            .order_by(tables["strategy_version_factors"].c.id)
+        ).mappings()
+    ]
+    if link_rows != [
+        {
+            "id": 1,
+            "strategy_version_id": BASELINE_ID,
+            "factor_version_id": MOMENTUM_FACTOR_ID,
+            "weight": 0.65,
+            "direction": 1,
+            "transform_json": {"operator": "identity"},
+            "missing_policy_json": {"missing": None},
+        },
+        {
+            "id": 2,
+            "strategy_version_id": BASELINE_ID,
+            "factor_version_id": RISK_FACTOR_ID,
+            "weight": 0.35,
+            "direction": 1,
+            "transform_json": {"operator": "identity"},
+            "missing_policy_json": {"missing": None},
+        },
+    ]:
         return False
-    activation = (
-        bind.execute(
-            sa.text(
-                "SELECT state,strategy_version_id,activated_at,safe_error_json "
-                "FROM strategy_activations WHERE id=:id"
-            ),
-            {"id": BOOTSTRAP_ACTIVATION_ID},
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if (
-        activation is None
-        or activation["state"] != "activated"
-        or activation["strategy_version_id"] != BASELINE_ID
-        or activation["activated_at"] is None
-        or activation["safe_error_json"] is not None
-    ):
+
+    event_rows = [
+        dict(row)
+        for row in bind.execute(
+            sa.select(tables["strategy_version_events"])
+            .where(
+                tables["strategy_version_events"].c.id.in_((CREATED_EVENT_ID, ACTIVATED_EVENT_ID))
+            )
+            .order_by(tables["strategy_version_events"].c.created_at)
+        ).mappings()
+    ]
+    if event_rows != [
+        {
+            "id": CREATED_EVENT_ID,
+            "strategy_version_id": BASELINE_ID,
+            "mode": "live",
+            "event_type": "created",
+            "actor_type": "system",
+            "actor_id": None,
+            "payload_json": {"bootstrap": True},
+            "idempotency_key": "bootstrap-price-baseline-v2-created",
+            "created_at": seeded_at,
+        },
+        {
+            "id": ACTIVATED_EVENT_ID,
+            "strategy_version_id": BASELINE_ID,
+            "mode": "live",
+            "event_type": "activated",
+            "actor_type": "system",
+            "actor_id": None,
+            "payload_json": {"activation_id": BOOTSTRAP_ACTIVATION_ID},
+            "idempotency_key": "bootstrap-price-baseline-v2-activated",
+            "created_at": activated_at,
+        },
+    ]:
         return False
+
+    activation_rows = [
+        dict(row)
+        for row in bind.execute(
+            sa.select(tables["strategy_activations"]).where(
+                tables["strategy_activations"].c.id == BOOTSTRAP_ACTIVATION_ID
+            )
+        ).mappings()
+    ]
+    if activation_rows != [
+        {
+            "id": BOOTSTRAP_ACTIVATION_ID,
+            "mode": "live",
+            "strategy_version_id": BASELINE_ID,
+            "replaced_strategy_version_id": None,
+            "request_event_id": None,
+            "approved_by": "system",
+            "approved_at": activated_at,
+            "evidence_checksum": BASELINE_CONTENT_CHECKSUM,
+            "effective_snapshot_id": None,
+            "effective_signal_batch_id": None,
+            "rollback_of_activation_id": None,
+            "state": "activated",
+            "warnings_json": [],
+            "note": "Bootstrap the validated price-baseline-v2 strategy.",
+            "idempotency_key": "bootstrap-price-baseline-v2-activation",
+            "safe_error_json": None,
+            "created_at": seeded_at,
+            "activated_at": activated_at,
+        }
+    ]:
+        return False
+
     pointer_count = bind.execute(
         sa.text(
             "SELECT COUNT(*) FROM active_strategy AS active "
             "JOIN strategy_version_events AS event ON event.id=active.activation_event_id "
+            "JOIN strategy_activations AS activation "
+            "ON activation.id=json_extract(event.payload_json,'$.activation_id') "
             "WHERE active.mode='live' AND event.strategy_version_id=active.strategy_version_id "
-            "AND event.event_type IN ('activated','reactivated') AND active.lock_version >= 1"
+            "AND event.event_type IN ('activated','reactivated') "
+            "AND json_type(event.payload_json)='object' "
+            "AND json_type(event.payload_json,'$.activation_id')='text' "
+            "AND trim(json_extract(event.payload_json,'$.activation_id')) != '' "
+            "AND (SELECT COUNT(*) FROM json_each(event.payload_json))=1 "
+            "AND activation.strategy_version_id=active.strategy_version_id "
+            "AND activation.state='activated' AND active.lock_version >= 1 "
+            "AND active.updated_at IS NOT NULL"
         )
     ).scalar_one()
     return pointer_count == 1
 
 
-def factor_research_schema_state(bind: sa.Connection, metadata: sa.MetaData) -> str:
-    structure = _structure_state(bind, metadata)
+def factor_research_schema_state(bind: sa.Connection) -> str:
+    structure = _structure_state(bind)
     if structure == "absent":
         return "absent"
     _assert_no_foreign_key_violations(bind, phase="before bootstrap")
@@ -723,11 +1360,10 @@ def _seed_baseline(bind: sa.Connection) -> None:
 
 def bootstrap_factor_research_schema_v0011(
     bind: sa.Connection,
-    metadata: sa.MetaData,
     *,
     allow_unseeded: bool,
 ) -> None:
-    state = factor_research_schema_state(bind, metadata)
+    state = factor_research_schema_state(bind)
     if state == "canonical":
         return
     if state != "unseeded" or not allow_unseeded:
@@ -738,5 +1374,5 @@ def bootstrap_factor_research_schema_v0011(
         for statement in statements:
             bind.exec_driver_sql(statement)
     _assert_no_foreign_key_violations(bind, phase="after seed")
-    if factor_research_schema_state(bind, metadata) != "canonical":
+    if factor_research_schema_state(bind) != "canonical":
         raise _raise_unsupported("bootstrap verification failed")

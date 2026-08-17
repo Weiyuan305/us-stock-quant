@@ -6,6 +6,7 @@ from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
+    assert_current_factor_research_orm_parity,
     bootstrap_factor_research_schema_v0011,
     factor_research_schema_state,
     prepare_absent_factor_research_schema_v0011,
@@ -440,12 +441,12 @@ class Database:
         return cls(f"sqlite:///{path.resolve()}")
 
     def initialize(self) -> None:
+        assert_current_factor_research_orm_parity(Base.metadata)
         with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-            factor_schema_state = factor_research_schema_state(connection, Base.metadata)
+            factor_schema_state = factor_research_schema_state(connection)
             if factor_schema_state == "unseeded":
                 bootstrap_factor_research_schema_v0011(
                     connection,
-                    Base.metadata,
                     allow_unseeded=False,
                 )
             migrate_legacy_news_universe_state(connection)
@@ -456,7 +457,6 @@ class Database:
                 prepare_absent_factor_research_schema_v0011(connection)
             bootstrap_factor_research_schema_v0011(
                 connection,
-                Base.metadata,
                 allow_unseeded=factor_schema_state == "absent",
             )
         install_immutable_triggers(self.engine)

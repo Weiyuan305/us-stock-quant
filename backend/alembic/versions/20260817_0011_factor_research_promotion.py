@@ -13,7 +13,6 @@ from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     bootstrap_factor_research_schema_v0011,
     factor_research_schema_state,
 )
-from us_stock_quant.infrastructure.orm import Base
 
 revision = "20260817_0011"
 down_revision = "20260814_0010"
@@ -119,11 +118,10 @@ def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name != "sqlite":
         raise RuntimeError("factor research persistence requires SQLite")
-    schema_state = factor_research_schema_state(bind, Base.metadata)
+    schema_state = factor_research_schema_state(bind)
     if schema_state == "unseeded":
         bootstrap_factor_research_schema_v0011(
             bind,
-            Base.metadata,
             allow_unseeded=True,
         )
         return
@@ -422,7 +420,6 @@ def upgrade() -> None:
         op.create_index(index_name, table_name, list(columns))
     bootstrap_factor_research_schema_v0011(
         bind,
-        Base.metadata,
         allow_unseeded=True,
     )
 
