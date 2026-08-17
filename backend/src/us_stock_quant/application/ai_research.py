@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from datetime import date
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,6 +19,10 @@ UPSTREAM_COMMIT = "a33fd4c0f134485a43553a2c23a63cb14adbd88f"
 RESULT_ID_PATTERN = re.compile(r"^ai-[0-9a-f]{32}$")
 PREFLIGHT_PREFIX = "NORTHSTAR_TRADINGAGENTS_PREFLIGHT="
 SAFE_CONFIGURATION_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$")
+SAFE_REPORT_TICKER = re.compile(r"^[A-Z][A-Z0-9.-]{0,15}$")
+MAX_CONTEXT_REPORTS = 3
+MAX_CONTEXT_REPORT_CHARS = 24_000
+MAX_CONTEXT_DECISION_CHARS = 8_000
 CHILD_PROCESS_ENV_ALLOWLIST = frozenset(
     {
         "ALL_PROXY",
@@ -212,6 +217,10 @@ class TradingAgentsService:
             if key not in os.environ and isinstance(value, str) and value:
                 environment[key] = value
         return environment
+
+    def isolated_model_environment(self) -> dict[str, str]:
+        """Return the same explicit model/process allowlist for another isolated researcher."""
+        return self._child_environment()
 
     @staticmethod
     def _preflight_payload(stdout: str) -> dict[str, str] | None:
@@ -516,3 +525,65 @@ class TradingAgentsService:
         if not isinstance(payload["sections"], dict):
             raise AiResearchResultError("AI 投研结果格式无效。")
         return payload
+
+    def research_context_reports(self) -> list[dict[str, object]]:
+        """Return a bounded allowlist of saved final reports for one approved model context."""
+        runs_root = self.runtime_root / "runs"
+        try:
+            candidates = [
+                path
+                for path in runs_root.glob("ai-*/result.json")
+                if path.is_file()
+                and not path.is_symlink()
+                and RESULT_ID_PATTERN.fullmatch(path.parent.name) is not None
+            ]
+            candidates.sort(
+                key=lambda path: (path.stat().st_mtime_ns, path.parent.name),
+                reverse=True,
+            )
+        except OSError:
+            return []
+        reports: list[dict[str, object]] = []
+        for path in candidates:
+            try:
+                payload = self.result(path.parent.name)
+            except (AiResearchResultError, OSError, TypeError, ValueError):
+                continue
+            ticker = payload.get("ticker")
+            analysis_date = payload.get("analysis_date")
+            signal = payload.get("signal")
+            final_decision = payload.get("final_decision")
+            complete_report = payload.get("complete_report")
+            try:
+                parsed_date = (
+                    date.fromisoformat(analysis_date) if type(analysis_date) is str else None
+                )
+            except ValueError:
+                parsed_date = None
+            if (
+                type(ticker) is not str
+                or SAFE_REPORT_TICKER.fullmatch(ticker) is None
+                or parsed_date is None
+                or type(signal) is not str
+                or not signal.strip()
+                or len(signal) > 80
+                or type(final_decision) is not str
+                or not final_decision.strip()
+                or type(complete_report) is not str
+                or not complete_report.strip()
+            ):
+                continue
+            reports.append(
+                {
+                    "result_id": path.parent.name,
+                    "ticker": ticker,
+                    "analysis_date": parsed_date.isoformat(),
+                    "signal": signal.strip(),
+                    "final_decision": final_decision[:MAX_CONTEXT_DECISION_CHARS],
+                    "report_excerpt": complete_report[:MAX_CONTEXT_REPORT_CHARS],
+                    "report_truncated": len(complete_report) > MAX_CONTEXT_REPORT_CHARS,
+                }
+            )
+            if len(reports) == MAX_CONTEXT_REPORTS:
+                break
+        return reports

@@ -23,6 +23,13 @@ import type {
   PortfolioInput,
   PortfolioImportResult,
   PriceBar,
+  QuantResearchAccepted,
+  QuantResearchCreateInput,
+  QuantResearchHistoryPage,
+  QuantResearchReport,
+  QuantResearchRun,
+  QuantResearchRunState,
+  QuantResearchTimelineItem,
   ProviderHealth,
   ProviderStatusResponse,
   QuotesResponse,
@@ -663,6 +670,17 @@ function validateNewsFilters(filters: NewsEventFilters) {
 }
 
 const RUN_STATES = new Set<Run["state"]>(["queued", "running", "succeeded", "failed"]);
+const QUANT_RESEARCH_STATES = new Set<QuantResearchRunState>([
+  "queued",
+  "running",
+  "awaiting_approval",
+  "paused",
+  "stopped_early",
+  "succeeded",
+  "rejected",
+  "cancelled",
+  "failed",
+]);
 const EVIDENCE_STRATEGIES = new Set<StrategyEvidence["strategy"]>([
   "price-baseline-v2",
   "current-multifactor-v2",
@@ -699,6 +717,133 @@ function decodeGenericRun(value: unknown): Run {
     progress: requiredNumber(value.progress, "run.progress"),
     result_id: nullableString(value.result_id, "run.result_id"),
     error,
+  };
+}
+
+function decodeQuantResearchAccepted(value: unknown): QuantResearchAccepted {
+  requiredExactObject(value, "quantitative research accepted", new Set(["run_id", "state"]));
+  return {
+    run_id: requiredString(value.run_id, "quantitative research accepted.run_id"),
+    state: requiredEnum(
+      value.state,
+      "quantitative research accepted.state",
+      QUANT_RESEARCH_STATES,
+    ),
+  };
+}
+
+function decodeQuantResearchError(value: unknown): ErrorBody | null {
+  if (value === null) return null;
+  requiredObject(value, "quantitative research run.error");
+  requiredObject(value.details, "quantitative research run.error.details");
+  return {
+    code: requiredString(value.code, "quantitative research run.error.code"),
+    message: requiredString(value.message, "quantitative research run.error.message"),
+    details: {},
+    retryable: requiredBoolean(value.retryable, "quantitative research run.error.retryable"),
+  };
+}
+
+function decodeQuantResearchReport(value: unknown): QuantResearchReport | null {
+  if (value === null) return null;
+  requiredObject(value, "quantitative research run.report");
+  return {
+    conclusion: requiredString(value.conclusion, "quantitative research run.report.conclusion"),
+    shadow_strategy_id: nullableString(
+      value.shadow_strategy_id,
+      "quantitative research run.report.shadow_strategy_id",
+    ),
+  };
+}
+
+function decodeQuantResearchRun(value: unknown): QuantResearchRun {
+  requiredObject(value, "quantitative research run");
+  let context: QuantResearchRun["context"] = null;
+  if (value.context !== null) {
+    requiredObject(value.context, "quantitative research run.context");
+    const mode = requiredString(value.context.mode, "quantitative research run.context.mode");
+    if (mode !== "live") {
+      throw new ApiError(500, "invalid_response", "quantitative research context is not LIVE.");
+    }
+    context = {
+      id: requiredString(value.context.id, "quantitative research run.context.id"),
+      checksum: requiredString(
+        value.context.checksum,
+        "quantitative research run.context.checksum",
+      ),
+      mode,
+      snapshot_id: requiredString(
+        value.context.snapshot_id,
+        "quantitative research run.context.snapshot_id",
+      ),
+      strategy_id: requiredString(
+        value.context.strategy_id,
+        "quantitative research run.context.strategy_id",
+      ),
+      latest_session: nullableString(
+        value.context.latest_session,
+        "quantitative research run.context.latest_session",
+      ),
+    };
+  }
+  const mode = requiredString(value.mode, "quantitative research run.mode");
+  if (mode !== "live") {
+    throw new ApiError(500, "invalid_response", "quantitative research run is not LIVE.");
+  }
+  const maxRounds = requiredInteger(value.max_rounds, "quantitative research run.max_rounds");
+  const completedRounds = requiredInteger(
+    value.completed_rounds,
+    "quantitative research run.completed_rounds",
+  );
+  if (maxRounds < 3 || maxRounds > 20 || completedRounds < 0 || completedRounds > maxRounds) {
+    throw new ApiError(500, "invalid_response", "quantitative research round counts are invalid.");
+  }
+  return {
+    id: requiredString(value.id, "quantitative research run.id"),
+    mode,
+    question: requiredString(value.question, "quantitative research run.question"),
+    max_rounds: maxRounds,
+    include_trading_reports: requiredBoolean(
+      value.include_trading_reports,
+      "quantitative research run.include_trading_reports",
+    ),
+    state: requiredEnum(value.state, "quantitative research run.state", QUANT_RESEARCH_STATES),
+    current_node: requiredString(
+      value.current_node,
+      "quantitative research run.current_node",
+    ),
+    completed_rounds: completedRounds,
+    campaign_id: nullableString(
+      value.campaign_id,
+      "quantitative research run.campaign_id",
+    ),
+    stop_reason: nullableString(
+      value.stop_reason,
+      "quantitative research run.stop_reason",
+    ),
+    context,
+    error: decodeQuantResearchError(value.error),
+    report: decodeQuantResearchReport(value.report),
+    created_at: requiredString(value.created_at, "quantitative research run.created_at"),
+    updated_at: requiredString(value.updated_at, "quantitative research run.updated_at"),
+  };
+}
+
+function decodeQuantResearchTimelineItem(value: unknown): QuantResearchTimelineItem {
+  requiredObject(value, "quantitative research timeline item");
+  requiredObject(value.evidence, "quantitative research timeline item.evidence");
+  return {
+    id: requiredString(value.id, "quantitative research timeline item.id"),
+    sequence: requiredInteger(value.sequence, "quantitative research timeline item.sequence"),
+    node: requiredString(value.node, "quantitative research timeline item.node"),
+    state: requiredString(value.state, "quantitative research timeline item.state"),
+    title: requiredString(value.title, "quantitative research timeline item.title"),
+    detail: requiredString(value.detail, "quantitative research timeline item.detail"),
+    evidence: {},
+    occurred_at: requiredString(
+      value.occurred_at,
+      "quantitative research timeline item.occurred_at",
+    ),
   };
 }
 
@@ -1297,6 +1442,107 @@ export class ApiClient {
       { signal },
     );
     return decodeAiResearchResult(payload);
+  }
+  async createQuantResearchRun(input: QuantResearchCreateInput): Promise<QuantResearchAccepted> {
+    const question = requiredString(input.question, "quantitative research question").trim();
+    const maxRounds = requiredInteger(input.max_rounds, "quantitative research max_rounds");
+    if (question.length < 8 || question.length > 2000 || maxRounds < 3 || maxRounds > 20) {
+      throw new ApiError(400, "invalid_request", "Quantitative research request is invalid.");
+    }
+    requiredBoolean(
+      input.include_trading_reports,
+      "quantitative research include_trading_reports",
+    );
+    return decodeQuantResearchAccepted(await this.post<unknown>("/api/v1/quant-research/runs", {
+      question,
+      max_rounds: maxRounds,
+      include_trading_reports: input.include_trading_reports,
+    }));
+  }
+  async quantResearchRuns(
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<QuantResearchHistoryPage> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+      throw new ApiError(400, "invalid_request", "Research history limit must be between 1 and 50.");
+    }
+    if (cursor !== undefined && cursor.trim() === "") {
+      throw new ApiError(400, "invalid_request", "Research history cursor cannot be blank.");
+    }
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (cursor !== undefined) query.set("cursor", cursor);
+    const value = await this.request<unknown>(
+      `/api/v1/quant-research/runs?${query.toString()}`,
+      { signal },
+    );
+    requiredObject(value, "quantitative research history");
+    return {
+      items: requiredArray(value.items, "quantitative research history.items").map(
+        decodeQuantResearchRun,
+      ),
+      next_cursor: nullableString(
+        value.next_cursor,
+        "quantitative research history.next_cursor",
+      ),
+    };
+  }
+  async quantResearchRun(runId: string, signal?: AbortSignal): Promise<QuantResearchRun> {
+    return decodeQuantResearchRun(await this.request<unknown>(
+      `/api/v1/quant-research/runs/${encodeURIComponent(runId)}`,
+      { signal },
+    ));
+  }
+  async quantResearchTimeline(
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<{ items: QuantResearchTimelineItem[] }> {
+    const value = await this.request<unknown>(
+      `/api/v1/quant-research/runs/${encodeURIComponent(runId)}/timeline`,
+      { signal },
+    );
+    requiredObject(value, "quantitative research timeline");
+    return {
+      items: requiredArray(value.items, "quantitative research timeline.items").map(
+        decodeQuantResearchTimelineItem,
+      ),
+    };
+  }
+  async approveQuantResearchRun(
+    runId: string,
+    approved: boolean,
+    note?: string,
+  ): Promise<QuantResearchAccepted> {
+    requiredBoolean(approved, "quantitative research approval");
+    return decodeQuantResearchAccepted(await this.post<unknown>(
+      `/api/v1/quant-research/runs/${encodeURIComponent(runId)}/approve`,
+      { approved, ...(note === undefined ? {} : { note }) },
+    ));
+  }
+  async resumeQuantResearchRun(runId: string): Promise<QuantResearchAccepted> {
+    return decodeQuantResearchAccepted(await this.post<unknown>(
+      `/api/v1/quant-research/runs/${encodeURIComponent(runId)}/resume`,
+      {},
+    ));
+  }
+  async cancelQuantResearchRun(runId: string): Promise<QuantResearchAccepted> {
+    return decodeQuantResearchAccepted(await this.post<unknown>(
+      `/api/v1/quant-research/runs/${encodeURIComponent(runId)}/cancel`,
+      {},
+    ));
+  }
+  async quantResearchReport(
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<QuantResearchReport> {
+    const report = decodeQuantResearchReport(await this.request<unknown>(
+      `/api/v1/quant-research/runs/${encodeURIComponent(runId)}/report`,
+      { signal },
+    ));
+    if (report === null) {
+      throw new ApiError(500, "invalid_response", "Quantitative research report is missing.");
+    }
+    return report;
   }
   async providerStatus(signal?: AbortSignal): Promise<ProviderStatusResponse> {
     const payload = await this.request<Record<string, unknown>>("/api/v1/providers/status", { signal });

@@ -47,6 +47,7 @@ const client = {
   ] }),
   experimentNotes: async () => ({ items: [{ id: "note-1", experiment_id: "experiment-1", content: "检查退场阈值", created_at: "2026-08-06T01:00:00Z" }] }),
   addExperimentNote: async (_id: string, content: string) => ({ id: "note-2", experiment_id: "experiment-1", content, created_at: "2026-08-06T02:00:00Z" }),
+  quantResearchRuns: async () => ({ items: [], next_cursor: null }),
 } as unknown as ApiClient;
 
 it("shows validation evidence before immutable signals and performance", async () => {
@@ -147,18 +148,55 @@ it("opens Agent research by default and preserves the existing research record t
   expect(screen.queryByRole("heading", { name: "先在影子里证明，再进入真实决策。" })).not.toBeInTheDocument();
 });
 
-it("runs the LIVE backtest and factor study before reloading the observatory", async () => {
+it("creates a durable LIVE Agent run and approves the frozen context", async () => {
   const user = userEvent.setup();
-  const preflightClient = {
+  const run = {
+    id: "quant-run-1",
+    mode: "live" as const,
+    question: "Improve holdout quality without increasing drawdown.",
+    max_rounds: 8,
+    include_trading_reports: true,
+    state: "awaiting_approval" as const,
+    current_node: "approval",
+    completed_rounds: 0,
+    campaign_id: null,
+    stop_reason: null,
+    context: {
+      id: "context-1",
+      checksum: "context-checksum",
+      mode: "live" as const,
+      snapshot_id: "live-snapshot-1",
+      strategy_id: "price-baseline-v2",
+      latest_session: "2026-08-13",
+    },
+    error: null,
+    report: null,
+    created_at: "2026-08-14T01:00:00Z",
+    updated_at: "2026-08-14T01:01:00Z",
+  };
+  const agentClient = {
     ...client,
-    createBacktest: vi.fn(async () => ({ id: "run-backtest", kind: "backtest", state: "succeeded", progress: 1, result_id: "backtest-1", error: null })),
-    createFactorStudy: vi.fn(async () => ({ id: "run-factor", kind: "factor_study", state: "succeeded", progress: 1, result_id: "factor-1", error: null })),
+    createQuantResearchRun: vi.fn(async () => ({ run_id: "quant-run-1", state: "running" as const })),
+    quantResearchRun: vi.fn(async () => run),
+    quantResearchTimeline: vi.fn(async () => ({ items: [] })),
+    quantResearchRuns: vi.fn(async () => ({ items: [], next_cursor: null })),
+    approveQuantResearchRun: vi.fn(async () => ({ run_id: "quant-run-1", state: "running" as const })),
   } as unknown as ApiClient;
-  render(<ApiProvider client={preflightClient}><ResearchPage /></ApiProvider>);
+  render(<ApiProvider client={agentClient}><ResearchPage /></ApiProvider>);
 
-  await user.click(await screen.findByRole("button", { name: "运行研究前置检查" }));
-  await waitFor(() => expect(preflightClient.createBacktest).toHaveBeenCalledWith());
-  expect(preflightClient.createFactorStudy).toHaveBeenCalledWith("momentum");
+  await user.click(await screen.findByRole("button", { name: "开始真实 Agent 研究" }));
+  await waitFor(() => expect(agentClient.createQuantResearchRun).toHaveBeenCalledWith({
+    question: expect.stringContaining("样本外"),
+    max_rounds: 8,
+    include_trading_reports: true,
+  }));
+  await waitFor(() => expect(screen.getAllByText("等待人工批准")).not.toHaveLength(0));
+  await user.click(screen.getByRole("button", { name: "批准进入 AutoQuant 实验" }));
+  await waitFor(() => expect(agentClient.approveQuantResearchRun).toHaveBeenCalledWith(
+    "quant-run-1",
+    true,
+    "Approved from the research observatory.",
+  ));
 });
 
 it("uses only the evidence-matching backtest equity in the observatory", async () => {

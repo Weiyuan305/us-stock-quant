@@ -1,5 +1,9 @@
 import { EquityCurve } from "../../components/EquityCurve";
 import type {
+  QuantResearchRun,
+  QuantResearchTimelineItem,
+} from "../../api/contracts";
+import type {
   AgentResearchModel,
   ObservatoryGate,
   ObservatoryMetricSet,
@@ -7,11 +11,25 @@ import type {
 
 interface AgentResearchViewProps {
   model: AgentResearchModel;
+  question: string;
   maxRounds: number;
-  working: boolean;
-  preflightError: string | null;
+  includeTradingReports: boolean;
+  working: string | null;
+  error: string | null;
+  activeRun: QuantResearchRun | null;
+  timeline: QuantResearchTimelineItem[];
+  history: QuantResearchRun[];
+  nextCursor: string | null;
+  onQuestionChange: (question: string) => void;
   onMaxRoundsChange: (rounds: number) => void;
-  onRunPreflight: () => Promise<void> | void;
+  onIncludeTradingReportsChange: (included: boolean) => void;
+  onStart: () => Promise<void> | void;
+  onApprove: () => Promise<void> | void;
+  onReject: () => Promise<void> | void;
+  onResume: () => Promise<void> | void;
+  onCancel: () => Promise<void> | void;
+  onSelectRun: (runId: string) => Promise<void> | void;
+  onLoadMore: () => Promise<void> | void;
 }
 
 const ROUND_OPTIONS = Array.from({ length: 18 }, (_, index) => index + 3);
@@ -29,6 +47,25 @@ const GATE_LABELS: Record<ObservatoryGate["state"], string> = {
   failed: "失败",
   unavailable: "未提供",
 };
+
+const RUN_STATE_LABELS: Record<QuantResearchRun["state"], string> = {
+  queued: "排队中",
+  running: "运行中",
+  awaiting_approval: "等待人工批准",
+  paused: "已暂停",
+  stopped_early: "达到停止条件",
+  succeeded: "已完成",
+  rejected: "已拒绝",
+  cancelled: "已取消",
+  failed: "运行失败",
+};
+
+const ACTIVE_RUN_STATES = new Set<QuantResearchRun["state"]>([
+  "queued",
+  "running",
+  "awaiting_approval",
+  "paused",
+]);
 
 function formatPercent(value: number | null, digits = 2): string {
   return value === null ? "—" : `${(value * 100).toFixed(digits)}%`;
@@ -101,11 +138,25 @@ function GateItem({ gate, index }: { gate: ObservatoryGate; index: number }) {
 
 export function AgentResearchView({
   model,
+  question,
   maxRounds,
+  includeTradingReports,
   working,
-  preflightError,
+  error,
+  activeRun,
+  timeline,
+  history,
+  nextCursor,
+  onQuestionChange,
   onMaxRoundsChange,
-  onRunPreflight,
+  onIncludeTradingReportsChange,
+  onStart,
+  onApprove,
+  onReject,
+  onResume,
+  onCancel,
+  onSelectRun,
+  onLoadMore,
 }: AgentResearchViewProps) {
   const evidenceAvailable = model.gates.filter((gate) => gate.state !== "unavailable").length;
   const evidencePassed = model.gates.filter((gate) => gate.state === "passed").length;
@@ -129,13 +180,23 @@ export function AgentResearchView({
             </div>
             <progress value={evidenceAvailable} max={model.gates.length} aria-label="当前研究证据完整度" />
           </div>
+          <label className="agent-question-field">
+            <span>本次研究目标</span>
+            <textarea
+              aria-label="本次研究目标"
+              value={question}
+              maxLength={2000}
+              disabled={working !== null}
+              onChange={(event) => onQuestionChange(event.target.value)}
+            />
+          </label>
           <div className="agent-control-row">
             <label>
               <span>最大研究轮数</span>
               <select
                 aria-label="最大研究轮数"
                 value={maxRounds}
-                disabled={working}
+                disabled={working !== null}
                 onChange={(event) => onMaxRoundsChange(Number(event.target.value))}
               >
                 {ROUND_OPTIONS.map((rounds) => (
@@ -146,16 +207,75 @@ export function AgentResearchView({
             <button
               type="button"
               className="agent-preflight-button"
-              disabled={working}
-              onClick={() => void onRunPreflight()}
+              disabled={working !== null || question.trim().length < 8 || Boolean(
+                activeRun && ACTIVE_RUN_STATES.has(activeRun.state),
+              )}
+              onClick={() => void onStart()}
             >
-              {working ? "检查中…" : "运行研究前置检查"}
+              {working === "create" ? "正在冻结 LIVE 数据…" : "开始真实 Agent 研究"}
             </button>
           </div>
-          <p className="agent-control-note">轮数只作为未来 Agent Run 的上限；当前操作不会启动模型或改写正式策略。</p>
-          {preflightError ? <p className="agent-preflight-error" role="alert">{preflightError}</p> : null}
+          <label className="agent-report-option">
+            <input
+              type="checkbox"
+              checked={includeTradingReports}
+              disabled={working !== null}
+              onChange={(event) => onIncludeTradingReportsChange(event.target.checked)}
+            />
+            <span>把已保存的 TradingAgents 报告纳入只读研究上下文</span>
+          </label>
+          <p className="agent-control-note">创建后先冻结 LIVE 数据与正式策略版本；只有你批准后，才会调用模型并进入固定 Judge 的 AutoQuant 实验。</p>
+          {error ? <p className="agent-preflight-error" role="alert">{error}</p> : null}
         </div>
       </header>
+
+      <section className="agent-run-console" aria-labelledby="agent-run-console-title">
+        <div className="agent-section-heading compact">
+          <div><span>真实运行</span><h2 id="agent-run-console-title">当前 Agent Run</h2></div>
+          <p>不显示推测百分比，只显示已持久化的节点、轮次和状态。</p>
+        </div>
+        {activeRun ? (
+          <div className="agent-run-console-grid">
+            <div className="agent-run-state">
+              <span className={`agent-run-badge state-${activeRun.state}`}>{RUN_STATE_LABELS[activeRun.state]}</span>
+              <strong>{activeRun.question}</strong>
+              <p>节点 {activeRun.current_node} · 已完成 {activeRun.completed_rounds} / {activeRun.max_rounds} 轮</p>
+              <dl>
+                <div><dt>LIVE 快照</dt><dd>{activeRun.context?.snapshot_id ?? "正在冻结"}</dd></div>
+                <div><dt>正式策略</dt><dd>{activeRun.context?.strategy_id ?? "正在绑定"}</dd></div>
+                <div><dt>Campaign</dt><dd>{activeRun.campaign_id ?? "尚未创建"}</dd></div>
+              </dl>
+              {activeRun.stop_reason ? <p className="agent-run-reason">{activeRun.stop_reason}</p> : null}
+              {activeRun.error ? <p className="agent-preflight-error" role="alert">{activeRun.error.message}</p> : null}
+              <div className="agent-run-actions">
+                {activeRun.state === "awaiting_approval" ? (
+                  <>
+                    <button type="button" disabled={working !== null} onClick={() => void onApprove()}>批准进入 AutoQuant 实验</button>
+                    <button type="button" className="secondary" disabled={working !== null} onClick={() => void onReject()}>拒绝本次研究</button>
+                  </>
+                ) : null}
+                {activeRun.state === "paused" ? <button type="button" disabled={working !== null} onClick={() => void onResume()}>继续运行</button> : null}
+                {activeRun.state === "queued" || activeRun.state === "running" ? (
+                  <button type="button" className="secondary" disabled={working !== null} onClick={() => void onCancel()}>取消任务</button>
+                ) : null}
+              </div>
+            </div>
+            <div className="agent-live-timeline" aria-label="Agent 运行轨迹">
+              {timeline.length ? (
+                <ol>
+                  {timeline.map((entry) => (
+                    <li key={entry.id}>
+                      <time dateTime={entry.occurred_at}>{formatDateTime(entry.occurred_at)}</time>
+                      <strong>{entry.title}</strong>
+                      <p>{entry.detail}</p>
+                    </li>
+                  ))}
+                </ol>
+              ) : <p className="agent-empty-copy">任务轨迹将在后端写入节点后出现。</p>}
+            </div>
+          </div>
+        ) : <p className="agent-empty-copy">尚未创建真实 Agent Run。</p>}
+      </section>
 
       <section className="agent-strategy-comparison" aria-label="正式策略与影子策略对比">
         <article className="agent-strategy-column agent-formal-strategy">
@@ -184,15 +304,15 @@ export function AgentResearchView({
           <header className="agent-strategy-header">
             <div>
               <span className="agent-strategy-kicker">影子候选</span>
-              <h2>尚无影子候选</h2>
+              <h2>{activeRun?.report?.shadow_strategy_id ?? "尚无影子候选"}</h2>
               <p><span className="agent-status-dot status-unavailable" aria-hidden="true" />不影响今日决策</p>
             </div>
           </header>
           <div className="agent-shadow-empty">
-            <strong>没有可用于比较的真实 Agent 结果</strong>
-            <p>系统尚未保存经过固定 Judge 验证的影子策略，因此不会展示候选收益、回撤、因子构成或持仓差异。</p>
+            <strong>{activeRun?.report ? "固定 Judge 已保存研究结论" : "没有可用于比较的真实 Agent 结果"}</strong>
+            <p>{activeRun?.report?.conclusion ?? "系统尚未保存经过固定 Judge 验证的影子策略，因此不会展示候选收益、回撤、因子构成或持仓差异。"}</p>
             <dl>
-              <div><dt>Agent Run</dt><dd>未创建</dd></div>
+              <div><dt>Agent Run</dt><dd>{activeRun?.id ?? "未创建"}</dd></div>
               <div><dt>最终留出集</dt><dd>未打开</dd></div>
               <div><dt>正式策略影响</dt><dd>无</dd></div>
             </dl>
@@ -204,6 +324,27 @@ export function AgentResearchView({
             </div>
           ) : null}
         </article>
+      </section>
+
+      <section className="agent-history-section" aria-labelledby="agent-history-title">
+        <div className="agent-section-heading compact">
+          <div><span>持久化记录</span><h2 id="agent-history-title">投研历史</h2></div>
+          <p>默认最近 20 条；打开历史不会重新运行模型。</p>
+        </div>
+        {history.length ? (
+          <ol className="agent-history-list">
+            {history.map((run) => (
+              <li key={run.id}>
+                <button type="button" onClick={() => void onSelectRun(run.id)}>
+                  <span>{RUN_STATE_LABELS[run.state]}</span>
+                  <strong>{run.question}</strong>
+                  <small>{run.completed_rounds} / {run.max_rounds} 轮 · {formatDateTime(run.updated_at)}</small>
+                </button>
+              </li>
+            ))}
+          </ol>
+        ) : <p className="agent-empty-copy">还没有已保存的真实研究任务。</p>}
+        {nextCursor ? <button type="button" className="agent-load-more" disabled={working !== null} onClick={() => void onLoadMore()}>加载更多</button> : null}
       </section>
 
       <section className="agent-gates-section" aria-labelledby="promotion-gates-title">

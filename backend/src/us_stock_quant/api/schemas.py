@@ -107,11 +107,116 @@ class RunAccepted(BaseModel):
     state: str = "queued"
 
 
+class StrictApiModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
 class ErrorBody(BaseModel):
     code: str
     message: str
     details: dict[str, Any] = Field(default_factory=dict)
     retryable: bool = False
+
+
+class QuantResearchCreateRequest(StrictApiModel):
+    question: str = Field(min_length=8, max_length=2000)
+    max_rounds: int = Field(default=8, ge=3, le=20)
+    include_trading_reports: bool = False
+
+    @field_validator("question")
+    @classmethod
+    def normalize_research_question(cls, value: str) -> str:
+        normalized = " ".join(value.split())
+        if len(normalized) < 8:
+            raise ValueError("research question is too short")
+        return normalized
+
+
+class QuantResearchApprovalRequest(StrictApiModel):
+    approved: bool
+    note: str | None = Field(default=None, max_length=500)
+
+    @field_validator("note")
+    @classmethod
+    def normalize_approval_note(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = " ".join(value.split())
+        if not normalized:
+            raise ValueError("approval note cannot be blank")
+        return normalized
+
+
+class QuantResearchAccepted(StrictApiModel):
+    run_id: str = Field(min_length=1, max_length=64)
+    state: Literal[
+        "queued",
+        "running",
+        "awaiting_approval",
+        "paused",
+        "stopped_early",
+        "succeeded",
+        "rejected",
+        "cancelled",
+        "failed",
+    ]
+
+
+class QuantResearchContextRead(StrictApiModel):
+    id: str
+    checksum: str
+    mode: Literal["live"]
+    snapshot_id: str
+    strategy_id: str
+    latest_session: str | None
+
+
+class QuantResearchRunRead(StrictApiModel):
+    id: str
+    mode: Literal["live"]
+    question: str
+    max_rounds: int = Field(ge=3, le=20)
+    include_trading_reports: bool
+    state: Literal[
+        "queued",
+        "running",
+        "awaiting_approval",
+        "paused",
+        "stopped_early",
+        "succeeded",
+        "rejected",
+        "cancelled",
+        "failed",
+    ]
+    current_node: str
+    completed_rounds: int = Field(ge=0, le=20)
+    campaign_id: str | None
+    stop_reason: str | None
+    context: QuantResearchContextRead | None
+    error: ErrorBody | None
+    report: dict[str, Any] | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class QuantResearchRunsResponse(StrictApiModel):
+    items: list[QuantResearchRunRead]
+    next_cursor: str | None
+
+
+class QuantResearchTimelineRead(StrictApiModel):
+    id: str
+    sequence: int = Field(ge=1)
+    node: str
+    state: str
+    title: str
+    detail: str
+    evidence: dict[str, Any]
+    occurred_at: datetime
+
+
+class QuantResearchTimelineResponse(StrictApiModel):
+    items: list[QuantResearchTimelineRead]
 
 
 class ErrorEnvelope(BaseModel):
@@ -169,10 +274,6 @@ class MarketAlertRead(BaseModel):
 
 class MarketAlertsResponse(BaseModel):
     alerts: list[MarketAlertRead]
-
-
-class StrictApiModel(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 class PortfolioImportPositionStatus(StrictApiModel):

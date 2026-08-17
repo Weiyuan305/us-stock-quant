@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -256,6 +257,55 @@ def test_result_rejects_invalid_json_and_unknown_ids(tmp_path: Path) -> None:
         service.result("ai-" + "b" * 32)
     with pytest.raises(AiResearchResultError, match="无效"):
         service.result("../../.env")
+
+
+def test_saved_reports_are_bounded_sanitized_and_newest_first(tmp_path: Path) -> None:
+    project_root, _ = make_project(tmp_path)
+    runtime_root = project_root / "runtime" / "tradingagents"
+    service = TradingAgentsService(project_root, runtime_root=runtime_root)
+    older_id = "ai-" + "1" * 32
+    newer_id = "ai-" + "2" * 32
+    for index, result_id in enumerate((older_id, newer_id), start=1):
+        result_file = runtime_root / "runs" / result_id / "result.json"
+        result_file.parent.mkdir(parents=True)
+        result_file.write_text(
+            json.dumps(
+                {
+                    "result_id": result_id,
+                    "ticker": "AAPL" if index == 1 else "NVDA",
+                    "analysis_date": f"2026-08-0{index}",
+                    "signal": "Overweight",
+                    "final_decision": f"Decision {index}",
+                    "sections": {"market_report": "must-not-be-copied-as-raw-sections"},
+                    "complete_report": ("A" if index == 1 else "B") * 30_000,
+                    "raw_response": "must-not-survive",
+                }
+            ),
+            encoding="utf-8",
+        )
+        timestamp = 1_700_000_000 + index
+        os.utime(result_file, (timestamp, timestamp))
+
+    malformed_id = "ai-" + "3" * 32
+    malformed = runtime_root / "runs" / malformed_id / "result.json"
+    malformed.parent.mkdir(parents=True)
+    malformed.write_text("not-json", encoding="utf-8")
+    os.utime(malformed, (1_700_000_003, 1_700_000_003))
+
+    reports = service.research_context_reports()
+
+    assert [item["result_id"] for item in reports] == [newer_id, older_id]
+    assert reports[0] == {
+        "result_id": newer_id,
+        "ticker": "NVDA",
+        "analysis_date": "2026-08-02",
+        "signal": "Overweight",
+        "final_decision": "Decision 2",
+        "report_excerpt": "B" * 24_000,
+        "report_truncated": True,
+    }
+    assert "raw_response" not in json.dumps(reports)
+    assert "must-not-be-copied-as-raw-sections" not in json.dumps(reports)
 
 
 def test_analyze_records_process_failure_without_exposing_stderr(tmp_path: Path) -> None:

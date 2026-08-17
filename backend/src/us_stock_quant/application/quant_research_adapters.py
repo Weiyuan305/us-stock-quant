@@ -1,0 +1,589 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import shlex
+import subprocess
+import sys
+from collections.abc import Callable
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
+from us_stock_quant.domain.models import DataMode
+
+MIN_COMMON_SESSIONS = 240
+MAX_ASSETS = 80
+MAX_CLI_BYTES = 4 * 1024 * 1024
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        sort_keys=True,
+        default=lambda item: item.isoformat() if isinstance(item, (date, datetime)) else str(item),
+    )
+
+
+def _checksum(value: object) -> str:
+    return hashlib.sha256(_canonical_json(value).encode()).hexdigest()
+
+
+def _file_checksum(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.write_text(_canonical_json(value) + "\n", encoding="utf-8")
+
+
+class NorthstarResearchContextExporter:
+    def __init__(
+        self,
+        runtime_root: Path,
+        *,
+        data: object,
+        research: object,
+        screenings: object,
+        portfolios: object,
+        trading_reports: Callable[[], list[dict[str, object]]] | None = None,
+    ) -> None:
+        self.runtime_root = runtime_root.resolve()
+        self.data = data
+        self.research = research
+        self.screenings = screenings
+        self.portfolios = portfolios
+        self.trading_reports = trading_reports
+
+    def freeze(
+        self,
+        run_id: str,
+        *,
+        question: str,
+        include_trading_reports: bool,
+    ) -> ResearchContextArtifact:
+        snapshot = self.data.active_snapshot(DataMode.LIVE)  # type: ignore[attr-defined]
+        if snapshot.mode is not DataMode.LIVE:
+            raise ValueError("quantitative research requires a LIVE snapshot")
+        manifest = self.data.manifest(DataMode.LIVE)  # type: ignore[attr-defined]
+        screening = self.screenings.latest(DataMode.LIVE)  # type: ignore[attr-defined]
+        strategy = self.research.strategy_evidence(DataMode.LIVE)  # type: ignore[attr-defined]
+        factors = self.research.factor_studies(DataMode.LIVE)  # type: ignore[attr-defined]
+        portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
+        trading_reports = (
+            self.trading_reports()
+            if include_trading_reports and self.trading_reports is not None
+            else []
+        )
+        frame = self.data.read_frame("bars", DataMode.LIVE).copy()  # type: ignore[attr-defined]
+        market = self.data.read_frame("market", DataMode.LIVE).copy()  # type: ignore[attr-defined]
+
+        frame["ticker"] = frame["ticker"].astype(str).str.upper()
+        screening_symbols = {
+            str(item["ticker"]).strip().upper()
+            for item in screening["rows"]
+            if isinstance(item, dict) and item.get("ticker")
+        } - {"SPY"}
+        required_market = {"session", "series", "value"}
+        if not required_market <= set(market.columns):
+            raise ValueError("LIVE research market data is missing required fields")
+        market["series"] = market["series"].astype(str).str.upper()
+        spy = market.loc[market["series"] == "SPY", ["session", "value"]].copy()
+        if spy.empty:
+            raise ValueError("LIVE research benchmark SPY is unavailable")
+        symbols = sorted(screening_symbols)
+        if not 5 <= len(symbols) <= MAX_ASSETS:
+            raise ValueError("LIVE research universe is outside the supported asset bound")
+
+        frame = frame.loc[frame["ticker"].isin(screening_symbols)].copy()
+        frame["session"] = pd.to_datetime(frame["session"]).dt.date
+        spy["session"] = pd.to_datetime(spy["session"]).dt.date
+        spy = spy.drop_duplicates("session", keep="last")
+        counts = frame.groupby("session")["ticker"].nunique()
+        prediction_sessions = set(counts[counts == len(screening_symbols)].index)
+        common_sessions = sorted(prediction_sessions.intersection(spy["session"]))
+        if len(common_sessions) < MIN_COMMON_SESSIONS:
+            raise ValueError("LIVE research history has fewer than 240 common sessions")
+        frame = frame.loc[frame["session"].isin(common_sessions)].copy()
+
+        context_root = self.runtime_root / "runs" / run_id / "context"
+        context_root.mkdir(parents=True, exist_ok=False)
+        ohlcv_root = context_root / "ohlcv"
+        ohlcv_root.mkdir()
+        assets: list[dict[str, str]] = []
+        file_records: list[dict[str, object]] = []
+        for symbol in symbols:
+            output = self._adjusted_asset_frame(frame.loc[frame["ticker"] == symbol])
+            path = ohlcv_root / f"{symbol}.csv"
+            output.to_csv(path, index=False, lineterminator="\n")
+            assets.append(
+                {
+                    "symbol": symbol,
+                    "venue": "US-COMPOSITE",
+                    "currency": "USD",
+                    "path": f"ohlcv/{symbol}.csv",
+                }
+            )
+            file_records.append(
+                {
+                    "path": f"ohlcv/{symbol}.csv",
+                    "rows": len(output),
+                    "bytes": path.stat().st_size,
+                    "sha256": _file_checksum(path),
+                }
+            )
+
+        benchmark_root = context_root / "benchmarks"
+        benchmark_root.mkdir()
+        benchmark = self._benchmark_close_frame(spy.loc[spy["session"].isin(common_sessions)])
+        benchmark_path = benchmark_root / "SPY.csv"
+        benchmark.to_csv(benchmark_path, index=False, lineterminator="\n")
+        file_records.append(
+            {
+                "path": "benchmarks/SPY.csv",
+                "rows": len(benchmark),
+                "bytes": benchmark_path.stat().st_size,
+                "sha256": _file_checksum(benchmark_path),
+            }
+        )
+
+        dataset = {
+            "schemaVersion": 1,
+            "kind": "autoquant-ohlcv-dataset-package",
+            "id": f"northstar-{snapshot.id}",
+            "version": str(snapshot.latest_session),
+            "assetClass": "equity",
+            "frequency": "1d",
+            "market": {
+                "clock": "session",
+                "calendar": "XNYS",
+                "timezone": "America/New_York",
+            },
+            "priceAdjustment": "split-and-dividend-adjusted",
+            "provider": {
+                "name": str(manifest.get("metadata", {}).get("provider", "northstar-live")),
+                "retrievedAt": None,
+                "sourceUri": None,
+                "terms": "Private Northstar LIVE research snapshot; local research use only.",
+            },
+            "assets": assets,
+        }
+        dataset_path = context_root / "dataset-package.json"
+        _write_json(dataset_path, dataset)
+        file_records.append(
+            {
+                "path": "dataset-package.json",
+                "rows": len(assets),
+                "bytes": dataset_path.stat().st_size,
+                "sha256": _file_checksum(dataset_path),
+            }
+        )
+
+        prediction_assets = symbols
+        request = {
+            "schemaVersion": 1,
+            "kind": "autoquant-research-request",
+            "title": "Northstar bounded factor research",
+            "question": question,
+            "decisionContext": (
+                "Evaluate a complementary factor for the current formal Northstar strategy; "
+                "research does not change formal decisions or create orders."
+            ),
+            "assets": [
+                {
+                    "symbol": symbol,
+                    "assetClass": "equity",
+                    "venue": "US-COMPOSITE",
+                    "positionRole": "long-only",
+                }
+                for symbol in symbols
+            ],
+            "direction": "long",
+            "factorPolicy": {
+                "claim": "decision-signal",
+                "knownStyle": None,
+                "outcome": "forward-return",
+                "predictionAssets": prediction_assets,
+            },
+            "horizon": "one to four weeks",
+            "hypotheses": [
+                "A causal price or volume factor may add information not captured by the "
+                "current formal price strategy."
+            ],
+            "constraints": [
+                "Use only the frozen LIVE context.",
+                "Do not change the universe, horizon, costs, Judge, or risk mandate.",
+                "Treat the frozen SPY close series as read-only formal-strategy context.",
+                "No live trading or order authority.",
+            ],
+            "deliverables": [
+                "Immutable factor experiments judged by AutoQuant",
+                "A bounded decision-support conclusion",
+            ],
+            "source": {
+                "system": "local",
+                "workspaceId": "northstar",
+                "sessionId": run_id,
+                "artifactPath": "context/manifest.json",
+                "artifactRevision": f"sha256:{manifest.get('checksum', snapshot.id)}",
+            },
+        }
+        request_path = context_root / "research-request.json"
+        _write_json(request_path, request)
+        file_records.append(
+            {
+                "path": "research-request.json",
+                "rows": 1,
+                "bytes": request_path.stat().st_size,
+                "sha256": _file_checksum(request_path),
+            }
+        )
+
+        context_without_checksum = {
+            "schema_version": 1,
+            "mode": "live",
+            "run_id": run_id,
+            "created_at": datetime.now(UTC).isoformat(),
+            "snapshot_id": snapshot.id,
+            "snapshot_checksum": str(manifest.get("checksum", "")),
+            "latest_session": str(snapshot.latest_session),
+            "screening_id": screening["id"],
+            "strategy_id": strategy["strategy"],
+            "strategy_status": strategy["status"],
+            "strategy_evidence": strategy,
+            "factor_studies": factors,
+            "portfolio": portfolio,
+            "include_trading_reports": include_trading_reports,
+            "trading_reports": trading_reports,
+            "question": question,
+            "market_data": {
+                "symbols": symbols,
+                "prediction_assets": prediction_assets,
+                "benchmark": "SPY",
+                "common_sessions": len(common_sessions),
+                "first_session": str(common_sessions[0]),
+                "last_session": str(common_sessions[-1]),
+                "price_adjustment": "split-and-dividend-adjusted",
+                "benchmark_source": "snapshot.market.SPY.adjusted_close",
+            },
+            "files": file_records,
+        }
+        context_checksum = _checksum(context_without_checksum)
+        context_manifest = json.loads(
+            _canonical_json({**context_without_checksum, "context_checksum": context_checksum})
+        )
+        manifest_path = context_root / "manifest.json"
+        _write_json(manifest_path, context_manifest)
+        return ResearchContextArtifact(
+            id=f"context-{context_checksum[:24]}",
+            checksum=context_checksum,
+            relative_path=f"runs/{run_id}/context/manifest.json",
+            manifest=context_manifest,
+        )
+
+    @staticmethod
+    def _adjusted_asset_frame(frame: pd.DataFrame) -> pd.DataFrame:
+        required = {"session", "open", "high", "low", "close", "adjusted_close", "volume"}
+        if not required <= set(frame.columns):
+            raise ValueError("LIVE bars are missing required adjusted OHLCV fields")
+        ordered = frame.sort_values("session", kind="stable").copy()
+        factor = ordered["adjusted_close"] / ordered["close"]
+        output = pd.DataFrame(
+            {
+                "date": ordered["session"].astype(str),
+                "open": ordered["open"] * factor,
+                "high": ordered["high"] * factor,
+                "low": ordered["low"] * factor,
+                "close": ordered["adjusted_close"],
+                "volume": ordered["volume"],
+            }
+        )
+        numeric = output[["open", "high", "low", "close", "volume"]]
+        if (
+            not numeric.map(lambda value: math.isfinite(float(value))).all().all()
+            or (numeric[["open", "high", "low", "close"]] <= 0).any().any()
+            or (numeric["volume"] < 0).any()
+        ):
+            raise ValueError("LIVE adjusted OHLCV contains invalid values")
+        if output["date"].duplicated().any():
+            raise ValueError("LIVE adjusted OHLCV contains duplicate sessions")
+        return output
+
+    @staticmethod
+    def _benchmark_close_frame(frame: pd.DataFrame) -> pd.DataFrame:
+        ordered = frame.sort_values("session", kind="stable").copy()
+        close = pd.to_numeric(ordered["value"], errors="coerce")
+        output = pd.DataFrame(
+            {
+                "date": ordered["session"].astype(str),
+                "close": close,
+            }
+        )
+        if output.empty or not close.map(math.isfinite).all() or close.le(0).any():
+            raise ValueError("LIVE research benchmark SPY contains invalid values")
+        if output["date"].duplicated().any():
+            raise ValueError("LIVE research benchmark SPY contains duplicate sessions")
+        return output
+
+
+Runner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+class AutoQuantHarness:
+    def __init__(
+        self,
+        project_root: Path,
+        runtime_root: Path,
+        *,
+        python_executable: Path | None = None,
+        runner: Runner = subprocess.run,
+        child_environment: Callable[[], dict[str, str]] | None = None,
+    ) -> None:
+        self.project_root = project_root.resolve()
+        self.runtime_root = runtime_root.resolve()
+        self.vendor_root = self.project_root / "third_party" / "autoquant-v2"
+        # Keep the virtual-environment launcher path. Resolving this symlink would
+        # execute the base interpreter without the project's installed packages.
+        self.python_executable = (python_executable or Path(sys.executable)).absolute()
+        self.runner = runner
+        self.child_environment = child_environment or (lambda: {})
+        self.researcher_script = (
+            self.project_root / "backend" / "scripts" / "autoquant_model_researcher.py"
+        )
+
+    def run(
+        self,
+        context: ResearchContextArtifact,
+        *,
+        question: str,
+        max_rounds: int,
+        run_id: str,
+    ) -> HarnessResult:
+        if not (self.vendor_root / "autoquant").is_dir():
+            raise RuntimeError("AutoQuant pinned source is unavailable")
+        context_root = (self.runtime_root / context.relative_path).parent
+        request_path = context_root / "research-request.json"
+        dataset_path = context_root / "dataset-package.json"
+        if not request_path.is_file() or not dataset_path.is_file():
+            raise RuntimeError("AutoQuant context package is incomplete")
+        workspace = context_root.parent / "autoquant-workspace"
+        self._run_cli("workspace", "init", str(workspace))
+        self._run_cli(
+            "project",
+            "intake",
+            str(workspace),
+            "northstar",
+            "--request",
+            str(request_path),
+            "--dataset",
+            str(dataset_path),
+            "--template",
+            "ohlcv-research-desk",
+        )
+        session_payload = self._run_cli(
+            "session",
+            "start",
+            str(workspace),
+            "--project",
+            "northstar",
+            "--study",
+            "ohlcv-factor-quality",
+        )
+        session_data = session_payload.get("data")
+        session = session_data.get("session") if isinstance(session_data, dict) else None
+        session_id = session.get("id") if isinstance(session, dict) else None
+        if type(session_id) is not str or not session_id.startswith("session-"):
+            raise RuntimeError("AutoQuant did not return a valid session")
+        agent_command = shlex.join(
+            [
+                str(self.python_executable),
+                str(self.researcher_script),
+                "--context-root",
+                str(context_root),
+            ]
+        )
+        campaign_payload = self._run_cli(
+            "research",
+            "run",
+            str(workspace),
+            "--project",
+            "northstar",
+            "--session",
+            session_id,
+            "--agent-command",
+            agent_command,
+            "--max-turns",
+            str(max_rounds),
+            "--max-wall-seconds",
+            "1800",
+            "--turn-timeout-seconds",
+            "240",
+            timeout=1900,
+        )
+        data = campaign_payload.get("data")
+        result = data.get("result") if isinstance(data, dict) else None
+        parsed = self._parse_campaign_result(result, max_rounds=max_rounds)
+        trials = self._read_trials(
+            workspace,
+            session_id=session_id,
+            campaign_id=parsed["id"],
+            experiment_ids=parsed["experiments"],
+        )
+        keeps = parsed["verdicts"]["KEEP"]
+        conclusion = (
+            f"AutoQuant completed {parsed['turnsCompleted']} bounded rounds. "
+            f"The fixed Judge kept {keeps} candidate(s), reverted "
+            f"{parsed['verdicts']['REVERT']}, and recorded "
+            f"{parsed['verdicts']['CRASH']} crash(es). Stop reason: {parsed['reason']}"
+        )
+        return HarnessResult(
+            campaign_id=parsed["id"],
+            status=parsed["status"],
+            reason=parsed["reason"],
+            rounds_completed=parsed["turnsCompleted"],
+            verdicts=parsed["verdicts"],
+            report={"conclusion": conclusion, "shadow_strategy_id": None},
+            trials=tuple(trials),
+        )
+
+    def _run_cli(self, *arguments: str, timeout: int = 300) -> dict[str, Any]:
+        command = [
+            str(self.python_executable),
+            "-m",
+            "autoquant.cli",
+            *arguments,
+            "--json",
+        ]
+        environment = {
+            key: value
+            for key, value in self.child_environment().items()
+            if type(key) is str and type(value) is str
+        }
+        environment.update(
+            {
+                "PYTHONPATH": str(self.vendor_root),
+                "PYTHONNOUSERSITE": "1",
+                "PYTHONUTF8": "1",
+            }
+        )
+        process = self.runner(
+            command,
+            cwd=str(self.project_root),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            shell=False,
+            env=environment,
+        )
+        if process.returncode != 0:
+            raise RuntimeError("AutoQuant command failed at a safe boundary")
+        if len(process.stdout.encode()) > MAX_CLI_BYTES:
+            raise RuntimeError("AutoQuant command output exceeded the safe bound")
+        try:
+            payload = json.loads(process.stdout)
+        except json.JSONDecodeError:
+            raise RuntimeError("AutoQuant command returned invalid JSON") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            raise RuntimeError("AutoQuant command returned an invalid envelope")
+        return payload
+
+    @staticmethod
+    def _parse_campaign_result(value: object, *, max_rounds: int) -> dict[str, Any]:
+        required = {
+            "id",
+            "status",
+            "reason",
+            "turnsCompleted",
+            "experiments",
+            "verdicts",
+        }
+        if not isinstance(value, dict) or not required <= set(value):
+            raise RuntimeError("AutoQuant campaign result is incomplete")
+        campaign_id = value["id"]
+        status = value["status"]
+        reason = value["reason"]
+        turns = value["turnsCompleted"]
+        experiments = value["experiments"]
+        verdicts = value["verdicts"]
+        valid = (
+            type(campaign_id) is str
+            and campaign_id.startswith("campaign-")
+            and status in {"stopped", "budget_exhausted"}
+            and type(reason) is str
+            and 0 < len(reason) <= 1000
+            and type(turns) is int
+            and 0 <= turns <= max_rounds
+            and isinstance(experiments, list)
+            and all(type(item) is str and item.startswith("exp-") for item in experiments)
+            and isinstance(verdicts, dict)
+            and set(verdicts) == {"KEEP", "REVERT", "CRASH"}
+            and all(type(item) is int and item >= 0 for item in verdicts.values())
+            and sum(verdicts.values()) == len(experiments)
+        )
+        if not valid:
+            raise RuntimeError("AutoQuant campaign result failed validation")
+        return {
+            "id": campaign_id,
+            "status": status,
+            "reason": reason,
+            "turnsCompleted": turns,
+            "experiments": experiments,
+            "verdicts": verdicts,
+        }
+
+    @staticmethod
+    def _read_trials(
+        workspace: Path,
+        *,
+        session_id: str,
+        campaign_id: str,
+        experiment_ids: list[str],
+    ) -> list[dict[str, Any]]:
+        campaign_root = (
+            workspace
+            / "projects"
+            / "northstar"
+            / "sessions"
+            / session_id
+            / "campaigns"
+            / campaign_id
+            / "turns"
+        )
+        trials: list[dict[str, Any]] = []
+        for index, experiment_id in enumerate(experiment_ids, start=1):
+            turn_root = campaign_root / f"turn-{index:04d}"
+            try:
+                response = json.loads((turn_root / "response.json").read_text())
+                result = json.loads((turn_root / "result.json").read_text())
+            except (OSError, json.JSONDecodeError):
+                raise RuntimeError("AutoQuant trial evidence is unreadable") from None
+            if (
+                not isinstance(response, dict)
+                or response.get("action") != "propose"
+                or type(response.get("hypothesis")) is not str
+                or not isinstance(result, dict)
+                or result.get("experimentId") != experiment_id
+                or result.get("verdict") not in {"KEEP", "REVERT", "CRASH"}
+            ):
+                raise RuntimeError("AutoQuant trial evidence failed validation")
+            trials.append(
+                {
+                    "round": index,
+                    "hypothesis": response["hypothesis"],
+                    "verdict": result["verdict"],
+                    "experiment_id": experiment_id,
+                }
+            )
+        return trials

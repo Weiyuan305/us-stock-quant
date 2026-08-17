@@ -73,6 +73,73 @@ class RunRequestORM(Base):
     request_json: Mapped[dict[str, Any]] = mapped_column(JSON)
 
 
+class QuantResearchRunORM(Base):
+    __tablename__ = "quant_research_runs"
+    __table_args__ = (
+        CheckConstraint("mode = 'live'", name="ck_quant_research_run_live_mode"),
+        CheckConstraint(
+            "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
+            "'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
+            name="ck_quant_research_run_state",
+        ),
+        CheckConstraint(
+            "max_rounds >= 3 AND max_rounds <= 20",
+            name="ck_quant_research_run_round_budget",
+        ),
+        CheckConstraint(
+            "completed_rounds >= 0 AND completed_rounds <= max_rounds",
+            name="ck_quant_research_run_completed_rounds",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), default="live", index=True)
+    question: Mapped[str] = mapped_column(String(2000))
+    max_rounds: Mapped[int] = mapped_column(Integer)
+    include_trading_reports: Mapped[bool] = mapped_column(Boolean, default=False)
+    state: Mapped[str] = mapped_column(String(24), index=True)
+    current_node: Mapped[str] = mapped_column(String(64))
+    completed_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    context_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    campaign_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    stop_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    report_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ResearchContextSnapshotORM(Base):
+    __tablename__ = "research_context_snapshots"
+    __table_args__ = (UniqueConstraint("run_id", name="uq_research_context_run"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="CASCADE"), index=True
+    )
+    checksum: Mapped[str] = mapped_column(String(64))
+    relative_path: Mapped[str] = mapped_column(Text)
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class QuantResearchTimelineORM(Base):
+    __tablename__ = "quant_research_timeline"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_quant_research_timeline_sequence"),
+        CheckConstraint("sequence >= 1", name="ck_quant_research_timeline_sequence"),
+    )
+    id: Mapped[str] = mapped_column(String(96), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="CASCADE"), index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    node: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(24))
+    title: Mapped[str] = mapped_column(String(200))
+    detail: Mapped[str] = mapped_column(String(1000))
+    evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class ScreeningORM(Base):
     __tablename__ = "screenings"
     __table_args__ = (

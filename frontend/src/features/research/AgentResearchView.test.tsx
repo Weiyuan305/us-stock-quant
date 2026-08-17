@@ -1,7 +1,12 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { BacktestSummary, StrategyEvidence } from "../../api/contracts";
+import type {
+  BacktestSummary,
+  QuantResearchRun,
+  QuantResearchTimelineItem,
+  StrategyEvidence,
+} from "../../api/contracts";
 import { AgentResearchView } from "./AgentResearchView";
 import { buildAgentResearchModel } from "./agentResearchModel";
 
@@ -60,16 +65,72 @@ const model = buildAgentResearchModel({
   ],
 });
 
+const awaitingRun: QuantResearchRun = {
+  id: "quant-run-1",
+  mode: "live",
+  question: "Improve holdout quality without increasing drawdown.",
+  max_rounds: 8,
+  include_trading_reports: true,
+  state: "awaiting_approval",
+  current_node: "approval",
+  completed_rounds: 0,
+  campaign_id: null,
+  stop_reason: null,
+  context: {
+    id: "context-1",
+    checksum: "context-checksum",
+    mode: "live",
+    snapshot_id: "live-snapshot-current",
+    strategy_id: "price-baseline-v2",
+    latest_session: "2026-08-13",
+  },
+  error: null,
+  report: null,
+  created_at: "2026-08-14T01:00:00Z",
+  updated_at: "2026-08-14T01:01:00Z",
+};
+
+const timeline: QuantResearchTimelineItem[] = [{
+  id: "timeline-1",
+  sequence: 1,
+  node: "freeze_context",
+  state: "running",
+  title: "LIVE research context frozen",
+  detail: "The run is bound to one immutable market snapshot.",
+  evidence: {},
+  occurred_at: "2026-08-14T01:00:30Z",
+}];
+
+function viewProps() {
+  return {
+    model,
+    question: "Improve holdout quality without increasing drawdown.",
+    maxRounds: 8,
+    includeTradingReports: true,
+    working: null,
+    error: null,
+    activeRun: null,
+    timeline: [],
+    history: [],
+    nextCursor: null,
+    onQuestionChange: vi.fn(),
+    onMaxRoundsChange: vi.fn(),
+    onIncludeTradingReportsChange: vi.fn(),
+    onStart: vi.fn(),
+    onApprove: vi.fn(),
+    onReject: vi.fn(),
+    onResume: vi.fn(),
+    onCancel: vi.fn(),
+    onSelectRun: vi.fn(),
+    onLoadMore: vi.fn(),
+  };
+}
+
 describe("AgentResearchView", () => {
   it("shows real formal metrics and an honest missing-shadow state", () => {
     render(
       <AgentResearchView
-        model={model}
-        maxRounds={8}
-        working={false}
-        preflightError={null}
-        onMaxRoundsChange={vi.fn()}
-        onRunPreflight={vi.fn()}
+        {...viewProps()}
       />,
     );
 
@@ -86,12 +147,7 @@ describe("AgentResearchView", () => {
   it("renders every gate without upgrading unavailable evidence", () => {
     render(
       <AgentResearchView
-        model={model}
-        maxRounds={8}
-        working={false}
-        preflightError={null}
-        onMaxRoundsChange={vi.fn()}
-        onRunPreflight={vi.fn()}
+        {...viewProps()}
       />,
     );
 
@@ -102,51 +158,71 @@ describe("AgentResearchView", () => {
     expect(screen.getAllByText("已通过")).toHaveLength(3);
   });
 
-  it("lets the user choose the research-round cap and run the real preflight", async () => {
+  it("starts a real Agent run with the bounded question and round cap", async () => {
     const user = userEvent.setup();
-    const onMaxRoundsChange = vi.fn();
-    const onRunPreflight = vi.fn(async () => undefined);
+    const props = viewProps();
     render(
       <AgentResearchView
-        model={model}
-        maxRounds={8}
-        working={false}
-        preflightError={null}
-        onMaxRoundsChange={onMaxRoundsChange}
-        onRunPreflight={onRunPreflight}
+        {...props}
       />,
     );
 
     await user.selectOptions(screen.getByLabelText("最大研究轮数"), "12");
-    expect(onMaxRoundsChange).toHaveBeenCalledWith(12);
-    await user.click(screen.getByRole("button", { name: "运行研究前置检查" }));
-    expect(onRunPreflight).toHaveBeenCalledTimes(1);
+    expect(props.onMaxRoundsChange).toHaveBeenCalledWith(12);
+    await user.click(screen.getByRole("button", { name: "开始真实 Agent 研究" }));
+    expect(props.onStart).toHaveBeenCalledTimes(1);
+  });
+
+  it("shows the durable approval state, frozen LIVE context, and real timeline", async () => {
+    const user = userEvent.setup();
+    const props = viewProps();
+    render(<AgentResearchView {...props} activeRun={awaitingRun} timeline={timeline} />);
+
+    expect(screen.getByText("等待人工批准")).toBeInTheDocument();
+    expect(screen.getAllByText("live-snapshot-current")).not.toHaveLength(0);
+    expect(screen.getByText("LIVE research context frozen")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "批准进入 AutoQuant 实验" }));
+    expect(props.onApprove).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "拒绝本次研究" }));
+    expect(props.onReject).toHaveBeenCalledTimes(1);
   });
 
   it("shows working and safe failure states without inventing progress", () => {
+    const props = viewProps();
     const { rerender } = render(
       <AgentResearchView
-        model={model}
-        maxRounds={8}
-        working
-        preflightError={null}
-        onMaxRoundsChange={vi.fn()}
-        onRunPreflight={vi.fn()}
+        {...props}
+        working="create"
       />,
     );
-    expect(screen.getByRole("button", { name: "检查中…" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "正在冻结 LIVE 数据…" })).toBeDisabled();
     expect(screen.queryByText(/% 完成/)).not.toBeInTheDocument();
 
     rerender(
       <AgentResearchView
-        model={model}
-        maxRounds={8}
-        working={false}
-        preflightError="真实研究前置检查失败，请重试。"
-        onMaxRoundsChange={vi.fn()}
-        onRunPreflight={vi.fn()}
+        {...props}
+        error="真实 Agent 研究启动失败，请检查 LIVE 数据。"
       />,
     );
-    expect(screen.getByRole("alert")).toHaveTextContent("真实研究前置检查失败，请重试。");
+    expect(screen.getByRole("alert")).toHaveTextContent("真实 Agent 研究启动失败，请检查 LIVE 数据。");
+  });
+
+  it("renders recent durable runs and exposes load more without fake records", async () => {
+    const user = userEvent.setup();
+    const props = viewProps();
+    render(
+      <AgentResearchView
+        {...props}
+        activeRun={awaitingRun}
+        history={[awaitingRun]}
+        nextCursor="next-page"
+      />,
+    );
+
+    expect(screen.getByRole("heading", { name: "投研历史" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Improve holdout quality/ }));
+    expect(props.onSelectRun).toHaveBeenCalledWith("quant-run-1");
+    await user.click(screen.getByRole("button", { name: "加载更多" }));
+    expect(props.onLoadMore).toHaveBeenCalledTimes(1);
   });
 });

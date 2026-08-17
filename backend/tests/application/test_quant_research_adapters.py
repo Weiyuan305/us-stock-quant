@@ -1,0 +1,386 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+from us_stock_quant.application.quant_research_adapters import (
+    AutoQuantHarness,
+    NorthstarResearchContextExporter,
+)
+from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+
+
+def bars() -> pd.DataFrame:
+    sessions = pd.bdate_range("2024-01-02", periods=260)
+    rows: list[dict[str, object]] = []
+    for offset, ticker in enumerate(("AAPL", "AMD", "MSFT", "NVDA", "COST", "SPY")):
+        close = 100 + offset * 10 + np.arange(len(sessions), dtype=float) * (0.1 + offset * 0.01)
+        for index, session in enumerate(sessions):
+            rows.append(
+                {
+                    "session": session.date(),
+                    "ticker": ticker,
+                    "open": close[index] * 0.999,
+                    "high": close[index] * 1.005,
+                    "low": close[index] * 0.995,
+                    "close": close[index],
+                    "adjusted_close": close[index],
+                    "volume": 1_000_000 + offset * 10_000 + index,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+class Data:
+    def active_snapshot(self, mode: DataMode) -> SnapshotRef:
+        assert mode is DataMode.LIVE
+        return SnapshotRef("live-snapshot-1", mode, date(2024, 12, 30), DataState.FRESH)
+
+    def manifest(self, mode: DataMode) -> dict[str, object]:
+        assert mode is DataMode.LIVE
+        return {
+            "snapshot_id": "live-snapshot-1",
+            "checksum": "snapshot-checksum",
+            "metadata": {
+                "provider": "northstar-live-cascade",
+                "historical_universe_state": "available",
+            },
+        }
+
+    def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+        assert mode is DataMode.LIVE
+        frame = bars()
+        if kind == "bars":
+            return frame.loc[frame["ticker"] != "SPY"].copy()
+        if kind == "market":
+            return (
+                frame.loc[frame["ticker"] == "SPY", ["session", "adjusted_close"]]
+                .rename(columns={"adjusted_close": "value"})
+                .assign(series="SPY")
+            )
+        raise AssertionError(kind)
+
+
+class Research:
+    def strategy_evidence(self, mode: DataMode) -> dict[str, object]:
+        assert mode is DataMode.LIVE
+        return {
+            "strategy": "price-baseline-v2",
+            "mode": "live",
+            "status": "research_only",
+            "backtest_id": "backtest-1",
+            "snapshot_id": "live-snapshot-1",
+            "checks": [{"code": "holdout", "state": "passed", "message": "ready"}],
+            "limitations": [],
+            "created_at": datetime(2024, 12, 31, tzinfo=UTC),
+        }
+
+    def factor_studies(self, mode: DataMode) -> list[dict[str, object]]:
+        assert mode is DataMode.LIVE
+        return []
+
+
+class Screenings:
+    def latest(self, mode: DataMode) -> dict[str, object]:
+        assert mode is DataMode.LIVE
+        return {
+            "id": "screening-1",
+            "rows": [
+                {"ticker": ticker, "rank": index + 1}
+                for index, ticker in enumerate(("AAPL", "AMD", "MSFT", "NVDA", "COST"))
+            ],
+        }
+
+
+class Portfolios:
+    def default(self, mode: DataMode) -> dict[str, object] | None:
+        assert mode is DataMode.LIVE
+        return {
+            "id": "portfolio-1",
+            "cash_balance_usd": 1200.0,
+            "positions": [{"ticker": "AAPL", "shares": 2.0, "cost_basis": 180.0}],
+        }
+
+
+def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Path) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+        trading_reports=lambda: [
+            {
+                "result_id": "ai-" + "1" * 32,
+                "ticker": "AAPL",
+                "analysis_date": "2026-08-01",
+                "signal": "Underweight",
+                "final_decision": "Keep position size constrained.",
+                "report_excerpt": "Saved TradingAgents evidence.",
+                "report_truncated": False,
+            }
+        ],
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-1",
+        question="Find a robust complementary factor.",
+        include_trading_reports=True,
+    )
+
+    root = tmp_path / "runs" / "quant-run-1" / "context"
+    manifest = json.loads((root / "manifest.json").read_text())
+    package = json.loads((root / "dataset-package.json").read_text())
+    request = json.loads((root / "research-request.json").read_text())
+    assert artifact.manifest == manifest
+    assert artifact.checksum == manifest["context_checksum"]
+    assert manifest["mode"] == "live"
+    assert manifest["snapshot_id"] == "live-snapshot-1"
+    assert manifest["strategy_id"] == "price-baseline-v2"
+    assert manifest["include_trading_reports"] is True
+    assert manifest["trading_reports"][0]["result_id"] == "ai-" + "1" * 32
+    assert manifest["trading_reports"][0]["report_excerpt"] == ("Saved TradingAgents evidence.")
+    assert manifest["market_data"]["common_sessions"] == 260
+    assert manifest["market_data"]["benchmark_source"] == "snapshot.market.SPY.adjusted_close"
+    assert [item["symbol"] for item in package["assets"]] == [
+        "AAPL",
+        "AMD",
+        "COST",
+        "MSFT",
+        "NVDA",
+    ]
+    assert request["factorPolicy"]["predictionAssets"] == [
+        "AAPL",
+        "AMD",
+        "COST",
+        "MSFT",
+        "NVDA",
+    ]
+    assert "benchmarkPolicy" not in request
+    assert (root / "ohlcv" / "AAPL.csv").is_file()
+    assert pd.read_csv(root / "benchmarks" / "SPY.csv").columns.tolist() == ["date", "close"]
+    assert pd.read_csv(root / "ohlcv" / "AAPL.csv").columns.tolist() == [
+        "date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+    ]
+    assert "demo" not in json.dumps(manifest).lower()
+
+
+def test_context_export_fails_closed_when_common_history_is_insufficient(tmp_path: Path) -> None:
+    class ShortData(Data):
+        def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+            frame = super().read_frame(kind, mode)
+            return (
+                frame.groupby("ticker", sort=False).head(100) if kind == "bars" else frame.head(100)
+            )
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=ShortData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    try:
+        exporter.freeze(
+            "quant-run-short",
+            question="Find a robust complementary factor.",
+            include_trading_reports=False,
+        )
+    except ValueError as error:
+        assert str(error) == "LIVE research history has fewer than 240 common sessions"
+    else:
+        raise AssertionError("insufficient LIVE history must fail closed")
+
+
+@dataclass
+class Completed:
+    stdout: str
+    stderr: str = ""
+    returncode: int = 0
+
+
+def test_autoquant_harness_uses_same_interpreter_and_parses_fixed_judge_evidence(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "project"
+    vendor_root = project_root / "third_party" / "autoquant-v2"
+    vendor_root.mkdir(parents=True)
+    (vendor_root / "autoquant").mkdir()
+    context_root = tmp_path / "quant" / "runs" / "quant-run-1" / "context"
+    context_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (context_root / name).write_text("{}\n")
+    calls: list[dict[str, object]] = []
+
+    def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append({"command": command, **kwargs})
+        if "session" in command and "start" in command:
+            return Completed(json.dumps({"data": {"session": {"id": "session-1"}}}))
+        if "research" in command and "run" in command:
+            session_root = (
+                context_root.parent
+                / "autoquant-workspace"
+                / "projects"
+                / "northstar"
+                / "sessions"
+                / "session-1"
+                / "campaigns"
+                / "campaign-1"
+                / "turns"
+                / "turn-0001"
+            )
+            session_root.mkdir(parents=True)
+            (session_root / "response.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "action": "propose",
+                        "strategy": "volatility-normalized momentum",
+                        "hypothesis": "Normalize momentum by realized volatility.",
+                        "expected_effect": "Reduce drawdown concentration.",
+                    }
+                )
+            )
+            (session_root / "result.json").write_text(
+                json.dumps({"experimentId": "exp-0001", "verdict": "KEEP"})
+            )
+            return Completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "result": {
+                                "id": "campaign-1",
+                                "status": "stopped",
+                                "reason": "Scientific stop",
+                                "turnsCompleted": 1,
+                                "experiments": ["exp-0001"],
+                                "verdicts": {"KEEP": 1, "REVERT": 0, "CRASH": 0},
+                            }
+                        }
+                    }
+                )
+            )
+        return Completed(json.dumps({"data": {"id": "ok"}}))
+
+    harness = AutoQuantHarness(
+        project_root,
+        tmp_path / "quant",
+        python_executable=Path("/same/python3.12"),
+        runner=runner,
+        child_environment=lambda: {
+            "PATH": "/usr/bin",
+            "OPENAI_COMPATIBLE_API_KEY": "not-logged",
+            "TRADINGAGENTS_LLM_PROVIDER": "openai",
+            "TRADINGAGENTS_QUICK_THINK_LLM": "model-1",
+            "TRADINGAGENTS_LLM_BACKEND_URL": "https://llm.example/v1",
+        },
+    )
+    context = SimpleNamespace(
+        id="context-1",
+        checksum="a" * 64,
+        relative_path="runs/quant-run-1/context/manifest.json",
+        manifest={"mode": "live", "snapshot_id": "live-1"},
+    )
+
+    result = harness.run(
+        context,  # type: ignore[arg-type]
+        question="Find one factor.",
+        max_rounds=8,
+        run_id="quant-run-1",
+    )
+
+    assert result.campaign_id == "campaign-1"
+    assert result.rounds_completed == 1
+    assert result.trials[0]["verdict"] == "KEEP"
+    assert result.trials[0]["hypothesis"] == "Normalize momentum by realized volatility."
+    assert all(call["command"][0] == "/same/python3.12" for call in calls)  # type: ignore[index]
+    assert all(call["shell"] is False for call in calls)
+    assert all("not-logged" not in str(call["command"]) for call in calls)
+
+
+def test_pinned_autoquant_runs_one_offline_fixed_judge_round(tmp_path: Path) -> None:
+    project_root = Path(__file__).resolve().parents[3]
+    runtime_root = tmp_path / "quant"
+    exporter = NorthstarResearchContextExporter(
+        runtime_root,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    artifact = exporter.freeze(
+        "quant-run-vendor-smoke",
+        question="Test one deterministic complementary factor.",
+        include_trading_reports=False,
+    )
+    researcher = tmp_path / "offline_researcher.py"
+    researcher.write_text(
+        """\
+import json
+import os
+from pathlib import Path
+
+candidate = Path(os.environ["AUTOQUANT_WORKTREE"], "factors", "candidate.py")
+candidate.write_text(
+    "from __future__ import annotations\\n\\n"
+    "import pandas as pd\\n\\n\\n"
+    "def compute_factor(panel: pd.DataFrame) -> pd.Series:\\n"
+    "    return panel.groupby('asset', sort=False)['close'].pct_change(20, fill_method=None)\\n",
+    encoding="utf-8",
+)
+print(json.dumps({
+    "schema_version": 1,
+    "action": "propose",
+    "strategy": "momentum(lookback=20)",
+    "hypothesis": "Test a deterministic twenty-session momentum recipe.",
+    "expected_effect": "Measure whether holdout ranking quality improves.",
+}))
+""",
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+
+    def checked_runner(command, **kwargs):  # type: ignore[no-untyped-def]
+        process = subprocess.run(command, **kwargs)
+        if process.returncode != 0:
+            raise AssertionError(process.stderr or process.stdout)
+        return process
+
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        python_executable=Path(__import__("sys").executable),
+        child_environment=lambda: {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(home),
+        },
+        runner=checked_runner,
+    )
+    harness.researcher_script = researcher
+
+    result = harness.run(
+        artifact,
+        question="Test one deterministic complementary factor.",
+        max_rounds=1,
+        run_id="quant-run-vendor-smoke",
+    )
+
+    assert result.status == "budget_exhausted"
+    assert result.rounds_completed == 1
+    assert len(result.trials) == 1
+    assert result.trials[0]["verdict"] in {"KEEP", "REVERT", "CRASH"}

@@ -102,6 +102,76 @@ export interface Run {
   error?: ErrorBody | null;
 }
 
+export type QuantResearchRunState =
+  | "queued"
+  | "running"
+  | "awaiting_approval"
+  | "paused"
+  | "stopped_early"
+  | "succeeded"
+  | "rejected"
+  | "cancelled"
+  | "failed";
+
+export interface QuantResearchAccepted {
+  run_id: string;
+  state: QuantResearchRunState;
+}
+
+export interface QuantResearchCreateInput {
+  question: string;
+  max_rounds: number;
+  include_trading_reports: boolean;
+}
+
+export interface QuantResearchContext {
+  id: string;
+  checksum: string;
+  mode: "live";
+  snapshot_id: string;
+  strategy_id: string;
+  latest_session: string | null;
+}
+
+export interface QuantResearchReport {
+  conclusion: string;
+  shadow_strategy_id: string | null;
+}
+
+export interface QuantResearchRun {
+  id: string;
+  mode: "live";
+  question: string;
+  max_rounds: number;
+  include_trading_reports: boolean;
+  state: QuantResearchRunState;
+  current_node: string;
+  completed_rounds: number;
+  campaign_id: string | null;
+  stop_reason: string | null;
+  context: QuantResearchContext | null;
+  error: ErrorBody | null;
+  report: QuantResearchReport | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface QuantResearchHistoryPage {
+  items: QuantResearchRun[];
+  next_cursor: string | null;
+}
+
+export interface QuantResearchTimelineItem {
+  id: string;
+  sequence: number;
+  node: string;
+  state: string;
+  title: string;
+  detail: string;
+  evidence: Record<string, unknown>;
+  occurred_at: string;
+}
+
 export interface AiResearchStatus {
   source_installed: boolean;
   environment_ready: boolean;

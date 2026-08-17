@@ -177,6 +177,123 @@ function jsonResponse(payload: unknown, status = 200) {
 }
 
 describe("ApiClient", () => {
+  it("creates and reads a strict LIVE quantitative research run", async () => {
+    const run = {
+      id: "quant-run-1",
+      mode: "live",
+      question: "Improve holdout quality without increasing drawdown.",
+      max_rounds: 8,
+      include_trading_reports: true,
+      state: "awaiting_approval",
+      current_node: "approval",
+      completed_rounds: 0,
+      campaign_id: null,
+      stop_reason: null,
+      context: {
+        id: "context-1",
+        checksum: "checksum-1",
+        mode: "live",
+        snapshot_id: "live-snapshot-1",
+        strategy_id: "price-baseline-v2",
+        latest_session: "2026-08-13",
+        raw_payload: "must-not-survive",
+      },
+      error: null,
+      report: null,
+      created_at: "2026-08-14T01:00:00Z",
+      updated_at: "2026-08-14T01:01:00Z",
+      secret: "must-not-survive",
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ run_id: "quant-run-1", state: "running" }, 202))
+      .mockResolvedValueOnce(jsonResponse(run))
+      .mockResolvedValueOnce(jsonResponse({ items: [run], next_cursor: "next cursor" }))
+      .mockResolvedValueOnce(jsonResponse({
+        items: [{
+          id: "timeline-1",
+          sequence: 1,
+          node: "freeze_context",
+          state: "running",
+          title: "LIVE research context frozen",
+          detail: "The run is bound to one immutable market snapshot.",
+          evidence: { context_id: "context-1", api_key: "must-not-survive" },
+          occurred_at: "2026-08-14T01:00:30Z",
+          raw_payload: "must-not-survive",
+        }],
+      }));
+    const client = new ApiClient("", fetcher);
+
+    expect(await client.createQuantResearchRun({
+      question: run.question,
+      max_rounds: 8,
+      include_trading_reports: true,
+    })).toEqual({ run_id: "quant-run-1", state: "running" });
+    const decodedRun = await client.quantResearchRun("quant-run-1");
+    expect(decodedRun).toMatchObject({
+      id: "quant-run-1",
+      mode: "live",
+      state: "awaiting_approval",
+      context: { id: "context-1", snapshot_id: "live-snapshot-1" },
+    });
+    expect(JSON.stringify(decodedRun)).not.toMatch(/raw_payload|api_key|secret/i);
+    expect((await client.quantResearchRuns(20, "next cursor")).next_cursor).toBe("next cursor");
+    const timeline = await client.quantResearchTimeline("quant-run-1");
+    expect(timeline.items[0]).toMatchObject({
+      node: "freeze_context",
+      evidence: {},
+    });
+
+    expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
+      "/api/v1/quant-research/runs",
+      "/api/v1/quant-research/runs/quant-run-1",
+      "/api/v1/quant-research/runs?limit=20&cursor=next+cursor",
+      "/api/v1/quant-research/runs/quant-run-1/timeline",
+    ]);
+    expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({
+      question: run.question,
+      max_rounds: 8,
+      include_trading_reports: true,
+    });
+  });
+
+  it("sends explicit approval, resume, cancel, and reads the bounded report", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({ run_id: "quant-run-1", state: "running" }, 202))
+      .mockResolvedValueOnce(jsonResponse({ run_id: "quant-run-1", state: "queued" }, 202))
+      .mockResolvedValueOnce(jsonResponse({ run_id: "quant-run-1", state: "cancelled" }, 202))
+      .mockResolvedValueOnce(jsonResponse({
+        conclusion: "The candidate improved the fixed Judge score.",
+        shadow_strategy_id: "shadow-1",
+        raw_payload: "must-not-survive",
+      }));
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.approveQuantResearchRun("quant/run", true, "Proceed")).resolves.toEqual({
+      run_id: "quant-run-1",
+      state: "running",
+    });
+    await expect(client.resumeQuantResearchRun("quant/run")).resolves.toEqual({
+      run_id: "quant-run-1",
+      state: "queued",
+    });
+    await expect(client.cancelQuantResearchRun("quant/run")).resolves.toEqual({
+      run_id: "quant-run-1",
+      state: "cancelled",
+    });
+    await expect(client.quantResearchReport("quant/run")).resolves.toEqual({
+      conclusion: "The candidate improved the fixed Judge score.",
+      shadow_strategy_id: "shadow-1",
+    });
+    expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
+      "/api/v1/quant-research/runs/quant%2Frun/approve",
+      "/api/v1/quant-research/runs/quant%2Frun/resume",
+      "/api/v1/quant-research/runs/quant%2Frun/cancel",
+      "/api/v1/quant-research/runs/quant%2Frun/report",
+    ]);
+  });
+
   it("strictly decodes strategy evidence without retaining extra fields", async () => {
     const payload = {
       strategy: "price-baseline-v2",

@@ -27,6 +27,8 @@ IMMUTABLE_TABLES = (
     "holding_bars",
     "holding_fundamentals",
     "holding_factor_snapshots",
+    "research_context_snapshots",
+    "quant_research_timeline",
 )
 
 _NEWS_UNIVERSE_TABLE = "news_universe_snapshots"

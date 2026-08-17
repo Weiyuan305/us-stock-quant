@@ -1,5 +1,7 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useApi } from "../../app/ApiProvider";
+import { ApiError } from "../../api/client";
+import type { QuantResearchRun, QuantResearchTimelineItem } from "../../api/contracts";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
 import { useRemote } from "../../api/useRemote";
 import { AgentResearchView } from "./AgentResearchView";
@@ -8,6 +10,10 @@ import { ExperimentLedger } from "./ExperimentLedger";
 import { FactorLab } from "./FactorLab";
 import { SignalJournal } from "./SignalJournal";
 import { StrategyEvidencePanel } from "./StrategyEvidencePanel";
+
+const DEFAULT_AGENT_QUESTION = "在冻结的 LIVE 数据与固定风险约束下，寻找能够改善样本外表现、且不提高最大回撤的可解释因子组合。";
+
+const POLLED_AGENT_STATES = new Set<QuantResearchRun["state"]>(["queued", "running"]);
 
 export function ResearchPage() {
   const api = useApi();
@@ -40,9 +46,62 @@ export function ResearchPage() {
   }, [api]);
   const remote = useRemote(load, [load]);
   const [activeView, setActiveView] = useState<"agent" | "records">("agent");
+  const [question, setQuestion] = useState(DEFAULT_AGENT_QUESTION);
   const [maxRounds, setMaxRounds] = useState(8);
-  const [preflightError, setPreflightError] = useState<string | null>(null);
+  const [includeTradingReports, setIncludeTradingReports] = useState(true);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [activeRun, setActiveRun] = useState<QuantResearchRun | null>(null);
+  const [timeline, setTimeline] = useState<QuantResearchTimelineItem[]>([]);
+  const [history, setHistory] = useState<QuantResearchRun[]>([]);
+  const [nextHistoryCursor, setNextHistoryCursor] = useState<string | null>(null);
   const [working, setWorking] = useState<string | null>(null);
+
+  const upsertHistory = useCallback((run: QuantResearchRun) => {
+    setHistory((current) => [run, ...current.filter((item) => item.id !== run.id)]);
+  }, []);
+
+  const refreshAgentRun = useCallback(async (runId: string, signal?: AbortSignal) => {
+    const [run, runTimeline] = await Promise.all([
+      api.quantResearchRun(runId, signal),
+      api.quantResearchTimeline(runId, signal),
+    ]);
+    if (signal?.aborted) return;
+    setActiveRun(run);
+    setTimeline(runTimeline.items);
+    upsertHistory(run);
+  }, [api, upsertHistory]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.quantResearchRuns(20, undefined, controller.signal).then((page) => {
+      if (controller.signal.aborted) return;
+      setHistory(page.items);
+      setNextHistoryCursor(page.next_cursor);
+      const current = page.items.find((run) => (
+        run.state === "queued" || run.state === "running" || run.state === "awaiting_approval" || run.state === "paused"
+      ));
+      if (current) void refreshAgentRun(current.id, controller.signal);
+    }).catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      setAgentError(error instanceof ApiError ? error.message : "投研历史暂时无法读取。正式策略未受影响。");
+    });
+    return () => controller.abort();
+  }, [api, refreshAgentRun]);
+
+  useEffect(() => {
+    if (!activeRun || !POLLED_AGENT_STATES.has(activeRun.state)) return undefined;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void refreshAgentRun(activeRun.id, controller.signal).catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        setAgentError(error instanceof ApiError ? error.message : "Agent 任务状态暂时无法更新，请稍后重试。");
+      });
+    }, 1000);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeRun, refreshAgentRun]);
   const run = async (kind: "signals" | "experiment" | "factor" | "backtest") => {
     setWorking(kind);
     try {
@@ -53,15 +112,94 @@ export function ResearchPage() {
       remote.reload();
     } finally { setWorking(null); }
   };
-  const runPreflight = async () => {
-    setWorking("preflight");
-    setPreflightError(null);
+  const startAgentResearch = async () => {
+    setWorking("create");
+    setAgentError(null);
     try {
-      await api.createBacktest();
-      await api.createFactorStudy("momentum");
-      remote.reload();
-    } catch {
-      setPreflightError("真实研究前置检查未完成，请检查数据源状态后重试。");
+      const accepted = await api.createQuantResearchRun({
+        question,
+        max_rounds: maxRounds,
+        include_trading_reports: includeTradingReports,
+      });
+      await refreshAgentRun(accepted.run_id);
+    } catch (error) {
+      setAgentError(error instanceof ApiError ? error.message : "真实 Agent 研究启动失败，请检查 LIVE 数据与模型配置后重试。");
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const decideAgentResearch = async (approved: boolean) => {
+    if (!activeRun) return;
+    setWorking(approved ? "approve" : "reject");
+    setAgentError(null);
+    try {
+      await api.approveQuantResearchRun(
+        activeRun.id,
+        approved,
+        approved ? "Approved from the research observatory." : "Rejected from the research observatory.",
+      );
+      await refreshAgentRun(activeRun.id);
+    } catch (error) {
+      setAgentError(error instanceof ApiError ? error.message : "Agent 审批没有完成，请重试。");
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const resumeAgentResearch = async () => {
+    if (!activeRun) return;
+    setWorking("resume");
+    setAgentError(null);
+    try {
+      await api.resumeQuantResearchRun(activeRun.id);
+      await refreshAgentRun(activeRun.id);
+    } catch (error) {
+      setAgentError(error instanceof ApiError ? error.message : "Agent 任务恢复失败，请重试。");
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const cancelAgentResearch = async () => {
+    if (!activeRun) return;
+    setWorking("cancel");
+    setAgentError(null);
+    try {
+      await api.cancelQuantResearchRun(activeRun.id);
+      await refreshAgentRun(activeRun.id);
+    } catch (error) {
+      setAgentError(error instanceof ApiError ? error.message : "Agent 任务取消失败，请重试。");
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const selectAgentRun = async (runId: string) => {
+    setWorking("history");
+    setAgentError(null);
+    try {
+      await refreshAgentRun(runId);
+    } catch (error) {
+      setAgentError(error instanceof ApiError ? error.message : "投研记录暂时无法读取。");
+    } finally {
+      setWorking(null);
+    }
+  };
+
+  const loadMoreAgentRuns = async () => {
+    if (!nextHistoryCursor) return;
+    setWorking("history");
+    setAgentError(null);
+    try {
+      const page = await api.quantResearchRuns(20, nextHistoryCursor);
+      setHistory((current) => {
+        const known = new Set(current.map((run) => run.id));
+        return [...current, ...page.items.filter((run) => !known.has(run.id))];
+      });
+      setNextHistoryCursor(page.next_cursor);
+    } catch (error) {
+      setAgentError(error instanceof ApiError ? error.message : "更多投研记录暂时无法读取。");
     } finally {
       setWorking(null);
     }
@@ -100,11 +238,25 @@ export function ResearchPage() {
         <div id="agent-research-panel" role="tabpanel" aria-labelledby="agent-research-tab">
           <AgentResearchView
             model={data.observatory}
+            question={question}
             maxRounds={maxRounds}
-            working={working === "preflight"}
-            preflightError={preflightError}
+            includeTradingReports={includeTradingReports}
+            working={working}
+            error={agentError}
+            activeRun={activeRun}
+            timeline={timeline}
+            history={history}
+            nextCursor={nextHistoryCursor}
+            onQuestionChange={setQuestion}
             onMaxRoundsChange={setMaxRounds}
-            onRunPreflight={runPreflight}
+            onIncludeTradingReportsChange={setIncludeTradingReports}
+            onStart={startAgentResearch}
+            onApprove={() => decideAgentResearch(true)}
+            onReject={() => decideAgentResearch(false)}
+            onResume={resumeAgentResearch}
+            onCancel={cancelAgentResearch}
+            onSelectRun={selectAgentRun}
+            onLoadMore={loadMoreAgentRuns}
           />
         </div>
       ) : (

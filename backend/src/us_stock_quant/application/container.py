@@ -19,6 +19,11 @@ from us_stock_quant.application.news_scheduler import NewsIncrementalScheduler, 
 from us_stock_quant.application.news_service import NewsService
 from us_stock_quant.application.news_universe import NewsUniverseService
 from us_stock_quant.application.provider_health import ProviderHealthService
+from us_stock_quant.application.quant_research import QuantResearchService
+from us_stock_quant.application.quant_research_adapters import (
+    AutoQuantHarness,
+    NorthstarResearchContextExporter,
+)
 from us_stock_quant.application.quote_hub import QuoteHub
 from us_stock_quant.application.run_manager import RunManager
 from us_stock_quant.application.services import (
@@ -90,6 +95,7 @@ class Container:
         portfolios: PortfolioService,
         backtests: BacktestService,
         research: ResearchService,
+        quant_research: QuantResearchService,
         ai_research: TradingAgentsService,
         runs: RunManager,
         settings: ProviderSettings,
@@ -116,6 +122,7 @@ class Container:
         self.portfolios = portfolios
         self.backtests = backtests
         self.research = research
+        self.quant_research = quant_research
         self.ai_research = ai_research
         self.runs = runs
         self.settings = settings
@@ -340,6 +347,29 @@ class Container:
             background_enabled=settings.news_background_enabled,
             stream_provider=alpaca_news,
         )
+        research = ResearchService(database, data, screenings, backtests)
+        ai_research = ai_research_service or TradingAgentsService(root)
+        trading_reports = getattr(ai_research, "research_context_reports", lambda: [])
+        model_environment = getattr(ai_research, "isolated_model_environment", lambda: {})
+        quant_research_root = runtime_path / "quant-research"
+        quant_research = QuantResearchService(
+            database,
+            quant_research_root,
+            exporter=NorthstarResearchContextExporter(
+                quant_research_root,
+                data=data,
+                research=research,
+                screenings=screenings,
+                portfolios=portfolios,
+                trading_reports=trading_reports,
+            ),
+            harness=AutoQuantHarness(
+                root,
+                quant_research_root,
+                child_environment=model_environment,
+            ),
+            inline=inline_runs,
+        )
         return cls(
             database=database,
             data=data,
@@ -349,8 +379,9 @@ class Container:
             stocks=StockService(data, screenings),
             portfolios=portfolios,
             backtests=backtests,
-            research=ResearchService(database, data, screenings, backtests),
-            ai_research=ai_research_service or TradingAgentsService(root),
+            research=research,
+            quant_research=quant_research,
+            ai_research=ai_research,
             runs=runs,
             settings=settings,
             quote_hub=quote_hub,
@@ -369,7 +400,7 @@ class Container:
         )
 
     def recover_startup(self) -> int:
-        return self.holding_sync.recover_interrupted()
+        return self.holding_sync.recover_interrupted() + self.quant_research.recover_interrupted()
 
     def unit_of_work(self) -> UnitOfWork:
         return UnitOfWork(self.database)
@@ -387,6 +418,10 @@ class Container:
                     failures.append(error)
         try:
             self.runs.shutdown()
+        except BaseException as error:
+            failures.append(error)
+        try:
+            self.quant_research.close()
         except BaseException as error:
             failures.append(error)
         try:
