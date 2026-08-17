@@ -28,7 +28,7 @@ from us_stock_quant.domain.research_protocol import (
     canonical_strategy_content_checksum,
     canonical_strategy_id,
 )
-from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.domain.signals import canonical_checksum, canonical_json
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     BASELINE_CONTENT_CHECKSUM,
@@ -1291,6 +1291,24 @@ def _activation_semantics(record: StrategyActivationRecord) -> tuple[object, ...
     )
 
 
+def _rejection_semantics(record: BacktestRejectionRecord) -> tuple[object, ...]:
+    return (
+        record.signal_session,
+        record.execution_session,
+        record.ticker,
+        record.action,
+        record.requested_shares,
+        record.reason_code,
+        canonical_json(_thaw_json(record.details_json)),
+    )
+
+
+def _ordered_rejection_semantics(
+    rejections: Sequence[BacktestRejectionRecord],
+) -> tuple[tuple[object, ...], ...]:
+    return tuple(sorted(_rejection_semantics(record) for record in rejections))
+
+
 def _factor_version_from_row(row: FactorVersionORM) -> FactorVersionRecord:
     return FactorVersionRecord(
         id=row.id,
@@ -1741,7 +1759,7 @@ class BacktestRepository:
         rejection_map = {} if rejections is None else dict(rejections)
         if set(rejection_map) - {record.id for record in ordered}:
             raise ValueError("promotion rejection mapping contains an unknown scenario")
-        existing = self._resolve_promotion_scenario_set(first.backtest_id, ordered)
+        existing = self._resolve_promotion_scenario_set(first.backtest_id, ordered, rejection_map)
         if existing is not None:
             return existing
         try:
@@ -1749,7 +1767,9 @@ class BacktestRepository:
                 for record in sorted(ordered, key=lambda item: item.scenario):
                     self._add_scenario(record, rejection_map.get(record.id, ()))
         except IntegrityError as error:
-            existing = self._resolve_promotion_scenario_set(first.backtest_id, ordered)
+            existing = self._resolve_promotion_scenario_set(
+                first.backtest_id, ordered, rejection_map
+            )
             if existing is not None:
                 return existing
             raise _conflict("promotion scenario set", first.backtest_id) from error
@@ -1759,6 +1779,7 @@ class BacktestRepository:
         self,
         backtest_id: str,
         proposed: tuple[BacktestScenarioRecord, ...],
+        proposed_rejections: Mapping[str, Sequence[BacktestRejectionRecord]],
     ) -> tuple[BacktestScenarioRecord, ...] | None:
         rows = tuple(
             self.session.scalars(
@@ -1782,6 +1803,22 @@ class BacktestRepository:
             for scenario in expected
         ):
             raise _conflict("promotion scenario set", backtest_id)
+        stored_rejections: defaultdict[str, list[BacktestRejectionRecord]] = defaultdict(list)
+        for row in self.session.scalars(
+            select(BacktestRejectionORM).where(
+                BacktestRejectionORM.scenario_id.in_(tuple(record.id for record in stored.values()))
+            )
+        ):
+            stored_rejections[row.scenario_id].append(_rejection_from_row(row))
+        for scenario in expected:
+            proposed_record = proposed_by_scenario[scenario]
+            proposed_children = tuple(proposed_rejections.get(proposed_record.id, ()))
+            if any(item.scenario_id != proposed_record.id for item in proposed_children):
+                raise ValueError("backtest rejection does not match its scenario")
+            if _ordered_rejection_semantics(
+                stored_rejections[stored[scenario].id]
+            ) != _ordered_rejection_semantics(proposed_children):
+                raise _conflict("promotion scenario set", backtest_id)
         return tuple(stored[scenario] for scenario in _PROMOTION_SCENARIOS)
 
     def _add_scenario(

@@ -792,6 +792,98 @@ def test_promotion_aggregate_is_idempotent_by_canonical_set_not_submission_metad
         unit.commit()
 
 
+def test_promotion_aggregate_retries_require_the_exact_rejection_child_sets(
+    database: Database,
+) -> None:
+    _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
+    records = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
+    stored_rejection = dataclasses.replace(
+        _rejection_record(rejection_id="stored-rejection", ticker="AAPL", offset=0),
+        scenario_id=records[0].id,
+    )
+    with ResearchUnitOfWork(database) as unit:
+        unit.backtests.add_promotion_scenarios(records, {records[0].id: (stored_rejection,)})
+        unit.commit()
+
+    retry = tuple(
+        dataclasses.replace(
+            record,
+            id=f"retry-{record.scenario}",
+            created_at=NOW + timedelta(seconds=1),
+        )
+        for record in records
+    )
+    equivalent_rejection = dataclasses.replace(
+        stored_rejection,
+        id="retry-rejection",
+        scenario_id=retry[0].id,
+        created_at=NOW + timedelta(seconds=2),
+    )
+    changed_rejections = (
+        dataclasses.replace(equivalent_rejection, signal_session=date(2026, 8, 11)),
+        dataclasses.replace(equivalent_rejection, execution_session=date(2026, 8, 14)),
+        dataclasses.replace(equivalent_rejection, ticker="MSFT"),
+        dataclasses.replace(equivalent_rejection, action="sell"),
+        dataclasses.replace(equivalent_rejection, requested_shares=11.0),
+        dataclasses.replace(
+            equivalent_rejection,
+            details_json={
+                "maximum_adv_participation": 0.05,
+                "requested_adv_participation": 0.07,
+            },
+        ),
+        dataclasses.replace(
+            equivalent_rejection,
+            reason_code="missing_execution_price",
+            details_json={"price_field": "open"},
+        ),
+    )
+    extra_rejection = dataclasses.replace(
+        equivalent_rejection,
+        id="extra-rejection",
+        ticker="MSFT",
+    )
+    with ResearchUnitOfWork(database) as unit:
+        resolved = unit.backtests.add_promotion_scenarios(
+            retry, {retry[0].id: (equivalent_rejection,)}
+        )
+        assert tuple(item.id for item in resolved) == tuple(item.id for item in records)
+        for proposed_rejections in (
+            {},
+            *({retry[0].id: (rejection,)} for rejection in changed_rejections),
+            {retry[0].id: (equivalent_rejection, extra_rejection)},
+        ):
+            with pytest.raises(ImmutableRecordConflictError, match="promotion scenario set"):
+                unit.backtests.add_promotion_scenarios(retry, proposed_rejections)
+        unit.commit()
+
+
+def test_promotion_aggregate_rejects_a_new_rejection_on_an_empty_retry(
+    database: Database,
+) -> None:
+    _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
+    records = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
+    with ResearchUnitOfWork(database) as unit:
+        unit.backtests.add_promotion_scenarios(records)
+        unit.commit()
+
+    retry = tuple(dataclasses.replace(record, id=f"retry-{record.scenario}") for record in records)
+    unexpected_rejection = dataclasses.replace(
+        _rejection_record(rejection_id="unexpected-rejection", ticker="AAPL", offset=0),
+        scenario_id=retry[0].id,
+    )
+    with ResearchUnitOfWork(database) as unit:
+        with pytest.raises(ImmutableRecordConflictError, match="promotion scenario set"):
+            unit.backtests.add_promotion_scenarios(retry, {retry[0].id: (unexpected_rejection,)})
+        unit.commit()
+
+
 def test_promotion_aggregate_rolls_back_all_new_rows_on_late_conflict(database: Database) -> None:
     _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
     scenarios = tuple(
