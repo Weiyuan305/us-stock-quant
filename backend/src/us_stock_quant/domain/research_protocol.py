@@ -368,6 +368,108 @@ _FACTOR_GATE_BY_CODE = MappingProxyType(
     {definition.code: definition for definition in FACTOR_GATE_REGISTRY_V1}
 )
 _HISTORY_GATE_CODES = frozenset(_FACTOR_GATE_FIELDS[:6])
+_JUDGE_EVIDENCE_KEYS = frozenset(
+    {
+        "existing_factor_registry_checksum",
+        "trial_registry_checksum",
+        "oos",
+        "holdout",
+        "ablation",
+    }
+)
+_HOLDOUT_EVIDENCE_KEYS = frozenset(
+    {
+        "session_count",
+        "sessions_checksum",
+        "available_at",
+        "neutralized_rank_ic",
+        "turnover",
+        "evidence_checksum",
+    }
+    | {
+        f"{metric}_{horizon}d"
+        for metric in (
+            "pearson_ic",
+            "rank_ic",
+            "icir",
+            "direction_hit_rate",
+            "quintile_spread",
+        )
+        for horizon in (1, 5, 20, 60)
+    }
+)
+_ABLATION_EVIDENCE_KEYS = frozenset(
+    {
+        "baseline_gross_sharpe",
+        "baseline_net_sharpe",
+        "combined_gross_sharpe",
+        "combined_net_sharpe",
+        "combined_turnover",
+        "combined_cost",
+    }
+)
+
+
+def _validate_judge_evidence(value: object) -> Mapping[str, object]:
+    if not isinstance(value, Mapping) or set(value) != _JUDGE_EVIDENCE_KEYS:
+        raise ValueError("evaluation Judge evidence must match its exact schema")
+    _require_checksum(
+        value["existing_factor_registry_checksum"],  # type: ignore[arg-type]
+        field="existing factor registry checksum",
+    )
+    _require_checksum(
+        value["trial_registry_checksum"],  # type: ignore[arg-type]
+        field="trial registry checksum",
+    )
+    oos = value["oos"]
+    holdout = value["holdout"]
+    ablation = value["ablation"]
+    if oos is None or holdout is None or ablation is None:
+        if any(item is not None for item in (oos, holdout, ablation)):
+            raise ValueError("evaluation Judge evidence namespaces must share one authority")
+        return value
+    if not isinstance(oos, Mapping) or set(oos) != {"session_count", "sessions_checksum"}:
+        raise ValueError("evaluation OOS evidence must match its exact schema")
+    if _require_integer(oos["session_count"], field="OOS session count") <= 0:
+        raise ValueError("OOS session count must be positive")
+    _require_checksum(oos["sessions_checksum"], field="OOS sessions checksum")  # type: ignore[arg-type]
+    if not isinstance(holdout, Mapping) or set(holdout) != _HOLDOUT_EVIDENCE_KEYS:
+        raise ValueError("evaluation holdout evidence must match its exact schema")
+    if _require_integer(holdout["session_count"], field="holdout session count") != 252:
+        raise ValueError("holdout evidence must contain exactly 252 sessions")
+    _require_checksum(holdout["sessions_checksum"], field="holdout sessions checksum")  # type: ignore[arg-type]
+    for key in _HOLDOUT_EVIDENCE_KEYS - {
+        "session_count",
+        "sessions_checksum",
+        "available_at",
+        "evidence_checksum",
+    }:
+        metric = holdout[key]
+        if metric is not None:
+            _require_finite(metric, field=f"holdout metric {key}")
+    available_at = holdout["available_at"]
+    if not isinstance(available_at, str):
+        raise ValueError("holdout evidence available_at must be an aware timestamp")
+    try:
+        parsed_available_at = datetime.fromisoformat(available_at)
+    except ValueError as error:
+        raise ValueError("holdout evidence available_at must be an aware timestamp") from error
+    if parsed_available_at.tzinfo is None or parsed_available_at.utcoffset() is None:
+        raise ValueError("holdout evidence available_at must be an aware timestamp")
+    holdout_checksum = _require_checksum(
+        holdout["evidence_checksum"],
+        field="holdout evidence checksum",  # type: ignore[arg-type]
+    )
+    if holdout_checksum != canonical_checksum(
+        {key: item for key, item in holdout.items() if key != "evidence_checksum"}
+    ):
+        raise ValueError("holdout evidence checksum is stale")
+    if not isinstance(ablation, Mapping) or set(ablation) != _ABLATION_EVIDENCE_KEYS:
+        raise ValueError("evaluation ablation evidence must match its exact schema")
+    for key, metric in ablation.items():
+        if metric is not None:
+            _require_finite(metric, field=f"ablation metric {key}")
+    return value
 
 
 def _gate_passes(definition: FactorGateDefinition, actual: float | int) -> bool:
@@ -611,7 +713,7 @@ def _evaluation_payload(
         "context_snapshot_id": context_snapshot_id,
         "data_manifest_checksum": data_manifest_checksum,
         "judge_policy_version": judge_policy_version,
-        "metrics": dict(metrics),
+        "metrics": _thaw_json(metrics),
         "gates": [
             {
                 "code": gate.code,
@@ -659,9 +761,13 @@ class FactorEvaluation:
             raise ValueError("evaluation verdict is invalid")
         if not isinstance(self.metrics, Mapping):
             raise ValueError("evaluation metrics must be an object")
-        if set(self.metrics) != set(_FACTOR_GATE_FIELDS) | {
+        base_metric_fields = set(_FACTOR_GATE_FIELDS) | {
             "source_dependencies",
             "optional_source_dependencies",
+        }
+        if set(self.metrics) not in {
+            frozenset(base_metric_fields),
+            frozenset(base_metric_fields | {"judge_evidence"}),
         }:
             raise ValueError("evaluation metrics must match the exact factor gate allowlist")
         source_values = self.metrics["source_dependencies"]
@@ -686,6 +792,11 @@ class FactorEvaluation:
             "source_dependencies": sources,
             "optional_source_dependencies": tuple(source.value for source in optional_sources),
         }
+        if "judge_evidence" in self.metrics:
+            judge_evidence = _validate_judge_evidence(self.metrics["judge_evidence"])
+            frozen_metrics["judge_evidence"] = _freeze_json(
+                judge_evidence, field="evaluation Judge evidence"
+            )
         for code in _FACTOR_GATE_FIELDS:
             value = self.metrics[code]
             if value is None:

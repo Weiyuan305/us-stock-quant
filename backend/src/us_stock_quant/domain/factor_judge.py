@@ -1,12 +1,12 @@
 """Deterministic, offline factor promotion statistics.
 
 The Deflated Sharpe Ratio follows Bailey and Lopez de Prado's normal
-approximation.  For ``N`` trials, the expected maximum Sharpe is estimated
-from the Euler-Mascheroni weighted normal quantiles.  The observed Sharpe is
-then standardized with its finite-sample variance, skewness, and Pearson
-kurtosis before applying the standard normal CDF.  ``trial_count`` is an exact
-positive integer and enters only through the non-decreasing multiple-testing
-penalty; no random simulation is used.
+approximation.  For the exact immutable trial registry, the expected maximum
+Sharpe is estimated from the registry's OOS Sharpe dispersion and the
+Euler-Mascheroni weighted normal quantiles.  The observed non-overlapping
+horizon return Sharpe is standardized with effective sample size, skewness,
+and Pearson kurtosis before applying the standard normal CDF.  No random
+simulation or request-provided trial count is used.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from datetime import UTC, date, datetime
 from statistics import NormalDist
 from types import MappingProxyType
 
+import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
@@ -37,6 +38,223 @@ from us_stock_quant.domain.signals import canonical_checksum
 
 _HORIZONS = (1, 5, 20, 60)
 _EULER_MASCHERONI = 0.5772156649015329
+_METRIC_CACHE: dict[tuple[str, str, str, str], FactorMetricResult] = {}
+
+
+def _checksum(value: str, *, field: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError(f"{field} must be a canonical SHA-256 checksum")
+    return value
+
+
+def _finite(value: object, *, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} must be finite")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError(f"{field} must be finite")
+    return result
+
+
+@dataclass(frozen=True, slots=True)
+class ExistingFactorEvidence:
+    factor_version_id: str
+    direction: int
+    weight: float | None
+    aligned_values: tuple[tuple[date, str, float], ...]
+    aligned_series_checksum: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.factor_version_id, str) or not self.factor_version_id.strip():
+            raise ValueError("existing factor version id must be non-blank")
+        if type(self.direction) is not int or self.direction not in {-1, 1}:
+            raise ValueError("existing factor direction must be -1 or 1")
+        weight = (
+            None if self.weight is None else _finite(self.weight, field="existing factor weight")
+        )
+        if weight is not None and weight <= 0:
+            raise ValueError("existing factor weight must be positive")
+        rows = tuple(self.aligned_values)
+        normalized: list[tuple[date, str, float]] = []
+        for session, ticker, value in rows:
+            if type(session) is not date or not isinstance(ticker, str) or not ticker.strip():
+                raise ValueError("existing factor aligned key is invalid")
+            normalized.append((session, ticker, _finite(value, field="existing factor value")))
+        materialized = tuple(normalized)
+        keys = tuple((session, ticker) for session, ticker, _ in materialized)
+        if tuple(sorted(set(keys))) != keys:
+            raise ValueError("existing factor aligned keys must be complete and canonical")
+        expected = canonical_checksum(
+            {
+                "factor_version_id": self.factor_version_id,
+                "direction": self.direction,
+                "weight": weight,
+                "aligned_values": [
+                    [session.isoformat(), ticker, value] for session, ticker, value in materialized
+                ],
+            }
+        )
+        if self.aligned_series_checksum != expected:
+            raise ValueError("existing factor aligned series checksum is stale")
+        object.__setattr__(self, "weight", weight)
+        object.__setattr__(self, "aligned_values", materialized)
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        factor_version_id: str,
+        direction: int,
+        aligned_values: Sequence[tuple[date, str, float]],
+        weight: float | None = None,
+    ) -> ExistingFactorEvidence:
+        rows = tuple(
+            (session, ticker, _finite(value, field="existing factor value"))
+            for session, ticker, value in aligned_values
+        )
+        normalized_weight = (
+            None if weight is None else _finite(weight, field="existing factor weight")
+        )
+        checksum = canonical_checksum(
+            {
+                "factor_version_id": factor_version_id,
+                "direction": direction,
+                "weight": normalized_weight,
+                "aligned_values": [
+                    [session.isoformat(), ticker, value] for session, ticker, value in rows
+                ],
+            }
+        )
+        return cls(factor_version_id, direction, normalized_weight, rows, checksum)
+
+
+@dataclass(frozen=True, slots=True)
+class ExistingFactorRegistryEvidence:
+    full_key_grid: tuple[tuple[date, str], ...]
+    factors: tuple[ExistingFactorEvidence, ...]
+    registry_checksum: str
+
+    def __post_init__(self) -> None:
+        keys = tuple(self.full_key_grid)
+        if tuple(sorted(set(keys))) != keys or any(
+            type(session) is not date or not isinstance(ticker, str) or not ticker.strip()
+            for session, ticker in keys
+        ):
+            raise ValueError("existing factor full key grid must be canonical")
+        factors = tuple(self.factors)
+        ids = tuple(item.factor_version_id for item in factors)
+        if tuple(sorted(ids)) != ids or len(ids) != len(set(ids)):
+            raise ValueError("existing factor registry ids must be unique and canonical")
+        for factor in factors:
+            factor_keys = tuple((session, ticker) for session, ticker, _ in factor.aligned_values)
+            if factor_keys != keys:
+                raise ValueError("existing factor registry must cover the complete OOS key grid")
+        supplied_weights = tuple(factor.weight for factor in factors)
+        if any(weight is not None for weight in supplied_weights) and any(
+            weight is None for weight in supplied_weights
+        ):
+            raise ValueError("existing factor registry weights must be all fixed or all omitted")
+        payload = {
+            "full_key_grid": [[session.isoformat(), ticker] for session, ticker in keys],
+            "factors": [
+                {
+                    "factor_version_id": factor.factor_version_id,
+                    "direction": factor.direction,
+                    "weight": factor.weight,
+                    "aligned_series_checksum": factor.aligned_series_checksum,
+                }
+                for factor in factors
+            ],
+        }
+        if self.registry_checksum != canonical_checksum(payload):
+            raise ValueError("existing factor registry checksum is stale")
+        object.__setattr__(self, "full_key_grid", keys)
+        object.__setattr__(self, "factors", factors)
+
+    @classmethod
+    def create(
+        cls,
+        full_key_grid: Sequence[tuple[date, str]],
+        factors: Sequence[ExistingFactorEvidence],
+    ) -> ExistingFactorRegistryEvidence:
+        keys = tuple(full_key_grid)
+        ordered = tuple(factors)
+        payload = {
+            "full_key_grid": [[session.isoformat(), ticker] for session, ticker in keys],
+            "factors": [
+                {
+                    "factor_version_id": factor.factor_version_id,
+                    "direction": factor.direction,
+                    "weight": factor.weight,
+                    "aligned_series_checksum": factor.aligned_series_checksum,
+                }
+                for factor in ordered
+            ],
+        }
+        return cls(keys, ordered, canonical_checksum(payload))
+
+    @classmethod
+    def empty(cls, full_key_grid: Sequence[tuple[date, str]]) -> ExistingFactorRegistryEvidence:
+        return cls.create(full_key_grid, ())
+
+
+@dataclass(frozen=True, slots=True)
+class TrialEvidence:
+    trial_id: str
+    oos_sharpe: float
+    evaluation_checksum: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.trial_id, str) or not self.trial_id.strip():
+            raise ValueError("trial id must be non-blank")
+        object.__setattr__(self, "oos_sharpe", _finite(self.oos_sharpe, field="trial OOS Sharpe"))
+        _checksum(self.evaluation_checksum, field="trial evaluation checksum")
+
+    @classmethod
+    def create(cls, *, trial_id: str, oos_sharpe: float, evaluation_checksum: str) -> TrialEvidence:
+        return cls(trial_id, oos_sharpe, evaluation_checksum)
+
+
+@dataclass(frozen=True, slots=True)
+class TrialRegistryEvidence:
+    trials: tuple[TrialEvidence, ...]
+    registry_checksum: str
+
+    def __post_init__(self) -> None:
+        trials = tuple(self.trials)
+        if not trials:
+            raise ValueError("trial registry must contain the current candidate")
+        ids = tuple(item.trial_id for item in trials)
+        if len(ids) != len(set(ids)):
+            raise ValueError("trial registry ids must be unique")
+        payload = [
+            {
+                "trial_id": trial.trial_id,
+                "oos_sharpe": trial.oos_sharpe,
+                "evaluation_checksum": trial.evaluation_checksum,
+            }
+            for trial in trials
+        ]
+        if self.registry_checksum != canonical_checksum(payload):
+            raise ValueError("trial registry checksum is stale")
+        object.__setattr__(self, "trials", trials)
+
+    @classmethod
+    def create(cls, trials: Sequence[TrialEvidence]) -> TrialRegistryEvidence:
+        ordered = tuple(trials)
+        payload = [
+            {
+                "trial_id": trial.trial_id,
+                "oos_sharpe": trial.oos_sharpe,
+                "evaluation_checksum": trial.evaluation_checksum,
+            }
+            for trial in ordered
+        ]
+        return cls(ordered, canonical_checksum(payload))
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +279,12 @@ class FactorMetricResult:
     turnover: float | None
     coverage: Mapping[str, float | int | None]
     deflated_sharpe_probability: float | None
+    oos_sessions: tuple[date, ...]
+    holdout_metrics: Mapping[str, object]
+    existing_factor_registry_checksum: str
+    trial_registry_checksum: str
+    ablation_evidence: Mapping[str, float | None]
+    evidence_available_at: datetime
 
     def __post_init__(self) -> None:
         for field in (
@@ -70,8 +294,11 @@ class FactorMetricResult:
             "direction_hit_rate",
             "quintile_spreads",
             "coverage",
+            "holdout_metrics",
+            "ablation_evidence",
         ):
             object.__setattr__(self, field, MappingProxyType(dict(getattr(self, field))))
+        object.__setattr__(self, "oos_sessions", tuple(self.oos_sessions))
 
 
 def _exact_positive_integer(value: object, *, field: str) -> int:
@@ -96,10 +323,19 @@ def purged_walk_forward(
     if isinstance(embargo, bool) or not isinstance(embargo, int) or embargo < 0:
         raise ValueError("embargo must be a nonnegative integer")
     ordered = tuple(sessions)
+    if purge < horizon:
+        raise ValueError("purge must be at least the horizon")
     if any(type(session) is not date for session in ordered):
         raise ValueError("sessions must contain dates")
     if tuple(sorted(set(ordered))) != ordered:
         raise ValueError("sessions must be unique and strictly ordered")
+    if ordered:
+        calendar = xcals.get_calendar("XNYS")
+        expected = tuple(
+            timestamp.date() for timestamp in calendar.sessions_in_range(ordered[0], ordered[-1])
+        )
+        if expected != ordered:
+            raise ValueError("sessions must be an exact contiguous XNYS session axis")
     initial_training = max(horizon + purge, len(ordered) // (folds + 1))
     validation_count = len(ordered) - initial_training - folds * embargo
     if validation_count < folds:
@@ -276,47 +512,53 @@ def _correlation(left: pd.Series, right: pd.Series) -> float | None:
     return value if math.isfinite(value) else None
 
 
-def _stable_rank(frame: pd.DataFrame, column: str) -> pd.Series:
-    ordered = frame.sort_values("ticker", kind="stable")
-    return _numeric(ordered[column]).rank(method="first", na_option="keep")
-
-
 def _session_statistic(frame: pd.DataFrame, return_column: str, *, rank: bool) -> pd.Series:
-    values: list[tuple[date, float]] = []
-    for session, group in frame.groupby("session", sort=True):
-        ordered = group.sort_values("ticker", kind="stable")
-        if _numeric(ordered["factor_value"]).nunique() < 2:
-            continue
-        left = _stable_rank(ordered, "factor_value") if rank else ordered["factor_value"]
-        right = _stable_rank(ordered, return_column) if rank else ordered[return_column]
-        statistic = _correlation(left.reset_index(drop=True), right.reset_index(drop=True))
-        if statistic is not None:
-            values.append((session, statistic))
-    return pd.Series(dict(values), dtype=float).sort_index()
+    usable = frame[["session", "ticker", "factor_value", return_column]].copy()
+    usable["left"] = _numeric(usable.pop("factor_value"))
+    usable["right"] = _numeric(usable.pop(return_column))
+    usable = usable.dropna(subset=["left", "right"])
+    if usable.empty:
+        return pd.Series(dtype=float)
+    grouped = usable.groupby("session", sort=True)
+    valid = (
+        grouped.size().ge(3) & grouped["left"].nunique().ge(2) & grouped["right"].nunique().ge(2)
+    )
+    usable = usable.loc[usable["session"].isin(valid.index[valid])]
+    if usable.empty:
+        return pd.Series(dtype=float)
+    if rank:
+        usable[["left", "right"]] = usable.groupby("session", sort=False)[["left", "right"]].rank(
+            method="average", na_option="keep"
+        )
+    correlations = usable.groupby("session", sort=True)[["left", "right"]].corr()
+    result = correlations.loc[(slice(None), "left"), "right"]
+    result.index = result.index.droplevel(1)
+    return _numeric(result).dropna().sort_index()
 
 
 def _quintile_returns(frame: pd.DataFrame, return_column: str, direction: int) -> pd.Series:
-    values: list[tuple[date, float]] = []
-    for session, group in frame.groupby("session", sort=True):
-        usable = group[["ticker", "factor_value", return_column]].copy()
-        usable["factor_value"] = _numeric(usable["factor_value"])
-        usable[return_column] = _numeric(usable[return_column])
-        usable = usable.dropna()
-        if len(usable) < 5 or usable["factor_value"].nunique() < 2:
-            continue
-        usable = usable.sort_values(["factor_value", "ticker"], kind="stable")
-        quintile = np.floor(np.arange(len(usable)) * 5 / len(usable)).astype(int)
-        bottom = float(usable.loc[quintile == 0, return_column].mean())
-        top = float(usable.loc[quintile == 4, return_column].mean())
-        spread = (top - bottom) * direction
-        if math.isfinite(spread):
-            values.append((session, spread))
-    return pd.Series(dict(values), dtype=float).sort_index()
+    usable = frame[["session", "ticker", "factor_value", return_column]].copy()
+    usable["factor_value"] = _numeric(usable["factor_value"])
+    usable[return_column] = _numeric(usable[return_column])
+    usable = usable.dropna()
+    if usable.empty:
+        return pd.Series(dtype=float)
+    grouped = usable.groupby("session", sort=True)
+    valid = grouped.size().ge(5) & grouped["factor_value"].nunique().ge(2)
+    usable = usable.loc[usable["session"].isin(valid.index[valid])]
+    if usable.empty:
+        return pd.Series(dtype=float)
+    usable = usable.sort_values(["session", "factor_value", "ticker"], kind="stable")
+    grouped = usable.groupby("session", sort=False)
+    usable["quintile"] = (grouped.cumcount() * 5 // grouped["ticker"].transform("size")).astype(int)
+    means = usable.groupby(["session", "quintile"], sort=True)[return_column].mean().unstack()
+    complete = means.loc[means.get(0).notna() & means.get(4).notna()]
+    return _numeric((complete[4] - complete[0]) * direction).dropna().sort_index()
 
 
 def _validate_panel(
     recipe: FactorRecipe, panel: ResearchPanel
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     if panel.factor_version_id != canonical_factor_id(recipe):
         raise ValueError("panel factor version does not match recipe")
     manifest = dict(panel.manifest)
@@ -361,13 +603,25 @@ def _validate_panel(
     }
     if not {"session", "ticker"} | required_returns <= set(returns):
         raise ValueError("panel horizon columns are missing")
-    axis = sorted(
-        set(features["session"])
-        | {
-            outcome
-            for horizon in _HORIZONS
-            for outcome in returns[f"outcome_session_{horizon}d"].dropna()
-        }
+    visible_sessions = panel.development_sessions + panel.holdout_sessions
+    calendar = xcals.get_calendar("XNYS")
+    if visible_sessions:
+        exact_visible = tuple(
+            timestamp.date()
+            for timestamp in calendar.sessions_in_range(visible_sessions[0], visible_sessions[-1])
+        )
+        if exact_visible != visible_sessions:
+            raise ValueError("panel sessions must be an exact contiguous XNYS axis")
+    axis = tuple(
+        timestamp.date()
+        for timestamp in calendar.sessions_in_range(
+            visible_sessions[0],
+            max(
+                outcome
+                for horizon in _HORIZONS
+                for outcome in returns[f"outcome_session_{horizon}d"].dropna()
+            ),
+        )
     )
     positions = {session: index for index, session in enumerate(axis)}
     for horizon in _HORIZONS:
@@ -381,16 +635,67 @@ def _validate_panel(
                 and positions.get(outcomes[0]) != positions.get(session, -horizon) + horizon
             ):
                 raise ValueError("outcome session reverses or misaligns its horizon")
-    return features, returns
+    return (
+        features,
+        returns,
+        raw_universe.sort_values(["session", "ticker"], kind="stable").reset_index(drop=True),
+    )
+
+
+def _canonical_split(panel: ResearchPanel) -> tuple[WalkForwardFold, ...]:
+    return purged_walk_forward(
+        panel.development_sessions,
+        horizon=60,
+        folds=5,
+        purge=FACTOR_PROMOTION_V1.purge_sessions,
+        embargo=FACTOR_PROMOTION_V1.embargo_sessions,
+    )
+
+
+def _validate_registry_grid(
+    registry: ExistingFactorRegistryEvidence,
+    features: pd.DataFrame,
+    split: tuple[WalkForwardFold, ...],
+) -> None:
+    validation = {session for fold in split for session in fold.validation}
+    expected = tuple(
+        map(
+            tuple,
+            features.loc[features["session"].isin(validation), ["session", "ticker"]].itertuples(
+                index=False, name=None
+            ),
+        )
+    )
+    if registry.full_key_grid != expected:
+        raise ValueError("existing factor registry must match the complete OOS key grid")
+
+
+def _outcome_availability(returns: pd.DataFrame, sessions: Sequence[date]) -> datetime:
+    scoped = returns.loc[returns["session"].isin(sessions)]
+    outcomes = [
+        outcome
+        for column in scoped
+        if column.startswith("outcome_session_")
+        for outcome in scoped[column].dropna()
+    ]
+    evidence_session = max(outcomes, default=max(sessions))
+    return (
+        xcals.get_calendar("XNYS")
+        .session_close(pd.Timestamp(evidence_session))
+        .to_pydatetime()
+        .astimezone(UTC)
+    )
 
 
 def _coverage_metrics(
-    values: pd.DataFrame, panel: ResearchPanel
+    values: pd.DataFrame,
+    panel: ResearchPanel,
+    split: tuple[WalkForwardFold, ...],
+    universe: pd.DataFrame,
 ) -> Mapping[str, float | int | None]:
-    development = set(panel.development_sessions)
-    scoped = values.loc[values["session"].isin(development)]
-    universe = panel.universe
-    universe = universe.loc[universe["session"].isin(development)]
+    validation_sessions = tuple(session for fold in split for session in fold.validation)
+    scoped = values.loc[values["session"].isin(validation_sessions)]
+    universe = universe.loc[universe["session"].isin(validation_sessions)]
     merged = universe.merge(
         scoped[["session", "ticker", "factor_value"]],
         on=["session", "ticker"],
@@ -401,10 +706,7 @@ def _coverage_metrics(
         lambda series: float(_numeric(series).notna().mean())
     )
     median = float(coverages.median()) if not coverages.empty else None
-    blocks = np.array_split(np.asarray(tuple(sorted(development)), dtype=object), 5)
-    fold_coverages = [
-        float(coverages.reindex(tuple(block)).mean()) for block in blocks if len(block) > 0
-    ]
+    fold_coverages = [float(coverages.reindex(fold.validation).mean()) for fold in split]
     minimum_fold = min(fold_coverages) if len(fold_coverages) == 5 else None
     manifest_coverage = panel.manifest["coverage"]
     assert isinstance(manifest_coverage, Mapping)
@@ -414,6 +716,7 @@ def _coverage_metrics(
             "median": median,
             "minimum_fold": minimum_fold,
             "price_market_sessions": price_market_sessions,
+            "validation_sessions": len(validation_sessions),
         }
     )
 
@@ -452,8 +755,8 @@ def _neutralized_rank_ic(frame: pd.DataFrame, horizon: int) -> float | None:
         factor = usable["factor_value"].to_numpy()
         residual = factor - design @ np.linalg.lstsq(design, factor, rcond=None)[0]
         statistic = _correlation(
-            pd.Series(residual).rank(method="first"),
-            usable[return_column].reset_index(drop=True).rank(method="first"),
+            pd.Series(residual).rank(method="average"),
+            usable[return_column].reset_index(drop=True).rank(method="average"),
         )
         if statistic is None:
             return None
@@ -461,49 +764,34 @@ def _neutralized_rank_ic(frame: pd.DataFrame, horizon: int) -> float | None:
     return float(np.mean(statistics)) if statistics else None
 
 
-def _existing_frame(series: pd.Series, features: pd.DataFrame, name: str) -> pd.DataFrame:
-    if not isinstance(series, pd.Series):
-        raise ValueError("existing factors must be pandas Series")
-    if isinstance(series.index, pd.MultiIndex) and series.index.nlevels == 2:
-        result = series.rename("existing_value").reset_index()
-        result.columns = ["session", "ticker", "existing_value"]
-    elif series.index.equals(features.index):
-        result = features[["session", "ticker"]].copy()
-        result["existing_value"] = series.to_numpy()
-    else:
-        raise ValueError(f"existing factor {name} must use panel keys")
-    if result.duplicated(["session", "ticker"]).any():
-        raise ValueError("existing factor keys must be unique")
-    result["existing_value"] = _numeric(result["existing_value"])
-    return result
+def _existing_frame(factor: ExistingFactorEvidence) -> pd.DataFrame:
+    return pd.DataFrame(
+        factor.aligned_values,
+        columns=("session", "ticker", "existing_value"),
+    )
 
 
 def _maximum_correlation(
-    values: pd.DataFrame, existing_factors: Mapping[str, pd.Series]
-) -> tuple[float | None, list[pd.DataFrame]]:
-    if not existing_factors:
+    values: pd.DataFrame, registry: ExistingFactorRegistryEvidence
+) -> tuple[float | None, list[tuple[ExistingFactorEvidence, pd.DataFrame]]]:
+    if not registry.factors:
         return 0.0, []
     correlations: list[float] = []
-    aligned_factors: list[pd.DataFrame] = []
-    features = values[["session", "ticker"]]
-    for name in sorted(existing_factors):
-        existing = _existing_frame(existing_factors[name], features, name)
+    aligned_factors: list[tuple[ExistingFactorEvidence, pd.DataFrame]] = []
+    for factor in registry.factors:
+        existing = _existing_frame(factor)
         aligned = values[["session", "ticker", "factor_value"]].merge(
             existing, on=["session", "ticker"], how="left", validate="one_to_one"
         )
-        session_correlations: list[float] = []
-        for _, group in aligned.groupby("session", sort=True):
-            ordered = group.sort_values("ticker", kind="stable")
-            statistic = _correlation(
-                _stable_rank(ordered, "factor_value").reset_index(drop=True),
-                _stable_rank(ordered, "existing_value").reset_index(drop=True),
-            )
-            if statistic is not None:
-                session_correlations.append(statistic)
-        if not session_correlations:
+        session_correlations = _session_statistic(
+            aligned.rename(columns={"existing_value": "_existing_return"}),
+            "_existing_return",
+            rank=True,
+        )
+        if session_correlations.empty:
             return None, aligned_factors
-        correlations.append(float(np.mean(np.abs(session_correlations))))
-        aligned_factors.append(existing)
+        correlations.append(float(session_correlations.abs().mean()))
+        aligned_factors.append((factor, existing))
     return max(correlations), aligned_factors
 
 
@@ -514,27 +802,60 @@ def _portfolio_returns(frame: pd.DataFrame, score_column: str, return_column: st
     return _quintile_returns(renamed, return_column, 1)
 
 
-def _sharpe(returns: pd.Series) -> float | None:
+def _sharpe(returns: pd.Series, horizon: int) -> float | None:
     usable = _numeric(returns).dropna()
     if len(usable) < 2:
         return None
     standard = float(usable.std(ddof=1))
     if standard <= 0:
         return None
-    return float(usable.mean() / standard * math.sqrt(252))
+    return float(usable.mean() / standard * math.sqrt(252 / horizon))
+
+
+def _portfolio_turnover(frame: pd.DataFrame, score_column: str) -> pd.Series:
+    portfolios: list[tuple[date, dict[str, float]]] = []
+    for session, group in frame.groupby("session", sort=True):
+        usable = (
+            group[["ticker", score_column]]
+            .dropna()
+            .sort_values([score_column, "ticker"], kind="stable")
+        )
+        if len(usable) < 5 or usable[score_column].nunique() < 2:
+            continue
+        quintile = np.floor(np.arange(len(usable)) * 5 / len(usable)).astype(int)
+        selected = tuple(usable.loc[quintile == 4, "ticker"])
+        portfolios.append((session, {ticker: 1.0 / len(selected) for ticker in selected}))
+    changes: dict[date, float] = {}
+    for (session, current), (_, previous) in zip(portfolios[1:], portfolios, strict=False):
+        changes[session] = 0.5 * sum(
+            abs(current.get(ticker, 0.0) - previous.get(ticker, 0.0))
+            for ticker in set(previous) | set(current)
+        )
+    return pd.Series(changes, dtype=float).sort_index()
 
 
 def _ablation_gain(
     values: pd.DataFrame,
-    aligned_factors: list[pd.DataFrame],
+    aligned_factors: list[tuple[ExistingFactorEvidence, pd.DataFrame]],
     horizon: int,
     direction: int,
-) -> float | None:
+) -> tuple[float | None, Mapping[str, float | None]]:
     if not aligned_factors:
-        return None
+        return None, MappingProxyType(
+            {
+                "baseline_gross_sharpe": None,
+                "baseline_net_sharpe": None,
+                "combined_gross_sharpe": None,
+                "combined_net_sharpe": None,
+                "combined_turnover": None,
+                "combined_cost": None,
+            }
+        )
     working = values[["session", "ticker", "factor_value", f"forward_return_{horizon}d"]].copy()
     existing_columns: list[str] = []
-    for index, factor in enumerate(aligned_factors):
+    directions: list[int] = []
+    explicit_weights: list[float | None] = []
+    for index, (factor_evidence, factor) in enumerate(aligned_factors):
         column = f"existing_{index}"
         working = working.merge(
             factor.rename(columns={"existing_value": column}),
@@ -543,19 +864,55 @@ def _ablation_gain(
             validate="one_to_one",
         )
         existing_columns.append(column)
+        directions.append(factor_evidence.direction)
+        explicit_weights.append(factor_evidence.weight)
     for column in ["factor_value", *existing_columns]:
         working[column] = working.groupby("session", sort=False)[column].rank(
             method="first", pct=True
         )
-    working["baseline"] = working[existing_columns].mean(axis=1, skipna=False)
+    if all(weight is None for weight in explicit_weights):
+        weights = np.repeat(1.0 / len(existing_columns), len(existing_columns))
+    else:
+        raw = np.asarray(explicit_weights, dtype=float)
+        weights = raw / raw.sum()
+    working["baseline"] = sum(
+        working[column] * direction * weight
+        for column, direction, weight in zip(existing_columns, directions, weights, strict=True)
+    )
     working["candidate"] = working["factor_value"] * direction
-    working["combined"] = working[["baseline", "candidate"]].mean(axis=1, skipna=False)
+    working["combined"] = 0.5 * working["baseline"] + 0.5 * working["candidate"]
     return_column = f"forward_return_{horizon}d"
-    baseline = _sharpe(_portfolio_returns(working, "baseline", return_column))
-    combined = _sharpe(_portfolio_returns(working, "combined", return_column))
-    if baseline is None or combined is None:
-        return None
-    return combined - baseline
+    baseline_gross = _portfolio_returns(working, "baseline", return_column)
+    combined_gross = _portfolio_returns(working, "combined", return_column)
+    baseline_turnover = _portfolio_turnover(working, "baseline")
+    combined_turnover = _portfolio_turnover(working, "combined")
+    cost_rate = FACTOR_PROMOTION_V1.base_cost_bps / 10_000.0
+    baseline_net = baseline_gross.sub(baseline_turnover * cost_rate, fill_value=0.0)
+    combined_net = combined_gross.sub(combined_turnover * cost_rate, fill_value=0.0)
+    baseline_gross_sharpe = _sharpe(baseline_gross, horizon)
+    baseline_net_sharpe = _sharpe(baseline_net, horizon)
+    combined_gross_sharpe = _sharpe(combined_gross, horizon)
+    combined_net_sharpe = _sharpe(combined_net, horizon)
+    gain = (
+        combined_net_sharpe - baseline_net_sharpe
+        if baseline_net_sharpe is not None and combined_net_sharpe is not None
+        else None
+    )
+    evidence = MappingProxyType(
+        {
+            "baseline_gross_sharpe": baseline_gross_sharpe,
+            "baseline_net_sharpe": baseline_net_sharpe,
+            "combined_gross_sharpe": combined_gross_sharpe,
+            "combined_net_sharpe": combined_net_sharpe,
+            "combined_turnover": (
+                float(combined_turnover.mean()) if not combined_turnover.empty else None
+            ),
+            "combined_cost": (
+                float(combined_turnover.mean() * cost_rate) if not combined_turnover.empty else None
+            ),
+        }
+    )
+    return gain, evidence
 
 
 def _turnover(frame: pd.DataFrame, direction: int) -> float | None:
@@ -580,7 +937,9 @@ def _turnover(frame: pd.DataFrame, direction: int) -> float | None:
     return float(np.mean(changes)) if changes else None
 
 
-def _deflated_sharpe_probability(returns: pd.Series, trial_count: int) -> float | None:
+def _deflated_sharpe_probability(
+    returns: pd.Series, *, horizon: int, trials: TrialRegistryEvidence
+) -> float | None:
     usable = _numeric(returns).dropna()
     if len(usable) < 3:
         return None
@@ -596,9 +955,13 @@ def _deflated_sharpe_probability(returns: pd.Series, trial_count: int) -> float 
     if not math.isfinite(variance) or variance <= 0:
         return None
     expected_maximum = 0.0
+    trial_count = len(trials.trials)
     if trial_count > 1:
         normal = NormalDist()
-        expected_maximum = math.sqrt(variance) * (
+        trial_dispersion = float(
+            np.std([trial.oos_sharpe for trial in trials.trials], ddof=1) / math.sqrt(252 / horizon)
+        )
+        expected_maximum = trial_dispersion * (
             (1.0 - _EULER_MASCHERONI) * normal.inv_cdf(1.0 - 1.0 / trial_count)
             + _EULER_MASCHERONI * normal.inv_cdf(1.0 - 1.0 / (trial_count * math.e))
         )
@@ -609,20 +972,46 @@ def _deflated_sharpe_probability(returns: pd.Series, trial_count: int) -> float 
 def calculate_factor_metrics(
     recipe: FactorRecipe,
     panel: ResearchPanel,
-    existing_factors: Mapping[str, pd.Series],
+    existing_factors: ExistingFactorRegistryEvidence,
+    trials: TrialRegistryEvidence,
     *,
-    trial_count: int,
+    trial_count: int | None = None,
 ) -> FactorMetricResult:
-    trial_count = _exact_positive_integer(trial_count, field="trial count")
     if not isinstance(recipe, FactorRecipe) or not isinstance(panel, ResearchPanel):
         raise ValueError("recipe and panel types are invalid")
-    if not isinstance(existing_factors, Mapping):
-        raise ValueError("existing factors must be a mapping")
-    features, returns = _validate_panel(recipe, panel)
+    if not isinstance(existing_factors, ExistingFactorRegistryEvidence):
+        raise ValueError("existing factors require typed registry evidence")
+    if not isinstance(trials, TrialRegistryEvidence):
+        raise ValueError("trials require typed registry evidence")
+    if trial_count is not None:
+        trial_count = _exact_positive_integer(trial_count, field="trial count")
+        if trial_count != len(trials.trials):
+            raise ValueError("trial count must equal the complete trial registry count")
+    features, returns, universe = _validate_panel(recipe, panel)
+    cache_key = (
+        canonical_factor_id(recipe),
+        panel.manifest_checksum,
+        existing_factors.registry_checksum,
+        trials.registry_checksum,
+    )
+    cached = _METRIC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    split = _canonical_split(panel)
+    _validate_registry_grid(existing_factors, features, split)
+    validation_sessions = tuple(session for fold in split for session in fold.validation)
+    validation_set = set(validation_sessions)
     factor_values = evaluate_expression(recipe.expression, features)
     joined = features.copy()
     joined["factor_value"] = factor_values
     joined = joined.merge(returns, on=["session", "ticker"], how="left", validate="one_to_one")
+    oos = joined.loc[joined["session"].isin(validation_set)].copy()
+
+    def nonoverlap(series: pd.Series, horizon: int) -> pd.Series:
+        pieces = [series.reindex(fold.validation[::horizon]).dropna() for fold in split]
+        usable = [piece for piece in pieces if not piece.empty]
+        return pd.concat(usable).sort_index() if usable else pd.Series(dtype=float)
+
     pearson: dict[int, float | None] = {}
     rank: dict[int, float | None] = {}
     icir: dict[int, float | None] = {}
@@ -631,13 +1020,16 @@ def calculate_factor_metrics(
     spread_series: dict[int, pd.Series] = {}
     for horizon in _HORIZONS:
         return_column = f"forward_return_{horizon}d"
-        pearson_series = _session_statistic(joined, return_column, rank=False)
-        rank_series = _session_statistic(joined, return_column, rank=True)
+        pearson_series = _session_statistic(oos, return_column, rank=False)
+        rank_series = _session_statistic(oos, return_column, rank=True)
         pearson[horizon] = float(pearson_series.mean()) if not pearson_series.empty else None
         rank[horizon] = float(rank_series.mean()) if not rank_series.empty else None
-        rank_standard = float(rank_series.std(ddof=1)) if len(rank_series) >= 2 else math.nan
+        independent_rank = nonoverlap(rank_series, horizon)
+        rank_standard = (
+            float(independent_rank.std(ddof=1)) if len(independent_rank) >= 2 else math.nan
+        )
         icir[horizon] = (
-            float(rank_series.mean() / rank_standard * math.sqrt(252))
+            float(independent_rank.mean() / rank_standard * math.sqrt(252 / horizon))
             if math.isfinite(rank_standard) and rank_standard > 0
             else None
         )
@@ -646,61 +1038,122 @@ def calculate_factor_metrics(
             if not rank_series.empty
             else None
         )
-        spread_series[horizon] = _quintile_returns(joined, return_column, recipe.expected_direction)
+        spread_series[horizon] = _quintile_returns(oos, return_column, recipe.expected_direction)
         spreads[horizon] = (
             float(spread_series[horizon].mean()) if not spread_series[horizon].empty else None
         )
 
-    fold_ratio: float | None = None
-    try:
-        split = purged_walk_forward(
-            panel.development_sessions,
-            horizon=60,
-            folds=5,
-            purge=FACTOR_PROMOTION_V1.purge_sessions,
-            embargo=FACTOR_PROMOTION_V1.embargo_sessions,
-        )
-    except ValueError:
-        split = ()
-    if split:
-        fold_spreads: list[float] = []
-        primary_spreads = spread_series[recipe.primary_horizon]
-        for fold in split:
-            values = primary_spreads.reindex(fold.validation).dropna()
-            if values.empty:
-                fold_spreads = []
-                break
-            fold_spreads.append(float(values.mean()))
-        if len(fold_spreads) == 5:
-            fold_ratio = float(np.mean(np.asarray(fold_spreads) > 0))
-            final_holdout = primary_spreads.reindex(panel.holdout_sessions).dropna()
-            if panel.holdout_sessions and (final_holdout.empty or float(final_holdout.mean()) <= 0):
-                fold_ratio = 0.0
-
-    neutralized = _neutralized_rank_ic(joined, recipe.primary_horizon)
-    maximum_correlation, aligned_factors = _maximum_correlation(joined, existing_factors)
-    ablation = (
-        _ablation_gain(joined, aligned_factors, recipe.primary_horizon, recipe.expected_direction)
-        if maximum_correlation is not None
-        and maximum_correlation > FACTOR_PROMOTION_V1.maximum_rank_correlation
+    fold_spreads = [
+        spread_series[recipe.primary_horizon].reindex(fold.validation).dropna() for fold in split
+    ]
+    fold_ratio = (
+        float(np.mean([float(values.mean()) > 0 for values in fold_spreads]))
+        if all(not values.empty for values in fold_spreads)
         else None
     )
-    coverage = _coverage_metrics(joined, panel)
-    dsr = _deflated_sharpe_probability(spread_series[recipe.primary_horizon], trial_count)
-    return FactorMetricResult(
-        pearson,
-        rank,
-        icir,
-        hit_rate,
-        spreads,
-        fold_ratio,
-        neutralized,
-        maximum_correlation,
-        ablation,
-        _turnover(joined, recipe.expected_direction),
-        coverage,
-        dsr,
+
+    neutralized = _neutralized_rank_ic(oos, recipe.primary_horizon)
+    maximum_correlation, aligned_factors = _maximum_correlation(oos, existing_factors)
+    primary_cohort = {
+        session for fold in split for session in fold.validation[:: recipe.primary_horizon]
+    }
+    ablation, ablation_evidence = (
+        _ablation_gain(
+            oos.loc[oos["session"].isin(primary_cohort)],
+            aligned_factors,
+            recipe.primary_horizon,
+            recipe.expected_direction,
+        )
+        if maximum_correlation is not None
+        and maximum_correlation > FACTOR_PROMOTION_V1.maximum_rank_correlation
+        else (
+            None,
+            MappingProxyType(
+                {
+                    "baseline_gross_sharpe": None,
+                    "baseline_net_sharpe": None,
+                    "combined_gross_sharpe": None,
+                    "combined_net_sharpe": None,
+                    "combined_turnover": None,
+                    "combined_cost": None,
+                }
+            ),
+        )
     )
+    coverage = _coverage_metrics(oos, panel, split, universe)
+    primary_independent = nonoverlap(spread_series[recipe.primary_horizon], recipe.primary_horizon)
+    dsr = _deflated_sharpe_probability(
+        primary_independent, horizon=recipe.primary_horizon, trials=trials
+    )
+
+    holdout = joined.loc[joined["session"].isin(panel.holdout_sessions)]
+    holdout_metrics: dict[str, object] = {
+        "session_count": len(panel.holdout_sessions),
+        "sessions_checksum": canonical_checksum(
+            [session.isoformat() for session in panel.holdout_sessions]
+        ),
+    }
+    evidence_available_at = _outcome_availability(
+        returns, panel.development_sessions + panel.holdout_sessions
+    )
+    holdout_metrics["available_at"] = evidence_available_at.isoformat()
+    for horizon in _HORIZONS:
+        return_column = f"forward_return_{horizon}d"
+        holdout_pearson = _session_statistic(holdout, return_column, rank=False)
+        holdout_rank = _session_statistic(holdout, return_column, rank=True)
+        holdout_spread = _quintile_returns(holdout, return_column, recipe.expected_direction)
+        independent_holdout_rank = holdout_rank.reindex(panel.holdout_sessions[::horizon]).dropna()
+        independent_standard = (
+            float(independent_holdout_rank.std(ddof=1))
+            if len(independent_holdout_rank) >= 2
+            else math.nan
+        )
+        holdout_metrics[f"pearson_ic_{horizon}d"] = (
+            float(holdout_pearson.mean()) if not holdout_pearson.empty else None
+        )
+        holdout_metrics[f"rank_ic_{horizon}d"] = (
+            float(holdout_rank.mean()) if not holdout_rank.empty else None
+        )
+        holdout_metrics[f"icir_{horizon}d"] = (
+            float(independent_holdout_rank.mean() / independent_standard * math.sqrt(252 / horizon))
+            if math.isfinite(independent_standard) and independent_standard > 0
+            else None
+        )
+        holdout_metrics[f"direction_hit_rate_{horizon}d"] = (
+            float((holdout_rank * recipe.expected_direction > 0).mean())
+            if not holdout_rank.empty
+            else None
+        )
+        holdout_metrics[f"quintile_spread_{horizon}d"] = (
+            float(holdout_spread.mean()) if not holdout_spread.empty else None
+        )
+    holdout_metrics["neutralized_rank_ic"] = _neutralized_rank_ic(holdout, recipe.primary_horizon)
+    holdout_metrics["turnover"] = _turnover(holdout, recipe.expected_direction)
+    holdout_metrics["evidence_checksum"] = canonical_checksum(holdout_metrics)
+    result = FactorMetricResult(
+        pearson_ic=pearson,
+        rank_ic=rank,
+        icir=icir,
+        direction_hit_rate=hit_rate,
+        quintile_spreads=spreads,
+        quintile_fold_ratio=fold_ratio,
+        neutralized_rank_ic=neutralized,
+        maximum_rank_correlation=maximum_correlation,
+        ablation_sharpe_gain=ablation,
+        turnover=_turnover(oos, recipe.expected_direction),
+        coverage=coverage,
+        deflated_sharpe_probability=dsr,
+        oos_sessions=validation_sessions,
+        holdout_metrics=holdout_metrics,
+        existing_factor_registry_checksum=existing_factors.registry_checksum,
+        trial_registry_checksum=trials.registry_checksum,
+        ablation_evidence=ablation_evidence,
+        evidence_available_at=evidence_available_at,
+    )
+    if len(_METRIC_CACHE) >= 32:
+        _METRIC_CACHE.pop(next(iter(_METRIC_CACHE)))
+    _METRIC_CACHE[cache_key] = result
+    return result
 
 
 def _gate(
@@ -737,6 +1190,8 @@ def _evaluation_evidence(
     recipe: FactorRecipe,
     panel: ResearchPanel,
     metrics: FactorMetricResult | None,
+    existing_factors: ExistingFactorRegistryEvidence | None = None,
+    trials: TrialRegistryEvidence | None = None,
 ) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
     source_set = set(recipe.source_dependencies)
     manifest_coverage = panel.manifest["coverage"]
@@ -835,6 +1290,34 @@ def _evaluation_evidence(
         **values,
         "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
         "optional_source_dependencies": tuple(source.value for source in optional_sources),
+        "judge_evidence": {
+            "existing_factor_registry_checksum": (
+                metrics.existing_factor_registry_checksum
+                if metrics is not None
+                else existing_factors.registry_checksum
+                if existing_factors is not None
+                else "0" * 64
+            ),
+            "trial_registry_checksum": (
+                metrics.trial_registry_checksum
+                if metrics is not None
+                else trials.registry_checksum
+                if trials is not None
+                else "0" * 64
+            ),
+            "oos": (
+                {
+                    "session_count": len(metrics.oos_sessions),
+                    "sessions_checksum": canonical_checksum(
+                        [session.isoformat() for session in metrics.oos_sessions]
+                    ),
+                }
+                if metrics is not None
+                else None
+            ),
+            "holdout": dict(metrics.holdout_metrics) if metrics is not None else None,
+            "ablation": dict(metrics.ablation_evidence) if metrics is not None else None,
+        },
     }
     return evidence, tuple(gates)
 
@@ -879,30 +1362,47 @@ class FactorJudge:
         self,
         recipe: FactorRecipe,
         panel: ResearchPanel,
-        existing_factors: Mapping[str, pd.Series],
+        existing_factors: ExistingFactorRegistryEvidence,
         *,
-        trial_count: int,
+        trials: TrialRegistryEvidence,
+        trial_count: int | None = None,
     ) -> FactorEvaluation:
-        trial_count = _exact_positive_integer(trial_count, field="trial count")
-        _validate_panel(recipe, panel)
-        metrics = (
-            calculate_factor_metrics(recipe, panel, existing_factors, trial_count=trial_count)
-            if panel.holdout_sessions and not bool(panel.manifest.get("agent_visible"))
-            else None
+        if not isinstance(existing_factors, ExistingFactorRegistryEvidence):
+            raise ValueError("existing factors require typed registry evidence")
+        if not isinstance(trials, TrialRegistryEvidence):
+            raise ValueError("trials require typed registry evidence")
+        if panel.holdout_sessions and not bool(panel.manifest.get("agent_visible")):
+            metrics = calculate_factor_metrics(
+                recipe, panel, existing_factors, trials, trial_count=trial_count
+            )
+            created_at = metrics.evidence_available_at
+        else:
+            features, returns, _ = _validate_panel(recipe, panel)
+            _validate_registry_grid(existing_factors, features, _canonical_split(panel))
+            if trial_count is not None:
+                checked_count = _exact_positive_integer(trial_count, field="trial count")
+                if checked_count != len(trials.trials):
+                    raise ValueError("trial count must equal the complete trial registry count")
+            metrics = None
+            created_at = _outcome_availability(returns, panel.development_sessions)
+        evidence, gates = _evaluation_evidence(
+            recipe, panel, metrics, existing_factors=existing_factors, trials=trials
         )
-        evidence, gates = _evaluation_evidence(recipe, panel, metrics)
         verdict = _verdict(gates)
         visible_sessions = panel.development_sessions + panel.holdout_sessions
         if not visible_sessions:
             raise ValueError("panel has no visible sessions")
-        created_at = datetime.combine(visible_sessions[-1], datetime.min.time(), tzinfo=UTC)
+        judge_evidence = evidence["judge_evidence"]
+        assert isinstance(judge_evidence, Mapping)
         evaluation_id = canonical_checksum(
             {
                 "factor_version_id": panel.factor_version_id,
                 "context_snapshot_id": panel.context_snapshot_id,
                 "data_manifest_checksum": panel.manifest_checksum,
                 "judge_policy_version": self.policy.version,
-                "trial_count": trial_count,
+                "existing_factor_registry_checksum": existing_factors.registry_checksum,
+                "trial_registry_checksum": trials.registry_checksum,
+                "judge_evidence_checksum": canonical_checksum(judge_evidence),
             }
         )
         return FactorEvaluation.create(

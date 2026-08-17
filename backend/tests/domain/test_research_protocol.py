@@ -20,6 +20,7 @@ from us_stock_quant.domain.research_protocol import (
     canonical_strategy_id,
     validate_promotion_policy,
 )
+from us_stock_quant.domain.signals import canonical_checksum
 
 
 def _recipe(**overrides: object) -> FactorRecipe:
@@ -59,9 +60,40 @@ def _source_aware_evidence(
     optional_sources: tuple[FactorSource, ...] = (),
     optional_coverage: float | None = None,
 ) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
+    holdout = {
+        "session_count": 252,
+        "sessions_checksum": "a" * 64,
+        "available_at": "2026-08-17T20:00:00+00:00",
+    }
+    for horizon in (1, 5, 20, 60):
+        for metric in (
+            "pearson_ic",
+            "rank_ic",
+            "icir",
+            "direction_hit_rate",
+            "quintile_spread",
+        ):
+            holdout[f"{metric}_{horizon}d"] = 0.1
+    holdout["neutralized_rank_ic"] = 0.1
+    holdout["turnover"] = 0.1
+    holdout["evidence_checksum"] = canonical_checksum(holdout)
     metrics: dict[str, object] = {
         "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
         "optional_source_dependencies": tuple(source.value for source in optional_sources),
+        "judge_evidence": {
+            "existing_factor_registry_checksum": "d" * 64,
+            "trial_registry_checksum": "e" * 64,
+            "oos": {"session_count": 5, "sessions_checksum": "f" * 64},
+            "holdout": holdout,
+            "ablation": {
+                "baseline_gross_sharpe": None,
+                "baseline_net_sharpe": None,
+                "combined_gross_sharpe": None,
+                "combined_net_sharpe": None,
+                "combined_turnover": None,
+                "combined_cost": None,
+            },
+        },
     }
     gates: list[FactorGate] = []
     for definition in FACTOR_GATE_REGISTRY_V1:
@@ -244,6 +276,47 @@ def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
         direct.metrics["rank_ic_20d"] = 0.0  # type: ignore[index]
     with pytest.raises(ValueError, match="checksum"):
         replace(original, checksum="c" * 64)
+
+
+def test_evaluation_validates_and_deep_freezes_typed_judge_evidence() -> None:
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-judge-evidence",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+    metrics["judge_evidence"]["holdout"]["session_count"] = 1  # type: ignore[index]
+    assert evaluation.metrics["judge_evidence"]["holdout"]["session_count"] == 252  # type: ignore[index]
+    hostile_metrics, hostile_gates = _qualified_evidence(recipe)
+    hostile_holdout = dict(hostile_metrics["judge_evidence"]["holdout"])  # type: ignore[index,arg-type]
+    hostile_holdout["session_count"] = 251
+    hostile_metrics["judge_evidence"] = {  # type: ignore[index]
+        **hostile_metrics["judge_evidence"],  # type: ignore[dict-item]
+        "holdout": hostile_holdout,
+    }
+    with pytest.raises(ValueError, match="252|checksum"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-hostile-holdout",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=hostile_metrics,
+            gates=hostile_gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
 
 
 @pytest.mark.parametrize(
