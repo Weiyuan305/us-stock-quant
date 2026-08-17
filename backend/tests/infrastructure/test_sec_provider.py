@@ -122,6 +122,7 @@ def test_one_companyfacts_response_builds_current_and_complete_history() -> None
     ]
     assert facts["accession"].tolist() == ["a", "b", "c", "d"]
     assert facts["filed_at"].map(lambda value: value.tzinfo is not None).all()
+    assert facts.iloc[0]["filed_at"] == datetime(2025, 5, 2, 4, tzinfo=UTC)
     assert "summary" not in facts.columns
     assert "raw" not in facts.columns
 
@@ -146,6 +147,32 @@ def test_sec_fact_identity_deduplicates_exact_companyfacts_entries() -> None:
     facts = SecFundamentalProvider.map_company_facts("AAPL", duplicated)
 
     assert [fact.accession for fact in facts] == ["a", "b", "c", "d"]
+
+
+def test_verified_acceptance_timestamp_replaces_conservative_date_only_availability() -> None:
+    payload = {
+        **COMPANY_FACTS,
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            {
+                                **COMPANY_FACTS["facts"]["us-gaap"]["NetIncomeLoss"]["units"][
+                                    "USD"
+                                ][0],
+                                "accepted": "2025-05-01T16:10:00-04:00",
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+    }
+
+    facts = SecFundamentalProvider.map_company_facts("AAPL", payload)
+
+    assert facts[0].filed_at == datetime(2025, 5, 1, 20, 10, tzinfo=UTC)
 
 
 def test_sec_provider_refuses_to_request_without_declared_user_agent() -> None:

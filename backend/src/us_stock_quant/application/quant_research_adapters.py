@@ -12,9 +12,21 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from sqlalchemy import and_, select
 
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import (
+    NewsAiAnalysisORM,
+    NewsEventORM,
+    NewsEventSourceORM,
+    NewsEventSymbolORM,
+    NewsIngestionRunORM,
+    NewsProviderRunItemORM,
+    NewsSourceItemORM,
+    NewsUniverseSymbolORM,
+)
 
 MIN_COMMON_SESSIONS = 240
 MAX_ASSETS = 80
@@ -48,6 +60,149 @@ def _write_json(path: Path, value: object) -> None:
     path.write_text(_canonical_json(value) + "\n", encoding="utf-8")
 
 
+def _database_time(value: datetime | None, field: str) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field} must be a datetime")
+    normalized = value.replace(tzinfo=UTC) if value.tzinfo is None else value
+    return normalized.astimezone(UTC)
+
+
+def build_frozen_news_evidence(database: Database, tickers: list[str]) -> dict[str, object]:
+    normalized = tuple(sorted({ticker.strip().upper() for ticker in tickers if ticker.strip()}))
+    if not normalized:
+        return {"schema_version": 1, "mode": "live", "events": [], "provider_runs": []}
+    with database.session_factory() as session:
+        health_rows = session.execute(
+            select(NewsIngestionRunORM, NewsProviderRunItemORM, NewsUniverseSymbolORM)
+            .select_from(NewsIngestionRunORM)
+            .join(
+                NewsProviderRunItemORM,
+                NewsProviderRunItemORM.run_id == NewsIngestionRunORM.id,
+            )
+            .join(
+                NewsUniverseSymbolORM,
+                NewsUniverseSymbolORM.universe_id == NewsIngestionRunORM.universe_id,
+            )
+            .where(
+                NewsIngestionRunORM.mode == DataMode.LIVE.value,
+                NewsUniverseSymbolORM.ticker.in_(normalized),
+            )
+        ).all()
+        event_rows = session.execute(
+            select(
+                NewsAiAnalysisORM,
+                NewsEventORM,
+                NewsEventSymbolORM,
+                NewsSourceItemORM,
+            )
+            .select_from(NewsAiAnalysisORM)
+            .join(
+                NewsEventORM,
+                and_(
+                    NewsEventORM.id == NewsAiAnalysisORM.event_id,
+                    NewsEventORM.version == NewsAiAnalysisORM.event_version,
+                ),
+            )
+            .join(NewsEventSymbolORM, NewsEventSymbolORM.event_id == NewsEventORM.id)
+            .join(NewsEventSourceORM, NewsEventSourceORM.event_id == NewsEventORM.id)
+            .join(NewsSourceItemORM, NewsSourceItemORM.id == NewsEventSourceORM.source_item_id)
+            .where(
+                NewsAiAnalysisORM.state == "succeeded",
+                NewsEventSymbolORM.ticker.in_(normalized),
+                NewsSourceItemORM.provider != "demo",
+            )
+        ).all()
+
+    provider_runs: list[dict[str, object]] = []
+    seen_health: set[tuple[str, str, str]] = set()
+    for run, provider, symbol in sorted(
+        health_rows,
+        key=lambda row: (row[0].id, row[1].provider, str(row[2].ticker).upper()),
+    ):
+        identity = (run.id, provider.provider, str(symbol.ticker).upper())
+        if identity in seen_health:
+            raise ValueError("duplicate frozen news provider-run identity")
+        seen_health.add(identity)
+        started_at = _database_time(run.started_at, "news run started_at")
+        completed_at = _database_time(run.completed_at, "news run completed_at")
+        if started_at is None or completed_at is None:
+            continue
+        provider_runs.append(
+            {
+                "run_id": run.id,
+                "run_status": run.status,
+                "provider": provider.provider,
+                "ticker": identity[2],
+                "started_at": started_at.isoformat(),
+                "completed_at": completed_at.isoformat(),
+                "provider_status": provider.status,
+                "last_success_at": (
+                    value.isoformat()
+                    if (value := _database_time(provider.last_success_at, "last_success_at"))
+                    is not None
+                    else None
+                ),
+            }
+        )
+
+    grouped_events: dict[tuple[str, int, str], dict[str, object]] = {}
+    analysis_identities: dict[tuple[str, int, str], tuple[datetime, str]] = {}
+    for analysis, event, symbol, source in event_rows:
+        ticker = str(symbol.ticker).upper()
+        identity = (event.id, event.version, ticker)
+        published_at = _database_time(event.published_at, "news published_at")
+        analysis_created_at = _database_time(analysis.created_at, "analysis created_at")
+        if published_at is None or analysis_created_at is None:
+            raise ValueError("frozen news event timestamps are required")
+        payload = analysis.analysis_json
+        direction = payload.get("impact_direction") if isinstance(payload, dict) else None
+        if direction not in {"positive", "negative", "mixed", "uncertain"}:
+            raise ValueError("frozen news impact direction is invalid")
+        expected = {
+            "analysis_id": analysis.id,
+            "event_id": event.id,
+            "event_version": event.version,
+            "cluster_id": event.cluster_id,
+            "ticker": ticker,
+            "impact_direction": direction,
+            "published_at": published_at.isoformat(),
+            "analysis_created_at": analysis_created_at.isoformat(),
+            "sources": [],
+        }
+        analysis_identity = (analysis_created_at, analysis.id)
+        current_identity = analysis_identities.get(identity)
+        if current_identity is None or analysis_identity > current_identity:
+            grouped_events[identity] = expected
+            analysis_identities[identity] = analysis_identity
+        elif analysis_identity < current_identity:
+            continue
+        candidate = grouped_events[identity]
+        source_identity = {"provider": source.provider, "source_id": source.id}
+        sources = candidate["sources"]
+        if not isinstance(sources, list):
+            raise ValueError("frozen news sources are invalid")
+        if source_identity in sources:
+            raise ValueError("duplicate frozen news source identity")
+        sources.append(source_identity)
+
+    events = []
+    for identity in sorted(grouped_events):
+        event = grouped_events[identity]
+        event["sources"] = sorted(
+            event["sources"],  # type: ignore[arg-type]
+            key=lambda item: (item["provider"], item["source_id"]),
+        )
+        events.append(event)
+    return {
+        "schema_version": 1,
+        "mode": "live",
+        "events": events,
+        "provider_runs": provider_runs,
+    }
+
+
 class NorthstarResearchContextExporter:
     def __init__(
         self,
@@ -58,6 +213,7 @@ class NorthstarResearchContextExporter:
         screenings: object,
         portfolios: object,
         trading_reports: Callable[[], list[dict[str, object]]] | None = None,
+        database: Database | None = None,
     ) -> None:
         self.runtime_root = runtime_root.resolve()
         self.data = data
@@ -65,6 +221,7 @@ class NorthstarResearchContextExporter:
         self.screenings = screenings
         self.portfolios = portfolios
         self.trading_reports = trading_reports
+        self.database = database
 
     def freeze(
         self,
@@ -123,6 +280,18 @@ class NorthstarResearchContextExporter:
         ohlcv_root.mkdir()
         assets: list[dict[str, str]] = []
         file_records: list[dict[str, object]] = []
+        if self.database is not None:
+            news_evidence = build_frozen_news_evidence(self.database, symbols)
+            news_path = context_root / "news-evidence.json"
+            _write_json(news_path, news_evidence)
+            file_records.append(
+                {
+                    "path": "news-evidence.json",
+                    "rows": len(news_evidence["events"]) + len(news_evidence["provider_runs"]),
+                    "bytes": news_path.stat().st_size,
+                    "sha256": _file_checksum(news_path),
+                }
+            )
         for symbol in symbols:
             output = self._adjusted_asset_frame(frame.loc[frame["ticker"] == symbol])
             path = ohlcv_root / f"{symbol}.csv"

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as dt_time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
@@ -80,6 +82,27 @@ class SecFundamentalProvider:
         return result
 
     @staticmethod
+    def _fact_availability(entry: Mapping[str, Any]) -> datetime:
+        filed_date = date.fromisoformat(entry["filed"])
+        accepted_raw = entry.get("accepted")
+        if isinstance(accepted_raw, str):
+            try:
+                accepted = datetime.fromisoformat(accepted_raw.replace("Z", "+00:00"))
+                if (
+                    accepted.tzinfo is not None
+                    and accepted.utcoffset() is not None
+                    and accepted.astimezone(ZoneInfo("America/New_York")).date() == filed_date
+                ):
+                    return accepted.astimezone(UTC)
+            except ValueError:
+                pass
+        return datetime.combine(
+            filed_date + timedelta(days=1),
+            dt_time.min,
+            ZoneInfo("America/New_York"),
+        ).astimezone(UTC)
+
+    @staticmethod
     def map_company_facts(ticker: str, payload: Mapping[str, Any]) -> list[FinancialFact]:
         cik = int(payload["cik"])
         result: list[FinancialFact] = []
@@ -89,9 +112,7 @@ class SecFundamentalProvider:
                 for unit, entries in definition.get("units", {}).items():
                     for entry in entries:
                         try:
-                            filed = datetime.combine(
-                                date.fromisoformat(entry["filed"]), datetime.min.time(), UTC
-                            )
+                            filed = SecFundamentalProvider._fact_availability(entry)
                             start = (
                                 date.fromisoformat(entry["start"]) if entry.get("start") else None
                             )

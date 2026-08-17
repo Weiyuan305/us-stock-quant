@@ -362,6 +362,7 @@ class Container:
                 screenings=screenings,
                 portfolios=portfolios,
                 trading_reports=trading_reports,
+                database=database,
             ),
             harness=AutoQuantHarness(
                 root,

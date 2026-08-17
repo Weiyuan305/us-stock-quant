@@ -28,6 +28,11 @@ def test_snapshot_is_invisible_until_atomic_promotion(tmp_path: Path) -> None:
 
     assert store.active_manifest(DataMode.DEMO) == manifest
     assert store.read_frame(manifest, "bars").iloc[0]["ticker"] == "AAPL"
+    assert manifest["files"]["bars"]["schema"] == {
+        "session": "object",
+        "ticker": "object",
+        "adjusted_close": "float64",
+    }
 
 
 def test_identical_snapshot_promotion_is_idempotent_after_a_late_failure(tmp_path: Path) -> None:
@@ -84,3 +89,46 @@ def test_active_pointer_is_a_rebuildable_cache(tmp_path: Path) -> None:
 
     store.activate(manifest)
     assert store.active_manifest(DataMode.LIVE) == manifest
+
+
+def test_manifest_validation_rejects_redirects_and_identity_tampering(tmp_path: Path) -> None:
+    store = SnapshotStore(tmp_path)
+    manifest = store.promote(
+        store.stage("snapshot-1", DataMode.LIVE, sample_frames(), {"provider": "fixture"})
+    )
+
+    changed_manifests = (
+        {**manifest, "unexpected": True},
+        {**manifest, "snapshot_id": "snapshot-redirect"},
+        {
+            **manifest,
+            "files": {
+                **manifest["files"],
+                "bars": {**manifest["files"]["bars"], "path": "../snapshot-1/bars.parquet"},
+            },
+        },
+        {
+            **manifest,
+            "files": {
+                **manifest["files"],
+                "bars": {**manifest["files"]["bars"], "rows": 2},
+            },
+        },
+        {
+            **manifest,
+            "files": {
+                **manifest["files"],
+                "bars": {
+                    **manifest["files"]["bars"],
+                    "schema": {**manifest["files"]["bars"]["schema"], "ticker": "string"},
+                },
+            },
+        },
+    )
+    for changed in changed_manifests:
+        with pytest.raises(SnapshotValidationError):
+            store.validate_manifest(
+                changed,
+                expected_mode=DataMode.LIVE,
+                expected_snapshot_id="snapshot-1",
+            )

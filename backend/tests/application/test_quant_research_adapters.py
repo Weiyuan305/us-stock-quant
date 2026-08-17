@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +16,18 @@ from us_stock_quant.application.quant_research_adapters import (
     NorthstarResearchContextExporter,
 )
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import (
+    NewsAiAnalysisORM,
+    NewsEventORM,
+    NewsEventSourceORM,
+    NewsEventSymbolORM,
+    NewsIngestionRunORM,
+    NewsProviderRunItemORM,
+    NewsSourceItemORM,
+    NewsUniverseSnapshotORM,
+    NewsUniverseSymbolORM,
+)
 
 
 def bars() -> pd.DataFrame:
@@ -176,6 +188,195 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "volume",
     ]
     assert "demo" not in json.dumps(manifest).lower()
+
+
+def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    completed = datetime(2024, 8, 1, 20, 15, tzinfo=UTC)
+    published = completed - timedelta(hours=2)
+    with database.session_factory.begin() as session:
+        session.add(
+            NewsUniverseSnapshotORM(
+                id="universe-news",
+                screening_id=None,
+                market_snapshot_id=None,
+                mode="live",
+                source_state="latest_screening",
+                symbol_count=1,
+                created_at=published,
+            )
+        )
+        session.add(
+            NewsUniverseSymbolORM(
+                universe_id="universe-news",
+                ticker="AAPL",
+                name="Apple",
+                sector="Technology",
+                cik=None,
+                rank=1,
+                is_top30=True,
+                is_holding=False,
+            )
+        )
+        session.flush()
+        session.add(
+            NewsIngestionRunORM(
+                id="news-run-1",
+                generic_run_id=None,
+                phase="fixed",
+                mode="live",
+                slot="close",
+                scheduled_for=completed - timedelta(hours=1),
+                started_at=completed - timedelta(minutes=3),
+                completed_at=completed,
+                status="succeeded",
+                universe_id="universe-news",
+                requested_providers_json=["alpaca"],
+                source_count=1,
+                event_count=1,
+                symbol_count=1,
+                unmatched_count=0,
+                report_id=None,
+                error_summary_json=None,
+            )
+        )
+        session.add(
+            NewsProviderRunItemORM(
+                run_id="news-run-1",
+                provider="alpaca",
+                status="succeeded",
+                requests_used=1,
+                items_received=1,
+                items_added=1,
+                symbols_polled=1,
+                symbols_pending=0,
+                cursor_before=None,
+                cursor_after=None,
+                last_success_at=completed,
+                retry_after=None,
+                error_json=None,
+            )
+        )
+        session.add(
+            NewsSourceItemORM(
+                id="source-news-1",
+                provider="alpaca",
+                provider_item_id="provider-news-1",
+                idempotency_key="news-1",
+                source_name="Wire",
+                canonical_url="https://example.test/news-1",
+                title="must not be frozen",
+                excerpt="must not be frozen",
+                published_at=published,
+                event_at=None,
+                fetched_at=published,
+                content_hash="a" * 64,
+                is_official=False,
+                metadata_json={"raw": "must not be frozen"},
+            )
+        )
+        session.flush()
+        session.add(
+            NewsEventORM(
+                id="event-news-1",
+                cluster_id="cluster-news-1",
+                version=1,
+                title="must not be frozen",
+                summary="must not be frozen",
+                event_type="other",
+                importance="normal",
+                importance_score=60,
+                importance_reasons_json=[],
+                official=False,
+                conflicting_sources=False,
+                low_confidence=False,
+                published_at=published,
+                event_at=None,
+                first_seen_at=published,
+                last_seen_at=published,
+                created_at=published,
+            )
+        )
+        session.flush()
+        session.add(NewsEventSourceORM(event_id="event-news-1", source_item_id="source-news-1"))
+        session.add(
+            NewsEventSymbolORM(
+                event_id="event-news-1",
+                ticker="AAPL",
+                confidence=1.0,
+                match_basis="ticker",
+                is_holding=False,
+                is_top30=True,
+            )
+        )
+        session.add(
+            NewsAiAnalysisORM(
+                id="analysis-news-1",
+                event_id="event-news-1",
+                event_version=1,
+                prompt_version="news-v1",
+                model="test-model",
+                state="succeeded",
+                analysis_json={
+                    "summary_zh": "must not be frozen",
+                    "impact_direction": "positive",
+                },
+                safe_error_json=None,
+                created_at=published + timedelta(minutes=5),
+            )
+        )
+        session.add(
+            NewsAiAnalysisORM(
+                id="analysis-news-2",
+                event_id="event-news-1",
+                event_version=1,
+                prompt_version="news-v2",
+                model="test-model-2",
+                state="succeeded",
+                analysis_json={"impact_direction": "negative"},
+                safe_error_json=None,
+                created_at=published + timedelta(minutes=6),
+            )
+        )
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path / "quant-research",
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+        database=database,
+    )
+    artifact = exporter.freeze(
+        "quant-run-news",
+        question="Use frozen news.",
+        include_trading_reports=False,
+    )
+
+    context_root = tmp_path / "quant-research" / "runs" / "quant-run-news" / "context"
+    evidence = json.loads((context_root / "news-evidence.json").read_text())
+    record = next(
+        item for item in artifact.manifest["files"] if item["path"] == "news-evidence.json"
+    )
+    assert record["rows"] == 2
+    assert evidence["events"] == [
+        {
+            "analysis_created_at": (published + timedelta(minutes=6)).isoformat(),
+            "analysis_id": "analysis-news-2",
+            "cluster_id": "cluster-news-1",
+            "event_id": "event-news-1",
+            "event_version": 1,
+            "impact_direction": "negative",
+            "published_at": published.isoformat(),
+            "sources": [{"provider": "alpaca", "source_id": "source-news-1"}],
+            "ticker": "AAPL",
+        }
+    ]
+    assert evidence["provider_runs"][0]["completed_at"] == completed.isoformat()
+    assert evidence["provider_runs"][0]["run_id"] == "news-run-1"
+    assert evidence["provider_runs"][0]["ticker"] == "AAPL"
+    assert "must not be frozen" not in json.dumps(evidence)
 
 
 def test_context_export_fails_closed_when_common_history_is_insufficient(tmp_path: Path) -> None:
