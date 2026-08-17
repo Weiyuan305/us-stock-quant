@@ -54,7 +54,55 @@ class FakeUniverse:
 
 
 class FakeFundamentals:
+    calls = 0
+
     def fundamentals(self, tickers, decision_time, latest_prices):  # type: ignore[no-untyped-def]
+        current, _facts = self.fundamentals_with_facts(tickers, decision_time, latest_prices)
+        return current
+
+    def fundamentals_with_facts(  # type: ignore[no-untyped-def]
+        self, tickers, decision_time, latest_prices
+    ):
+        self.calls += 1
+        current = pd.DataFrame(
+            [
+                {
+                    "ticker": ticker,
+                    "observed_at": decision_time,
+                    "available_at": decision_time,
+                    "return_on_equity": 0.2,
+                    "net_margin": 0.1,
+                    "free_cash_flow_margin": 0.1,
+                    "debt_to_equity": 0.5,
+                    "earnings_yield": 0.05,
+                    "free_cash_flow_yield": 0.04,
+                    "factor_coverage": 1.0,
+                    "provider": "sec-edgar",
+                }
+                for ticker in tickers
+            ]
+        )
+        facts = pd.DataFrame(
+            [
+                {
+                    "ticker": ticker,
+                    "tag": "NetIncomeLoss",
+                    "value": 10.0,
+                    "unit": "USD",
+                    "period_start": date(2025, 1, 1),
+                    "period_end": date(2025, 3, 31),
+                    "fiscal_year": 2025,
+                    "fiscal_period": "Q1",
+                    "form": "10-Q",
+                    "filed_at": decision_time,
+                    "accession": f"{ticker}-2025-Q1",
+                }
+                for ticker in tickers
+            ]
+        )
+        return current, facts
+
+    def legacy_fundamentals(self, tickers, decision_time, latest_prices):  # type: ignore[no-untyped-def]
         return pd.DataFrame(
             [
                 {
@@ -145,9 +193,10 @@ def make_coordinator(
 
 
 def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> None:
+    provider = FakeFundamentals()
     coordinator, bars = make_coordinator(
         tmp_path,
-        fundamentals=FakeFundamentals(),
+        fundamentals=provider,
         closes=FakeCloses(),
         historical=FakeHistoricalUniverse(),
     )
@@ -164,8 +213,23 @@ def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> N
     assert bars.fundamentals_called is False
 
     stored_bars = coordinator.store.read_frame(manifest, "bars")
+    stored_facts = coordinator.store.read_frame(manifest, "sec_facts")
     assert stored_bars.iloc[0]["adjusted_open"] == pytest.approx(50.0)
     assert stored_bars.iloc[0]["adjusted_open"] != stored_bars.iloc[0]["open"]
+    assert stored_facts.columns.tolist() == [
+        "ticker",
+        "tag",
+        "value",
+        "unit",
+        "period_start",
+        "period_end",
+        "fiscal_year",
+        "fiscal_period",
+        "form",
+        "filed_at",
+        "accession",
+    ]
+    assert provider.calls == 1
 
 
 def test_incomplete_close_crosscheck_marks_snapshot_partial_and_records_missing(

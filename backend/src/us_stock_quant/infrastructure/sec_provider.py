@@ -83,6 +83,7 @@ class SecFundamentalProvider:
     def map_company_facts(ticker: str, payload: Mapping[str, Any]) -> list[FinancialFact]:
         cik = int(payload["cik"])
         result: list[FinancialFact] = []
+        identities: set[tuple[str, str, date | None, date, datetime]] = set()
         for taxonomy, tagged in payload.get("facts", {}).items():
             for tag, definition in tagged.items():
                 for unit, entries in definition.get("units", {}).items():
@@ -91,6 +92,15 @@ class SecFundamentalProvider:
                             filed = datetime.combine(
                                 date.fromisoformat(entry["filed"]), datetime.min.time(), UTC
                             )
+                            start = (
+                                date.fromisoformat(entry["start"]) if entry.get("start") else None
+                            )
+                            end = date.fromisoformat(entry["end"])
+                            accession = str(entry.get("accn") or "")
+                            identity = (accession, str(tag), start, end, filed)
+                            if identity in identities:
+                                continue
+                            identities.add(identity)
                             result.append(
                                 FinancialFact(
                                     ticker=ticker,
@@ -99,15 +109,13 @@ class SecFundamentalProvider:
                                     tag=tag,
                                     value=float(entry["val"]),
                                     unit=unit,
-                                    start=date.fromisoformat(entry["start"])
-                                    if entry.get("start")
-                                    else None,
-                                    end=date.fromisoformat(entry["end"]),
+                                    start=start,
+                                    end=end,
                                     fiscal_year=int(entry.get("fy") or entry["end"][:4]),
                                     fiscal_period=str(entry.get("fp") or ""),
                                     form=str(entry["form"]),
                                     filed_at=filed,
-                                    accession=str(entry.get("accn") or ""),
+                                    accession=accession,
                                     frame=entry.get("frame"),
                                 )
                             )
@@ -115,18 +123,54 @@ class SecFundamentalProvider:
                             continue
         return result
 
-    def fundamentals(
+    @staticmethod
+    def _facts_frame(facts: list[FinancialFact]) -> pd.DataFrame:
+        columns = [
+            "ticker",
+            "tag",
+            "value",
+            "unit",
+            "period_start",
+            "period_end",
+            "fiscal_year",
+            "fiscal_period",
+            "form",
+            "filed_at",
+            "accession",
+        ]
+        return pd.DataFrame(
+            [
+                {
+                    "ticker": fact.ticker,
+                    "tag": fact.tag,
+                    "value": fact.value,
+                    "unit": fact.unit,
+                    "period_start": fact.start,
+                    "period_end": fact.end,
+                    "fiscal_year": fact.fiscal_year,
+                    "fiscal_period": fact.fiscal_period,
+                    "form": fact.form,
+                    "filed_at": fact.filed_at,
+                    "accession": fact.accession,
+                }
+                for fact in facts
+            ],
+            columns=columns,
+        )
+
+    def fundamentals_with_facts(
         self,
         tickers: list[str],
         decision_time: datetime,
         latest_prices: Mapping[str, float],
-    ) -> pd.DataFrame:
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
         headers = {
             "User-Agent": self.user_agent,
             "Accept-Encoding": "gzip, deflate",
             "Accept": "application/json",
         }
         rows: list[dict[str, Any]] = []
+        all_facts: list[FinancialFact] = []
         with httpx.Client(
             headers=headers,
             timeout=30,
@@ -140,8 +184,10 @@ class SecFundamentalProvider:
                 if cik is None:
                     continue
                 payload = self._get_json(client, self.FACTS_URL.format(cik=cik))
+                facts = self.map_company_facts(ticker, payload)
+                all_facts.extend(facts)
                 result = compute_company_fundamentals(
-                    self.map_company_facts(ticker, payload),
+                    facts,
                     decision_time=decision_time,
                     price=latest_prices[ticker],
                 )
@@ -160,4 +206,13 @@ class SecFundamentalProvider:
                         "provider": result.provider,
                     }
                 )
-        return pd.DataFrame(rows)
+        return pd.DataFrame(rows), self._facts_frame(all_facts)
+
+    def fundamentals(
+        self,
+        tickers: list[str],
+        decision_time: datetime,
+        latest_prices: Mapping[str, float],
+    ) -> pd.DataFrame:
+        current, _facts = self.fundamentals_with_facts(tickers, decision_time, latest_prices)
+        return current

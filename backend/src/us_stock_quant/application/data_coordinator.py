@@ -85,18 +85,25 @@ class DailySnapshotCoordinator:
         tickers: list[str],
         decision_time: datetime,
         latest_prices: dict[str, float],
-    ) -> pd.DataFrame:
+    ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
         if self.fundamental_provider is None:
-            return self._placeholder_fundamentals(tickers, decision_time)
-        frame = self.fundamental_provider.fundamentals(tickers, decision_time, latest_prices).copy()
+            return self._placeholder_fundamentals(tickers, decision_time), None
+        snapshot_method = getattr(self.fundamental_provider, "fundamentals_with_facts", None)
+        if callable(snapshot_method):
+            frame, facts = snapshot_method(tickers, decision_time, latest_prices)
+            facts = facts.copy()
+        else:
+            frame = self.fundamental_provider.fundamentals(tickers, decision_time, latest_prices)
+            facts = None
+        frame = frame.copy()
         if frame.empty:
-            return self._placeholder_fundamentals(tickers, decision_time)
+            return self._placeholder_fundamentals(tickers, decision_time), facts
         frame = frame.set_index("ticker").reindex(tickers).reset_index()
         frame["provider"] = frame["provider"].fillna("unavailable")
         frame["factor_coverage"] = pd.to_numeric(frame["factor_coverage"], errors="coerce").fillna(
             0.0
         )
-        return frame
+        return frame, facts
 
     def _market(self, start: date, end: date, latest_session: date) -> tuple[pd.DataFrame, date]:
         market_prices = self.bars_provider.prices(["SPY", "QQQ", "^VIX"], start, end)
@@ -199,7 +206,7 @@ class DailySnapshotCoordinator:
             zip(latest_rows["ticker"], latest_rows["adjusted_close"].astype(float), strict=True)
         )
         decision_time = datetime.combine(latest_session, time.max, tzinfo=UTC)
-        fundamentals = self._fundamentals(usable, decision_time, latest_prices)
+        fundamentals, sec_facts = self._fundamentals(usable, decision_time, latest_prices)
         fundamental_coverage = float(fundamentals["factor_coverage"].mean())
         market, macro_latest = self._market(start, end, latest_session)
 
@@ -251,6 +258,8 @@ class DailySnapshotCoordinator:
             "universe": universe,
             "market": market,
         }
+        if sec_facts is not None and not sec_facts.empty:
+            frames["sec_facts"] = sec_facts
         historical_universe_state = "unconfigured"
         historical_universe_version: str | None = None
         historical_universe_checksum: str | None = None

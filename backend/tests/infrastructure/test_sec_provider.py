@@ -89,6 +89,65 @@ def test_sec_provider_declares_user_agent_and_maps_companyfacts() -> None:
     assert frame.loc[0, "available_at"] <= DECISION
 
 
+def test_one_companyfacts_response_builds_current_and_complete_history() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        payload = TICKERS if request.url.path.endswith("company_tickers.json") else COMPANY_FACTS
+        return httpx.Response(200, json=payload, request=request)
+
+    provider = SecFundamentalProvider(
+        "Northstar research@example.com",
+        transport=httpx.MockTransport(handler),
+        sleeper=lambda _: None,
+    )
+
+    current, facts = provider.fundamentals_with_facts(["AAPL"], DECISION, {"AAPL": 200.0})
+
+    assert len([request for request in requests if "companyfacts" in request.url.path]) == 1
+    assert current.loc[0, "provider"] == "sec-edgar"
+    assert facts.columns.tolist() == [
+        "ticker",
+        "tag",
+        "value",
+        "unit",
+        "period_start",
+        "period_end",
+        "fiscal_year",
+        "fiscal_period",
+        "form",
+        "filed_at",
+        "accession",
+    ]
+    assert facts["accession"].tolist() == ["a", "b", "c", "d"]
+    assert facts["filed_at"].map(lambda value: value.tzinfo is not None).all()
+    assert "summary" not in facts.columns
+    assert "raw" not in facts.columns
+
+
+def test_sec_fact_identity_deduplicates_exact_companyfacts_entries() -> None:
+    duplicated = {
+        **COMPANY_FACTS,
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            *COMPANY_FACTS["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"],
+                            COMPANY_FACTS["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"][0],
+                        ]
+                    }
+                }
+            }
+        },
+    }
+
+    facts = SecFundamentalProvider.map_company_facts("AAPL", duplicated)
+
+    assert [fact.accession for fact in facts] == ["a", "b", "c", "d"]
+
+
 def test_sec_provider_refuses_to_request_without_declared_user_agent() -> None:
     with pytest.raises(ProviderError, match="SEC_USER_AGENT"):
         SecFundamentalProvider("")
