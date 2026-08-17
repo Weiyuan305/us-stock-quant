@@ -657,21 +657,30 @@ def _activation_event_payload_trigger_sql() -> str:
                     NOT IN ('text', 'null')
                 OR (SELECT COUNT(*) FROM json_each(NEW.payload_json)) != 3
                 THEN 1
-              ELSE NOT EXISTS (
-                  SELECT 1 FROM strategy_activations AS activation
-                  WHERE activation.id = json_extract(NEW.payload_json, '$.activation_id')
-                    AND activation.strategy_version_id = NEW.strategy_version_id
-                    AND activation.state = 'activated'
-                    AND json_extract(NEW.payload_json, '$.effective_snapshot_id')
-                        IS activation.effective_snapshot_id
-                    AND json_extract(NEW.payload_json, '$.effective_signal_batch_id')
-                        IS activation.effective_signal_batch_id
-                    AND (
-                        (NEW.event_type = 'activated'
-                            AND activation.rollback_of_activation_id IS NULL)
-                        OR (NEW.event_type = 'reactivated'
-                            AND activation.rollback_of_activation_id IS NOT NULL)
-                    )
+              ELSE (
+                  NOT EXISTS (
+                      SELECT 1 FROM strategy_activations AS activation
+                      WHERE activation.id = json_extract(NEW.payload_json, '$.activation_id')
+                        AND activation.strategy_version_id = NEW.strategy_version_id
+                        AND activation.state = 'activated'
+                        AND json_extract(NEW.payload_json, '$.effective_snapshot_id')
+                            IS activation.effective_snapshot_id
+                        AND json_extract(NEW.payload_json, '$.effective_signal_batch_id')
+                            IS activation.effective_signal_batch_id
+                        AND (
+                            (NEW.event_type = 'activated'
+                                AND activation.rollback_of_activation_id IS NULL)
+                            OR (NEW.event_type = 'reactivated'
+                                AND activation.rollback_of_activation_id IS NOT NULL)
+                        )
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM strategy_version_events AS prior
+                      WHERE prior.event_type IN ('activated', 'reactivated')
+                        AND json_valid(prior.payload_json) = 1
+                        AND json_extract(prior.payload_json, '$.activation_id')
+                            = json_extract(NEW.payload_json, '$.activation_id')
+                  )
               )
           END
         BEGIN
@@ -723,6 +732,12 @@ def _active_strategy_consistency_trigger_sql(operation: str) -> str:
                   IS activation.effective_signal_batch_id
               AND activation.strategy_version_id = NEW.strategy_version_id
               AND activation.state = 'activated'
+              AND (
+                  SELECT COUNT(*) FROM strategy_version_events AS outcome
+                  WHERE outcome.event_type IN ('activated', 'reactivated')
+                    AND json_valid(outcome.payload_json) = 1
+                    AND json_extract(outcome.payload_json, '$.activation_id') = activation.id
+              ) = 1
               AND (
                   (event.event_type = 'activated'
                       AND activation.rollback_of_activation_id IS NULL)

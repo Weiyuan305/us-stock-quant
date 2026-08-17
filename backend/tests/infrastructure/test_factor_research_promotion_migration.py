@@ -1317,6 +1317,88 @@ def test_rollback_outcome_event_requires_reactivated_after_publication(tmp_path:
     engine.dispose()
 
 
+def test_each_activation_can_publish_only_one_outcome_event_even_after_rollback(
+    tmp_path: Path,
+) -> None:
+    engine = _upgrade(tmp_path / "activation-outcome-unique.sqlite3")
+    with engine.begin() as connection:
+        _seed_candidate_strategy(connection, "a")
+        _seed_pending_activation(connection, "a")
+        _seed_live_activation_graph(connection, "a")
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated',"
+            "effective_snapshot_id='snapshot-a',effective_signal_batch_id='batch-a',"
+            "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="outcome-a",
+            strategy_id="strategy-a",
+            event_type="activated",
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
+            created_at="2026-08-17 02:00:00",
+        )
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET strategy_version_id='strategy-a',"
+            "activation_event_id='outcome-a',lock_version=2 WHERE mode='live'"
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="rollback-request-a",
+            strategy_id="strategy-price-baseline-v2",
+            event_type="rollback_requested",
+        )
+        _insert_pending_activation(
+            connection,
+            activation_id="rollback-a",
+            strategy_id="strategy-price-baseline-v2",
+            replaced_strategy_id="strategy-a",
+            request_event_id="rollback-request-a",
+            evidence_checksum="r" * 64,
+            rollback_of_activation_id="pending-a",
+        )
+        _seed_live_activation_graph(
+            connection, "rollback-a", strategy_id="strategy-price-baseline-v2"
+        )
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated',"
+            "effective_snapshot_id='snapshot-rollback-a',"
+            "effective_signal_batch_id='batch-rollback-a',"
+            "activated_at='2026-08-17 03:00:00' WHERE id='rollback-a'"
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="rollback-outcome",
+            strategy_id="strategy-price-baseline-v2",
+            event_type="reactivated",
+            payload_json='{"activation_id":"rollback-a","effective_snapshot_id":"snapshot-rollback-a","effective_signal_batch_id":"batch-rollback-a"}',
+            created_at="2026-08-17 04:00:00",
+        )
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET strategy_version_id='strategy-price-baseline-v2',"
+            "activation_event_id='rollback-outcome',lock_version=3 WHERE mode='live'"
+        )
+
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="activation event"):
+        _seed_strategy_event(
+            connection,
+            event_id="later-outcome-for-old-activation",
+            strategy_id="strategy-a",
+            event_type="activated",
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
+            created_at="2026-08-17 05:00:00",
+        )
+
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT activation_event_id FROM active_strategy WHERE mode='live'"
+            ).scalar_one()
+            == "rollback-outcome"
+        )
+    engine.dispose()
+
+
 def test_active_pointer_requires_event_joined_to_matching_activated_activation(
     tmp_path: Path,
 ) -> None:
@@ -1362,6 +1444,10 @@ def test_active_pointer_remains_second_guard_for_wrong_outcome_event(tmp_path: P
             payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
         )
         connection.exec_driver_sql(
+            "UPDATE active_strategy SET strategy_version_id='strategy-a', "
+            "activation_event_id='activated-a', lock_version=2 WHERE mode='live'"
+        )
+        connection.exec_driver_sql(
             "DROP TRIGGER trg_strategy_version_events_insert_activation_payload"
         )
         _seed_strategy_event(
@@ -1383,10 +1469,6 @@ def test_active_pointer_remains_second_guard_for_wrong_outcome_event(tmp_path: P
             strategy_id="strategy-b",
             event_type="activated",
             payload_json='{"activation_id":"pending-a"}',
-        )
-        connection.exec_driver_sql(
-            "UPDATE active_strategy SET strategy_version_id='strategy-a', "
-            "activation_event_id='activated-a', lock_version=2 WHERE mode='live'"
         )
     for event_id in ("reactivated-a", "created-a", "activated-b"):
         with engine.begin() as connection, pytest.raises(IntegrityError, match="active strategy"):

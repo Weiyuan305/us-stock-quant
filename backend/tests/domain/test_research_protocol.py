@@ -45,22 +45,84 @@ def _recipe(**overrides: object) -> FactorRecipe:
     return FactorRecipe.create(**arguments)  # type: ignore[arg-type]
 
 
-def _qualified_evidence() -> tuple[dict[str, float | int], tuple[FactorGate, ...]]:
-    metrics: dict[str, float | int] = {}
+def _qualified_evidence(
+    recipe: FactorRecipe | None = None,
+) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
+    return _source_aware_evidence(_recipe() if recipe is None else recipe)
+
+
+def _source_aware_evidence(
+    recipe: FactorRecipe,
+    *,
+    correlation: float = 0.80,
+    ablation: float | None = None,
+    optional_sources: tuple[FactorSource, ...] = (),
+    optional_coverage: float | None = None,
+) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
+    metrics: dict[str, object] = {
+        "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
+        "optional_source_dependencies": tuple(source.value for source in optional_sources),
+    }
     gates: list[FactorGate] = []
     for definition in FACTOR_GATE_REGISTRY_V1:
-        actual = definition.threshold
-        metrics[definition.code] = actual
+        applicable = (
+            definition.code
+            not in {"minimum_sec_quarters", "minimum_news_sessions", "minimum_news_clusters"}
+            and definition.code != "minimum_price_market_sessions"
+        )
+        if definition.code == "minimum_price_market_sessions":
+            applicable = bool(
+                {FactorSource.PRICE_VOLUME, FactorSource.MARKET} & set(recipe.source_dependencies)
+            )
+        elif definition.code == "minimum_sec_quarters":
+            applicable = FactorSource.SEC in recipe.source_dependencies
+        elif definition.code in {"minimum_news_sessions", "minimum_news_clusters"}:
+            applicable = FactorSource.NEWS_AI in recipe.source_dependencies
+        elif definition.code == "minimum_ablation_sharpe_gain":
+            applicable = correlation > FACTOR_PROMOTION_V1.maximum_rank_correlation
+        elif definition.code == "optional_source_coverage":
+            applicable = bool(optional_sources)
+
+        if not applicable:
+            metrics[definition.code] = None
+            gates.append(
+                FactorGate(
+                    definition.code,
+                    "not_applicable",
+                    None,
+                    None,
+                    definition.hard,
+                    definition.not_applicable_reason,
+                )
+            )
+            continue
+        actual: float | int
+        if definition.code == "maximum_rank_correlation":
+            actual = correlation
+        elif definition.code == "minimum_ablation_sharpe_gain":
+            actual = definition.threshold if ablation is None else ablation
+        elif definition.code == "optional_source_coverage":
+            actual = definition.threshold if optional_coverage is None else optional_coverage
+        else:
+            actual = definition.threshold
+        state = "passed"
+        if definition.direction == "minimum" and actual < definition.threshold:
+            state = "failed" if definition.hard else "warning"
+        elif definition.direction == "maximum" and actual > definition.threshold:
+            state = "failed" if definition.hard else "warning"
+        if definition.code == "optional_source_coverage" and actual < definition.threshold:
+            state = "warning"
         gates.append(
             FactorGate(
                 definition.code,
-                "passed",
+                state,
                 actual,
                 definition.threshold,
                 definition.hard,
                 definition.reason,
             )
         )
+        metrics[definition.code] = actual
     return metrics, tuple(gates)
 
 
@@ -146,6 +208,7 @@ def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
     )
     evidence_metrics, evidence_gates = _qualified_evidence()
     original = FactorEvaluation.create(
+        recipe=recipe,
         id="evaluation-1",
         factor_version_id=version.id,
         context_snapshot_id="snapshot-1",
@@ -153,7 +216,9 @@ def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
         judge_policy_version="factor-promotion-v1",
         metrics=evidence_metrics,
         gates=evidence_gates,
-        artifacts={"summary": "artifact-1"},
+        artifacts={
+            "summary": {"relative_path": "summary.json", "row_count": 1, "checksum": "c" * 64}
+        },
         verdict="qualified",
         created_at=datetime(2026, 8, 17, tzinfo=UTC),
     )
@@ -170,6 +235,7 @@ def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
         original.verdict,
         original.checksum,
         original.created_at,
+        recipe,
     )
 
     metrics["minimum_rank_ic_20d"] = 0.0
@@ -213,6 +279,278 @@ def test_factor_recipe_rejects_non_boolean_integer_contract_violations(
 def test_factor_recipe_rejects_malformed_expression_nodes(expression: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="expression"):
         _recipe(expression=expression)
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        {"operator": "column", "name": "close", "extra": True},
+        {
+            "operator": "return",
+            "input": {"operator": "column", "name": "close", "extra": True},
+            "period": 20,
+        },
+        {
+            "operator": "weighted_sum",
+            "terms": [
+                {"weight": 1.0, "input": {"operator": "column", "name": "close"}, "extra": 1}
+            ],
+        },
+        {"operator": "return", "input": {"operator": "column", "name": "close"}, "period": 0},
+        {
+            "operator": "rolling_mean",
+            "input": {"operator": "column", "name": "close"},
+            "window": 2521,
+        },
+        {
+            "operator": "winsorize",
+            "input": {"operator": "column", "name": "close"},
+            "lower": -0.01,
+            "upper": 0.99,
+        },
+    ],
+)
+def test_factor_expression_operators_enforce_exact_recursive_schema_and_bounds(
+    expression: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="expression"):
+        _recipe(expression=expression)
+
+
+def test_factor_evaluation_applies_only_source_specific_history_gates() -> None:
+    recipe = _recipe(source_dependencies=(FactorSource.SEC,))
+    metrics, gates = _source_aware_evidence(recipe)
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-sec",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+
+    by_code = {gate.code: gate for gate in evaluation.gates}
+    assert by_code["minimum_sec_quarters"].state == "passed"
+    assert by_code["minimum_price_market_sessions"].state == "not_applicable"
+    assert by_code["minimum_news_sessions"].actual is None
+    assert by_code["minimum_news_clusters"].threshold is None
+    assert evaluation.metrics["source_dependencies"] == ("sec",)
+
+
+@pytest.mark.parametrize(
+    ("source", "applicable_codes"),
+    [
+        (FactorSource.PRICE_VOLUME, {"minimum_price_market_sessions"}),
+        (FactorSource.MARKET, {"minimum_price_market_sessions"}),
+        (FactorSource.SEC, {"minimum_sec_quarters"}),
+        (FactorSource.NEWS_AI, {"minimum_news_sessions", "minimum_news_clusters"}),
+    ],
+)
+def test_history_gate_applicability_is_fixed_by_exact_factor_sources(
+    source: FactorSource, applicable_codes: set[str]
+) -> None:
+    recipe = _recipe(source_dependencies=(source,))
+    metrics, gates = _source_aware_evidence(recipe)
+    history_codes = {
+        "minimum_price_market_sessions",
+        "minimum_sec_quarters",
+        "minimum_news_sessions",
+        "minimum_news_clusters",
+    }
+    states = {gate.code: gate.state for gate in gates if gate.code in history_codes}
+    assert {code for code, state in states.items() if state == "passed"} == applicable_codes
+    assert {code for code, state in states.items() if state == "not_applicable"} == (
+        history_codes - applicable_codes
+    )
+
+    with pytest.raises(ValueError, match="source dependencies"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-source-mismatch",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics={
+                **metrics,
+                "source_dependencies": (
+                    FactorSource.PRICE_VOLUME.value
+                    if source is not FactorSource.PRICE_VOLUME
+                    else FactorSource.SEC.value,
+                ),
+            },
+            gates=gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
+def test_missing_applicable_factor_evidence_blocks_with_null_actual() -> None:
+    recipe = _recipe()
+    metrics, gates = _source_aware_evidence(recipe)
+    definition = FACTOR_GATE_REGISTRY_V1[0]
+    missing = FactorGate(
+        definition.code,
+        "failed",
+        None,
+        definition.threshold,
+        definition.hard,
+        definition.missing_reason,
+    )
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-missing",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics={**metrics, definition.code: None},
+        gates=(missing, *gates[1:]),
+        artifacts={},
+        verdict="blocked",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+    assert evaluation.verdict == "blocked"
+
+
+def test_correlation_and_ablation_form_one_conditional_redundancy_branch() -> None:
+    recipe = _recipe()
+    metrics, gates = _source_aware_evidence(recipe, correlation=0.90, ablation=0.10)
+    correlation_index = next(
+        index for index, gate in enumerate(gates) if gate.code == "maximum_rank_correlation"
+    )
+    failed_correlation = replace(gates[correlation_index], state="failed")
+    gates = (*gates[:correlation_index], failed_correlation, *gates[correlation_index + 1 :])
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-redundancy",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+    assert evaluation.verdict == "qualified"
+
+    ablation_index = next(
+        index for index, gate in enumerate(gates) if gate.code == "minimum_ablation_sharpe_gain"
+    )
+    failed_ablation = replace(gates[ablation_index], state="failed", actual=0.09)
+    with pytest.raises(ValueError, match="derived"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-redundancy-failed",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics={**metrics, "minimum_ablation_sharpe_gain": 0.09},
+            gates=(*gates[:ablation_index], failed_ablation, *gates[ablation_index + 1 :]),
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
+def test_only_fixed_optional_unused_source_warning_can_make_verdict_limited() -> None:
+    recipe = _recipe()
+    metrics, gates = _source_aware_evidence(
+        recipe,
+        optional_sources=(FactorSource.SEC,),
+        optional_coverage=0.50,
+    )
+    optional_index = next(
+        index for index, gate in enumerate(gates) if gate.code == "optional_source_coverage"
+    )
+    warning = replace(gates[optional_index], state="warning")
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="evaluation-limited",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=(*gates[:optional_index], warning, *gates[optional_index + 1 :]),
+        artifacts={},
+        verdict="limited",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+    assert evaluation.verdict == "limited"
+
+    with pytest.raises(ValueError, match="optional source"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-overlap",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics={
+                **metrics,
+                "optional_source_dependencies": (FactorSource.PRICE_VOLUME.value,),
+            },
+            gates=(*gates[:optional_index], warning, *gates[optional_index + 1 :]),
+            artifacts={},
+            verdict="limited",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
+@pytest.mark.parametrize(
+    "artifacts",
+    [
+        {"summary": "artifacts/report.json"},
+        {
+            "summary": {
+                "relative_path": "/absolute/report.json",
+                "row_count": 1,
+                "checksum": "a" * 64,
+            }
+        },
+        {"summary": {"relative_path": "../report.json", "row_count": 1, "checksum": "a" * 64}},
+        {"summary": {"relative_path": "report.json", "row_count": True, "checksum": "a" * 64}},
+        {"summary": {"relative_path": "report.json", "row_count": -1, "checksum": "a" * 64}},
+        {"summary": {"relative_path": "report.json", "row_count": 1, "checksum": "not-sha"}},
+        {
+            "summary": {
+                "relative_path": "report.json",
+                "row_count": 1,
+                "checksum": "a" * 64,
+                "raw": "secret",
+            }
+        },
+    ],
+)
+def test_evaluation_artifact_manifest_accepts_only_safe_exact_entries(
+    artifacts: dict[str, object],
+) -> None:
+    recipe = _recipe()
+    metrics, gates = _source_aware_evidence(recipe)
+    with pytest.raises(ValueError, match="artifact"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-artifact",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=metrics,
+            gates=gates,
+            artifacts=artifacts,
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
 
 
 def test_factor_recipe_rejects_unknown_sources_and_blank_ids() -> None:
@@ -306,6 +644,7 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
     )
     evidence_metrics, evidence_gates = _qualified_evidence()
     evaluation = FactorEvaluation.create(
+        recipe=recipe,
         id="evaluation-1",
         factor_version_id=version.id,
         context_snapshot_id="snapshot-1",
@@ -313,7 +652,9 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
         judge_policy_version="factor-promotion-v1",
         metrics=evidence_metrics,
         gates=evidence_gates,
-        artifacts={"summary": "artifact-1"},
+        artifacts={
+            "summary": {"relative_path": "summary.json", "row_count": 1, "checksum": "c" * 64}
+        },
         verdict="qualified",
         created_at=datetime(2026, 8, 17, tzinfo=UTC),
     )
@@ -323,6 +664,7 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
         evaluation.metrics["minimum_rank_ic_20d"] = 0.0  # type: ignore[index]
     with pytest.raises(ValueError, match="policy"):
         FactorEvaluation.create(
+            recipe=recipe,
             id="evaluation-2",
             factor_version_id=version.id,
             context_snapshot_id="snapshot-1",
@@ -354,8 +696,10 @@ def test_factor_gate_registry_is_complete_fixed_and_immutable() -> None:
         "maximum_rank_correlation",
         "minimum_ablation_sharpe_gain",
         "minimum_deflated_sharpe_probability",
+        "optional_source_coverage",
     )
-    assert all(item.hard for item in FACTOR_GATE_REGISTRY_V1)
+    assert all(item.hard for item in FACTOR_GATE_REGISTRY_V1[:-1])
+    assert FACTOR_GATE_REGISTRY_V1[-1].hard is False
     with pytest.raises(FrozenInstanceError):
         FACTOR_GATE_REGISTRY_V1[0].threshold = 1  # type: ignore[misc]
 
@@ -395,10 +739,12 @@ def test_factor_gate_rejects_unknown_code_and_definition_forgery() -> None:
 
 
 def test_factor_evaluation_rejects_missing_duplicate_unknown_metrics_and_asserted_verdict() -> None:
-    metrics, gates = _qualified_evidence()
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
     common = {
+        "recipe": recipe,
         "id": "evaluation-hostile",
-        "factor_version_id": "factor-a",
+        "factor_version_id": canonical_factor_id(recipe),
         "context_snapshot_id": "snapshot-1",
         "data_manifest_checksum": "b" * 64,
         "judge_policy_version": FACTOR_PROMOTION_V1.version,
@@ -424,10 +770,12 @@ def test_factor_evaluation_rejects_missing_duplicate_unknown_metrics_and_asserte
 
 
 def test_factor_evaluation_derives_blocked_failed_and_qualified_verdicts() -> None:
-    metrics, gates = _qualified_evidence()
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
     common = {
+        "recipe": recipe,
         "id": "evaluation-derived",
-        "factor_version_id": "factor-a",
+        "factor_version_id": canonical_factor_id(recipe),
         "context_snapshot_id": "snapshot-1",
         "data_manifest_checksum": "b" * 64,
         "judge_policy_version": FACTOR_PROMOTION_V1.version,

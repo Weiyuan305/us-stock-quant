@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from pathlib import PurePosixPath
 from types import MappingProxyType
 
 from us_stock_quant.domain.signals import canonical_checksum
@@ -45,7 +46,7 @@ _APPROVED_FAILURE_CODES = frozenset(
         "agent_failed",
     }
 )
-_GATE_STATES = frozenset({"passed", "failed"})
+_GATE_STATES = frozenset({"passed", "failed", "warning", "not_applicable"})
 _VERDICTS = frozenset({"blocked", "failed", "limited", "qualified"})
 _REBALANCE_RULES = frozenset({"weekly", "biweekly", "monthly"})
 _HARD_RISK_POLICY_ID = "northstar-hard-risk-v1"
@@ -155,42 +156,66 @@ def _freeze_json(value: object, *, field: str) -> object:
     raise ValueError(f"{field} must contain canonical JSON values")
 
 
-def _validate_expression(expression: object) -> Mapping[str, object]:
+def _validate_expression(expression: object, *, depth: int = 0) -> Mapping[str, object]:
     if not isinstance(expression, Mapping):
         raise ValueError("expression must be an object")
+    if depth > 16:
+        raise ValueError("expression nesting is out of bounds")
     operator = expression.get("operator")
     if operator not in _EXPRESSION_OPERATORS:
         raise ValueError("expression operator is invalid")
+    exact_keys = {
+        "column": frozenset({"operator", "name"}),
+        "return": frozenset({"operator", "input", "period"}),
+        "rolling_mean": frozenset({"operator", "input", "window"}),
+        "rolling_std": frozenset({"operator", "input", "window"}),
+        "ratio": frozenset({"operator", "left", "right"}),
+        "difference": frozenset({"operator", "left", "right"}),
+        "negate": frozenset({"operator", "input"}),
+        "winsorize": frozenset({"operator", "input", "lower", "upper"}),
+        "zscore": frozenset({"operator", "input"}),
+        "weighted_sum": frozenset({"operator", "terms"}),
+    }[operator]
+    if set(expression) != exact_keys:
+        raise ValueError("expression operator does not match its exact schema")
     if operator == "column":
-        _require_nonblank(expression.get("name"), field="expression column name")
+        name = _require_nonblank(expression.get("name"), field="expression column name")
+        if len(name) > 120:
+            raise ValueError("expression column name is out of bounds")
     elif operator == "return":
-        _validate_expression(expression.get("input"))
-        if _require_integer(expression.get("period"), field="expression period") <= 0:
-            raise ValueError("expression period must be positive")
+        _validate_expression(expression.get("input"), depth=depth + 1)
+        period = _require_integer(expression.get("period"), field="expression period")
+        if not 1 <= period <= 2520:
+            raise ValueError("expression period is out of bounds")
     elif operator in {"rolling_mean", "rolling_std"}:
-        _validate_expression(expression.get("input"))
-        if _require_integer(expression.get("window"), field="expression window") <= 0:
-            raise ValueError("expression window must be positive")
+        _validate_expression(expression.get("input"), depth=depth + 1)
+        window = _require_integer(expression.get("window"), field="expression window")
+        if not 1 <= window <= 2520:
+            raise ValueError("expression window is out of bounds")
     elif operator in {"ratio", "difference"}:
-        _validate_expression(expression.get("left"))
-        _validate_expression(expression.get("right"))
+        _validate_expression(expression.get("left"), depth=depth + 1)
+        _validate_expression(expression.get("right"), depth=depth + 1)
     elif operator in {"negate", "zscore"}:
-        _validate_expression(expression.get("input"))
+        _validate_expression(expression.get("input"), depth=depth + 1)
     elif operator == "winsorize":
-        _validate_expression(expression.get("input"))
+        _validate_expression(expression.get("input"), depth=depth + 1)
         lower = _require_finite(expression.get("lower"), field="expression lower")
         upper = _require_finite(expression.get("upper"), field="expression upper")
-        if lower >= upper:
+        if not 0.0 <= lower < upper <= 1.0:
             raise ValueError("expression winsorize bounds are invalid")
     else:
         terms = expression.get("terms")
-        if not isinstance(terms, (tuple, list)) or not terms:
-            raise ValueError("expression weighted_sum terms must be non-empty")
+        if not isinstance(terms, (tuple, list)) or not 1 <= len(terms) <= 32:
+            raise ValueError("expression weighted_sum terms are out of bounds")
         for term in terms:
             if not isinstance(term, Mapping):
                 raise ValueError("expression weighted_sum term is invalid")
-            _require_finite(term.get("weight"), field="expression weight")
-            _validate_expression(term.get("input"))
+            if set(term) != {"weight", "input"}:
+                raise ValueError("expression weighted_sum term does not match its exact schema")
+            weight = _require_finite(term.get("weight"), field="expression weight")
+            if not -1000.0 <= weight <= 1000.0:
+                raise ValueError("expression weight is out of bounds")
+            _validate_expression(term.get("input"), depth=depth + 1)
     return expression
 
 
@@ -289,15 +314,19 @@ class FactorGateDefinition:
     hard: bool
     direction: str
     reason: str
+    missing_reason: str
+    not_applicable_reason: str
 
     def __post_init__(self) -> None:
         _require_nonblank(self.code, field="gate definition code")
         _require_finite(self.threshold, field="gate definition threshold")
-        if type(self.hard) is not bool or not self.hard:
-            raise ValueError("factor-promotion-v1 gates must be hard")
+        if type(self.hard) is not bool:
+            raise ValueError("factor-promotion-v1 gate hard flag must be boolean")
         if self.direction not in {"minimum", "maximum"}:
             raise ValueError("gate definition direction is invalid")
         _require_nonblank(self.reason, field="gate definition reason")
+        _require_nonblank(self.missing_reason, field="gate definition missing reason")
+        _require_nonblank(self.not_applicable_reason, field="gate definition not applicable reason")
 
 
 _FACTOR_GATE_FIELDS = (
@@ -317,14 +346,21 @@ _FACTOR_GATE_FIELDS = (
     "maximum_rank_correlation",
     "minimum_ablation_sharpe_gain",
     "minimum_deflated_sharpe_probability",
+    "optional_source_coverage",
 )
 FACTOR_GATE_REGISTRY_V1 = tuple(
     FactorGateDefinition(
         code=code,
-        threshold=getattr(FACTOR_PROMOTION_V1, code),
-        hard=True,
+        threshold=(
+            FACTOR_PROMOTION_V1.minimum_median_coverage
+            if code == "optional_source_coverage"
+            else getattr(FACTOR_PROMOTION_V1, code)
+        ),
+        hard=code != "optional_source_coverage",
         direction="maximum" if code.startswith("maximum_") else "minimum",
         reason=f"{code.replace('_', ' ').capitalize()} was evaluated.",
+        missing_reason=f"{code.replace('_', ' ').capitalize()} evidence is missing.",
+        not_applicable_reason=f"{code.replace('_', ' ').capitalize()} is not applicable.",
     )
     for code in _FACTOR_GATE_FIELDS
 )
@@ -341,12 +377,29 @@ def _gate_passes(definition: FactorGateDefinition, actual: float | int) -> bool:
 
 
 def _derived_factor_verdict(gates: tuple[FactorGate, ...]) -> str:
-    failed = {gate.code for gate in gates if gate.state == "failed"}
-    if not failed:
-        return "qualified"
+    by_code = {gate.code: gate for gate in gates}
+    failed = {
+        gate.code
+        for gate in gates
+        if gate.state == "failed"
+        and gate.code not in {"maximum_rank_correlation", "minimum_ablation_sharpe_gain"}
+    }
+    correlation = by_code["maximum_rank_correlation"]
+    ablation = by_code["minimum_ablation_sharpe_gain"]
+    redundancy_passes = correlation.state == "passed" or (
+        correlation.actual is not None and ablation.state == "passed"
+    )
+    if not redundancy_passes:
+        failed.update({correlation.code, ablation.code})
+    if any(by_code[code].actual is None for code in failed):
+        return "blocked"
     if failed & _HISTORY_GATE_CODES:
         return "blocked"
-    return "failed"
+    if failed:
+        return "failed"
+    if by_code["optional_source_coverage"].state == "warning":
+        return "limited"
+    return "qualified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,6 +421,8 @@ class FactorRecipe:
         sources = tuple(self.source_dependencies)
         if any(not isinstance(source, FactorSource) for source in sources):
             raise ValueError("source dependencies must contain known sources")
+        if len(sources) != len(set(sources)):
+            raise ValueError("source dependencies must be unique")
         _validate_expression(self.expression)
         frozen_expression = _freeze_json(self.expression, field="expression")
         assert isinstance(frozen_expression, Mapping)
@@ -484,8 +539,24 @@ class FactorGate:
             raise ValueError("gate code must be registered by factor-promotion-v1")
         if self.state not in _GATE_STATES:
             raise ValueError("gate state is invalid")
+        if self.state == "not_applicable":
+            if self.actual is not None or self.threshold is not None:
+                raise ValueError("not applicable gate actual and threshold must be null")
+            if self.reason != definition.not_applicable_reason:
+                raise ValueError("gate reason must be a fixed safe message")
+            if self.hard != definition.hard:
+                raise ValueError("gate hard flag must match factor-promotion-v1")
+            return
         if self.actual is None:
-            raise ValueError("gate actual must be finite")
+            if self.state != "failed" or not definition.hard:
+                raise ValueError("only a missing hard gate actual may be null")
+            if self.threshold != definition.threshold:
+                raise ValueError("gate threshold must match factor-promotion-v1")
+            if self.hard != definition.hard:
+                raise ValueError("gate hard flag must match factor-promotion-v1")
+            if self.reason != definition.missing_reason:
+                raise ValueError("gate reason must be a fixed safe message")
+            return
         actual = _require_finite(self.actual, field="gate actual")
         if type(definition.threshold) is int and type(actual) is not int:
             raise ValueError("count gate actual must be an integer")
@@ -500,7 +571,10 @@ class FactorGate:
             raise ValueError("gate hard flag must match factor-promotion-v1")
         if self.reason != _safe_gate_reason(code):
             raise ValueError("gate reason must be a fixed safe message")
-        expected_state = "passed" if _gate_passes(definition, actual) else "failed"
+        if definition.hard:
+            expected_state = "passed" if _gate_passes(definition, actual) else "failed"
+        else:
+            expected_state = "passed" if _gate_passes(definition, actual) else "warning"
         if self.state != expected_state:
             raise ValueError("gate state must be derived from its fixed threshold")
         object.__setattr__(self, "actual", actual)
@@ -513,9 +587,9 @@ def _evaluation_payload(
     context_snapshot_id: str,
     data_manifest_checksum: str,
     judge_policy_version: str,
-    metrics: Mapping[str, float | int | None],
+    metrics: Mapping[str, object],
     gates: tuple[FactorGate, ...] | list[FactorGate],
-    artifacts: Mapping[str, str],
+    artifacts: Mapping[str, Mapping[str, object]],
     verdict: str,
     created_at: datetime,
 ) -> dict[str, object]:
@@ -537,7 +611,7 @@ def _evaluation_payload(
             }
             for gate in gates
         ],
-        "artifacts": dict(artifacts),
+        "artifacts": _thaw_json(artifacts),
         "verdict": verdict,
         "created_at": created_at,
     }
@@ -550,15 +624,20 @@ class FactorEvaluation:
     context_snapshot_id: str
     data_manifest_checksum: str
     judge_policy_version: str
-    metrics: Mapping[str, float | int | None]
+    metrics: Mapping[str, object]
     gates: tuple[FactorGate, ...]
-    artifacts: Mapping[str, str]
+    artifacts: Mapping[str, Mapping[str, object]]
     verdict: str
     checksum: str
     created_at: datetime
+    recipe: FactorRecipe
 
     def __post_init__(self) -> None:
         _require_nonblank(self.id, field="evaluation id")
+        if not isinstance(self.recipe, FactorRecipe):
+            raise ValueError("evaluation recipe must be a factor recipe")
+        if self.factor_version_id != canonical_factor_id(self.recipe):
+            raise ValueError("evaluation recipe must match factor version id")
         _require_nonblank(self.factor_version_id, field="factor version id")
         _require_nonblank(self.context_snapshot_id, field="context snapshot id")
         _require_checksum(self.data_manifest_checksum, field="data manifest checksum")
@@ -568,22 +647,43 @@ class FactorEvaluation:
             raise ValueError("evaluation verdict is invalid")
         if not isinstance(self.metrics, Mapping):
             raise ValueError("evaluation metrics must be an object")
-        frozen_metrics: dict[str, float | int | None] = {}
-        for key, value in self.metrics.items():
-            _require_nonblank(key, field="metric key")
-            if value is None:
-                raise ValueError(f"metric {key} must be finite")
-            frozen_metrics[key] = _require_finite(value, field=f"metric {key}")
-        if set(frozen_metrics) != set(_FACTOR_GATE_FIELDS):
+        if set(self.metrics) != set(_FACTOR_GATE_FIELDS) | {
+            "source_dependencies",
+            "optional_source_dependencies",
+        }:
             raise ValueError("evaluation metrics must match the exact factor gate allowlist")
-        frozen_metrics = {
-            code: (
-                frozen_metrics[code]
-                if type(_FACTOR_GATE_BY_CODE[code].threshold) is int
-                else float(frozen_metrics[code])  # type: ignore[arg-type]
-            )
-            for code in _FACTOR_GATE_FIELDS
+        source_values = self.metrics["source_dependencies"]
+        optional_values = self.metrics["optional_source_dependencies"]
+        if not isinstance(source_values, (tuple, list)) or not isinstance(
+            optional_values, (tuple, list)
+        ):
+            raise ValueError("evaluation source dependencies must be lists")
+        expected_sources = tuple(source.value for source in self.recipe.source_dependencies)
+        sources = tuple(source_values)
+        if sources != expected_sources:
+            raise ValueError("evaluation source dependencies must match factor recipe")
+        try:
+            optional_sources = tuple(FactorSource(value) for value in optional_values)
+        except (TypeError, ValueError) as error:
+            raise ValueError("evaluation optional source dependencies are invalid") from error
+        if len(optional_sources) != len(set(optional_sources)):
+            raise ValueError("evaluation optional source dependencies must be unique")
+        if set(optional_sources) & set(self.recipe.source_dependencies):
+            raise ValueError("evaluation optional source dependencies must be unused")
+        frozen_metrics: dict[str, object] = {
+            "source_dependencies": sources,
+            "optional_source_dependencies": tuple(source.value for source in optional_sources),
         }
+        for code in _FACTOR_GATE_FIELDS:
+            value = self.metrics[code]
+            if value is None:
+                frozen_metrics[code] = None
+                continue
+            actual = _require_finite(value, field=f"metric {code}")
+            definition = _FACTOR_GATE_BY_CODE[code]
+            if type(definition.threshold) is int and type(actual) is not int:
+                raise ValueError(f"metric {code} must be an integer")
+            frozen_metrics[code] = actual if type(definition.threshold) is int else float(actual)
         if not isinstance(self.gates, (tuple, list)) or any(
             not isinstance(gate, FactorGate) for gate in self.gates
         ):
@@ -598,14 +698,57 @@ class FactorEvaluation:
         gates = tuple(gates_by_code[code] for code in _FACTOR_GATE_FIELDS)
         if any(frozen_metrics[gate.code] != gate.actual for gate in gates):
             raise ValueError("evaluation metrics must match gate actuals")
+        source_set = set(self.recipe.source_dependencies)
+        correlation = gates_by_code["maximum_rank_correlation"]
+        for gate in gates:
+            if gate.code == "minimum_price_market_sessions":
+                applicable = bool(source_set & {FactorSource.PRICE_VOLUME, FactorSource.MARKET})
+            elif gate.code == "minimum_sec_quarters":
+                applicable = FactorSource.SEC in source_set
+            elif gate.code in {"minimum_news_sessions", "minimum_news_clusters"}:
+                applicable = FactorSource.NEWS_AI in source_set
+            elif gate.code == "minimum_ablation_sharpe_gain":
+                applicable = correlation.actual is None or (
+                    correlation.actual > FACTOR_PROMOTION_V1.maximum_rank_correlation
+                )
+            elif gate.code == "optional_source_coverage":
+                applicable = bool(optional_sources)
+            else:
+                applicable = True
+            if applicable == (gate.state == "not_applicable"):
+                raise ValueError(f"gate {gate.code} applicability does not match fixed rules")
         if self.verdict != _derived_factor_verdict(gates):
             raise ValueError("evaluation verdict must be derived from fixed gates")
         if not isinstance(self.artifacts, Mapping):
             raise ValueError("evaluation artifacts must be an object")
-        frozen_artifacts: dict[str, str] = {}
+        frozen_artifacts: dict[str, Mapping[str, object]] = {}
         for key, value in self.artifacts.items():
-            frozen_artifacts[_require_nonblank(key, field="artifact key")] = _require_nonblank(
-                value, field="artifact value"
+            name = _require_nonblank(key, field="artifact key")
+            if not isinstance(value, Mapping) or set(value) != {
+                "relative_path",
+                "row_count",
+                "checksum",
+            }:
+                raise ValueError("artifact entry must match its exact schema")
+            relative_path = _require_nonblank(
+                value["relative_path"],
+                field="artifact relative path",  # type: ignore[arg-type]
+            )
+            path = PurePosixPath(relative_path)
+            if (
+                path.is_absolute()
+                or ".." in path.parts
+                or "." in path.parts
+                or "\\" in relative_path
+                or relative_path != path.as_posix()
+            ):
+                raise ValueError("artifact relative path must be a safe POSIX path")
+            row_count = _require_integer(value["row_count"], field="artifact row count")
+            if row_count < 0:
+                raise ValueError("artifact row count must be nonnegative")
+            checksum = _require_checksum(value["checksum"], field="artifact checksum")  # type: ignore[arg-type]
+            frozen_artifacts[name] = MappingProxyType(
+                {"relative_path": relative_path, "row_count": row_count, "checksum": checksum}
             )
         if not isinstance(self.created_at, datetime):
             raise ValueError("evaluation created at must be a datetime")
@@ -633,14 +776,15 @@ class FactorEvaluation:
     def create(
         cls,
         *,
+        recipe: FactorRecipe,
         id: str,
         factor_version_id: str,
         context_snapshot_id: str,
         data_manifest_checksum: str,
         judge_policy_version: str,
-        metrics: Mapping[str, float | int | None],
+        metrics: Mapping[str, object],
         gates: tuple[FactorGate, ...],
-        artifacts: Mapping[str, str],
+        artifacts: Mapping[str, Mapping[str, object]],
         verdict: str,
         created_at: datetime,
     ) -> FactorEvaluation:
@@ -668,6 +812,7 @@ class FactorEvaluation:
             verdict=verdict,
             checksum=canonical_checksum(payload),
             created_at=created_at,
+            recipe=recipe,
         )
 
 

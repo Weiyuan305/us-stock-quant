@@ -375,6 +375,138 @@ def _validate_folds(folds: tuple[Mapping[str, object], ...], start: date, end: d
         _bounded_ratio(fold["coverage"], "backtest fold coverage")
 
 
+def _ordered_sessions(
+    value: object,
+    field: str,
+    *,
+    exact_length: int | None = None,
+) -> tuple[date, ...]:
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError(f"{field} must be a non-empty session list")
+    if exact_length is not None and len(value) != exact_length:
+        raise ValueError(f"{field} must contain exactly {exact_length} sessions")
+    if len(value) > 10_000:
+        raise ValueError(f"{field} session list is out of bounds")
+    try:
+        sessions = tuple(date.fromisoformat(item) for item in value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{field} contains an invalid session") from error
+    if any(
+        type(item) is not str or item != session.isoformat()
+        for item, session in zip(value, sessions, strict=True)
+    ):
+        raise ValueError(f"{field} sessions must use canonical ISO dates")
+    if any(left >= right for left, right in zip(sessions, sessions[1:], strict=False)):
+        raise ValueError(f"{field} sessions must be strictly ordered and unique")
+    return sessions
+
+
+def _validate_promotion_protocol(
+    value: Mapping[str, object], start: date, end: date
+) -> Mapping[str, object]:
+    _validate_exact_keys(
+        value,
+        frozenset(
+            {
+                "policy_version",
+                "purge_sessions",
+                "embargo_sessions",
+                "development_folds",
+                "final_holdout_sessions",
+            }
+        ),
+        "promotion protocol",
+    )
+    if value["policy_version"] != "factor-promotion-v1":
+        raise ValueError("promotion policy version must be factor-promotion-v1")
+    if type(value["purge_sessions"]) is not int or value["purge_sessions"] != 60:
+        raise ValueError("promotion purge must be exactly 60 sessions")
+    if type(value["embargo_sessions"]) is not int or value["embargo_sessions"] != 20:
+        raise ValueError("promotion embargo must be exactly 20 sessions")
+    raw_folds = value["development_folds"]
+    if not isinstance(raw_folds, (list, tuple)) or not 1 <= len(raw_folds) <= 64:
+        raise ValueError("promotion development folds are out of bounds")
+    normalized_folds: list[Mapping[str, object]] = []
+    validation_sessions_seen: set[date] = set()
+    development_sessions: set[date] = set()
+    fold_ids: set[str] = set()
+    prior_validation_end: date | None = None
+    first_train: date | None = None
+    for raw_fold in raw_folds:
+        fold = _freeze_mapping(raw_fold, "promotion fold")
+        _validate_exact_keys(
+            fold,
+            frozenset(
+                {
+                    "id",
+                    "train_sessions",
+                    "purged_sessions",
+                    "validation_sessions",
+                    "embargoed_sessions",
+                    "coverage",
+                }
+            ),
+            "promotion fold",
+        )
+        fold_id = _nonblank(fold["id"], "promotion fold id", 64)  # type: ignore[arg-type]
+        if fold_id in fold_ids:
+            raise ValueError("promotion fold ids must be unique")
+        fold_ids.add(fold_id)
+        train = _ordered_sessions(fold["train_sessions"], "promotion train")
+        purged = _ordered_sessions(fold["purged_sessions"], "promotion purged", exact_length=60)
+        validation = _ordered_sessions(fold["validation_sessions"], "promotion validation")
+        embargoed = _ordered_sessions(
+            fold["embargoed_sessions"], "promotion embargo", exact_length=20
+        )
+        groups = (train, purged, validation, embargoed)
+        if not (
+            max(train) < min(purged)
+            and max(purged) < min(validation)
+            and max(validation) < min(embargoed)
+        ):
+            raise ValueError("promotion fold session groups are not strictly ordered")
+        flattened = tuple(session for group in groups for session in group)
+        if len(flattened) != len(set(flattened)):
+            raise ValueError("promotion fold session groups must not overlap")
+        if validation_sessions_seen & set(validation):
+            raise ValueError("promotion validation sessions must not overlap")
+        if prior_validation_end is not None and min(validation) <= prior_validation_end:
+            raise ValueError("promotion folds must be ordered")
+        prior_validation_end = max(validation)
+        validation_sessions_seen.update(validation)
+        development_sessions.update(flattened)
+        if first_train is None:
+            first_train = train[0]
+        normalized_folds.append(
+            MappingProxyType(
+                {
+                    "id": fold_id,
+                    "train_sessions": tuple(item.isoformat() for item in train),
+                    "purged_sessions": tuple(item.isoformat() for item in purged),
+                    "validation_sessions": tuple(item.isoformat() for item in validation),
+                    "embargoed_sessions": tuple(item.isoformat() for item in embargoed),
+                    "coverage": float(_bounded_ratio(fold["coverage"], "promotion fold coverage")),
+                }
+            )
+        )
+    holdout = _ordered_sessions(
+        value["final_holdout_sessions"], "promotion final holdout", exact_length=252
+    )
+    if set(holdout) & development_sessions or min(holdout) <= max(development_sessions):
+        raise ValueError("promotion final holdout must follow and not overlap development folds")
+    if first_train != start or holdout[-1] != end:
+        raise ValueError("promotion record bounds must match its exact session lists")
+    return MappingProxyType(
+        {
+            "policy_version": "factor-promotion-v1",
+            "purge_sessions": 60,
+            "embargo_sessions": 20,
+            "development_folds": tuple(normalized_folds),
+            "final_holdout_sessions": tuple(item.isoformat() for item in holdout),
+        }
+    )
+
+
 def _validate_backtest_metrics(metrics: Mapping[str, object]) -> None:
     if set(metrics) != _PROMOTION_METRICS:
         raise ValueError("backtest metrics must match the exact promotion schema")
@@ -520,10 +652,11 @@ class FactorEvaluationRecord:
     judge_policy_version: str
     metrics_json: Mapping[str, float | int | None]
     gates_json: tuple[Mapping[str, object], ...]
-    artifacts_manifest_json: Mapping[str, str]
+    artifacts_manifest_json: Mapping[str, Mapping[str, object]]
     verdict: str
     checksum: str
     created_at: datetime
+    recipe: FactorRecipe
 
     def __post_init__(self) -> None:
         metrics = _freeze_mapping(self.metrics_json, "evaluation metrics")
@@ -543,6 +676,7 @@ class FactorEvaluationRecord:
             verdict=self.verdict,
             checksum=self.checksum,
             created_at=created_at,
+            recipe=self.recipe,
         )
         object.__setattr__(self, "metrics_json", domain.metrics)
         object.__setattr__(self, "gates_json", gates_json)
@@ -573,6 +707,7 @@ class FactorEvaluationRecord:
             verdict=value.verdict,
             checksum=value.checksum,
             created_at=value.created_at,
+            recipe=value.recipe,
         )
 
     def to_domain(self) -> FactorEvaluation:
@@ -588,6 +723,7 @@ class FactorEvaluationRecord:
             verdict=self.verdict,
             checksum=self.checksum,
             created_at=self.created_at,
+            recipe=self.recipe,
         )
 
 
@@ -674,7 +810,7 @@ class BacktestScenarioRecord:
     execution_protocol_json: Mapping[str, object]
     start_session: date
     end_session: date
-    folds_json: tuple[Mapping[str, object], ...]
+    folds_json: Mapping[str, object] | tuple[Mapping[str, object], ...]
     costs_json: Mapping[str, object]
     delay_sessions: int
     capacity_json: Mapping[str, object]
@@ -695,7 +831,11 @@ class BacktestScenarioRecord:
             raise ValueError("backtest sessions are invalid")
         _integer(self.delay_sessions, "delay sessions", minimum=0)
         execution = _freeze_mapping(self.execution_protocol_json, "execution protocol")
-        folds = _freeze_object_tuple(self.folds_json, "backtest folds")
+        folds: Mapping[str, object] | tuple[Mapping[str, object], ...]
+        if self.protocol == "promotion":
+            folds = _freeze_mapping(self.folds_json, "promotion protocol")
+        else:
+            folds = _freeze_object_tuple(self.folds_json, "backtest folds")
         costs = _freeze_mapping(self.costs_json, "backtest costs")
         capacity = _freeze_mapping(self.capacity_json, "backtest capacity")
         metrics = _freeze_mapping(self.metrics_json, "backtest metrics")
@@ -705,10 +845,12 @@ class BacktestScenarioRecord:
         object.__setattr__(self, "capacity_json", capacity)
         object.__setattr__(self, "metrics_json", metrics)
         _validate_backtest_schema(self)
-        _validate_folds(folds, start, end)
         _validate_backtest_metrics(metrics)
         if self.protocol == "promotion":
+            folds = _validate_promotion_protocol(folds, start, end)  # type: ignore[arg-type]
             _validate_promotion_scenario(self)
+        else:
+            _validate_folds(folds, start, end)  # type: ignore[arg-type]
         execution = MappingProxyType(
             {"execution": self.execution_protocol_json["execution"], "whole_shares": True}
         )
@@ -716,22 +858,23 @@ class BacktestScenarioRecord:
             {"cost_bps": float(self.costs_json["cost_bps"])}  # type: ignore[arg-type]
         )
         capacity = MappingProxyType({"maximum_adv_participation": 0.05})
-        folds = tuple(
-            MappingProxyType(
-                {
-                    "id": _nonblank(fold["id"], "fold id", 64),  # type: ignore[arg-type]
-                    "kind": fold["kind"],
-                    "start_session": date.fromisoformat(
-                        fold["start_session"]  # type: ignore[arg-type]
-                    ).isoformat(),
-                    "end_session": date.fromisoformat(
-                        fold["end_session"]  # type: ignore[arg-type]
-                    ).isoformat(),
-                    "coverage": float(fold["coverage"]),  # type: ignore[arg-type]
-                }
+        if self.protocol != "promotion":
+            folds = tuple(
+                MappingProxyType(
+                    {
+                        "id": _nonblank(fold["id"], "fold id", 64),  # type: ignore[arg-type]
+                        "kind": fold["kind"],
+                        "start_session": date.fromisoformat(
+                            fold["start_session"]  # type: ignore[arg-type]
+                        ).isoformat(),
+                        "end_session": date.fromisoformat(
+                            fold["end_session"]  # type: ignore[arg-type]
+                        ).isoformat(),
+                        "coverage": float(fold["coverage"]),  # type: ignore[arg-type]
+                    }
+                )
+                for fold in folds
             )
-            for fold in folds
-        )
         metrics = MappingProxyType(
             {
                 key: (
@@ -1165,7 +1308,7 @@ def _factor_version_from_row(row: FactorVersionORM) -> FactorVersionRecord:
     )
 
 
-def _evaluation_from_row(row: FactorEvaluationORM) -> FactorEvaluationRecord:
+def _evaluation_from_row(row: FactorEvaluationORM, recipe: FactorRecipe) -> FactorEvaluationRecord:
     return FactorEvaluationRecord(
         id=row.id,
         factor_version_id=row.factor_version_id,
@@ -1178,6 +1321,7 @@ def _evaluation_from_row(row: FactorEvaluationORM) -> FactorEvaluationRecord:
         verdict=row.verdict,
         checksum=row.checksum,
         created_at=_from_db_time(row.created_at),
+        recipe=recipe,
     )
 
 
@@ -1276,10 +1420,16 @@ class FactorRepository:
 
     def add_evaluation(self, record: FactorEvaluationRecord) -> None:
         self.token.assert_active()
+        parent_row = self.session.get(FactorVersionORM, record.factor_version_id)
+        if parent_row is None:
+            raise ValueError("factor evaluation requires its persisted factor recipe")
+        recipe = _factor_version_from_row(parent_row).to_domain().recipe
+        if record.recipe != recipe:
+            raise ValueError("factor evaluation recipe must match its persisted factor")
         record.to_domain()
         existing = self.session.get(FactorEvaluationORM, record.id)
         if existing is not None:
-            if _evaluation_from_row(existing) != record:
+            if _evaluation_from_row(existing, recipe) != record:
                 raise _conflict("factor evaluation", record.id)
             return
         self.session.add(
@@ -1306,7 +1456,13 @@ class FactorRepository:
     def get_evaluation(self, evaluation_id: str) -> FactorEvaluationRecord | None:
         self.token.assert_active()
         row = self.session.get(FactorEvaluationORM, evaluation_id)
-        return None if row is None else _evaluation_from_row(row)
+        if row is None:
+            return None
+        factor_row = self.session.get(FactorVersionORM, row.factor_version_id)
+        if factor_row is None:
+            raise ValueError("factor evaluation requires its persisted factor recipe")
+        recipe = _factor_version_from_row(factor_row).to_domain().recipe
+        return _evaluation_from_row(row, recipe)
 
     def get_detail(self, version_id: str) -> FactorVersionDetail | None:
         self.token.assert_active()
@@ -1314,8 +1470,9 @@ class FactorRepository:
         if row is None:
             return None
         version = _factor_version_from_row(row)
+        recipe = version.to_domain().recipe
         evaluations = tuple(
-            _evaluation_from_row(item)
+            _evaluation_from_row(item, recipe)
             for item in self.session.scalars(
                 select(FactorEvaluationORM)
                 .where(FactorEvaluationORM.factor_version_id == version_id)
@@ -1512,7 +1669,7 @@ def _scenario_from_row(row: BacktestScenarioORM) -> BacktestScenarioRecord:
         execution_protocol_json=row.execution_protocol_json,
         start_session=row.start_session,
         end_session=row.end_session,
-        folds_json=tuple(row.folds_json),
+        folds_json=(row.folds_json if row.protocol == "promotion" else tuple(row.folds_json)),
         costs_json=row.costs_json,
         delay_sessions=row.delay_sessions,
         capacity_json=row.capacity_json,
@@ -1548,6 +1705,51 @@ class BacktestRepository:
         rejections: Sequence[BacktestRejectionRecord] = (),
     ) -> None:
         self.token.assert_active()
+        if record.protocol == "promotion":
+            raise ValueError("promotion scenarios require the atomic aggregate API")
+        self._add_scenario(record, rejections)
+
+    def add_promotion_scenarios(
+        self,
+        records: Sequence[BacktestScenarioRecord],
+        rejections: Mapping[str, Sequence[BacktestRejectionRecord]] | None = None,
+    ) -> None:
+        self.token.assert_active()
+        ordered = tuple(records)
+        expected = frozenset(_PROMOTION_SCENARIOS)
+        if (
+            len(ordered) != len(expected)
+            or {record.scenario for record in ordered} != expected
+            or len({record.id for record in ordered}) != len(ordered)
+        ):
+            raise ValueError("promotion aggregate requires the exact complete scenario set")
+        if any(record.protocol != "promotion" for record in ordered):
+            raise ValueError("promotion aggregate accepts only promotion records")
+        first = ordered[0]
+        if any(
+            record.backtest_id != first.backtest_id
+            or record.strategy_version_id != first.strategy_version_id
+            or record.start_session != first.start_session
+            or record.end_session != first.end_session
+            or record.folds_json != first.folds_json
+            for record in ordered[1:]
+        ):
+            raise ValueError(
+                "promotion aggregate records must share backtest, strategy, policy, "
+                "and holdout identity"
+            )
+        rejection_map = {} if rejections is None else dict(rejections)
+        if set(rejection_map) - {record.id for record in ordered}:
+            raise ValueError("promotion rejection mapping contains an unknown scenario")
+        with self.session.begin_nested():
+            for record in sorted(ordered, key=lambda item: item.scenario):
+                self._add_scenario(record, rejection_map.get(record.id, ()))
+
+    def _add_scenario(
+        self,
+        record: BacktestScenarioRecord,
+        rejections: Sequence[BacktestRejectionRecord],
+    ) -> None:
         parent = self.session.get(BacktestORM, record.backtest_id)
         if (
             parent is None
@@ -1674,7 +1876,7 @@ class ActivationRepository:
         self.clock = clock
         self.token = token
 
-    def add_event(self, record: StrategyVersionEventRecord) -> None:
+    def add_event(self, record: StrategyVersionEventRecord) -> StrategyVersionEventRecord:
         self.token.assert_active()
         keyed = self.session.scalar(
             select(StrategyVersionEventORM).where(
@@ -1684,12 +1886,12 @@ class ActivationRepository:
         if keyed is not None:
             if _event_semantics(_event_from_row(keyed)) != _event_semantics(record):
                 raise _conflict("strategy event idempotency key", record.idempotency_key)
-            return
+            return _event_from_row(keyed)
         existing = self.session.get(StrategyVersionEventORM, record.id)
         if existing is not None:
             if _event_from_row(existing) != record:
                 raise _conflict("strategy event", record.id)
-            return
+            return _event_from_row(existing)
         row = StrategyVersionEventORM(
             id=record.id,
             strategy_version_id=record.strategy_version_id,
@@ -1705,11 +1907,15 @@ class ActivationRepository:
             with self.session.begin_nested():
                 self.session.add(row)
                 self.session.flush()
+            return _event_from_row(row)
         except IntegrityError as error:
             if "UNIQUE constraint failed: strategy_version_events.idempotency_key" not in str(
                 error.orig
             ):
                 if "UNIQUE constraint failed: strategy_version_events.id" in str(error.orig):
+                    existing = self.session.get(StrategyVersionEventORM, record.id)
+                    if existing is not None and _event_from_row(existing) == record:
+                        return _event_from_row(existing)
                     raise _conflict("strategy event", record.id) from None
                 raise
             keyed = self.session.scalar(
@@ -1721,13 +1927,14 @@ class ActivationRepository:
                 raise
             if _event_semantics(_event_from_row(keyed)) != _event_semantics(record):
                 raise _conflict("strategy event idempotency key", record.idempotency_key) from None
+            return _event_from_row(keyed)
 
     def get_event(self, event_id: str) -> StrategyVersionEventRecord | None:
         self.token.assert_active()
         row = self.session.get(StrategyVersionEventORM, event_id)
         return None if row is None else _event_from_row(row)
 
-    def add_activation(self, record: StrategyActivationRecord) -> None:
+    def add_activation(self, record: StrategyActivationRecord) -> StrategyActivationRecord:
         self.token.assert_active()
         keyed = self.session.scalar(
             select(StrategyActivationORM).where(
@@ -1737,12 +1944,12 @@ class ActivationRepository:
         if keyed is not None:
             if _activation_semantics(_activation_from_row(keyed)) != _activation_semantics(record):
                 raise _conflict("strategy activation idempotency key", record.idempotency_key)
-            return
+            return _activation_from_row(keyed)
         existing = self.session.get(StrategyActivationORM, record.id)
         if existing is not None:
             if _activation_from_row(existing) != record:
                 raise _conflict("strategy activation", record.id)
-            return
+            return _activation_from_row(existing)
         if record.state != "pending":
             raise ValueError("new strategy activation must be pending")
         row = StrategyActivationORM(
@@ -1771,11 +1978,15 @@ class ActivationRepository:
             with self.session.begin_nested():
                 self.session.add(row)
                 self.session.flush()
+            return _activation_from_row(row)
         except IntegrityError as error:
             if "UNIQUE constraint failed: strategy_activations.idempotency_key" not in str(
                 error.orig
             ):
                 if "UNIQUE constraint failed: strategy_activations.id" in str(error.orig):
+                    existing = self.session.get(StrategyActivationORM, record.id)
+                    if existing is not None and _activation_from_row(existing) == record:
+                        return _activation_from_row(existing)
                     raise _conflict("strategy activation", record.id) from None
                 raise
             keyed = self.session.scalar(
@@ -1789,6 +2000,7 @@ class ActivationRepository:
                 raise _conflict(
                     "strategy activation idempotency key", record.idempotency_key
                 ) from None
+            return _activation_from_row(keyed)
 
     def get_activation(self, activation_id: str) -> StrategyActivationRecord | None:
         self.token.assert_active()

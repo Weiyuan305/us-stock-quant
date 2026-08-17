@@ -4,6 +4,7 @@ import base64
 import dataclasses
 import json
 import math
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -139,10 +140,40 @@ def _strategy_parts(
     return version, factors
 
 
-def _qualified_evidence() -> tuple[dict[str, float | int], tuple[FactorGate, ...]]:
-    metrics: dict[str, float | int] = {}
+def _qualified_evidence(
+    recipe: FactorRecipe | None = None,
+) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
+    recipe = _factor_recipe() if recipe is None else recipe
+    metrics: dict[str, object] = {
+        "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
+        "optional_source_dependencies": (),
+    }
     gates: list[FactorGate] = []
     for definition in FACTOR_GATE_REGISTRY_V1:
+        applicable = True
+        if definition.code == "minimum_price_market_sessions":
+            applicable = bool(
+                {FactorSource.PRICE_VOLUME, FactorSource.MARKET} & set(recipe.source_dependencies)
+            )
+        elif definition.code == "minimum_sec_quarters":
+            applicable = FactorSource.SEC in recipe.source_dependencies
+        elif definition.code in {"minimum_news_sessions", "minimum_news_clusters"}:
+            applicable = FactorSource.NEWS_AI in recipe.source_dependencies
+        elif definition.code in {"minimum_ablation_sharpe_gain", "optional_source_coverage"}:
+            applicable = False
+        if not applicable:
+            metrics[definition.code] = None
+            gates.append(
+                FactorGate(
+                    definition.code,
+                    "not_applicable",
+                    None,
+                    None,
+                    definition.hard,
+                    definition.not_applicable_reason,
+                )
+            )
+            continue
         metrics[definition.code] = definition.threshold
         gates.append(
             FactorGate(
@@ -210,15 +241,43 @@ def _scenario_record(
         "delay_one_session": ("delayed_open", 15.0, 1),
     }[scenario]
     execution = {"execution": execution_name, "whole_shares": True}
-    folds = (
-        {
-            "id": "full",
-            "kind": "full",
-            "start_session": "2021-01-04",
-            "end_session": "2026-08-14",
-            "coverage": 0.9,
-        },
+
+    def sessions_after(start: date, count: int) -> tuple[str, ...]:
+        result: list[str] = []
+        current = start
+        while len(result) < count:
+            if current.weekday() < 5:
+                result.append(current.isoformat())
+            current += timedelta(days=1)
+        return tuple(result)
+
+    train_sessions = sessions_after(date(2023, 1, 3), 100)
+    purged_sessions = sessions_after(date.fromisoformat(train_sessions[-1]) + timedelta(days=1), 60)
+    validation_sessions = sessions_after(
+        date.fromisoformat(purged_sessions[-1]) + timedelta(days=1), 20
     )
+    embargoed_sessions = sessions_after(
+        date.fromisoformat(validation_sessions[-1]) + timedelta(days=1), 20
+    )
+    final_holdout_sessions = sessions_after(
+        date.fromisoformat(embargoed_sessions[-1]) + timedelta(days=1), 252
+    )
+    folds = {
+        "policy_version": "factor-promotion-v1",
+        "purge_sessions": 60,
+        "embargo_sessions": 20,
+        "development_folds": (
+            {
+                "id": "fold-1",
+                "train_sessions": train_sessions,
+                "purged_sessions": purged_sessions,
+                "validation_sessions": validation_sessions,
+                "embargoed_sessions": embargoed_sessions,
+                "coverage": 0.9,
+            },
+        ),
+        "final_holdout_sessions": final_holdout_sessions,
+    }
     costs = {"cost_bps": cost_bps}
     capacity = {"maximum_adv_participation": 0.05}
     metrics = {
@@ -235,8 +294,8 @@ def _scenario_record(
         "portfolio_valid": 1,
         "deflated_sharpe_probability": 0.96,
     }
-    start_session = date(2021, 1, 4)
-    end_session = date(2026, 8, 14)
+    start_session = date.fromisoformat(train_sessions[0])
+    end_session = date.fromisoformat(final_holdout_sessions[-1])
     checksum = canonical_checksum(
         {
             "backtest_id": backtest_id,
@@ -270,6 +329,30 @@ def _scenario_record(
         checksum=checksum,
         created_at=NOW,
     )
+
+
+def _scenario_payload_for_test(record: BacktestScenarioRecord) -> dict[str, object]:
+    def thaw(value: object) -> object:
+        if isinstance(value, Mapping):
+            return {key: thaw(item) for key, item in value.items()}
+        if isinstance(value, tuple):
+            return [thaw(item) for item in value]
+        return value
+
+    return {
+        "backtest_id": record.backtest_id,
+        "strategy_version_id": record.strategy_version_id,
+        "protocol": record.protocol,
+        "scenario": record.scenario,
+        "execution_protocol_json": thaw(record.execution_protocol_json),
+        "start_session": record.start_session,
+        "end_session": record.end_session,
+        "folds_json": thaw(record.folds_json),
+        "costs_json": thaw(record.costs_json),
+        "delay_sessions": record.delay_sessions,
+        "capacity_json": thaw(record.capacity_json),
+        "metrics_json": thaw(record.metrics_json),
+    }
 
 
 def _rejection_record(*, rejection_id: str, ticker: str, offset: int) -> BacktestRejectionRecord:
@@ -425,8 +508,10 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
 ) -> None:
     _add_research_contexts(database)
     version = _factor_record()
-    metrics, gates = _qualified_evidence()
+    recipe = version.to_domain().recipe
+    metrics, gates = _qualified_evidence(recipe)
     first = FactorEvaluation.create(
+        recipe=recipe,
         id="evaluation-1",
         factor_version_id=version.id,
         context_snapshot_id="context-1",
@@ -434,11 +519,12 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
         judge_policy_version=FACTOR_PROMOTION_V1.version,
         metrics=metrics,
         gates=gates,
-        artifacts={"report": "artifacts/report.json"},
+        artifacts={"report": {"relative_path": "report.json", "row_count": 1, "checksum": SHA_A}},
         verdict="qualified",
         created_at=NOW,
     )
     second = FactorEvaluation.create(
+        recipe=recipe,
         id="evaluation-2",
         factor_version_id=version.id,
         context_snapshot_id="context-2",
@@ -446,7 +532,7 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
         judge_policy_version=FACTOR_PROMOTION_V1.version,
         metrics=metrics,
         gates=gates,
-        artifacts={"report": "artifacts/report-2.json"},
+        artifacts={"report": {"relative_path": "report-2.json", "row_count": 2, "checksum": SHA_B}},
         verdict="qualified",
         created_at=NOW + timedelta(seconds=1),
     )
@@ -564,11 +650,31 @@ def test_strategy_version_round_trip_orders_factors_and_accepts_only_exact_basel
 
 def test_backtest_scenario_and_rejections_round_trip_in_stable_order(database: Database) -> None:
     _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
-    scenario = _scenario_record()
+    scenario = _scenario_record(scenario_id="scenario-base_open")
     later = _rejection_record(rejection_id="reject-b", ticker="MSFT", offset=1)
     earlier = _rejection_record(rejection_id="reject-a", ticker="AAPL", offset=0)
     with ResearchUnitOfWork(database) as unit:
-        unit.backtests.add_scenario(scenario, (later, earlier))
+        unit.backtests.add_promotion_scenarios(
+            tuple(
+                _scenario_record(
+                    scenario_id=f"scenario-{name}",
+                    scenario=name,
+                )
+                for name in (
+                    "base_open",
+                    "cost_30",
+                    "cost_50",
+                    "next_vwap",
+                    "delay_one_session",
+                )
+            ),
+            {
+                "scenario-base_open": (
+                    dataclasses.replace(later, scenario_id="scenario-base_open"),
+                    dataclasses.replace(earlier, scenario_id="scenario-base_open"),
+                )
+            },
+        )
         unit.commit()
     with ResearchUnitOfWork(database) as unit:
         detail = unit.backtests.get_detail(scenario.id)
@@ -576,6 +682,86 @@ def test_backtest_scenario_and_rejections_round_trip_in_stable_order(database: D
     assert detail.scenario == scenario
     assert tuple(item.id for item in detail.rejections) == ("reject-a", "reject-b")
     assert isinstance(detail.scenario.execution_protocol_json, MappingProxyType)
+
+
+def test_single_scenario_api_rejects_promotion_and_aggregate_requires_exact_set(
+    database: Database,
+) -> None:
+    _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
+    records = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
+    with ResearchUnitOfWork(database) as unit:
+        with pytest.raises(ValueError, match="aggregate"):
+            unit.backtests.add_scenario(records[0])
+        with pytest.raises(ValueError, match="exact complete"):
+            unit.backtests.add_promotion_scenarios(records[:-1])
+        unit.backtests.add_promotion_scenarios(records)
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        assert all(unit.backtests.get_scenario(record.id) == record for record in records)
+
+
+def test_promotion_aggregate_rolls_back_all_new_rows_on_late_conflict(database: Database) -> None:
+    _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
+    scenarios = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
+    with ResearchUnitOfWork(database) as unit:
+        unit.backtests.add_promotion_scenarios(scenarios)
+        unit.commit()
+
+    attempted_records: list[BacktestScenarioRecord] = []
+    for record in scenarios:
+        if record.scenario == "cost_50":
+            attempted_records.append(
+                dataclasses.replace(record, created_at=record.created_at + timedelta(seconds=1))
+            )
+            continue
+        metrics = {**dict(record.metrics_json), "holdout_sharpe": 0.81}
+        payload = {**_scenario_payload_for_test(record), "metrics_json": metrics}
+        attempted_records.append(
+            dataclasses.replace(
+                record,
+                id=f"attempt-{record.scenario}",
+                metrics_json=metrics,
+                checksum=canonical_checksum(payload),
+            )
+        )
+    attempted = tuple(attempted_records)
+    with ResearchUnitOfWork(database) as unit:
+        with pytest.raises(ImmutableRecordConflictError, match="immutable record conflict"):
+            unit.backtests.add_promotion_scenarios(attempted)
+        assert all(
+            unit.backtests.get_scenario(record.id) is None
+            for record in attempted
+            if record.id.startswith("attempt-")
+        )
+
+
+def test_promotion_protocol_requires_exact_ordered_holdout_and_purged_fold_structure() -> None:
+    record = _scenario_record()
+    assert record.folds_json["policy_version"] == "factor-promotion-v1"
+    assert record.folds_json["purge_sessions"] == 60
+    assert record.folds_json["embargo_sessions"] == 20
+    assert len(record.folds_json["final_holdout_sessions"]) == 252
+    for changes in (
+        {"policy_version": "agent-policy"},
+        {"purge_sessions": 59},
+        {"embargo_sessions": 19},
+        {"final_holdout_sessions": tuple(reversed(record.folds_json["final_holdout_sessions"]))},
+        {"final_holdout_sessions": record.folds_json["final_holdout_sessions"][:-1]},
+    ):
+        folds = {**dict(_scenario_payload_for_test(record)["folds_json"]), **changes}
+        payload = {**_scenario_payload_for_test(record), "folds_json": folds}
+        with pytest.raises(ValueError, match="promotion|holdout|purge|embargo|session"):
+            dataclasses.replace(
+                record,
+                folds_json=folds,
+                checksum=canonical_checksum(payload),
+            )
 
 
 def test_activation_event_activation_and_today_decision_round_trip(database: Database) -> None:
@@ -601,7 +787,10 @@ def test_content_writes_are_idempotent_and_same_id_different_content_conflicts(
     factor = _factor_record()
     strategy, links = _strategy_parts(factor.id)
     _add_live_backtest(database, backtest_id="backtest-1", strategy_version_id=BASELINE_ID)
-    scenario = _scenario_record()
+    scenarios = tuple(
+        _scenario_record(scenario_id=f"scenario-{name}", scenario=name)
+        for name in ("base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session")
+    )
     event_record = _event_record()
     activation = _activation_record()
     _add_decision_snapshot(database)
@@ -610,7 +799,7 @@ def test_content_writes_are_idempotent_and_same_id_different_content_conflicts(
         for _ in range(2):
             unit.factors.add_version(factor)
             unit.strategies.add_version(strategy, links)
-            unit.backtests.add_scenario(scenario)
+            unit.backtests.add_promotion_scenarios(scenarios)
             unit.activations.add_event(event_record)
             unit.activations.add_activation(activation)
             unit.today_decisions.add(decision)
@@ -738,8 +927,21 @@ def test_formal_research_rejects_demo_and_invalid_json_without_persisting(
         mode=DataMode.DEMO,
     )
     with ResearchUnitOfWork(database) as unit, pytest.raises(ValueError, match="LIVE"):
-        unit.backtests.add_scenario(
-            _scenario_record(backtest_id="backtest-demo", scenario_id="demo-scenario")
+        unit.backtests.add_promotion_scenarios(
+            tuple(
+                _scenario_record(
+                    backtest_id="backtest-demo",
+                    scenario_id=f"demo-{name}",
+                    scenario=name,
+                )
+                for name in (
+                    "base_open",
+                    "cost_30",
+                    "cost_50",
+                    "next_vwap",
+                    "delay_one_session",
+                )
+            )
         )
 
 
@@ -872,7 +1074,20 @@ def test_promotion_scenario_uses_fixed_registry_strict_evidence_and_canonical_ch
         ({"costs_json": {"cost_bps": 1.0}}, "cost"),
         ({"delay_sessions": 1}, "delay"),
         ({"capacity_json": {"maximum_adv_participation": 0.9}}, "capacity"),
-        ({"folds_json": ({**dict(record.folds_json[0]), "raw": "provider"},)}, "fold"),
+        (
+            {
+                "folds_json": {
+                    **dict(record.folds_json),
+                    "development_folds": (
+                        {
+                            **dict(record.folds_json["development_folds"][0]),
+                            "raw": "provider",
+                        },
+                    ),
+                }
+            },
+            "fold",
+        ),
         ({"metrics_json": {**dict(record.metrics_json), "raw_order": 1}}, "metric"),
         (
             {
@@ -1021,20 +1236,22 @@ def test_event_and_activation_idempotency_keys_control_identity(database: Databa
     event_record = _event_record()
     activation = _activation_record()
     with ResearchUnitOfWork(database) as unit:
-        unit.activations.add_event(event_record)
-        unit.activations.add_activation(activation)
+        assert unit.activations.add_event(event_record) == event_record
+        assert unit.activations.add_activation(activation) == activation
         unit.commit()
     with ResearchUnitOfWork(database) as unit:
-        unit.activations.add_event(
+        resolved_event = unit.activations.add_event(
             dataclasses.replace(
                 event_record, id="event-retry", created_at=NOW + timedelta(seconds=1)
             )
         )
-        unit.activations.add_activation(
+        resolved_activation = unit.activations.add_activation(
             dataclasses.replace(
                 activation, id="activation-retry", created_at=NOW + timedelta(seconds=1)
             )
         )
+        assert resolved_event.id == event_record.id
+        assert resolved_activation.id == activation.id
         unit.commit()
     with ResearchUnitOfWork(database) as unit:
         assert unit.activations.get_event(event_record.id) == event_record
