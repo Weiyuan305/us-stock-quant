@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import us_stock_quant.domain.factor_judge as factor_judge_module
 from us_stock_quant.application.point_in_time import (
     CoverageReport,
     ResearchPanel,
@@ -22,13 +23,17 @@ from us_stock_quant.domain.factor_judge import (
     ExistingFactorEvidence,
     ExistingFactorRegistryEvidence,
     FactorJudge,
+    JudgeRegistrySnapshot,
     TrialEvidence,
     TrialRegistryEvidence,
     _deflated_sharpe_probability,
     _evaluation_evidence,
     _gate,
+    _global_nonoverlap,
+    _long_only_portfolio,
     _quintile_returns,
     _session_statistic,
+    _trial_penalty,
     calculate_factor_metrics,
     evaluate_expression,
     purged_walk_forward,
@@ -144,10 +149,66 @@ def _trials(count: int = 3) -> TrialRegistryEvidence:
         tuple(
             TrialEvidence.create(
                 trial_id=f"trial-{index:03d}",
-                oos_sharpe=(0.0 if count == 1 else -21.5 + 43.0 * (index - 1) / (count - 1)),
+                sequence=index,
+                oos_sharpe=(0.0 if count == 1 else -0.5 + (index - 1) / (count - 1)),
                 evaluation_checksum=hashlib.sha256(f"evaluation-{index}".encode()).hexdigest(),
             )
             for index in range(1, count + 1)
+        )
+    )
+
+
+def _snapshot(
+    panel: ResearchPanel,
+    *,
+    existing: ExistingFactorRegistryEvidence | None = None,
+    completed_trials: TrialRegistryEvidence | None = None,
+    penalty_floor: float = 0.0,
+    dispersion_floor: float = 0.0,
+    attempt_id: str = "attempt-current",
+) -> JudgeRegistrySnapshot:
+    trials = completed_trials or _trials()
+    return JudgeRegistrySnapshot.create(
+        context_snapshot_id=panel.context_snapshot_id,
+        factor_version_id=panel.factor_version_id,
+        existing_factors=existing or _empty_existing(panel),
+        completed_trials=trials,
+        current_attempt_id=attempt_id,
+        current_attempt_sequence=len(trials.trials) + 1,
+        penalty_floor=penalty_floor,
+        dispersion_floor=dispersion_floor,
+    )
+
+
+class _EvidenceProvider:
+    def __init__(self, snapshot: JudgeRegistrySnapshot) -> None:
+        self.snapshot = snapshot
+        self.calls: list[tuple[str, str]] = []
+
+    def load_snapshot(
+        self, *, context_snapshot_id: str, factor_version_id: str
+    ) -> JudgeRegistrySnapshot:
+        self.calls.append((context_snapshot_id, factor_version_id))
+        return self.snapshot
+
+
+def _judge(
+    panel: ResearchPanel,
+    *,
+    existing: ExistingFactorRegistryEvidence | None = None,
+    completed_trials: TrialRegistryEvidence | None = None,
+    penalty_floor: float = 0.0,
+    dispersion_floor: float = 0.0,
+) -> FactorJudge:
+    return FactorJudge(
+        _EvidenceProvider(
+            _snapshot(
+                panel,
+                existing=existing,
+                completed_trials=completed_trials,
+                penalty_floor=penalty_floor,
+                dispersion_floor=dispersion_floor,
+            )
         )
     )
 
@@ -162,9 +223,11 @@ def _metrics(
     return calculate_factor_metrics(
         recipe or _recipe(),
         panel,
-        existing or _empty_existing(panel),
-        _trials(trial_count),
-        trial_count=trial_count,
+        _snapshot(
+            panel,
+            existing=existing,
+            completed_trials=_trials(trial_count),
+        ),
     )
 
 
@@ -346,7 +409,78 @@ def test_every_fixed_gate_accepts_its_exact_equality_boundary() -> None:
 def test_judge_rejects_same_version_policy_forgery() -> None:
     forged = replace(FACTOR_PROMOTION_V1, minimum_rank_ic_20d=0.0)
     with pytest.raises(ValueError, match="canonical"):
-        FactorJudge(forged)
+        FactorJudge(_EvidenceProvider.__new__(_EvidenceProvider), policy=forged)
+
+
+def test_judge_loads_authority_from_provider_and_request_cannot_supply_it(
+    golden_panel: ResearchPanel,
+) -> None:
+    snapshot = _snapshot(golden_panel)
+    provider = _EvidenceProvider(snapshot)
+    judge = FactorJudge(provider)
+
+    evaluation = judge.evaluate(_recipe(), golden_panel)
+
+    assert provider.calls == [(golden_panel.context_snapshot_id, golden_panel.factor_version_id)]
+    assert evaluation.metrics["judge_evidence"]["authority_snapshot_checksum"] == (
+        snapshot.snapshot_checksum
+    )
+    with pytest.raises(TypeError):
+        judge.evaluate(  # type: ignore[call-arg]
+            _recipe(),
+            golden_panel,
+            _empty_existing(golden_panel),
+            trials=_trials(),
+            trial_count=3,
+        )
+
+
+def test_authority_snapshot_rejects_tamper_understatement_and_wrong_identity(
+    golden_panel: ResearchPanel,
+) -> None:
+    snapshot = _snapshot(golden_panel)
+    assert snapshot.initial_registry_checksum == canonical_checksum(
+        {
+            "existing_factor_registry_checksum": _empty_existing(golden_panel).registry_checksum,
+            "completed_trial_registry_checksum": TrialRegistryEvidence.empty().registry_checksum,
+        }
+    )
+    with pytest.raises(ValueError, match="snapshot checksum"):
+        replace(snapshot, penalty_floor=1.0)
+    with pytest.raises(ValueError, match="sequence"):
+        replace(snapshot, completed_trials=_trials(2))
+    with pytest.raises(ValueError, match="current attempt.*historical"):
+        JudgeRegistrySnapshot.create(
+            context_snapshot_id=golden_panel.context_snapshot_id,
+            factor_version_id=golden_panel.factor_version_id,
+            existing_factors=_empty_existing(golden_panel),
+            completed_trials=_trials(1),
+            current_attempt_id="trial-001",
+            current_attempt_sequence=2,
+            penalty_floor=0.0,
+            dispersion_floor=0.0,
+        )
+    first_attempt = _snapshot(
+        golden_panel,
+        completed_trials=TrialRegistryEvidence.empty(),
+        attempt_id="attempt-1",
+    )
+    assert first_attempt.current_attempt_sequence == 1
+    assert first_attempt.completed_trials.trials == ()
+    assert not hasattr(first_attempt, "current_evaluation_checksum")
+
+    wrong = JudgeRegistrySnapshot.create(
+        context_snapshot_id="different-context",
+        factor_version_id=golden_panel.factor_version_id,
+        existing_factors=_empty_existing(golden_panel),
+        completed_trials=_trials(),
+        current_attempt_id="attempt-current",
+        current_attempt_sequence=4,
+        penalty_floor=0.0,
+        dispersion_floor=0.0,
+    )
+    with pytest.raises(ValueError, match="context|identity"):
+        FactorJudge(_EvidenceProvider(wrong)).evaluate(_recipe(), golden_panel)
 
 
 def test_purge_and_embargo_use_ordered_session_positions() -> None:
@@ -367,6 +501,122 @@ def test_purge_and_embargo_use_ordered_session_positions() -> None:
         assert max(sessions.index(item) for item in split.train) < min(
             sessions.index(item) for item in split.validation
         )
+    assert set(splits[0].embargoed) <= set(splits[2].train)
+
+
+def test_global_nonoverlap_never_resets_at_a_fold_boundary() -> None:
+    sessions = tuple(
+        timestamp.date()
+        for timestamp in xcals.get_calendar("XNYS").sessions_in_range("2025-01-02", "2025-04-30")[
+            :70
+        ]
+    )
+    starts = (sessions[0], sessions[10], sessions[20], sessions[25], sessions[40])
+    series = pd.Series(range(len(starts)), index=starts, dtype=float)
+    returns = pd.DataFrame(
+        {
+            "session": starts,
+            "outcome_session_20d": tuple(sessions[sessions.index(item) + 20] for item in starts),
+        }
+    )
+
+    selected = _global_nonoverlap(series, 20, returns)
+
+    assert tuple(selected.index) == (sessions[0], sessions[20], sessions[40])
+
+
+def test_long_only_ablation_uses_top_book_returns_and_full_book_turnover() -> None:
+    sessions = (date(2025, 1, 2), date(2025, 1, 30), date(2025, 2, 28))
+    outcomes = (date(2025, 1, 30), date(2025, 2, 28), date(2025, 3, 28))
+    rows: list[dict[str, object]] = []
+    for session_index, (session, outcome) in enumerate(zip(sessions, outcomes, strict=True)):
+        for ticker_index in range(10):
+            score = float(ticker_index if session_index < 2 else 9 - ticker_index)
+            rows.append(
+                {
+                    "session": session,
+                    "ticker": f"T{ticker_index}",
+                    "score": score,
+                    "forward_return_20d": -0.05 + ticker_index * 0.01,
+                    "outcome_session_20d": outcome,
+                }
+            )
+    frame = pd.DataFrame(rows)
+
+    gross, turnover = _long_only_portfolio(
+        frame, "score", "forward_return_20d", "outcome_session_20d"
+    )
+
+    assert gross.iloc[0] == pytest.approx(0.035)
+    assert turnover.tolist() == pytest.approx([1.0, 1 / 414, 1.0])
+
+
+def test_long_only_ablation_liquidates_and_reenters_across_a_cohort_gap() -> None:
+    sessions = (date(2025, 1, 2), date(2025, 2, 3))
+    outcomes = (date(2025, 1, 30), date(2025, 3, 3))
+    frame = pd.DataFrame(
+        [
+            {
+                "session": session,
+                "ticker": f"T{ticker}",
+                "score": float(ticker),
+                "forward_return_20d": ticker / 100,
+                "outcome_session_20d": outcome,
+            }
+            for session, outcome in zip(sessions, outcomes, strict=True)
+            for ticker in range(10)
+        ]
+    )
+
+    _, turnover = _long_only_portfolio(frame, "score", "forward_return_20d", "outcome_session_20d")
+
+    assert turnover.tolist() == pytest.approx([2.0, 1.0])
+
+
+def test_ablation_baseline_and_combined_share_one_investable_universe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions = (date(2025, 1, 2), date(2025, 1, 30))
+    rows = [
+        {
+            "session": session,
+            "ticker": f"T{ticker}",
+            "factor_value": np.nan if session == sessions[0] and ticker == 9 else float(ticker),
+            "forward_return_20d": ticker / 100,
+            "outcome_session_20d": date(2025, 1, 30)
+            if session == sessions[0]
+            else date(2025, 2, 28),
+        }
+        for session in sessions
+        for ticker in range(10)
+    ]
+    values = pd.DataFrame(rows)
+    aligned_values = tuple(
+        (row["session"], row["ticker"], float(9 - int(str(row["ticker"])[1:]))) for row in rows
+    )
+    evidence = ExistingFactorEvidence.create(
+        factor_version_id="existing-1", direction=1, aligned_values=aligned_values
+    )
+    existing = pd.DataFrame(aligned_values, columns=("session", "ticker", "existing_value"))
+    observed_keys: list[tuple[tuple[date, str], ...]] = []
+    original = factor_judge_module._long_only_portfolio
+
+    def capture(
+        frame: pd.DataFrame,
+        score_column: str,
+        return_column: str,
+        outcome_column: str,
+    ) -> tuple[pd.Series, pd.Series]:
+        usable = frame.dropna(subset=[score_column, return_column])
+        observed_keys.append(
+            tuple(usable[["session", "ticker"]].itertuples(index=False, name=None))
+        )
+        return original(frame, score_column, return_column, outcome_column)
+
+    monkeypatch.setattr(factor_judge_module, "_long_only_portfolio", capture)
+    factor_judge_module._ablation_gain(values, [(evidence, existing)], 20, 1)
+
+    assert observed_keys[0] == observed_keys[1]
 
 
 @pytest.mark.parametrize(
@@ -440,7 +690,7 @@ def test_golden_fixture_metrics_are_exact_and_repeatable(golden_panel: ResearchP
             1: 273.2675443999131,
             5: 100.83500841056681,
             20: 27.021535466563208,
-            60: 14.260539208466557,
+            60: 13.047246017363658,
         }
     )
     assert first.direction_hit_rate == pytest.approx({horizon: 1.0 for horizon in HORIZONS})
@@ -465,7 +715,7 @@ def test_golden_fixture_metrics_are_exact_and_repeatable(golden_panel: ResearchP
             "validation_sessions": 974,
         }
     )
-    assert first.deflated_sharpe_probability == pytest.approx(0.9614034243575774)
+    assert first.deflated_sharpe_probability == pytest.approx(1.0)
 
 
 def test_constant_and_one_sector_factors_fail_closed(golden_frame: pd.DataFrame) -> None:
@@ -474,8 +724,8 @@ def test_constant_and_one_sector_factors_fail_closed(golden_frame: pd.DataFrame)
     constant_panel = _panel_from_frame(constant)
     constant_metrics = _metrics(constant_panel, trial_count=1)
     assert constant_metrics.rank_ic[20] is None
-    assert FactorJudge().evaluate(
-        _recipe(), constant_panel, _empty_existing(constant_panel), trials=_trials(1), trial_count=1
+    assert _judge(constant_panel, completed_trials=_trials(1)).evaluate(
+        _recipe(), constant_panel
     ).verdict in {
         "blocked",
         "failed",
@@ -507,17 +757,20 @@ def test_insufficient_folds_and_reversed_horizons_fail_closed(golden_frame: pd.D
         _metrics(reversed_panel, trial_count=1)
 
 
-@pytest.mark.parametrize("trial_count", [0, -1, True, 1.0])
-def test_trial_count_must_be_an_exact_positive_integer(
-    golden_panel: ResearchPanel, trial_count: object
+@pytest.mark.parametrize("sequence", [0, -1, True, 1.0])
+def test_current_attempt_sequence_must_be_exact_and_repository_issued(
+    golden_panel: ResearchPanel, sequence: object
 ) -> None:
-    with pytest.raises(ValueError, match="trial count"):
-        calculate_factor_metrics(
-            _recipe(),
-            golden_panel,
-            _empty_existing(golden_panel),
-            _trials(1),
-            trial_count=trial_count,  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="sequence"):
+        JudgeRegistrySnapshot.create(
+            context_snapshot_id=golden_panel.context_snapshot_id,
+            factor_version_id=golden_panel.factor_version_id,
+            existing_factors=_empty_existing(golden_panel),
+            completed_trials=TrialRegistryEvidence.empty(),
+            current_attempt_id="attempt-1",
+            current_attempt_sequence=sequence,  # type: ignore[arg-type]
+            penalty_floor=0.0,
+            dispersion_floor=0.0,
         )
 
 
@@ -536,7 +789,11 @@ def test_correlation_branch_uses_strict_threshold_and_ablation_only_above_it(
     index = pd.MultiIndex.from_frame(features[["session", "ticker"]])
     exactly_candidate = pd.Series(features["signal"].to_numpy(), index=index)
     registry = _existing_registry(golden_panel, exactly_candidate)
-    metrics = calculate_factor_metrics(_recipe(), golden_panel, registry, _trials(2), trial_count=2)
+    metrics = calculate_factor_metrics(
+        _recipe(),
+        golden_panel,
+        _snapshot(golden_panel, existing=registry, completed_trials=_trials(2)),
+    )
     assert metrics.maximum_rank_correlation == pytest.approx(1.0)
     assert metrics.ablation_sharpe_gain == pytest.approx(0.0)
 
@@ -548,8 +805,8 @@ def test_correlation_branch_uses_strict_threshold_and_ablation_only_above_it(
     assert equality_by_code["maximum_rank_correlation"].state == "passed"
     assert equality_by_code["minimum_ablation_sharpe_gain"].state == "not_applicable"
 
-    evaluation = FactorJudge().evaluate(
-        _recipe(), golden_panel, registry, trials=_trials(2), trial_count=2
+    evaluation = _judge(golden_panel, existing=registry, completed_trials=_trials(2)).evaluate(
+        _recipe(), golden_panel
     )
     assert evaluation.verdict == "failed"
 
@@ -562,21 +819,14 @@ def test_agent_readable_panel_cannot_execute_final_qualification(
         golden_frame.loc[golden_frame["session"].isin(sessions)], agent_visible=True
     )
 
-    evaluation = FactorJudge().evaluate(
-        _recipe(), agent, _empty_existing(agent), trials=_trials(), trial_count=3
-    )
-
-    assert evaluation.verdict == "blocked"
-    assert evaluation.metrics["minimum_rank_ic_20d"] is None
-    assert evaluation.metrics["minimum_deflated_sharpe_probability"] is None
+    with pytest.raises(ValueError, match="Judge-only"):
+        _judge(agent).evaluate(_recipe(), agent)
 
 
 def test_judge_returns_canonical_evaluation_without_secret_or_order_side_effects(
     golden_panel: ResearchPanel,
 ) -> None:
-    evaluation = FactorJudge().evaluate(
-        _recipe(), golden_panel, _empty_existing(golden_panel), trials=_trials(), trial_count=3
-    )
+    evaluation = _judge(golden_panel).evaluate(_recipe(), golden_panel)
 
     assert evaluation.factor_version_id == canonical_factor_id(_recipe())
     assert evaluation.context_snapshot_id == golden_panel.context_snapshot_id
@@ -598,20 +848,12 @@ def test_judge_rehashes_panel_coverage_and_outputs_instead_of_trusting_mutation(
     stale_coverage = _panel_from_frame(golden_frame)
     object.__setattr__(stale_coverage, "coverage", _coverage(1))
     with pytest.raises(ValueError, match="coverage authority"):
-        FactorJudge().evaluate(
-            _recipe(),
-            stale_coverage,
-            _empty_existing(stale_coverage),
-            trials=_trials(1),
-            trial_count=1,
-        )
+        _judge(stale_coverage, completed_trials=_trials(1)).evaluate(_recipe(), stale_coverage)
 
     stale_output = _panel_from_frame(golden_frame)
     stale_output._features.loc[0, "signal"] = 999.0  # type: ignore[attr-defined]
     with pytest.raises(ValueError, match="output authority"):
-        FactorJudge().evaluate(
-            _recipe(), stale_output, _empty_existing(stale_output), trials=_trials(1), trial_count=1
-        )
+        _judge(stale_output, completed_trials=_trials(1)).evaluate(_recipe(), stale_output)
 
 
 def test_walk_forward_requires_purge_at_least_horizon_and_exact_xnys_axis() -> None:
@@ -669,6 +911,8 @@ def test_typed_registries_reject_stale_checksums_incomplete_grid_and_duplicate_t
     trial = _trials(1).trials[0]
     with pytest.raises(ValueError, match="unique"):
         TrialRegistryEvidence.create((trial, trial))
+    with pytest.raises(ValueError, match="COMPLETED"):
+        replace(trial, state="RUNNING")
 
 
 def test_metrics_use_only_canonical_validation_oos_and_holdout_is_separate(
@@ -678,12 +922,8 @@ def test_metrics_use_only_canonical_validation_oos_and_holdout_is_separate(
     changed = golden_frame.copy()
     changed.loc[changed["session"].isin(panel.holdout_sessions), "forward_return_20d"] *= -1.0
     changed_panel = _panel_from_frame(changed)
-    first = calculate_factor_metrics(
-        _recipe(), panel, _empty_existing(panel), _trials(), trial_count=3
-    )
-    second = calculate_factor_metrics(
-        _recipe(), changed_panel, _empty_existing(changed_panel), _trials(), trial_count=3
-    )
+    first = calculate_factor_metrics(_recipe(), panel, _snapshot(panel))
+    second = calculate_factor_metrics(_recipe(), changed_panel, _snapshot(changed_panel))
     assert first.rank_ic == second.rank_ic
     assert first.quintile_spreads == second.quintile_spreads
     assert first.holdout_metrics != second.holdout_metrics
@@ -691,18 +931,82 @@ def test_metrics_use_only_canonical_validation_oos_and_holdout_is_separate(
     assert first.coverage["validation_sessions"] == len(first.oos_sessions)
 
 
-def test_trial_count_cannot_understate_or_disagree_with_registry(
+def test_holdout_primary_quintile_direction_is_a_hard_gate(
+    golden_frame: pd.DataFrame,
+) -> None:
+    base_panel = _panel_from_frame(golden_frame)
+    reversed_holdout = golden_frame.copy()
+    reversed_holdout.loc[
+        reversed_holdout["session"].isin(base_panel.holdout_sessions), "forward_return_20d"
+    ] *= -1.0
+    panel = _panel_from_frame(reversed_holdout)
+
+    evaluation = _judge(panel).evaluate(_recipe(), panel)
+    gate = next(item for item in evaluation.gates if item.code == "minimum_quintile_fold_ratio")
+    holdout = evaluation.metrics["judge_evidence"]["holdout"]
+
+    assert gate.state == "failed"
+    assert evaluation.verdict == "failed"
+    assert holdout["quintile_spread_20d"] < 0
+    assert holdout["primary_quintile_direction_pass"] is False
+    assert holdout["primary_quintile_usable_sessions"] == 252
+    assert holdout["primary_quintile_coverage_ratio"] == pytest.approx(1.0)
+
+
+def test_missing_holdout_primary_quintile_coverage_blocks(
+    golden_frame: pd.DataFrame,
+) -> None:
+    base_panel = _panel_from_frame(golden_frame)
+    missing_holdout = golden_frame.copy()
+    missing_holdout.loc[
+        missing_holdout["session"].isin(base_panel.holdout_sessions), "forward_return_20d"
+    ] = np.nan
+    panel = _panel_from_frame(missing_holdout)
+
+    evaluation = _judge(panel).evaluate(_recipe(), panel)
+    gate = next(item for item in evaluation.gates if item.code == "minimum_quintile_fold_ratio")
+    holdout = evaluation.metrics["judge_evidence"]["holdout"]
+
+    assert gate.actual is None
+    assert gate.state == "failed"
+    assert evaluation.verdict == "blocked"
+    assert holdout["quintile_spread_20d"] is None
+    assert holdout["primary_quintile_direction_pass"] is None
+    assert holdout["primary_quintile_usable_sessions"] == 0
+
+
+def test_known_negative_holdout_fails_even_when_coverage_is_insufficient(
+    golden_frame: pd.DataFrame,
+) -> None:
+    base_panel = _panel_from_frame(golden_frame)
+    partial_negative = golden_frame.copy()
+    usable = set(base_panel.holdout_sessions[:176])
+    partial_negative.loc[partial_negative["session"].isin(usable), "forward_return_20d"] *= -1.0
+    partial_negative.loc[
+        partial_negative["session"].isin(set(base_panel.holdout_sessions) - usable),
+        "forward_return_20d",
+    ] = np.nan
+    panel = _panel_from_frame(partial_negative)
+
+    evaluation = _judge(panel).evaluate(_recipe(), panel)
+    gate = next(item for item in evaluation.gates if item.code == "minimum_quintile_fold_ratio")
+
+    assert gate.actual == 0.0
+    assert gate.state == "failed"
+    assert evaluation.verdict == "failed"
+    assert (
+        evaluation.metrics["judge_evidence"]["holdout"][  # type: ignore[index]
+            "primary_quintile_direction_pass"
+        ]
+        is False
+    )
+
+
+def test_metrics_reject_non_snapshot_authority(
     golden_panel: ResearchPanel,
 ) -> None:
-    with pytest.raises(ValueError, match="trial count.*registry"):
-        calculate_factor_metrics(
-            _recipe(), golden_panel, _empty_existing(golden_panel), _trials(3), trial_count=2
-        )
-
-    with pytest.raises(ValueError, match="typed registry"):
-        calculate_factor_metrics(  # type: ignore[arg-type]
-            _recipe(), golden_panel, {}, _trials(3), trial_count=3
-        )
+    with pytest.raises(ValueError, match="trusted Judge"):
+        calculate_factor_metrics(_recipe(), golden_panel, {})  # type: ignore[arg-type]
 
 
 def test_dsr_matches_independent_published_formula_and_penalty_is_monotone() -> None:
@@ -711,20 +1015,31 @@ def test_dsr_matches_independent_published_formula_and_penalty_is_monotone() -> 
         tuple(
             TrialEvidence.create(
                 trial_id=f"trial-{index}",
+                sequence=index,
                 oos_sharpe=value,
                 evaluation_checksum=hashlib.sha256(f"evaluation-{index}".encode()).hexdigest(),
             )
             for index, value in enumerate((-0.2, 0.0, 0.25, 0.45), start=1)
         )
     )
-    actual = _deflated_sharpe_probability(returns, horizon=20, trials=trials)
+    snapshot = JudgeRegistrySnapshot.create(
+        context_snapshot_id="context",
+        factor_version_id="factor",
+        existing_factors=ExistingFactorRegistryEvidence.empty(()),
+        completed_trials=trials,
+        current_attempt_id="attempt-5",
+        current_attempt_sequence=5,
+        penalty_floor=0.0,
+        dispersion_floor=0.0,
+    )
+    actual = _deflated_sharpe_probability(returns, horizon=20, snapshot=snapshot)
     usable = returns.astype(float)
     sr = usable.mean() / usable.std(ddof=1)
     trial_sigma = np.std([trial.oos_sharpe for trial in trials.trials], ddof=1) / np.sqrt(252 / 20)
     normal = __import__("statistics").NormalDist()
     expected_max = trial_sigma * (
-        (1 - 0.5772156649015329) * normal.inv_cdf(1 - 1 / 4)
-        + 0.5772156649015329 * normal.inv_cdf(1 - 1 / (4 * np.e))
+        (1 - 0.5772156649015329) * normal.inv_cdf(1 - 1 / 5)
+        + 0.5772156649015329 * normal.inv_cdf(1 - 1 / (5 * np.e))
     )
     denominator = np.sqrt(
         (1 - usable.skew() * sr + ((usable.kurt() + 2) / 4) * sr**2) / (len(usable) - 1)
@@ -737,13 +1052,71 @@ def test_dsr_matches_independent_published_formula_and_penalty_is_monotone() -> 
         + tuple(
             TrialEvidence.create(
                 trial_id=f"extra-{index}",
+                sequence=len(trials.trials) + index,
                 oos_sharpe=trial.oos_sharpe,
                 evaluation_checksum=hashlib.sha256(f"extra-{index}".encode()).hexdigest(),
             )
-            for index, trial in enumerate(trials.trials)
+            for index, trial in enumerate(trials.trials, start=1)
         )
     )
-    assert _deflated_sharpe_probability(returns, horizon=20, trials=more) <= actual
+    penalty, dispersion = _trial_penalty(snapshot, horizon=20)
+    more_snapshot = JudgeRegistrySnapshot.create(
+        context_snapshot_id="context",
+        factor_version_id="factor",
+        existing_factors=ExistingFactorRegistryEvidence.empty(()),
+        completed_trials=more,
+        current_attempt_id="attempt-9",
+        current_attempt_sequence=9,
+        penalty_floor=penalty,
+        dispersion_floor=dispersion,
+    )
+    assert _deflated_sharpe_probability(returns, horizon=20, snapshot=more_snapshot) <= actual
+
+
+def test_dsr_floor_survives_adversarial_extremes_then_appended_zeros() -> None:
+    returns = pd.Series([0.01, -0.004, 0.008, 0.003, -0.002, 0.009, 0.001, 0.006])
+
+    def history(values: tuple[float, ...]) -> TrialRegistryEvidence:
+        return TrialRegistryEvidence.create(
+            tuple(
+                TrialEvidence.create(
+                    trial_id=f"trial-{index}",
+                    sequence=index,
+                    oos_sharpe=value,
+                    evaluation_checksum=hashlib.sha256(f"evaluation-{index}".encode()).hexdigest(),
+                )
+                for index, value in enumerate(values, start=1)
+            )
+        )
+
+    first = JudgeRegistrySnapshot.create(
+        context_snapshot_id="context",
+        factor_version_id="factor",
+        existing_factors=ExistingFactorRegistryEvidence.empty(()),
+        completed_trials=history((-1.0, 1.0)),
+        current_attempt_id="attempt-3",
+        current_attempt_sequence=3,
+        penalty_floor=0.0,
+        dispersion_floor=0.0,
+    )
+    first_penalty, first_dispersion = _trial_penalty(first, horizon=20)
+    appended = JudgeRegistrySnapshot.create(
+        context_snapshot_id="context",
+        factor_version_id="factor",
+        existing_factors=ExistingFactorRegistryEvidence.empty(()),
+        completed_trials=history((-1.0, 1.0, *(0.0 for _ in range(20)))),
+        current_attempt_id="attempt-23",
+        current_attempt_sequence=23,
+        penalty_floor=first_penalty,
+        dispersion_floor=first_dispersion,
+    )
+    appended_penalty, appended_dispersion = _trial_penalty(appended, horizon=20)
+
+    assert appended_penalty >= first_penalty
+    assert appended_dispersion >= first_dispersion
+    assert _deflated_sharpe_probability(returns, horizon=20, snapshot=appended) <= (
+        _deflated_sharpe_probability(returns, horizon=20, snapshot=first)
+    )
 
 
 def test_evaluation_binds_registry_and_holdout_evidence_and_uses_outcome_close(
@@ -751,12 +1124,12 @@ def test_evaluation_binds_registry_and_holdout_evidence_and_uses_outcome_close(
 ) -> None:
     existing = _empty_existing(golden_panel)
     trials = _trials()
-    evaluation = FactorJudge().evaluate(
-        _recipe(), golden_panel, existing, trials=trials, trial_count=3
-    )
+    snapshot = _snapshot(golden_panel, existing=existing, completed_trials=trials)
+    evaluation = FactorJudge(_EvidenceProvider(snapshot)).evaluate(_recipe(), golden_panel)
     judge_evidence = evaluation.metrics["judge_evidence"]
     assert judge_evidence["existing_factor_registry_checksum"] == existing.registry_checksum
-    assert judge_evidence["trial_registry_checksum"] == trials.registry_checksum
+    assert judge_evidence["completed_trial_registry_checksum"] == trials.registry_checksum
+    assert judge_evidence["current_attempt_sequence"] == len(trials.trials) + 1
     assert judge_evidence["holdout"]["session_count"] == 252
     last_outcome = golden_panel.forward_returns["outcome_session_60d"].dropna().max()
     expected_close = (
@@ -774,38 +1147,47 @@ def test_registry_identity_changes_evaluation_identity_and_cost_is_return_units(
     positive = _existing_registry(golden_panel, values, direction=1)
     negative = _existing_registry(golden_panel, values, direction=-1)
     trials = _trials(2)
-    first = FactorJudge().evaluate(_recipe(), golden_panel, positive, trials=trials, trial_count=2)
-    second = FactorJudge().evaluate(_recipe(), golden_panel, negative, trials=trials, trial_count=2)
+    first = _judge(golden_panel, existing=positive, completed_trials=trials).evaluate(
+        _recipe(), golden_panel
+    )
+    second = _judge(golden_panel, existing=negative, completed_trials=trials).evaluate(
+        _recipe(), golden_panel
+    )
     assert first.id != second.id
     assert first.checksum != second.checksum
     ablation = first.metrics["judge_evidence"]["ablation"]
+    assert ablation["baseline_cost"] == pytest.approx(
+        ablation["baseline_turnover"] * FACTOR_PROMOTION_V1.base_cost_bps / 10_000.0
+    )
     assert ablation["combined_cost"] == pytest.approx(
         ablation["combined_turnover"] * FACTOR_PROMOTION_V1.base_cost_bps / 10_000.0
     )
+    assert ablation["baseline_net_sharpe"] <= ablation["baseline_gross_sharpe"]
     assert ablation["combined_net_sharpe"] <= ablation["combined_gross_sharpe"]
 
 
-def test_agent_registry_must_cover_exact_validation_grid(golden_frame: pd.DataFrame) -> None:
-    sessions = tuple(sorted(golden_frame["session"].unique()))[:1348]
-    agent = _panel_from_frame(
-        golden_frame.loc[golden_frame["session"].isin(sessions)], agent_visible=True
-    )
+def test_snapshot_registry_must_cover_exact_validation_grid(golden_panel: ResearchPanel) -> None:
     with pytest.raises(ValueError, match="complete OOS"):
-        FactorJudge().evaluate(
+        calculate_factor_metrics(
             _recipe(),
-            agent,
-            ExistingFactorRegistryEvidence.empty(()),
-            trials=_trials(),
-            trial_count=3,
+            golden_panel,
+            JudgeRegistrySnapshot.create(
+                context_snapshot_id=golden_panel.context_snapshot_id,
+                factor_version_id=golden_panel.factor_version_id,
+                existing_factors=ExistingFactorRegistryEvidence.empty(()),
+                completed_trials=_trials(),
+                current_attempt_id="attempt-current",
+                current_attempt_sequence=4,
+                penalty_floor=0.0,
+                dispersion_floor=0.0,
+            ),
         )
 
 
-def test_focused_golden_runtime_is_bounded(golden_panel: ResearchPanel) -> None:
-    import time
-
+def test_focused_golden_metric_cache_is_bounded(golden_panel: ResearchPanel) -> None:
     _METRIC_CACHE.clear()
-    started = time.perf_counter()
-    calculate_factor_metrics(
-        _recipe(), golden_panel, _empty_existing(golden_panel), _trials(), trial_count=3
-    )
-    assert time.perf_counter() - started < 20.0
+    snapshot = _snapshot(golden_panel)
+    first = calculate_factor_metrics(_recipe(), golden_panel, snapshot)
+    second = calculate_factor_metrics(_recipe(), golden_panel, snapshot)
+    assert first is second
+    assert len(_METRIC_CACHE) == 1

@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from statistics import NormalDist
 from types import MappingProxyType
+from typing import Protocol
 
 import exchange_calendars as xcals
 import numpy as np
@@ -37,8 +38,9 @@ from us_stock_quant.domain.research_protocol import (
 from us_stock_quant.domain.signals import canonical_checksum
 
 _HORIZONS = (1, 5, 20, 60)
+_PRIMARY_QUINTILE_HORIZON = 20
 _EULER_MASCHERONI = 0.5772156649015329
-_METRIC_CACHE: dict[tuple[str, str, str, str], FactorMetricResult] = {}
+_METRIC_CACHE: dict[tuple[str, str, str], FactorMetricResult] = {}
 
 
 def _checksum(value: str, *, field: str) -> str:
@@ -205,18 +207,25 @@ class ExistingFactorRegistryEvidence:
 @dataclass(frozen=True, slots=True)
 class TrialEvidence:
     trial_id: str
+    sequence: int
+    state: str
     oos_sharpe: float
     evaluation_checksum: str
 
     def __post_init__(self) -> None:
         if not isinstance(self.trial_id, str) or not self.trial_id.strip():
             raise ValueError("trial id must be non-blank")
+        _exact_positive_integer(self.sequence, field="trial sequence")
+        if self.state != "COMPLETED":
+            raise ValueError("historical trial state must be COMPLETED")
         object.__setattr__(self, "oos_sharpe", _finite(self.oos_sharpe, field="trial OOS Sharpe"))
         _checksum(self.evaluation_checksum, field="trial evaluation checksum")
 
     @classmethod
-    def create(cls, *, trial_id: str, oos_sharpe: float, evaluation_checksum: str) -> TrialEvidence:
-        return cls(trial_id, oos_sharpe, evaluation_checksum)
+    def create(
+        cls, *, trial_id: str, sequence: int, oos_sharpe: float, evaluation_checksum: str
+    ) -> TrialEvidence:
+        return cls(trial_id, sequence, "COMPLETED", oos_sharpe, evaluation_checksum)
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,14 +235,16 @@ class TrialRegistryEvidence:
 
     def __post_init__(self) -> None:
         trials = tuple(self.trials)
-        if not trials:
-            raise ValueError("trial registry must contain the current candidate")
         ids = tuple(item.trial_id for item in trials)
         if len(ids) != len(set(ids)):
             raise ValueError("trial registry ids must be unique")
+        if tuple(item.sequence for item in trials) != tuple(range(1, len(trials) + 1)):
+            raise ValueError("completed trial sequences must be append-only and contiguous")
         payload = [
             {
                 "trial_id": trial.trial_id,
+                "sequence": trial.sequence,
+                "state": trial.state,
                 "oos_sharpe": trial.oos_sharpe,
                 "evaluation_checksum": trial.evaluation_checksum,
             }
@@ -249,12 +260,143 @@ class TrialRegistryEvidence:
         payload = [
             {
                 "trial_id": trial.trial_id,
+                "sequence": trial.sequence,
+                "state": trial.state,
                 "oos_sharpe": trial.oos_sharpe,
                 "evaluation_checksum": trial.evaluation_checksum,
             }
             for trial in ordered
         ]
         return cls(ordered, canonical_checksum(payload))
+
+    @classmethod
+    def empty(cls) -> TrialRegistryEvidence:
+        return cls.create(())
+
+
+def _initial_registry_checksum(full_key_grid: Sequence[tuple[date, str]]) -> str:
+    return canonical_checksum(
+        {
+            "existing_factor_registry_checksum": ExistingFactorRegistryEvidence.empty(
+                full_key_grid
+            ).registry_checksum,
+            "completed_trial_registry_checksum": TrialRegistryEvidence.empty().registry_checksum,
+        }
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class JudgeRegistrySnapshot:
+    context_snapshot_id: str
+    factor_version_id: str
+    existing_factors: ExistingFactorRegistryEvidence
+    completed_trials: TrialRegistryEvidence
+    current_attempt_id: str
+    current_attempt_sequence: int
+    initial_registry_checksum: str
+    context_registry_checksum: str
+    penalty_floor: float
+    dispersion_floor: float
+    snapshot_checksum: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.context_snapshot_id, str) or not self.context_snapshot_id.strip():
+            raise ValueError("Judge snapshot context id must be non-blank")
+        if not isinstance(self.factor_version_id, str) or not self.factor_version_id.strip():
+            raise ValueError("Judge snapshot factor id must be non-blank")
+        if not isinstance(self.existing_factors, ExistingFactorRegistryEvidence):
+            raise ValueError("Judge snapshot existing factors must be typed")
+        if not isinstance(self.completed_trials, TrialRegistryEvidence):
+            raise ValueError("Judge snapshot completed trials must be typed")
+        if not isinstance(self.current_attempt_id, str) or not self.current_attempt_id.strip():
+            raise ValueError("Judge current attempt id must be non-blank")
+        if self.current_attempt_id in {trial.trial_id for trial in self.completed_trials.trials}:
+            raise ValueError("Judge current attempt must not duplicate a historical trial")
+        sequence = _exact_positive_integer(
+            self.current_attempt_sequence, field="current attempt sequence"
+        )
+        if sequence != len(self.completed_trials.trials) + 1:
+            raise ValueError("current attempt sequence must follow all completed trials")
+        expected_initial = _initial_registry_checksum(self.existing_factors.full_key_grid)
+        if self.initial_registry_checksum != expected_initial:
+            raise ValueError("Judge initial registry checksum is stale")
+        context_payload = {
+            "initial_registry_checksum": expected_initial,
+            "existing_factor_registry_checksum": self.existing_factors.registry_checksum,
+            "completed_trial_registry_checksum": self.completed_trials.registry_checksum,
+            "current_attempt_id": self.current_attempt_id,
+            "current_attempt_sequence": sequence,
+        }
+        expected_context = canonical_checksum(context_payload)
+        if self.context_registry_checksum != expected_context:
+            raise ValueError("Judge context registry checksum is stale")
+        penalty_floor = _finite(self.penalty_floor, field="trial penalty floor")
+        dispersion_floor = _finite(self.dispersion_floor, field="trial dispersion floor")
+        if penalty_floor < 0 or dispersion_floor < 0:
+            raise ValueError("trial penalty and dispersion floors must be nonnegative")
+        snapshot_payload = {
+            "context_snapshot_id": self.context_snapshot_id,
+            "factor_version_id": self.factor_version_id,
+            "context_registry_checksum": expected_context,
+            "penalty_floor": penalty_floor,
+            "dispersion_floor": dispersion_floor,
+        }
+        if self.snapshot_checksum != canonical_checksum(snapshot_payload):
+            raise ValueError("Judge registry snapshot checksum is stale")
+        object.__setattr__(self, "penalty_floor", penalty_floor)
+        object.__setattr__(self, "dispersion_floor", dispersion_floor)
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        context_snapshot_id: str,
+        factor_version_id: str,
+        existing_factors: ExistingFactorRegistryEvidence,
+        completed_trials: TrialRegistryEvidence,
+        current_attempt_id: str,
+        current_attempt_sequence: int,
+        penalty_floor: float,
+        dispersion_floor: float,
+    ) -> JudgeRegistrySnapshot:
+        initial = _initial_registry_checksum(existing_factors.full_key_grid)
+        context = canonical_checksum(
+            {
+                "initial_registry_checksum": initial,
+                "existing_factor_registry_checksum": existing_factors.registry_checksum,
+                "completed_trial_registry_checksum": completed_trials.registry_checksum,
+                "current_attempt_id": current_attempt_id,
+                "current_attempt_sequence": current_attempt_sequence,
+            }
+        )
+        snapshot = canonical_checksum(
+            {
+                "context_snapshot_id": context_snapshot_id,
+                "factor_version_id": factor_version_id,
+                "context_registry_checksum": context,
+                "penalty_floor": float(penalty_floor),
+                "dispersion_floor": float(dispersion_floor),
+            }
+        )
+        return cls(
+            context_snapshot_id,
+            factor_version_id,
+            existing_factors,
+            completed_trials,
+            current_attempt_id,
+            current_attempt_sequence,
+            initial,
+            context,
+            penalty_floor,
+            dispersion_floor,
+            snapshot,
+        )
+
+
+class JudgeEvidenceProvider(Protocol):
+    def load_snapshot(
+        self, *, context_snapshot_id: str, factor_version_id: str
+    ) -> JudgeRegistrySnapshot: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,8 +423,15 @@ class FactorMetricResult:
     deflated_sharpe_probability: float | None
     oos_sessions: tuple[date, ...]
     holdout_metrics: Mapping[str, object]
+    authority_snapshot_checksum: str
+    current_attempt_id: str
+    current_attempt_sequence: int
+    initial_registry_checksum: str
+    context_registry_checksum: str
     existing_factor_registry_checksum: str
-    trial_registry_checksum: str
+    completed_trial_registry_checksum: str
+    dsr_penalty: float
+    dsr_dispersion: float
     ablation_evidence: Mapping[str, float | None]
     evidence_available_at: datetime
 
@@ -344,21 +493,17 @@ def purged_walk_forward(
         len(block) for block in np.array_split(np.arange(validation_count, dtype=int), folds)
     )
     result: list[WalkForwardFold] = []
-    prior_embargoes: set[date] = set()
     start = initial_training
     for validation_length in validation_lengths:
         end = start + validation_length
         validation = ordered[start:end]
         purge_start = max(0, start - purge)
         purged = ordered[purge_start:start]
-        train = tuple(
-            session for session in ordered[:purge_start] if session not in prior_embargoes
-        )
+        train = ordered[:purge_start]
         embargoed = ordered[end : end + embargo]
         if len(train) < horizon:
             raise ValueError("insufficient sessions for walk-forward training")
         result.append(WalkForwardFold(train, validation, purged, embargoed))
-        prior_embargoes.update(embargoed)
         start = end + embargo
     return tuple(result)
 
@@ -795,11 +940,75 @@ def _maximum_correlation(
     return max(correlations), aligned_factors
 
 
-def _portfolio_returns(frame: pd.DataFrame, score_column: str, return_column: str) -> pd.Series:
-    renamed = frame[["session", "ticker", score_column, return_column]].rename(
-        columns={score_column: "factor_value"}
-    )
-    return _quintile_returns(renamed, return_column, 1)
+def _long_only_portfolio(
+    frame: pd.DataFrame,
+    score_column: str,
+    return_column: str,
+    outcome_column: str,
+) -> tuple[pd.Series, pd.Series]:
+    returns: dict[date, float] = {}
+    portfolios: list[tuple[date, date, dict[str, float], dict[str, float]]] = []
+    for session, group in frame.groupby("session", sort=True):
+        usable = (
+            group[["ticker", score_column, return_column, outcome_column]]
+            .assign(
+                **{
+                    score_column: _numeric(group[score_column]),
+                    return_column: _numeric(group[return_column]),
+                }
+            )
+            .dropna()
+            .sort_values([score_column, "ticker"], kind="stable")
+        )
+        if len(usable) < 5 or usable[score_column].nunique() < 2:
+            continue
+        quintile = np.floor(np.arange(len(usable)) * 5 / len(usable)).astype(int)
+        selected = usable.loc[quintile == 4]
+        if selected.empty:
+            continue
+        outcomes = tuple(selected[outcome_column].drop_duplicates())
+        if len(outcomes) != 1 or type(outcomes[0]) is not date:
+            raise ValueError("portfolio outcome session identity must be exact")
+        weights = {ticker: 1.0 / len(selected) for ticker in selected["ticker"]}
+        asset_returns = dict(selected[["ticker", return_column]].itertuples(index=False, name=None))
+        portfolios.append((session, outcomes[0], weights, asset_returns))
+        returns[session] = float(
+            sum(
+                weights[ticker] * value
+                for ticker, value in selected[["ticker", return_column]].itertuples(
+                    index=False, name=None
+                )
+            )
+        )
+    turnover: dict[date, float] = {}
+    for index, (session, _, current, _) in enumerate(portfolios):
+        if index == 0:
+            turnover[session] = sum(current.values())
+            continue
+        previous_session, previous_outcome, previous, previous_returns = portfolios[index - 1]
+        if session < previous_outcome:
+            raise ValueError("portfolio cohorts must not overlap")
+        if session > previous_outcome:
+            turnover[previous_session] += sum(previous.values())
+            turnover[session] = sum(current.values())
+            continue
+        ending_value = sum(
+            weight * (1.0 + previous_returns[ticker]) for ticker, weight in previous.items()
+        )
+        if ending_value <= 0:
+            turnover[session] = sum(current.values())
+            continue
+        previous = {
+            ticker: weight * (1.0 + previous_returns[ticker]) / ending_value
+            for ticker, weight in previous.items()
+        }
+        turnover[session] = 0.5 * sum(
+            abs(current.get(ticker, 0.0) - previous.get(ticker, 0.0))
+            for ticker in set(previous) | set(current)
+        )
+    return pd.Series(returns, dtype=float).sort_index(), pd.Series(
+        turnover, dtype=float
+    ).sort_index()
 
 
 def _sharpe(returns: pd.Series, horizon: int) -> float | None:
@@ -812,26 +1021,29 @@ def _sharpe(returns: pd.Series, horizon: int) -> float | None:
     return float(usable.mean() / standard * math.sqrt(252 / horizon))
 
 
-def _portfolio_turnover(frame: pd.DataFrame, score_column: str) -> pd.Series:
-    portfolios: list[tuple[date, dict[str, float]]] = []
-    for session, group in frame.groupby("session", sort=True):
-        usable = (
-            group[["ticker", score_column]]
-            .dropna()
-            .sort_values([score_column, "ticker"], kind="stable")
-        )
-        if len(usable) < 5 or usable[score_column].nunique() < 2:
+def _global_nonoverlap(series: pd.Series, horizon: int, returns: pd.DataFrame) -> pd.Series:
+    """Greedily select non-overlapping start/outcome intervals on one XNYS axis."""
+
+    if series.empty:
+        return pd.Series(dtype=float)
+    outcome_column = f"outcome_session_{horizon}d"
+    if not {"session", outcome_column} <= set(returns):
+        raise ValueError("outcome session identity is missing")
+    identities = returns[["session", outcome_column]].dropna().drop_duplicates()
+    if identities.duplicated("session").any():
+        raise ValueError("outcome session identity is inconsistent")
+    outcomes = identities.set_index("session")[outcome_column].to_dict()
+    selected: dict[date, float] = {}
+    prior_outcome: date | None = None
+    for session, value in _numeric(series).dropna().sort_index().items():
+        outcome = outcomes.get(session)
+        if type(session) is not date or type(outcome) is not date:
             continue
-        quintile = np.floor(np.arange(len(usable)) * 5 / len(usable)).astype(int)
-        selected = tuple(usable.loc[quintile == 4, "ticker"])
-        portfolios.append((session, {ticker: 1.0 / len(selected) for ticker in selected}))
-    changes: dict[date, float] = {}
-    for (session, current), (_, previous) in zip(portfolios[1:], portfolios, strict=False):
-        changes[session] = 0.5 * sum(
-            abs(current.get(ticker, 0.0) - previous.get(ticker, 0.0))
-            for ticker in set(previous) | set(current)
-        )
-    return pd.Series(changes, dtype=float).sort_index()
+        if prior_outcome is not None and session < prior_outcome:
+            continue
+        selected[session] = float(value)
+        prior_outcome = outcome
+    return pd.Series(selected, dtype=float).sort_index()
 
 
 def _ablation_gain(
@@ -845,13 +1057,17 @@ def _ablation_gain(
             {
                 "baseline_gross_sharpe": None,
                 "baseline_net_sharpe": None,
+                "baseline_turnover": None,
+                "baseline_cost": None,
                 "combined_gross_sharpe": None,
                 "combined_net_sharpe": None,
                 "combined_turnover": None,
                 "combined_cost": None,
             }
         )
-    working = values[["session", "ticker", "factor_value", f"forward_return_{horizon}d"]].copy()
+    return_column = f"forward_return_{horizon}d"
+    outcome_column = f"outcome_session_{horizon}d"
+    working = values[["session", "ticker", "factor_value", return_column, outcome_column]].copy()
     existing_columns: list[str] = []
     directions: list[int] = []
     explicit_weights: list[float | None] = []
@@ -866,6 +1082,10 @@ def _ablation_gain(
         existing_columns.append(column)
         directions.append(factor_evidence.direction)
         explicit_weights.append(factor_evidence.weight)
+    common_columns = ["factor_value", *existing_columns, return_column]
+    for column in common_columns:
+        working[column] = _numeric(working[column])
+    working = working.dropna(subset=[*common_columns, outcome_column]).copy()
     for column in ["factor_value", *existing_columns]:
         working[column] = working.groupby("session", sort=False)[column].rank(
             method="first", pct=True
@@ -876,16 +1096,19 @@ def _ablation_gain(
         raw = np.asarray(explicit_weights, dtype=float)
         weights = raw / raw.sum()
     working["baseline"] = sum(
-        working[column] * direction * weight
-        for column, direction, weight in zip(existing_columns, directions, weights, strict=True)
+        working[column] * existing_direction * weight
+        for column, existing_direction, weight in zip(
+            existing_columns, directions, weights, strict=True
+        )
     )
     working["candidate"] = working["factor_value"] * direction
     working["combined"] = 0.5 * working["baseline"] + 0.5 * working["candidate"]
-    return_column = f"forward_return_{horizon}d"
-    baseline_gross = _portfolio_returns(working, "baseline", return_column)
-    combined_gross = _portfolio_returns(working, "combined", return_column)
-    baseline_turnover = _portfolio_turnover(working, "baseline")
-    combined_turnover = _portfolio_turnover(working, "combined")
+    baseline_gross, baseline_turnover = _long_only_portfolio(
+        working, "baseline", return_column, outcome_column
+    )
+    combined_gross, combined_turnover = _long_only_portfolio(
+        working, "combined", return_column, outcome_column
+    )
     cost_rate = FACTOR_PROMOTION_V1.base_cost_bps / 10_000.0
     baseline_net = baseline_gross.sub(baseline_turnover * cost_rate, fill_value=0.0)
     combined_net = combined_gross.sub(combined_turnover * cost_rate, fill_value=0.0)
@@ -902,6 +1125,12 @@ def _ablation_gain(
         {
             "baseline_gross_sharpe": baseline_gross_sharpe,
             "baseline_net_sharpe": baseline_net_sharpe,
+            "baseline_turnover": (
+                float(baseline_turnover.mean()) if not baseline_turnover.empty else None
+            ),
+            "baseline_cost": (
+                float(baseline_turnover.mean() * cost_rate) if not baseline_turnover.empty else None
+            ),
             "combined_gross_sharpe": combined_gross_sharpe,
             "combined_net_sharpe": combined_net_sharpe,
             "combined_turnover": (
@@ -937,8 +1166,23 @@ def _turnover(frame: pd.DataFrame, direction: int) -> float | None:
     return float(np.mean(changes)) if changes else None
 
 
+def _trial_penalty(snapshot: JudgeRegistrySnapshot, *, horizon: int) -> tuple[float, float]:
+    trial_values = [trial.oos_sharpe for trial in snapshot.completed_trials.trials]
+    estimated_dispersion = float(np.std(trial_values, ddof=1)) if len(trial_values) >= 2 else 0.0
+    dispersion = max(snapshot.dispersion_floor, estimated_dispersion)
+    trial_count = snapshot.current_attempt_sequence
+    estimated_penalty = 0.0
+    if trial_count > 1 and dispersion > 0:
+        normal = NormalDist()
+        estimated_penalty = dispersion * (
+            (1.0 - _EULER_MASCHERONI) * normal.inv_cdf(1.0 - 1.0 / trial_count)
+            + _EULER_MASCHERONI * normal.inv_cdf(1.0 - 1.0 / (trial_count * math.e))
+        )
+    return max(snapshot.penalty_floor, estimated_penalty), dispersion
+
+
 def _deflated_sharpe_probability(
-    returns: pd.Series, *, horizon: int, trials: TrialRegistryEvidence
+    returns: pd.Series, *, horizon: int, snapshot: JudgeRegistrySnapshot
 ) -> float | None:
     usable = _numeric(returns).dropna()
     if len(usable) < 3:
@@ -954,17 +1198,8 @@ def _deflated_sharpe_probability(
     )
     if not math.isfinite(variance) or variance <= 0:
         return None
-    expected_maximum = 0.0
-    trial_count = len(trials.trials)
-    if trial_count > 1:
-        normal = NormalDist()
-        trial_dispersion = float(
-            np.std([trial.oos_sharpe for trial in trials.trials], ddof=1) / math.sqrt(252 / horizon)
-        )
-        expected_maximum = trial_dispersion * (
-            (1.0 - _EULER_MASCHERONI) * normal.inv_cdf(1.0 - 1.0 / trial_count)
-            + _EULER_MASCHERONI * normal.inv_cdf(1.0 - 1.0 / (trial_count * math.e))
-        )
+    annualized_penalty, _ = _trial_penalty(snapshot, horizon=horizon)
+    expected_maximum = annualized_penalty / math.sqrt(252 / horizon)
     probability = NormalDist().cdf((observed - expected_maximum) / math.sqrt(variance))
     return min(1.0, max(0.0, float(probability)))
 
@@ -972,27 +1207,23 @@ def _deflated_sharpe_probability(
 def calculate_factor_metrics(
     recipe: FactorRecipe,
     panel: ResearchPanel,
-    existing_factors: ExistingFactorRegistryEvidence,
-    trials: TrialRegistryEvidence,
-    *,
-    trial_count: int | None = None,
+    snapshot: JudgeRegistrySnapshot,
 ) -> FactorMetricResult:
     if not isinstance(recipe, FactorRecipe) or not isinstance(panel, ResearchPanel):
         raise ValueError("recipe and panel types are invalid")
-    if not isinstance(existing_factors, ExistingFactorRegistryEvidence):
-        raise ValueError("existing factors require typed registry evidence")
-    if not isinstance(trials, TrialRegistryEvidence):
-        raise ValueError("trials require typed registry evidence")
-    if trial_count is not None:
-        trial_count = _exact_positive_integer(trial_count, field="trial count")
-        if trial_count != len(trials.trials):
-            raise ValueError("trial count must equal the complete trial registry count")
+    if not isinstance(snapshot, JudgeRegistrySnapshot):
+        raise ValueError("metrics require a trusted Judge registry snapshot")
+    if (
+        snapshot.context_snapshot_id != panel.context_snapshot_id
+        or snapshot.factor_version_id != canonical_factor_id(recipe)
+    ):
+        raise ValueError("Judge registry snapshot identity does not match the evaluation")
+    existing_factors = snapshot.existing_factors
     features, returns, universe = _validate_panel(recipe, panel)
     cache_key = (
         canonical_factor_id(recipe),
         panel.manifest_checksum,
-        existing_factors.registry_checksum,
-        trials.registry_checksum,
+        snapshot.snapshot_checksum,
     )
     cached = _METRIC_CACHE.get(cache_key)
     if cached is not None:
@@ -1007,11 +1238,6 @@ def calculate_factor_metrics(
     joined = joined.merge(returns, on=["session", "ticker"], how="left", validate="one_to_one")
     oos = joined.loc[joined["session"].isin(validation_set)].copy()
 
-    def nonoverlap(series: pd.Series, horizon: int) -> pd.Series:
-        pieces = [series.reindex(fold.validation[::horizon]).dropna() for fold in split]
-        usable = [piece for piece in pieces if not piece.empty]
-        return pd.concat(usable).sort_index() if usable else pd.Series(dtype=float)
-
     pearson: dict[int, float | None] = {}
     rank: dict[int, float | None] = {}
     icir: dict[int, float | None] = {}
@@ -1024,7 +1250,7 @@ def calculate_factor_metrics(
         rank_series = _session_statistic(oos, return_column, rank=True)
         pearson[horizon] = float(pearson_series.mean()) if not pearson_series.empty else None
         rank[horizon] = float(rank_series.mean()) if not rank_series.empty else None
-        independent_rank = nonoverlap(rank_series, horizon)
+        independent_rank = _global_nonoverlap(rank_series, horizon, returns)
         rank_standard = (
             float(independent_rank.std(ddof=1)) if len(independent_rank) >= 2 else math.nan
         )
@@ -1054,9 +1280,10 @@ def calculate_factor_metrics(
 
     neutralized = _neutralized_rank_ic(oos, recipe.primary_horizon)
     maximum_correlation, aligned_factors = _maximum_correlation(oos, existing_factors)
-    primary_cohort = {
-        session for fold in split for session in fold.validation[:: recipe.primary_horizon]
-    }
+    primary_independent = _global_nonoverlap(
+        spread_series[recipe.primary_horizon], recipe.primary_horizon, returns
+    )
+    primary_cohort = set(primary_independent.index)
     ablation, ablation_evidence = (
         _ablation_gain(
             oos.loc[oos["session"].isin(primary_cohort)],
@@ -1072,6 +1299,8 @@ def calculate_factor_metrics(
                 {
                     "baseline_gross_sharpe": None,
                     "baseline_net_sharpe": None,
+                    "baseline_turnover": None,
+                    "baseline_cost": None,
                     "combined_gross_sharpe": None,
                     "combined_net_sharpe": None,
                     "combined_turnover": None,
@@ -1081,10 +1310,10 @@ def calculate_factor_metrics(
         )
     )
     coverage = _coverage_metrics(oos, panel, split, universe)
-    primary_independent = nonoverlap(spread_series[recipe.primary_horizon], recipe.primary_horizon)
     dsr = _deflated_sharpe_probability(
-        primary_independent, horizon=recipe.primary_horizon, trials=trials
+        primary_independent, horizon=recipe.primary_horizon, snapshot=snapshot
     )
+    dsr_penalty, dsr_dispersion = _trial_penalty(snapshot, horizon=recipe.primary_horizon)
 
     holdout = joined.loc[joined["session"].isin(panel.holdout_sessions)]
     holdout_metrics: dict[str, object] = {
@@ -1102,7 +1331,59 @@ def calculate_factor_metrics(
         holdout_pearson = _session_statistic(holdout, return_column, rank=False)
         holdout_rank = _session_statistic(holdout, return_column, rank=True)
         holdout_spread = _quintile_returns(holdout, return_column, recipe.expected_direction)
-        independent_holdout_rank = holdout_rank.reindex(panel.holdout_sessions[::horizon]).dropna()
+        if horizon == _PRIMARY_QUINTILE_HORIZON:
+            holdout_universe = universe.loc[
+                universe["session"].isin(panel.holdout_sessions), ["session", "ticker"]
+            ].merge(
+                holdout[["session", "ticker", "factor_value", return_column]],
+                on=["session", "ticker"],
+                how="left",
+                validate="one_to_one",
+            )
+            holdout_universe["usable"] = (
+                _numeric(holdout_universe["factor_value"]).notna()
+                & _numeric(holdout_universe[return_column]).notna()
+            )
+            session_coverages = (
+                holdout_universe.groupby("session", sort=True)["usable"]
+                .mean()
+                .reindex(panel.holdout_sessions)
+                .fillna(0.0)
+                .astype(float)
+            )
+            exact_spreads = holdout_spread.reindex(panel.holdout_sessions)
+            eligible_sessions = session_coverages.index[
+                session_coverages >= FACTOR_PROMOTION_V1.minimum_fold_coverage
+            ]
+            holdout_spread = exact_spreads.reindex(eligible_sessions).dropna()
+            holdout_metrics["primary_quintile_horizon"] = _PRIMARY_QUINTILE_HORIZON
+            holdout_metrics["primary_quintile_usable_sessions"] = len(holdout_spread)
+            holdout_metrics["primary_quintile_coverage_ratio"] = float(
+                len(holdout_spread) / len(panel.holdout_sessions)
+            )
+            holdout_metrics["primary_quintile_direction_pass"] = (
+                bool(float(holdout_spread.mean()) > 0) if not holdout_spread.empty else None
+            )
+            holdout_metrics["primary_quintile_coverages_checksum"] = canonical_checksum(
+                [
+                    [session.isoformat(), float(session_coverages.loc[session])]
+                    for session in panel.holdout_sessions
+                ]
+            )
+            holdout_metrics["primary_quintile_spreads_checksum"] = canonical_checksum(
+                [
+                    [
+                        session.isoformat(),
+                        (
+                            None
+                            if pd.isna(exact_spreads.loc[session])
+                            else float(exact_spreads.loc[session])
+                        ),
+                    ]
+                    for session in panel.holdout_sessions
+                ]
+            )
+        independent_holdout_rank = _global_nonoverlap(holdout_rank, horizon, returns)
         independent_standard = (
             float(independent_holdout_rank.std(ddof=1))
             if len(independent_holdout_rank) >= 2
@@ -1145,8 +1426,15 @@ def calculate_factor_metrics(
         deflated_sharpe_probability=dsr,
         oos_sessions=validation_sessions,
         holdout_metrics=holdout_metrics,
+        authority_snapshot_checksum=snapshot.snapshot_checksum,
+        current_attempt_id=snapshot.current_attempt_id,
+        current_attempt_sequence=snapshot.current_attempt_sequence,
+        initial_registry_checksum=snapshot.initial_registry_checksum,
+        context_registry_checksum=snapshot.context_registry_checksum,
         existing_factor_registry_checksum=existing_factors.registry_checksum,
-        trial_registry_checksum=trials.registry_checksum,
+        completed_trial_registry_checksum=snapshot.completed_trials.registry_checksum,
+        dsr_penalty=dsr_penalty,
+        dsr_dispersion=dsr_dispersion,
         ablation_evidence=ablation_evidence,
         evidence_available_at=evidence_available_at,
     )
@@ -1189,9 +1477,7 @@ def rank_ic_gate(actual: float | None, policy: PromotionPolicy) -> FactorGate:
 def _evaluation_evidence(
     recipe: FactorRecipe,
     panel: ResearchPanel,
-    metrics: FactorMetricResult | None,
-    existing_factors: ExistingFactorRegistryEvidence | None = None,
-    trials: TrialRegistryEvidence | None = None,
+    metrics: FactorMetricResult,
 ) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
     source_set = set(recipe.source_dependencies)
     manifest_coverage = panel.manifest["coverage"]
@@ -1206,8 +1492,24 @@ def _evaluation_evidence(
             key=lambda source: source.value,
         )
     )
-    coverage = metrics.coverage if metrics is not None else {}
-    statistical = metrics is not None and bool(panel.holdout_sessions)
+    coverage = metrics.coverage
+    holdout_coverage = metrics.holdout_metrics.get("primary_quintile_coverage_ratio")
+    holdout_direction_pass = metrics.holdout_metrics.get("primary_quintile_direction_pass")
+    if holdout_direction_pass is False:
+        quintile_gate_actual = 0.0
+    elif (
+        metrics.quintile_fold_ratio is not None
+        and metrics.quintile_fold_ratio < FACTOR_PROMOTION_V1.minimum_quintile_fold_ratio
+    ):
+        quintile_gate_actual = metrics.quintile_fold_ratio
+    elif (
+        not isinstance(holdout_coverage, (int, float))
+        or float(holdout_coverage) < FACTOR_PROMOTION_V1.minimum_fold_coverage
+        or holdout_direction_pass is not True
+    ):
+        quintile_gate_actual = None
+    else:
+        quintile_gate_actual = metrics.quintile_fold_ratio
     values: dict[str, float | int | None] = {
         "minimum_price_market_sessions": (
             coverage.get("price_market_sessions")
@@ -1220,24 +1522,20 @@ def _evaluation_evidence(
         "minimum_median_coverage": coverage.get("median"),
         "minimum_fold_coverage": coverage.get("minimum_fold"),
         "minimum_rank_ic_20d": (
-            abs(metrics.rank_ic[20]) if statistical and metrics.rank_ic[20] is not None else None
+            abs(metrics.rank_ic[20]) if metrics.rank_ic[20] is not None else None
         ),
         "minimum_icir": (
             metrics.icir[recipe.primary_horizon] * recipe.expected_direction
-            if statistical and metrics.icir[recipe.primary_horizon] is not None
+            if metrics.icir[recipe.primary_horizon] is not None
             else None
         ),
-        "minimum_direction_hit_rate": (
-            metrics.direction_hit_rate[recipe.primary_horizon] if statistical else None
-        ),
+        "minimum_direction_hit_rate": (metrics.direction_hit_rate[recipe.primary_horizon]),
         "minimum_aligned_horizons": (
             sum(
                 value * recipe.expected_direction > 0
                 for value in metrics.rank_ic.values()
                 if value is not None
             )
-            if statistical
-            else None
         ),
         "maximum_reverse_rank_ic": (
             max(
@@ -1248,20 +1546,16 @@ def _evaluation_evidence(
                     if value is not None
                 ]
             )
-            if statistical
-            else None
         ),
-        "minimum_quintile_fold_ratio": metrics.quintile_fold_ratio if statistical else None,
+        "minimum_quintile_fold_ratio": quintile_gate_actual,
         "minimum_neutralized_rank_ic": (
             metrics.neutralized_rank_ic * recipe.expected_direction
-            if statistical and metrics.neutralized_rank_ic is not None
+            if metrics.neutralized_rank_ic is not None
             else None
         ),
-        "maximum_rank_correlation": metrics.maximum_rank_correlation if statistical else None,
-        "minimum_ablation_sharpe_gain": metrics.ablation_sharpe_gain if statistical else None,
-        "minimum_deflated_sharpe_probability": (
-            metrics.deflated_sharpe_probability if statistical else None
-        ),
+        "maximum_rank_correlation": metrics.maximum_rank_correlation,
+        "minimum_ablation_sharpe_gain": metrics.ablation_sharpe_gain,
+        "minimum_deflated_sharpe_probability": metrics.deflated_sharpe_probability,
         "optional_source_coverage": (
             coverage.get("median")
             if optional_sources and coverage.get("median") not in {None, 0}
@@ -1291,32 +1585,24 @@ def _evaluation_evidence(
         "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
         "optional_source_dependencies": tuple(source.value for source in optional_sources),
         "judge_evidence": {
-            "existing_factor_registry_checksum": (
-                metrics.existing_factor_registry_checksum
-                if metrics is not None
-                else existing_factors.registry_checksum
-                if existing_factors is not None
-                else "0" * 64
-            ),
-            "trial_registry_checksum": (
-                metrics.trial_registry_checksum
-                if metrics is not None
-                else trials.registry_checksum
-                if trials is not None
-                else "0" * 64
-            ),
-            "oos": (
-                {
-                    "session_count": len(metrics.oos_sessions),
-                    "sessions_checksum": canonical_checksum(
-                        [session.isoformat() for session in metrics.oos_sessions]
-                    ),
-                }
-                if metrics is not None
-                else None
-            ),
-            "holdout": dict(metrics.holdout_metrics) if metrics is not None else None,
-            "ablation": dict(metrics.ablation_evidence) if metrics is not None else None,
+            "authority_snapshot_checksum": metrics.authority_snapshot_checksum,
+            "current_attempt_id": metrics.current_attempt_id,
+            "current_attempt_sequence": metrics.current_attempt_sequence,
+            "initial_registry_checksum": metrics.initial_registry_checksum,
+            "context_registry_checksum": metrics.context_registry_checksum,
+            "existing_factor_registry_checksum": metrics.existing_factor_registry_checksum,
+            "completed_trial_registry_checksum": metrics.completed_trial_registry_checksum,
+            "penalty_floor": metrics.dsr_penalty,
+            "dispersion_floor": metrics.dsr_dispersion,
+            "available_at": metrics.evidence_available_at.isoformat(),
+            "oos": {
+                "session_count": len(metrics.oos_sessions),
+                "sessions_checksum": canonical_checksum(
+                    [session.isoformat() for session in metrics.oos_sessions]
+                ),
+            },
+            "holdout": dict(metrics.holdout_metrics),
+            "ablation": dict(metrics.ablation_evidence),
         },
     }
     return evidence, tuple(gates)
@@ -1355,39 +1641,38 @@ def _verdict(gates: tuple[FactorGate, ...]) -> str:
 
 
 class FactorJudge:
-    def __init__(self, policy: PromotionPolicy = FACTOR_PROMOTION_V1) -> None:
+    def __init__(
+        self,
+        evidence_provider: JudgeEvidenceProvider,
+        *,
+        policy: PromotionPolicy = FACTOR_PROMOTION_V1,
+    ) -> None:
+        if not callable(getattr(evidence_provider, "load_snapshot", None)):
+            raise ValueError("Judge evidence provider is invalid")
+        self.evidence_provider = evidence_provider
         self.policy = validate_promotion_policy(policy)
 
     def evaluate(
         self,
         recipe: FactorRecipe,
         panel: ResearchPanel,
-        existing_factors: ExistingFactorRegistryEvidence,
-        *,
-        trials: TrialRegistryEvidence,
-        trial_count: int | None = None,
     ) -> FactorEvaluation:
-        if not isinstance(existing_factors, ExistingFactorRegistryEvidence):
-            raise ValueError("existing factors require typed registry evidence")
-        if not isinstance(trials, TrialRegistryEvidence):
-            raise ValueError("trials require typed registry evidence")
-        if panel.holdout_sessions and not bool(panel.manifest.get("agent_visible")):
-            metrics = calculate_factor_metrics(
-                recipe, panel, existing_factors, trials, trial_count=trial_count
-            )
-            created_at = metrics.evidence_available_at
-        else:
-            features, returns, _ = _validate_panel(recipe, panel)
-            _validate_registry_grid(existing_factors, features, _canonical_split(panel))
-            if trial_count is not None:
-                checked_count = _exact_positive_integer(trial_count, field="trial count")
-                if checked_count != len(trials.trials):
-                    raise ValueError("trial count must equal the complete trial registry count")
-            metrics = None
-            created_at = _outcome_availability(returns, panel.development_sessions)
-        evidence, gates = _evaluation_evidence(
-            recipe, panel, metrics, existing_factors=existing_factors, trials=trials
+        if bool(panel.manifest.get("agent_visible")) or not panel.holdout_sessions:
+            raise ValueError("factor-promotion-v1 requires the Judge-only holdout panel")
+        snapshot = self.evidence_provider.load_snapshot(
+            context_snapshot_id=panel.context_snapshot_id,
+            factor_version_id=canonical_factor_id(recipe),
         )
+        if not isinstance(snapshot, JudgeRegistrySnapshot):
+            raise ValueError("Judge evidence provider returned an invalid snapshot")
+        if (
+            snapshot.context_snapshot_id != panel.context_snapshot_id
+            or snapshot.factor_version_id != canonical_factor_id(recipe)
+        ):
+            raise ValueError("Judge registry snapshot context or factor identity is stale")
+        metrics = calculate_factor_metrics(recipe, panel, snapshot)
+        created_at = metrics.evidence_available_at
+        evidence, gates = _evaluation_evidence(recipe, panel, metrics)
         verdict = _verdict(gates)
         visible_sessions = panel.development_sessions + panel.holdout_sessions
         if not visible_sessions:
@@ -1400,8 +1685,13 @@ class FactorJudge:
                 "context_snapshot_id": panel.context_snapshot_id,
                 "data_manifest_checksum": panel.manifest_checksum,
                 "judge_policy_version": self.policy.version,
-                "existing_factor_registry_checksum": existing_factors.registry_checksum,
-                "trial_registry_checksum": trials.registry_checksum,
+                "authority_snapshot_checksum": snapshot.snapshot_checksum,
+                "current_attempt_id": snapshot.current_attempt_id,
+                "current_attempt_sequence": snapshot.current_attempt_sequence,
+                "initial_registry_checksum": snapshot.initial_registry_checksum,
+                "context_registry_checksum": snapshot.context_registry_checksum,
+                "existing_factor_registry_checksum": snapshot.existing_factors.registry_checksum,
+                "completed_trial_registry_checksum": snapshot.completed_trials.registry_checksum,
                 "judge_evidence_checksum": canonical_checksum(judge_evidence),
             }
         )

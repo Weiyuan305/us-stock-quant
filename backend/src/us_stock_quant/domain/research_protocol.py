@@ -370,8 +370,16 @@ _FACTOR_GATE_BY_CODE = MappingProxyType(
 _HISTORY_GATE_CODES = frozenset(_FACTOR_GATE_FIELDS[:6])
 _JUDGE_EVIDENCE_KEYS = frozenset(
     {
+        "authority_snapshot_checksum",
+        "current_attempt_id",
+        "current_attempt_sequence",
+        "initial_registry_checksum",
+        "context_registry_checksum",
         "existing_factor_registry_checksum",
-        "trial_registry_checksum",
+        "completed_trial_registry_checksum",
+        "penalty_floor",
+        "dispersion_floor",
+        "available_at",
         "oos",
         "holdout",
         "ablation",
@@ -384,6 +392,12 @@ _HOLDOUT_EVIDENCE_KEYS = frozenset(
         "available_at",
         "neutralized_rank_ic",
         "turnover",
+        "primary_quintile_horizon",
+        "primary_quintile_usable_sessions",
+        "primary_quintile_coverage_ratio",
+        "primary_quintile_direction_pass",
+        "primary_quintile_coverages_checksum",
+        "primary_quintile_spreads_checksum",
         "evidence_checksum",
     }
     | {
@@ -402,6 +416,8 @@ _ABLATION_EVIDENCE_KEYS = frozenset(
     {
         "baseline_gross_sharpe",
         "baseline_net_sharpe",
+        "baseline_turnover",
+        "baseline_cost",
         "combined_gross_sharpe",
         "combined_net_sharpe",
         "combined_turnover",
@@ -413,21 +429,32 @@ _ABLATION_EVIDENCE_KEYS = frozenset(
 def _validate_judge_evidence(value: object) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or set(value) != _JUDGE_EVIDENCE_KEYS:
         raise ValueError("evaluation Judge evidence must match its exact schema")
-    _require_checksum(
-        value["existing_factor_registry_checksum"],  # type: ignore[arg-type]
-        field="existing factor registry checksum",
-    )
-    _require_checksum(
-        value["trial_registry_checksum"],  # type: ignore[arg-type]
-        field="trial registry checksum",
-    )
+    for key in (
+        "authority_snapshot_checksum",
+        "initial_registry_checksum",
+        "context_registry_checksum",
+        "existing_factor_registry_checksum",
+        "completed_trial_registry_checksum",
+    ):
+        _require_checksum(value[key], field=key.replace("_", " "))  # type: ignore[arg-type]
+    _require_nonblank(value["current_attempt_id"], field="current attempt id")  # type: ignore[arg-type]
+    if _require_integer(value["current_attempt_sequence"], field="current attempt sequence") <= 0:
+        raise ValueError("current attempt sequence must be positive")
+    for key in ("penalty_floor", "dispersion_floor"):
+        if _require_finite(value[key], field=key.replace("_", " ")) < 0:
+            raise ValueError("Judge penalty and dispersion floors must be nonnegative")
+    available_at = value["available_at"]
+    if not isinstance(available_at, str):
+        raise ValueError("Judge evidence available_at must be an aware timestamp")
+    try:
+        parsed_available_at = datetime.fromisoformat(available_at)
+    except ValueError as error:
+        raise ValueError("Judge evidence available_at must be an aware timestamp") from error
+    if parsed_available_at.tzinfo is None or parsed_available_at.utcoffset() is None:
+        raise ValueError("Judge evidence available_at must be an aware timestamp")
     oos = value["oos"]
     holdout = value["holdout"]
     ablation = value["ablation"]
-    if oos is None or holdout is None or ablation is None:
-        if any(item is not None for item in (oos, holdout, ablation)):
-            raise ValueError("evaluation Judge evidence namespaces must share one authority")
-        return value
     if not isinstance(oos, Mapping) or set(oos) != {"session_count", "sessions_checksum"}:
         raise ValueError("evaluation OOS evidence must match its exact schema")
     if _require_integer(oos["session_count"], field="OOS session count") <= 0:
@@ -442,20 +469,65 @@ def _validate_judge_evidence(value: object) -> Mapping[str, object]:
         "session_count",
         "sessions_checksum",
         "available_at",
+        "primary_quintile_horizon",
+        "primary_quintile_usable_sessions",
+        "primary_quintile_direction_pass",
+        "primary_quintile_coverages_checksum",
+        "primary_quintile_spreads_checksum",
         "evidence_checksum",
     }:
         metric = holdout[key]
         if metric is not None:
             _require_finite(metric, field=f"holdout metric {key}")
-    available_at = holdout["available_at"]
-    if not isinstance(available_at, str):
+    holdout_available_at = holdout["available_at"]
+    if not isinstance(holdout_available_at, str):
         raise ValueError("holdout evidence available_at must be an aware timestamp")
     try:
-        parsed_available_at = datetime.fromisoformat(available_at)
+        parsed_holdout_available_at = datetime.fromisoformat(holdout_available_at)
     except ValueError as error:
         raise ValueError("holdout evidence available_at must be an aware timestamp") from error
-    if parsed_available_at.tzinfo is None or parsed_available_at.utcoffset() is None:
+    if (
+        parsed_holdout_available_at.tzinfo is None
+        or parsed_holdout_available_at.utcoffset() is None
+    ):
         raise ValueError("holdout evidence available_at must be an aware timestamp")
+    if holdout_available_at != available_at:
+        raise ValueError("holdout and Judge evidence available_at must match")
+    if (
+        _require_integer(holdout["primary_quintile_horizon"], field="primary quintile horizon")
+        != 20
+    ):
+        raise ValueError("primary quintile horizon must be fixed at 20 sessions")
+    _require_checksum(
+        holdout["primary_quintile_coverages_checksum"],  # type: ignore[arg-type]
+        field="primary quintile coverages checksum",
+    )
+    _require_checksum(
+        holdout["primary_quintile_spreads_checksum"],  # type: ignore[arg-type]
+        field="primary quintile spreads checksum",
+    )
+    usable_sessions = _require_integer(
+        holdout["primary_quintile_usable_sessions"],
+        field="primary quintile usable sessions",
+    )
+    if not 0 <= usable_sessions <= 252:
+        raise ValueError("primary quintile usable sessions must be within the holdout")
+    coverage_ratio = _require_finite(
+        holdout["primary_quintile_coverage_ratio"], field="primary quintile coverage ratio"
+    )
+    if coverage_ratio != usable_sessions / 252:
+        raise ValueError("primary quintile coverage ratio must match its fixed holdout count")
+    direction_pass = holdout["primary_quintile_direction_pass"]
+    primary_spread = holdout["quintile_spread_20d"]
+    if direction_pass is None:
+        if usable_sessions != 0 or primary_spread is not None:
+            raise ValueError(
+                "missing primary quintile direction requires zero usable sessions and null spread"
+            )
+    elif type(direction_pass) is not bool:
+        raise ValueError("primary quintile direction pass must be a boolean or null")
+    elif primary_spread is None or direction_pass != (float(primary_spread) > 0):
+        raise ValueError("primary quintile direction must match the strict 20-day spread")
     holdout_checksum = _require_checksum(
         holdout["evidence_checksum"],
         field="holdout evidence checksum",  # type: ignore[arg-type]
@@ -765,11 +837,10 @@ class FactorEvaluation:
             "source_dependencies",
             "optional_source_dependencies",
         }
-        if set(self.metrics) not in {
-            frozenset(base_metric_fields),
-            frozenset(base_metric_fields | {"judge_evidence"}),
-        }:
-            raise ValueError("evaluation metrics must match the exact factor gate allowlist")
+        if set(self.metrics) != frozenset(base_metric_fields | {"judge_evidence"}):
+            raise ValueError(
+                "factor-promotion-v1 evaluation metrics require exact complete Judge evidence"
+            )
         source_values = self.metrics["source_dependencies"]
         optional_values = self.metrics["optional_source_dependencies"]
         if not isinstance(source_values, (tuple, list)) or not isinstance(
@@ -792,11 +863,10 @@ class FactorEvaluation:
             "source_dependencies": sources,
             "optional_source_dependencies": tuple(source.value for source in optional_sources),
         }
-        if "judge_evidence" in self.metrics:
-            judge_evidence = _validate_judge_evidence(self.metrics["judge_evidence"])
-            frozen_metrics["judge_evidence"] = _freeze_json(
-                judge_evidence, field="evaluation Judge evidence"
-            )
+        judge_evidence = _validate_judge_evidence(self.metrics["judge_evidence"])
+        frozen_metrics["judge_evidence"] = _freeze_json(
+            judge_evidence, field="evaluation Judge evidence"
+        )
         for code in _FACTOR_GATE_FIELDS:
             value = self.metrics[code]
             if value is None:
@@ -823,6 +893,63 @@ class FactorEvaluation:
             raise ValueError("evaluation metrics must match gate actuals")
         source_set = set(self.recipe.source_dependencies)
         correlation = gates_by_code["maximum_rank_correlation"]
+        holdout = judge_evidence["holdout"]
+        assert isinstance(holdout, Mapping)
+        quintile_gate = gates_by_code["minimum_quintile_fold_ratio"]
+        holdout_direction = holdout["primary_quintile_direction_pass"]
+        holdout_coverage = float(holdout["primary_quintile_coverage_ratio"])
+        if holdout_direction is False:
+            if quintile_gate.actual != 0.0:
+                raise ValueError("negative holdout direction must fail the quintile gate")
+        elif (
+            holdout_direction is True
+            and holdout_coverage >= FACTOR_PROMOTION_V1.minimum_fold_coverage
+        ):
+            if quintile_gate.actual is None:
+                raise ValueError("passing holdout direction must bind the quintile gate")
+        elif quintile_gate.actual is not None and (
+            quintile_gate.actual >= FACTOR_PROMOTION_V1.minimum_quintile_fold_ratio
+        ):
+            raise ValueError("unavailable holdout direction cannot pass the quintile gate")
+
+        ablation_evidence = judge_evidence["ablation"]
+        assert isinstance(ablation_evidence, Mapping)
+        ablation_gate = gates_by_code["minimum_ablation_sharpe_gain"]
+        ablation_applicable = correlation.actual is None or (
+            correlation.actual > FACTOR_PROMOTION_V1.maximum_rank_correlation
+        )
+        evidence_values = tuple(ablation_evidence.values())
+        if not ablation_applicable:
+            if any(value is not None for value in evidence_values):
+                raise ValueError("non-applicable ablation evidence must be null")
+        else:
+            for prefix in ("baseline", "combined"):
+                turnover = ablation_evidence[f"{prefix}_turnover"]
+                cost = ablation_evidence[f"{prefix}_cost"]
+                if (turnover is None) != (cost is None):
+                    raise ValueError("ablation turnover and cost evidence must be paired")
+                if turnover is not None and (float(turnover) < 0 or float(cost) < 0):
+                    raise ValueError("ablation turnover and cost evidence must be nonnegative")
+                if turnover is not None and not math.isclose(
+                    float(cost),
+                    float(turnover) * FACTOR_PROMOTION_V1.base_cost_bps / 10_000.0,
+                    rel_tol=1e-12,
+                    abs_tol=1e-15,
+                ):
+                    raise ValueError("ablation cost evidence must match fixed transaction costs")
+            if ablation_gate.actual is not None:
+                if any(value is None for value in evidence_values):
+                    raise ValueError("ablation evidence must be complete when its gate has a value")
+                evidence_gain = float(ablation_evidence["combined_net_sharpe"]) - float(
+                    ablation_evidence["baseline_net_sharpe"]
+                )
+                if not math.isclose(
+                    evidence_gain,
+                    ablation_gate.actual,
+                    rel_tol=1e-12,
+                    abs_tol=1e-15,
+                ):
+                    raise ValueError("ablation evidence must match the ablation gate")
         for gate in gates:
             if gate.code == "minimum_price_market_sessions":
                 applicable = bool(source_set & {FactorSource.PRICE_VOLUME, FactorSource.MARKET})
@@ -831,9 +958,7 @@ class FactorEvaluation:
             elif gate.code in {"minimum_news_sessions", "minimum_news_clusters"}:
                 applicable = FactorSource.NEWS_AI in source_set
             elif gate.code == "minimum_ablation_sharpe_gain":
-                applicable = correlation.actual is None or (
-                    correlation.actual > FACTOR_PROMOTION_V1.maximum_rank_correlation
-                )
+                applicable = ablation_applicable
             elif gate.code == "optional_source_coverage":
                 applicable = bool(optional_sources)
             else:
@@ -873,8 +998,15 @@ class FactorEvaluation:
             frozen_artifacts[name] = MappingProxyType(
                 {"relative_path": relative_path, "row_count": row_count, "checksum": checksum}
             )
-        if not isinstance(self.created_at, datetime):
-            raise ValueError("evaluation created at must be a datetime")
+        if (
+            not isinstance(self.created_at, datetime)
+            or self.created_at.tzinfo is None
+            or self.created_at.utcoffset() is None
+        ):
+            raise ValueError("evaluation created at must be an aware datetime")
+        evidence_available_at = datetime.fromisoformat(str(judge_evidence["available_at"]))
+        if self.created_at < evidence_available_at:
+            raise ValueError("evaluation created at cannot predate Judge evidence available_at")
         expected_checksum = canonical_checksum(
             _evaluation_payload(
                 id=self.id,

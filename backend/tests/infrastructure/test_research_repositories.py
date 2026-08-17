@@ -24,6 +24,7 @@ from us_stock_quant.domain.research_protocol import (
     FactorSource,
     StrategyFactor,
     StrategyRecipe,
+    _evaluation_payload,
     canonical_factor_id,
     canonical_strategy_content_checksum,
     canonical_strategy_id,
@@ -144,9 +145,56 @@ def _qualified_evidence(
     recipe: FactorRecipe | None = None,
 ) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
     recipe = _factor_recipe() if recipe is None else recipe
+    holdout: dict[str, object] = {
+        "session_count": 252,
+        "sessions_checksum": SHA_A,
+        "available_at": "2026-08-17T11:00:00+00:00",
+        "primary_quintile_horizon": 20,
+        "primary_quintile_usable_sessions": 252,
+        "primary_quintile_coverage_ratio": 1.0,
+        "primary_quintile_direction_pass": True,
+        "primary_quintile_coverages_checksum": SHA_A,
+        "primary_quintile_spreads_checksum": SHA_B,
+        "neutralized_rank_ic": 0.1,
+        "turnover": 0.1,
+    }
+    for horizon in (1, 5, 20, 60):
+        for metric in (
+            "pearson_ic",
+            "rank_ic",
+            "icir",
+            "direction_hit_rate",
+            "quintile_spread",
+        ):
+            holdout[f"{metric}_{horizon}d"] = 0.1
+    holdout["evidence_checksum"] = canonical_checksum(holdout)
     metrics: dict[str, object] = {
         "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
         "optional_source_dependencies": (),
+        "judge_evidence": {
+            "authority_snapshot_checksum": SHA_A,
+            "current_attempt_id": "attempt-1",
+            "current_attempt_sequence": 1,
+            "initial_registry_checksum": SHA_A,
+            "context_registry_checksum": SHA_B,
+            "existing_factor_registry_checksum": SHA_A,
+            "completed_trial_registry_checksum": SHA_B,
+            "penalty_floor": 0.0,
+            "dispersion_floor": 0.0,
+            "available_at": "2026-08-17T11:00:00+00:00",
+            "oos": {"session_count": 5, "sessions_checksum": SHA_B},
+            "holdout": holdout,
+            "ablation": {
+                "baseline_gross_sharpe": None,
+                "baseline_net_sharpe": None,
+                "baseline_turnover": None,
+                "baseline_cost": None,
+                "combined_gross_sharpe": None,
+                "combined_net_sharpe": None,
+                "combined_turnover": None,
+                "combined_cost": None,
+            },
+        },
     }
     gates: list[FactorGate] = []
     for definition in FACTOR_GATE_REGISTRY_V1:
@@ -623,6 +671,104 @@ def test_factor_evaluation_read_revalidates_hostile_orm_json(database: Database)
         session.commit()
     with ResearchUnitOfWork(database) as unit, pytest.raises(ValueError, match="metrics"):
         unit.factors.get_evaluation("hostile-evaluation")
+
+
+def test_repository_rejects_all_pass_v1_row_without_judge_authority(database: Database) -> None:
+    _add_research_contexts(database)
+    version = _factor_record()
+    recipe = version.to_domain().recipe
+    metrics, gates = _qualified_evidence(recipe)
+    metrics.pop("judge_evidence")
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(version)
+        unit.commit()
+    with database.session_factory() as session:
+        session.add(
+            FactorEvaluationORM(
+                id="hostile-all-pass-no-authority",
+                factor_version_id=version.id,
+                context_snapshot_id="context-1",
+                data_manifest_checksum=SHA_A,
+                judge_policy_version=FACTOR_PROMOTION_V1.version,
+                metrics_json=metrics,
+                gates_json=[
+                    {
+                        "code": gate.code,
+                        "state": gate.state,
+                        "actual": gate.actual,
+                        "threshold": gate.threshold,
+                        "hard": gate.hard,
+                        "reason": gate.reason,
+                    }
+                    for gate in gates
+                ],
+                artifacts_manifest_json={},
+                verdict="qualified",
+                checksum=SHA_B,
+                created_at=NOW,
+            )
+        )
+        session.commit()
+
+    with ResearchUnitOfWork(database) as unit, pytest.raises(ValueError, match="Judge evidence"):
+        unit.factors.get_evaluation("hostile-all-pass-no-authority")
+
+
+def test_repository_rejects_canonical_all_pass_row_with_negative_holdout(
+    database: Database,
+) -> None:
+    _add_research_contexts(database)
+    version = _factor_record()
+    recipe = version.to_domain().recipe
+    metrics, gates = _qualified_evidence(recipe)
+    judge_evidence = dict(metrics["judge_evidence"])  # type: ignore[arg-type]
+    holdout = dict(judge_evidence["holdout"])  # type: ignore[arg-type]
+    holdout["quintile_spread_20d"] = -0.1
+    holdout["primary_quintile_direction_pass"] = False
+    holdout["evidence_checksum"] = canonical_checksum(
+        {key: value for key, value in holdout.items() if key != "evidence_checksum"}
+    )
+    judge_evidence["holdout"] = holdout
+    metrics["judge_evidence"] = judge_evidence
+    evaluation_id = "hostile-canonical-negative-holdout"
+    payload = _evaluation_payload(
+        id=evaluation_id,
+        factor_version_id=version.id,
+        context_snapshot_id="context-1",
+        data_manifest_checksum=SHA_A,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=NOW,
+    )
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(version)
+        unit.commit()
+    with database.session_factory() as session:
+        session.add(
+            FactorEvaluationORM(
+                id=evaluation_id,
+                factor_version_id=version.id,
+                context_snapshot_id="context-1",
+                data_manifest_checksum=SHA_A,
+                judge_policy_version=FACTOR_PROMOTION_V1.version,
+                metrics_json=metrics,
+                gates_json=payload["gates"],
+                artifacts_manifest_json={},
+                verdict="qualified",
+                checksum=canonical_checksum(payload),
+                created_at=NOW,
+            )
+        )
+        session.commit()
+
+    with (
+        ResearchUnitOfWork(database) as unit,
+        pytest.raises(ValueError, match="negative holdout.*quintile gate"),
+    ):
+        unit.factors.get_evaluation(evaluation_id)
 
 
 def test_strategy_version_round_trip_orders_factors_and_accepts_only_exact_baseline_alias(

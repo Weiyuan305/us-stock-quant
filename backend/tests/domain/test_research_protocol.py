@@ -60,10 +60,14 @@ def _source_aware_evidence(
     optional_sources: tuple[FactorSource, ...] = (),
     optional_coverage: float | None = None,
 ) -> tuple[dict[str, object], tuple[FactorGate, ...]]:
+    ablation_actual = (
+        FACTOR_PROMOTION_V1.minimum_ablation_sharpe_gain if ablation is None else ablation
+    )
+    ablation_applicable = correlation > FACTOR_PROMOTION_V1.maximum_rank_correlation
     holdout = {
         "session_count": 252,
         "sessions_checksum": "a" * 64,
-        "available_at": "2026-08-17T20:00:00+00:00",
+        "available_at": "2026-08-17T00:00:00+00:00",
     }
     for horizon in (1, 5, 20, 60):
         for metric in (
@@ -76,22 +80,38 @@ def _source_aware_evidence(
             holdout[f"{metric}_{horizon}d"] = 0.1
     holdout["neutralized_rank_ic"] = 0.1
     holdout["turnover"] = 0.1
+    holdout["primary_quintile_horizon"] = 20
+    holdout["primary_quintile_usable_sessions"] = 252
+    holdout["primary_quintile_coverage_ratio"] = 1.0
+    holdout["primary_quintile_direction_pass"] = True
+    holdout["primary_quintile_coverages_checksum"] = "b" * 64
+    holdout["primary_quintile_spreads_checksum"] = "c" * 64
     holdout["evidence_checksum"] = canonical_checksum(holdout)
     metrics: dict[str, object] = {
         "source_dependencies": tuple(source.value for source in recipe.source_dependencies),
         "optional_source_dependencies": tuple(source.value for source in optional_sources),
         "judge_evidence": {
+            "authority_snapshot_checksum": "a" * 64,
+            "current_attempt_id": "attempt-3",
+            "current_attempt_sequence": 3,
+            "initial_registry_checksum": "b" * 64,
+            "context_registry_checksum": "c" * 64,
             "existing_factor_registry_checksum": "d" * 64,
-            "trial_registry_checksum": "e" * 64,
+            "completed_trial_registry_checksum": "e" * 64,
+            "penalty_floor": 0.25,
+            "dispersion_floor": 0.20,
+            "available_at": "2026-08-17T00:00:00+00:00",
             "oos": {"session_count": 5, "sessions_checksum": "f" * 64},
             "holdout": holdout,
             "ablation": {
-                "baseline_gross_sharpe": None,
-                "baseline_net_sharpe": None,
-                "combined_gross_sharpe": None,
-                "combined_net_sharpe": None,
-                "combined_turnover": None,
-                "combined_cost": None,
+                "baseline_gross_sharpe": 0.50 if ablation_applicable else None,
+                "baseline_net_sharpe": 0.40 if ablation_applicable else None,
+                "baseline_turnover": 0.20 if ablation_applicable else None,
+                "baseline_cost": 0.0003 if ablation_applicable else None,
+                "combined_gross_sharpe": 0.60 if ablation_applicable else None,
+                "combined_net_sharpe": (0.40 + ablation_actual if ablation_applicable else None),
+                "combined_turnover": 0.25 if ablation_applicable else None,
+                "combined_cost": 0.000375 if ablation_applicable else None,
             },
         },
     }
@@ -111,7 +131,7 @@ def _source_aware_evidence(
         elif definition.code in {"minimum_news_sessions", "minimum_news_clusters"}:
             applicable = FactorSource.NEWS_AI in recipe.source_dependencies
         elif definition.code == "minimum_ablation_sharpe_gain":
-            applicable = correlation > FACTOR_PROMOTION_V1.maximum_rank_correlation
+            applicable = ablation_applicable
         elif definition.code == "optional_source_coverage":
             applicable = bool(optional_sources)
 
@@ -319,6 +339,130 @@ def test_evaluation_validates_and_deep_freezes_typed_judge_evidence() -> None:
         )
 
 
+def test_factor_promotion_v1_rejects_all_pass_evaluation_without_judge_evidence() -> None:
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
+    metrics.pop("judge_evidence")
+
+    with pytest.raises(ValueError, match="Judge evidence"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-no-judge-authority",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=metrics,
+            gates=gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, 20, tzinfo=UTC),
+        )
+
+
+def test_evaluation_cannot_predate_authority_evidence_availability() -> None:
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
+
+    with pytest.raises(ValueError, match="available"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-before-evidence",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=metrics,
+            gates=gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 16, 23, 59, tzinfo=UTC),
+        )
+
+
+def test_judge_evidence_direction_must_match_strict_20_day_holdout_spread() -> None:
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
+    judge_evidence = dict(metrics["judge_evidence"])  # type: ignore[arg-type]
+    holdout = dict(judge_evidence["holdout"])  # type: ignore[arg-type]
+    holdout["primary_quintile_direction_pass"] = False
+    holdout["evidence_checksum"] = canonical_checksum(
+        {key: value for key, value in holdout.items() if key != "evidence_checksum"}
+    )
+    judge_evidence["holdout"] = holdout
+    metrics["judge_evidence"] = judge_evidence
+
+    with pytest.raises(ValueError, match="strict 20-day spread"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-direction-mismatch",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=metrics,
+            gates=gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
+def test_judge_evidence_holdout_direction_must_bind_quintile_gate() -> None:
+    recipe = _recipe()
+    metrics, gates = _qualified_evidence(recipe)
+    judge_evidence = dict(metrics["judge_evidence"])  # type: ignore[arg-type]
+    holdout = dict(judge_evidence["holdout"])  # type: ignore[arg-type]
+    holdout["quintile_spread_20d"] = -0.1
+    holdout["primary_quintile_direction_pass"] = False
+    holdout["evidence_checksum"] = canonical_checksum(
+        {key: value for key, value in holdout.items() if key != "evidence_checksum"}
+    )
+    judge_evidence["holdout"] = holdout
+    metrics["judge_evidence"] = judge_evidence
+
+    with pytest.raises(ValueError, match="holdout.*quintile gate"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-hostile-negative-holdout",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=metrics,
+            gates=gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
+def test_high_correlation_ablation_gate_requires_complete_matching_evidence() -> None:
+    recipe = _recipe()
+    metrics, gates = _source_aware_evidence(recipe, correlation=0.90, ablation=0.10)
+    judge_evidence = dict(metrics["judge_evidence"])  # type: ignore[arg-type]
+    judge_evidence["ablation"] = {
+        key: None
+        for key in judge_evidence["ablation"]  # type: ignore[union-attr]
+    }
+    metrics["judge_evidence"] = judge_evidence
+
+    with pytest.raises(ValueError, match="ablation evidence"):
+        FactorEvaluation.create(
+            recipe=recipe,
+            id="evaluation-hostile-empty-ablation",
+            factor_version_id=canonical_factor_id(recipe),
+            context_snapshot_id="snapshot-1",
+            data_manifest_checksum="b" * 64,
+            judge_policy_version=FACTOR_PROMOTION_V1.version,
+            metrics=metrics,
+            gates=gates,
+            artifacts={},
+            verdict="qualified",
+            created_at=datetime(2026, 8, 17, tzinfo=UTC),
+        )
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
@@ -519,6 +663,12 @@ def test_correlation_and_ablation_form_one_conditional_redundancy_branch() -> No
         index for index, gate in enumerate(gates) if gate.code == "minimum_ablation_sharpe_gain"
     )
     failed_ablation = replace(gates[ablation_index], state="failed", actual=0.09)
+    failed_metrics = {**metrics, "minimum_ablation_sharpe_gain": 0.09}
+    failed_judge_evidence = dict(failed_metrics["judge_evidence"])  # type: ignore[arg-type]
+    failed_ablation_evidence = dict(failed_judge_evidence["ablation"])  # type: ignore[arg-type]
+    failed_ablation_evidence["combined_net_sharpe"] = 0.49
+    failed_judge_evidence["ablation"] = failed_ablation_evidence
+    failed_metrics["judge_evidence"] = failed_judge_evidence
     with pytest.raises(ValueError, match="derived"):
         FactorEvaluation.create(
             recipe=recipe,
@@ -527,7 +677,7 @@ def test_correlation_and_ablation_form_one_conditional_redundancy_branch() -> No
             context_snapshot_id="snapshot-1",
             data_manifest_checksum="b" * 64,
             judge_policy_version=FACTOR_PROMOTION_V1.version,
-            metrics={**metrics, "minimum_ablation_sharpe_gain": 0.09},
+            metrics=failed_metrics,
             gates=(*gates[:ablation_index], failed_ablation, *gates[ablation_index + 1 :]),
             artifacts={},
             verdict="qualified",
