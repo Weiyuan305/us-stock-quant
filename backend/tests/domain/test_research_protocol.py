@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 
 import pytest
@@ -15,7 +15,9 @@ from us_stock_quant.domain.research_protocol import (
     StrategyRecipe,
     StrategyVersion,
     canonical_factor_id,
+    canonical_strategy_content_checksum,
     canonical_strategy_id,
+    validate_promotion_policy,
 )
 
 
@@ -33,7 +35,7 @@ def _recipe(**overrides: object) -> FactorRecipe:
             },
             "window": 20,
         },
-        "observation_policy": {"as_of": "session_close", "lag_sessions": 1},
+        "observation_policy": {"as_of": "session_close", "lag_sessions": 1, "missing": None},
         "expected_direction": 1,
         "primary_horizon": 20,
         "parent_factor_version_id": None,
@@ -53,6 +55,14 @@ def test_promotion_policy_is_exact_and_agent_cannot_override_it() -> None:
         FACTOR_PROMOTION_V1.holdout_sessions = 1  # type: ignore[misc]
 
 
+def test_promotion_policy_validator_rejects_same_version_forgery() -> None:
+    assert validate_promotion_policy(FACTOR_PROMOTION_V1) is FACTOR_PROMOTION_V1
+
+    forged = replace(FACTOR_PROMOTION_V1, minimum_rank_ic_20d=0.0)
+    with pytest.raises(ValueError, match="canonical"):
+        validate_promotion_policy(forged)
+
+
 def test_factor_recipe_is_canonical_and_uses_timestamp_independent_id() -> None:
     recipe = _recipe()
     reordered = _recipe(
@@ -70,6 +80,83 @@ def test_factor_recipe_is_canonical_and_uses_timestamp_independent_id() -> None:
     assert recipe.to_json() == FactorRecipe.from_json(recipe.to_json()).to_json()
     assert canonical_factor_id(recipe) == canonical_factor_id(reordered)
     assert len(canonical_factor_id(recipe)) == 64
+
+
+def test_direct_factor_recipe_construction_validates_and_deep_freezes_inputs() -> None:
+    expression = {
+        "operator": "rolling_mean",
+        "input": {"operator": "column", "name": "adjusted_close"},
+        "window": 20,
+    }
+    observation_policy = {"as_of": "session_close", "lag_sessions": 1, "missing": None}
+    recipe = FactorRecipe(
+        name="close",
+        family="price",
+        source_dependencies=(FactorSource.PRICE_VOLUME,),
+        expression=expression,
+        observation_policy=observation_policy,
+        expected_direction=1,
+        primary_horizon=20,
+        parent_factor_version_id=None,
+    )
+
+    expression["input"]["name"] = "altered"  # type: ignore[index]
+    observation_policy["missing"] = 0
+    assert recipe.expression["input"]["name"] == "adjusted_close"  # type: ignore[index]
+    assert recipe.observation_policy["missing"] is None
+    with pytest.raises(TypeError):
+        recipe.expression["input"]["name"] = "altered"  # type: ignore[index]
+    with pytest.raises(ValueError, match="expected direction"):
+        FactorRecipe(
+            "close",
+            "price",
+            (FactorSource.PRICE_VOLUME,),
+            {"operator": "column", "name": "adjusted_close"},
+            {"as_of": "session_close", "lag_sessions": 1, "missing": None},
+            1.0,  # type: ignore[arg-type]
+            20,
+            None,
+        )
+
+
+def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
+    recipe = _recipe()
+    version = FactorVersion(
+        canonical_factor_id(recipe), recipe, "a" * 64, None, datetime(2026, 8, 17, tzinfo=UTC)
+    )
+    original = FactorEvaluation.create(
+        id="evaluation-1",
+        factor_version_id=version.id,
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version="factor-promotion-v1",
+        metrics={"rank_ic_20d": 0.03},
+        gates=(FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated."),),
+        artifacts={"summary": "artifact-1"},
+        verdict="qualified",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+    metrics = {"rank_ic_20d": 0.03}
+    direct = FactorEvaluation(
+        original.id,
+        original.factor_version_id,
+        original.context_snapshot_id,
+        original.data_manifest_checksum,
+        original.judge_policy_version,
+        metrics,
+        original.gates,
+        dict(original.artifacts),
+        original.verdict,
+        original.checksum,
+        original.created_at,
+    )
+
+    metrics["rank_ic_20d"] = 0.0
+    assert direct.metrics["rank_ic_20d"] == 0.03
+    with pytest.raises(TypeError):
+        direct.metrics["rank_ic_20d"] = 0.0  # type: ignore[index]
+    with pytest.raises(ValueError, match="checksum"):
+        replace(original, checksum="c" * 64)
 
 
 @pytest.mark.parametrize(
@@ -144,6 +231,19 @@ def test_factor_gate_rejects_non_boolean_hard_flag_and_invalid_state() -> None:
         FactorGate("rank_ic", "ignored", 0.03, 0.02, True, "rank IC")
 
 
+def test_gate_and_failure_text_must_use_fixed_safe_messages() -> None:
+    with pytest.raises(ValueError, match="reason"):
+        FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Bearer secret-token")
+    with pytest.raises(ValueError, match="message"):
+        ResearchFailure("agent_failed", False, "provider returned secret-token")
+
+    assert FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated.").reason == (
+        "Rank IC was evaluated."
+    )
+    failure = ResearchFailure("lookahead_detected", False, "Look-ahead validation failed.")
+    assert failure.message == ("Look-ahead validation failed.")
+
+
 def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
     recipe = _recipe()
     version = FactorVersion(
@@ -156,7 +256,7 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
         data_manifest_checksum="b" * 64,
         judge_policy_version="factor-promotion-v1",
         metrics={"rank_ic_20d": 0.03},
-        gates=(FactorGate("rank_ic", "passed", 0.03, 0.02, True, "rank IC"),),
+        gates=(FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated."),),
         artifacts={"summary": "artifact-1"},
         verdict="qualified",
         created_at=datetime(2026, 8, 17, tzinfo=UTC),
@@ -198,6 +298,24 @@ def test_strategy_recipe_accepts_only_agent_editable_fields() -> None:
         )
 
 
+def test_strategy_recipe_normalizes_factor_order_for_canonical_ids() -> None:
+    unsorted = StrategyRecipe.create(
+        factors=(StrategyFactor("factor-b", 0.4, -1), StrategyFactor("factor-a", 0.6, 1)),
+        target_size=20,
+        rebalance_rule="monthly",
+        hard_risk_policy_id="northstar-hard-risk-v1",
+    )
+    sorted_recipe = StrategyRecipe(
+        factors=(StrategyFactor("factor-a", 0.6, 1), StrategyFactor("factor-b", 0.4, -1)),
+        target_size=20,
+        rebalance_rule="monthly",
+        hard_risk_policy_id="northstar-hard-risk-v1",
+    )
+
+    assert [factor.factor_version_id for factor in unsorted.factors] == ["factor-a", "factor-b"]
+    assert canonical_strategy_id(None, unsorted) == canonical_strategy_id(None, sorted_recipe)
+
+
 @pytest.mark.parametrize(
     "factors",
     [
@@ -206,7 +324,7 @@ def test_strategy_recipe_accepts_only_agent_editable_fields() -> None:
     ],
 )
 def test_strategy_recipe_rejects_duplicate_factors_and_non_normalized_weights(
-    factors: tuple[StrategyFactor, ...]
+    factors: tuple[StrategyFactor, ...],
 ) -> None:
     with pytest.raises(ValueError):
         StrategyRecipe.create(
@@ -217,7 +335,7 @@ def test_strategy_recipe_rejects_duplicate_factors_and_non_normalized_weights(
         )
 
 
-@pytest.mark.parametrize("direction", [0, True, 2])
+@pytest.mark.parametrize("direction", [0, True, 1.0, -1.0, 2])
 def test_strategy_factor_rejects_invalid_directions(direction: int | bool) -> None:
     with pytest.raises(ValueError, match="direction"):
         StrategyFactor("factor-a", 1.0, direction)
@@ -252,21 +370,46 @@ def test_strategy_version_requires_timestamp_independent_canonical_id() -> None:
         parent_version_id="strategy-parent-1",
         recipe=recipe,
         created_by_run_id="run-1",
-        content_checksum="c" * 64,
+        content_checksum=canonical_strategy_content_checksum(recipe),
         created_at=datetime(2026, 8, 17, tzinfo=UTC),
     )
 
     assert version.id == canonical_strategy_id("strategy-parent-1", recipe)
     with pytest.raises(ValueError, match="canonical"):
         StrategyVersion("bad", "strategy-parent-1", recipe, None, "c" * 64, version.created_at)
+    with pytest.raises(ValueError, match="content checksum"):
+        StrategyVersion(
+            canonical_strategy_id("strategy-parent-1", recipe),
+            "strategy-parent-1",
+            recipe,
+            None,
+            "c" * 64,
+            version.created_at,
+        )
+
+
+@pytest.mark.parametrize(
+    "observation_policy",
+    [
+        {"as_of": "session_open", "lag_sessions": 1, "missing": None},
+        {"as_of": "session_close", "lag_sessions": 0, "missing": None},
+        {"as_of": "session_close", "lag_sessions": 1, "missing": 0},
+        {"as_of": "session_close", "lag_sessions": 1, "missing": None, "fill": 0},
+    ],
+)
+def test_observation_policy_is_fixed_and_forbids_imputation(
+    observation_policy: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError, match="observation policy"):
+        _recipe(observation_policy=observation_policy)
 
 
 def test_research_failure_accepts_only_approved_public_codes() -> None:
-    failure = ResearchFailure("lookahead_detected", False, "lookahead detected")
+    failure = ResearchFailure("lookahead_detected", False, "Look-ahead validation failed.")
 
     assert failure.code == "lookahead_detected"
     assert failure.retryable is False
     with pytest.raises(ValueError, match="code"):
-        ResearchFailure("secret_provider_error", False, "do not expose raw provider output")
+        ResearchFailure("secret_provider_error", False, "Agent operation failed.")
     with pytest.raises(ValueError, match="retryable"):
-        ResearchFailure("agent_failed", 1, "agent failed")  # type: ignore[arg-type]
+        ResearchFailure("agent_failed", 1, "Agent operation failed.")  # type: ignore[arg-type]
