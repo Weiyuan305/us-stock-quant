@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from statistics import NormalDist
 from types import MappingProxyType
@@ -244,8 +244,9 @@ class TrialRegistryEvidence:
         ids = tuple(item.trial_id for item in trials)
         if len(ids) != len(set(ids)):
             raise ValueError("trial registry ids must be unique")
-        if tuple(item.sequence for item in trials) != tuple(range(1, len(trials) + 1)):
-            raise ValueError("completed trial sequences must be append-only and contiguous")
+        sequences = tuple(item.sequence for item in trials)
+        if tuple(sorted(set(sequences))) != sequences:
+            raise ValueError("completed trial sequences must be unique and append-only")
         payload = [
             {
                 "trial_id": trial.trial_id,
@@ -304,6 +305,14 @@ class JudgeRegistrySnapshot:
     penalty_floor: float
     dispersion_floor: float
     snapshot_checksum: str
+    data_manifest_checksum: str
+    panel_evidence_checksum: str
+    factor_recipe_checksum: str
+    judge_policy_version: str
+    judge_policy_checksum: str
+    context_checksum: str
+    context_manifest_checksum: str
+    authority_lineage_checksum: str
 
     def __post_init__(self) -> None:
         if not isinstance(self.context_snapshot_id, str) or not self.context_snapshot_id.strip():
@@ -321,8 +330,25 @@ class JudgeRegistrySnapshot:
         sequence = _exact_positive_integer(
             self.current_attempt_sequence, field="current attempt sequence"
         )
-        if sequence != len(self.completed_trials.trials) + 1:
+        completed_sequences = tuple(trial.sequence for trial in self.completed_trials.trials)
+        if completed_sequences and sequence <= completed_sequences[-1]:
             raise ValueError("current attempt sequence must follow all completed trials")
+        for field, value in (
+            ("data manifest checksum", self.data_manifest_checksum),
+            ("panel evidence checksum", self.panel_evidence_checksum),
+            ("factor recipe checksum", self.factor_recipe_checksum),
+            ("Judge policy checksum", self.judge_policy_checksum),
+            ("context checksum", self.context_checksum),
+            ("context manifest checksum", self.context_manifest_checksum),
+            ("authority lineage checksum", self.authority_lineage_checksum),
+        ):
+            _checksum(value, field=field)
+        if self.factor_recipe_checksum != self.factor_version_id:
+            raise ValueError("Judge factor recipe checksum is stale")
+        if self.judge_policy_version != FACTOR_PROMOTION_V1.version:
+            raise ValueError("Judge policy version is stale")
+        if self.judge_policy_checksum != canonical_checksum(asdict(FACTOR_PROMOTION_V1)):
+            raise ValueError("Judge policy checksum is stale")
         expected_initial = _initial_registry_checksum(self.existing_factors.full_key_grid)
         if self.initial_registry_checksum != expected_initial:
             raise ValueError("Judge initial registry checksum is stale")
@@ -332,6 +358,14 @@ class JudgeRegistrySnapshot:
             "completed_trial_registry_checksum": self.completed_trials.registry_checksum,
             "current_attempt_id": self.current_attempt_id,
             "current_attempt_sequence": sequence,
+            "data_manifest_checksum": self.data_manifest_checksum,
+            "panel_evidence_checksum": self.panel_evidence_checksum,
+            "factor_recipe_checksum": self.factor_recipe_checksum,
+            "judge_policy_version": self.judge_policy_version,
+            "judge_policy_checksum": self.judge_policy_checksum,
+            "context_checksum": self.context_checksum,
+            "context_manifest_checksum": self.context_manifest_checksum,
+            "authority_lineage_checksum": self.authority_lineage_checksum,
         }
         expected_context = canonical_checksum(context_payload)
         if self.context_registry_checksum != expected_context:
@@ -346,6 +380,14 @@ class JudgeRegistrySnapshot:
             "context_registry_checksum": expected_context,
             "penalty_floor": penalty_floor,
             "dispersion_floor": dispersion_floor,
+            "data_manifest_checksum": self.data_manifest_checksum,
+            "panel_evidence_checksum": self.panel_evidence_checksum,
+            "factor_recipe_checksum": self.factor_recipe_checksum,
+            "judge_policy_version": self.judge_policy_version,
+            "judge_policy_checksum": self.judge_policy_checksum,
+            "context_checksum": self.context_checksum,
+            "context_manifest_checksum": self.context_manifest_checksum,
+            "authority_lineage_checksum": self.authority_lineage_checksum,
         }
         if self.snapshot_checksum != canonical_checksum(snapshot_payload):
             raise ValueError("Judge registry snapshot checksum is stale")
@@ -354,7 +396,6 @@ class JudgeRegistrySnapshot:
 
 
 _REPOSITORY_JUDGE_PROVIDER_SEAL = object()
-_TEST_JUDGE_PROVIDER_SEAL = object()
 
 
 class JudgeEvidenceProvider:
@@ -364,7 +405,7 @@ class JudgeEvidenceProvider:
 
     def __init_subclass__(cls, *, _seal: object | None = None, **kwargs: object) -> None:
         super().__init_subclass__(**kwargs)
-        if _seal not in {_REPOSITORY_JUDGE_PROVIDER_SEAL, _TEST_JUDGE_PROVIDER_SEAL}:
+        if _seal is not None and _seal is not _REPOSITORY_JUDGE_PROVIDER_SEAL:
             raise TypeError("Judge evidence provider implementations are sealed")
 
     def load_snapshot(self, *, recipe: FactorRecipe, panel: ResearchPanel) -> JudgeRegistrySnapshot:
@@ -384,7 +425,33 @@ def _make_judge_registry_snapshot(
     current_attempt_sequence: int,
     penalty_floor: float,
     dispersion_floor: float,
+    data_manifest_checksum: str | None = None,
+    panel_evidence_checksum: str | None = None,
+    factor_recipe_checksum: str | None = None,
+    judge_policy_version: str = FACTOR_PROMOTION_V1.version,
+    judge_policy_checksum: str | None = None,
+    context_checksum: str | None = None,
+    context_manifest_checksum: str | None = None,
+    authority_lineage_checksum: str | None = None,
 ) -> JudgeRegistrySnapshot:
+    data_manifest_checksum = data_manifest_checksum or canonical_checksum(
+        {"test_panel": context_snapshot_id, "factor_version_id": factor_version_id}
+    )
+    panel_evidence_checksum = panel_evidence_checksum or canonical_checksum(
+        {
+            "test_panel_evidence": context_snapshot_id,
+            "factor_version_id": factor_version_id,
+        }
+    )
+    factor_recipe_checksum = factor_recipe_checksum or factor_version_id
+    judge_policy_checksum = judge_policy_checksum or canonical_checksum(asdict(FACTOR_PROMOTION_V1))
+    context_checksum = context_checksum or canonical_checksum({"context": context_snapshot_id})
+    context_manifest_checksum = context_manifest_checksum or canonical_checksum(
+        {"context_manifest": context_snapshot_id}
+    )
+    authority_lineage_checksum = authority_lineage_checksum or canonical_checksum(
+        {"authority": "factor-judge-initial-lineage-v1", "context": context_snapshot_id}
+    )
     initial = _initial_registry_checksum(existing_factors.full_key_grid)
     context = canonical_checksum(
         {
@@ -393,6 +460,14 @@ def _make_judge_registry_snapshot(
             "completed_trial_registry_checksum": completed_trials.registry_checksum,
             "current_attempt_id": current_attempt_id,
             "current_attempt_sequence": current_attempt_sequence,
+            "data_manifest_checksum": data_manifest_checksum,
+            "panel_evidence_checksum": panel_evidence_checksum,
+            "factor_recipe_checksum": factor_recipe_checksum,
+            "judge_policy_version": judge_policy_version,
+            "judge_policy_checksum": judge_policy_checksum,
+            "context_checksum": context_checksum,
+            "context_manifest_checksum": context_manifest_checksum,
+            "authority_lineage_checksum": authority_lineage_checksum,
         }
     )
     snapshot = canonical_checksum(
@@ -402,6 +477,14 @@ def _make_judge_registry_snapshot(
             "context_registry_checksum": context,
             "penalty_floor": float(penalty_floor),
             "dispersion_floor": float(dispersion_floor),
+            "data_manifest_checksum": data_manifest_checksum,
+            "panel_evidence_checksum": panel_evidence_checksum,
+            "factor_recipe_checksum": factor_recipe_checksum,
+            "judge_policy_version": judge_policy_version,
+            "judge_policy_checksum": judge_policy_checksum,
+            "context_checksum": context_checksum,
+            "context_manifest_checksum": context_manifest_checksum,
+            "authority_lineage_checksum": authority_lineage_checksum,
         }
     )
     return JudgeRegistrySnapshot(
@@ -416,15 +499,15 @@ def _make_judge_registry_snapshot(
         penalty_floor,
         dispersion_floor,
         snapshot,
+        data_manifest_checksum,
+        panel_evidence_checksum,
+        factor_recipe_checksum,
+        judge_policy_version,
+        judge_policy_checksum,
+        context_checksum,
+        context_manifest_checksum,
+        authority_lineage_checksum,
     )
-
-
-def _repository_judge_registry_snapshot(**values: object) -> JudgeRegistrySnapshot:
-    return _make_judge_registry_snapshot(**values)  # type: ignore[arg-type]
-
-
-def _testing_judge_registry_snapshot(**values: object) -> JudgeRegistrySnapshot:
-    return _make_judge_registry_snapshot(**values)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1715,26 +1798,50 @@ class FactorJudge:
         if (
             snapshot.context_snapshot_id != panel.context_snapshot_id
             or snapshot.factor_version_id != canonical_factor_id(recipe)
+            or snapshot.factor_recipe_checksum != canonical_factor_id(recipe)
+            or snapshot.data_manifest_checksum != panel.manifest_checksum
+            or snapshot.judge_policy_version != self.policy.version
         ):
             raise ValueError("Judge registry snapshot context or factor identity is stale")
-        metrics = calculate_factor_metrics(recipe, panel, snapshot)
-        created_at = metrics.evidence_available_at
-        evidence, gates = _evaluation_evidence(recipe, panel, metrics)
-        verdict = _verdict(gates)
-        visible_sessions = panel.development_sessions + panel.holdout_sessions
-        if not visible_sessions:
-            raise ValueError("panel has no visible sessions")
-        evaluation_id = snapshot.current_attempt_id
-        return FactorEvaluation.create(
-            recipe=recipe,
-            id=evaluation_id,
-            factor_version_id=panel.factor_version_id,
-            context_snapshot_id=panel.context_snapshot_id,
-            data_manifest_checksum=panel.manifest_checksum,
-            judge_policy_version=self.policy.version,
-            metrics=evidence,
-            gates=gates,
-            artifacts={},
-            verdict=verdict,
-            created_at=created_at,
-        )
+        return _evaluate_with_snapshot(recipe, panel, snapshot, policy=self.policy)
+
+
+def _evaluate_with_snapshot(
+    recipe: FactorRecipe,
+    panel: ResearchPanel,
+    snapshot: JudgeRegistrySnapshot,
+    *,
+    policy: PromotionPolicy = FACTOR_PROMOTION_V1,
+) -> FactorEvaluation:
+    policy = validate_promotion_policy(policy)
+    if (
+        snapshot.context_snapshot_id != panel.context_snapshot_id
+        or snapshot.factor_version_id != canonical_factor_id(recipe)
+        or snapshot.factor_recipe_checksum != canonical_factor_id(recipe)
+        or snapshot.data_manifest_checksum != panel.manifest_checksum
+        or snapshot.judge_policy_version != policy.version
+    ):
+        raise ValueError("Judge registry snapshot context or factor identity is stale")
+    if bool(panel.manifest.get("agent_visible")) or not panel.holdout_sessions:
+        raise ValueError("factor-promotion-v1 requires the Judge-only holdout panel")
+    metrics = calculate_factor_metrics(recipe, panel, snapshot)
+    created_at = metrics.evidence_available_at
+    evidence, gates = _evaluation_evidence(recipe, panel, metrics)
+    verdict = _verdict(gates)
+    visible_sessions = panel.development_sessions + panel.holdout_sessions
+    if not visible_sessions:
+        raise ValueError("panel has no visible sessions")
+    evaluation_id = snapshot.current_attempt_id
+    return FactorEvaluation.create(
+        recipe=recipe,
+        id=evaluation_id,
+        factor_version_id=panel.factor_version_id,
+        context_snapshot_id=panel.context_snapshot_id,
+        data_manifest_checksum=panel.manifest_checksum,
+        judge_policy_version=policy.version,
+        metrics=evidence,
+        gates=gates,
+        artifacts={},
+        verdict=verdict,
+        created_at=created_at,
+    )

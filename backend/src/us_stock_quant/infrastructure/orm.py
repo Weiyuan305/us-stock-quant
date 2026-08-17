@@ -481,6 +481,73 @@ class FactorEvaluationORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class FactorJudgeAttemptORM(Base):
+    __tablename__ = "factor_judge_attempts"
+    __table_args__ = (
+        UniqueConstraint(
+            "context_snapshot_id", "sequence", name="uq_factor_judge_attempt_sequence"
+        ),
+        UniqueConstraint("idempotency_key", name="uq_factor_judge_attempt_idempotency"),
+        UniqueConstraint("reservation_checksum", name="uq_factor_judge_attempt_checksum"),
+        CheckConstraint("sequence >= 1", name="ck_factor_judge_attempt_sequence"),
+        CheckConstraint(
+            "penalty_floor >= 0 AND dispersion_floor >= 0",
+            name="ck_factor_judge_attempt_floors",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    factor_version_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_versions.id", ondelete="RESTRICT"), index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    idempotency_key: Mapped[str] = mapped_column(String(64))
+    panel_manifest_checksum: Mapped[str] = mapped_column(String(64))
+    panel_manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    panel_evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    panel_evidence_checksum: Mapped[str] = mapped_column(String(64))
+    factor_recipe_checksum: Mapped[str] = mapped_column(String(64))
+    factor_code_checksum: Mapped[str] = mapped_column(String(64))
+    judge_policy_version: Mapped[str] = mapped_column(String(64))
+    judge_policy_checksum: Mapped[str] = mapped_column(String(64))
+    context_checksum: Mapped[str] = mapped_column(String(64))
+    context_manifest_checksum: Mapped[str] = mapped_column(String(64))
+    existing_factors_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    existing_factor_registry_checksum: Mapped[str] = mapped_column(String(64))
+    completed_trials_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    completed_trial_registry_checksum: Mapped[str] = mapped_column(String(64))
+    authority_parent_checksum: Mapped[str] = mapped_column(String(64))
+    penalty_floor: Mapped[float] = mapped_column(Float)
+    dispersion_floor: Mapped[float] = mapped_column(Float)
+    reservation_checksum: Mapped[str] = mapped_column(String(64))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FactorJudgeAttemptCompletionORM(Base):
+    __tablename__ = "factor_judge_attempt_completions"
+    __table_args__ = (
+        UniqueConstraint("evaluation_id", name="uq_factor_judge_completion_evaluation"),
+        UniqueConstraint("completion_checksum", name="uq_factor_judge_completion_checksum"),
+    )
+    attempt_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_judge_attempts.id", ondelete="RESTRICT"), primary_key=True
+    )
+    evaluation_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_evaluations.id", ondelete="RESTRICT"), index=True
+    )
+    evaluation_checksum: Mapped[str] = mapped_column(String(64))
+    observed_oos_sharpe: Mapped[float | None] = mapped_column(Float, nullable=True)
+    metrics_checksum: Mapped[str] = mapped_column(String(64))
+    gates_checksum: Mapped[str] = mapped_column(String(64))
+    holdout_checksum: Mapped[str] = mapped_column(String(64))
+    factor_values_json: Mapped[list[list[Any]]] = mapped_column(JSON)
+    factor_values_checksum: Mapped[str] = mapped_column(String(64))
+    completion_checksum: Mapped[str] = mapped_column(String(64))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class StrategyVersionORM(Base):
     __tablename__ = "strategy_versions"
     __table_args__ = (

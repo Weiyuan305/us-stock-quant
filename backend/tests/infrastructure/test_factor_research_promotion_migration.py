@@ -23,7 +23,7 @@ from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260814_0010"
-HEAD_REVISION = "20260817_0011"
+HEAD_REVISION = "20260818_0012"
 
 NEW_TABLES = {
     "factor_versions",
@@ -2206,6 +2206,98 @@ def test_fresh_database_precreated_schema_also_downgrades_and_reupgrades(
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     engine.dispose()
+
+
+def test_judge_attempt_authority_migration_and_runtime_bootstrap_are_in_parity(
+    tmp_path: Path,
+) -> None:
+    def signatures(engine: Engine) -> dict[str, object]:
+        inspector = inspect(engine)
+        return {
+            table: {
+                "columns": tuple(
+                    (item["name"], str(item["type"]), item["nullable"], item.get("primary_key"))
+                    for item in inspector.get_columns(table)
+                ),
+                "primary_key": inspector.get_pk_constraint(table),
+                "checks": tuple(
+                    sorted(
+                        (item["name"], str(item["sqltext"]))
+                        for item in inspector.get_check_constraints(table)
+                    )
+                ),
+                "uniques": tuple(
+                    sorted(
+                        (item["name"], tuple(item["column_names"]))
+                        for item in inspector.get_unique_constraints(table)
+                    )
+                ),
+                "foreign_keys": tuple(
+                    sorted(
+                        (
+                            item["name"] or "",
+                            tuple(item["constrained_columns"]),
+                            item["referred_table"],
+                            tuple(item["referred_columns"]),
+                            item["options"].get("ondelete"),
+                        )
+                        for item in inspector.get_foreign_keys(table)
+                    )
+                ),
+                "indexes": tuple(
+                    sorted(
+                        (item["name"], tuple(item["column_names"]), item["unique"])
+                        for item in inspector.get_indexes(table)
+                    )
+                ),
+            }
+            for table in expected
+        }
+
+    expected = {"factor_judge_attempts", "factor_judge_attempt_completions"}
+    path = tmp_path / "judge-authority-cycle.sqlite3"
+    command.upgrade(_config(path), "20260817_0011")
+    command.upgrade(_config(path), "head")
+    engine = _engine(path)
+    assert expected <= set(inspect(engine).get_table_names())
+    migrated_schema = signatures(engine)
+    with engine.connect() as connection:
+        triggers = {
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            ).all()
+        }
+        for table in expected:
+            assert f"trg_{table}_update_immutable" in triggers
+            assert f"trg_{table}_delete_immutable" in triggers
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    engine.dispose()
+
+    command.downgrade(_config(path), "20260817_0011")
+    engine = _engine(path)
+    assert expected.isdisjoint(inspect(engine).get_table_names())
+    engine.dispose()
+    command.upgrade(_config(path), "head")
+    engine = _engine(path)
+    assert expected <= set(inspect(engine).get_table_names())
+    assert signatures(engine) == migrated_schema
+    engine.dispose()
+
+    runtime = Database.from_path(tmp_path / "runtime-judge-authority.sqlite3")
+    runtime.initialize()
+    assert expected <= set(inspect(runtime.engine).get_table_names())
+    assert signatures(runtime.engine) == migrated_schema
+    with runtime.engine.connect() as connection:
+        runtime_triggers = {
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            ).all()
+        }
+    for table in expected:
+        assert f"trg_{table}_update_immutable" in runtime_triggers
+        assert f"trg_{table}_delete_immutable" in runtime_triggers
 
 
 def test_precreated_schema_with_orphan_fails_before_seed_and_preserves_revision_and_user_data(

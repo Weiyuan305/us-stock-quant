@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -10,6 +12,7 @@ import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 import pytest
+from sqlalchemy import text
 
 import us_stock_quant.domain.factor_judge as factor_judge_module
 from us_stock_quant.application.point_in_time import (
@@ -47,7 +50,13 @@ from us_stock_quant.domain.research_protocol import (
 )
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.orm import QuantResearchRunORM, ResearchContextSnapshotORM
+from us_stock_quant.infrastructure.orm import (
+    FactorEvaluationORM,
+    FactorJudgeAttemptCompletionORM,
+    FactorJudgeAttemptORM,
+    QuantResearchRunORM,
+    ResearchContextSnapshotORM,
+)
 from us_stock_quant.infrastructure.research_repositories import (
     FactorEvaluationRecord,
     FactorVersionRecord,
@@ -57,6 +66,14 @@ from us_stock_quant.infrastructure.research_repositories import (
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "factor_judge_panel.parquet"
 FIXTURE_SHA256 = "62226096fa4793d970facec69c03fd8247caf99aef8c92f74a97e5096242f271"
 HORIZONS = (1, 5, 20, 60)
+
+
+def _plain_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _plain_json(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_plain_json(item) for item in value]
+    return value
 
 
 def _generate_golden_fixture() -> pd.DataFrame:
@@ -175,7 +192,7 @@ def _snapshot(
     attempt_id: str = "attempt-current",
 ) -> JudgeRegistrySnapshot:
     trials = completed_trials or _trials()
-    return factor_judge_module._testing_judge_registry_snapshot(
+    return factor_judge_module._make_judge_registry_snapshot(
         context_snapshot_id=panel.context_snapshot_id,
         factor_version_id=panel.factor_version_id,
         existing_factors=existing or _empty_existing(panel),
@@ -184,12 +201,20 @@ def _snapshot(
         current_attempt_sequence=len(trials.trials) + 1,
         penalty_floor=penalty_floor,
         dispersion_floor=dispersion_floor,
+        data_manifest_checksum=panel.manifest_checksum,
+        factor_recipe_checksum=panel.factor_version_id,
+        context_checksum=str(panel.manifest.get("context_checksum", "b" * 64)),
+        context_manifest_checksum=canonical_checksum(
+            {"test_context_snapshot_id": panel.context_snapshot_id}
+        ),
+        authority_lineage_checksum=canonical_checksum(
+            {"test_authority_context": panel.context_snapshot_id}
+        ),
     )
 
 
 class _EvidenceProvider(
     factor_judge_module.JudgeEvidenceProvider,
-    _seal=factor_judge_module._TEST_JUDGE_PROVIDER_SEAL,
 ):
     def __init__(self, snapshot: JudgeRegistrySnapshot) -> None:
         self.snapshot = snapshot
@@ -505,6 +530,8 @@ def test_judge_rejects_an_unsealed_callable_snapshot_provider(
 
 def test_registry_snapshot_has_no_public_self_signing_factory() -> None:
     assert not hasattr(JudgeRegistrySnapshot, "create")
+    assert not hasattr(factor_judge_module, "_TEST_JUDGE_PROVIDER_SEAL")
+    assert not hasattr(factor_judge_module, "_testing_judge_registry_snapshot")
 
 
 def test_judge_loads_authority_from_provider_and_request_cannot_supply_it(
@@ -542,10 +569,10 @@ def test_authority_snapshot_rejects_tamper_understatement_and_wrong_identity(
     )
     with pytest.raises(ValueError, match="snapshot checksum"):
         replace(snapshot, penalty_floor=1.0)
-    with pytest.raises(ValueError, match="sequence"):
+    with pytest.raises(ValueError, match="checksum"):
         replace(snapshot, completed_trials=_trials(2))
     with pytest.raises(ValueError, match="current attempt.*historical"):
-        factor_judge_module._testing_judge_registry_snapshot(
+        factor_judge_module._make_judge_registry_snapshot(
             context_snapshot_id=golden_panel.context_snapshot_id,
             factor_version_id=golden_panel.factor_version_id,
             existing_factors=_empty_existing(golden_panel),
@@ -564,7 +591,7 @@ def test_authority_snapshot_rejects_tamper_understatement_and_wrong_identity(
     assert first_attempt.completed_trials.trials == ()
     assert not hasattr(first_attempt, "current_evaluation_checksum")
 
-    wrong = factor_judge_module._testing_judge_registry_snapshot(
+    wrong = factor_judge_module._make_judge_registry_snapshot(
         context_snapshot_id="different-context",
         factor_version_id=golden_panel.factor_version_id,
         existing_factors=_empty_existing(golden_panel),
@@ -587,18 +614,21 @@ def test_repository_provider_roundtrip_preserves_history_floors_and_restart_safe
     first_panel = _panel_from_frame(golden_frame, recipe=first_recipe)
     with ResearchUnitOfWork(database) as unit:
         unit.factors.add_version(_factor_record(first_recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
         provider = unit.factors.judge_evidence_provider()
         first = FactorJudge(provider).evaluate(first_recipe, first_panel)
         unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(first))
-        with pytest.raises(ValueError, match="duplicate|issued attempt|repository-issued"):
-            unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(first))
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(first))
         unit.commit()
 
     with ResearchUnitOfWork(database) as unit:
         stored = unit.factors.get_evaluation(first.id)
         assert stored is not None
-        with pytest.raises(ValueError, match="duplicate|completed"):
+        assert (
             FactorJudge(unit.factors.judge_evidence_provider()).evaluate(first_recipe, first_panel)
+            == first
+        )
 
     second_recipe = _recipe(
         name="Golden signal second",
@@ -610,6 +640,8 @@ def test_repository_provider_roundtrip_preserves_history_floors_and_restart_safe
     second_panel = _panel_from_frame(golden_frame, recipe=second_recipe)
     with ResearchUnitOfWork(database) as unit:
         unit.factors.add_version(_factor_record(second_recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
         second = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
             second_recipe, second_panel
         )
@@ -637,6 +669,8 @@ def test_repository_provider_roundtrip_preserves_history_floors_and_restart_safe
     abandoned_panel = _panel_from_frame(golden_frame, recipe=abandoned_recipe)
     with ResearchUnitOfWork(database) as unit:
         unit.factors.add_version(_factor_record(abandoned_recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
         abandoned = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
             abandoned_recipe, abandoned_panel
         )
@@ -667,16 +701,18 @@ def test_repository_provider_roundtrip_preserves_history_floors_and_restart_safe
                 created_at=abandoned.created_at,
             )
         )
-        with pytest.raises(ValueError, match="lineage|authority|historical"):
+        with pytest.raises(ValueError, match="lineage|authority|historical|deterministic"):
             unit.factors.add_evaluation(forged)
         assert abandoned.metrics["judge_evidence"]["current_attempt_sequence"] == 3
         assert abandoned.metrics["judge_evidence"]["dispersion_floor"] > 0
         unit.commit()
-    with (
-        ResearchUnitOfWork(database) as unit,
-        pytest.raises(ValueError, match="repository-issued|authority"),
-    ):
+    with ResearchUnitOfWork(database) as unit:
         unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(abandoned))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        assert unit.factors.get_evaluation(abandoned.id) == FactorEvaluationRecord.from_domain(
+            abandoned
+        )
 
 
 def test_repository_issues_one_append_slot_for_concurrent_factors(
@@ -691,18 +727,339 @@ def test_repository_issues_one_append_slot_for_concurrent_factors(
         unit.factors.add_version(_factor_record(second_recipe))
         unit.commit()
 
+    def reserve(recipe: FactorRecipe) -> JudgeRegistrySnapshot:
+        with ResearchUnitOfWork(database) as unit:
+            return unit.factors.judge_evidence_provider().load_snapshot(
+                recipe=recipe,
+                panel=_panel_from_frame(golden_frame, recipe=recipe),
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first_future = executor.submit(reserve, first_recipe)
+        second_future = executor.submit(reserve, second_recipe)
+        first = first_future.result()
+        second = second_future.result()
+
+    assert {first.current_attempt_sequence, second.current_attempt_sequence} == {1, 2}
+    assert first.current_attempt_id != second.current_attempt_id
+    with database.session_factory() as session:
+        assert session.execute(text("SELECT COUNT(*) FROM factor_judge_attempts")).scalar_one() == 2
+
+
+def test_abandoned_reservation_survives_rollback_and_restart(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    first_recipe = _recipe(name="Crash before completion")
+    second_recipe = _recipe(name="After restart")
     with ResearchUnitOfWork(database) as unit:
-        first = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
-            first_recipe, _panel_from_frame(golden_frame, recipe=first_recipe)
+        unit.factors.add_version(_factor_record(first_recipe))
+        unit.factors.add_version(_factor_record(second_recipe))
+        unit.commit()
+
+    with ResearchUnitOfWork(database) as unit:
+        first = unit.factors.judge_evidence_provider().load_snapshot(
+            recipe=first_recipe,
+            panel=_panel_from_frame(golden_frame, recipe=first_recipe),
         )
-    with ResearchUnitOfWork(database) as unit:
-        second = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
-            second_recipe, _panel_from_frame(golden_frame, recipe=second_recipe)
+        unit.rollback()
+
+    restarted = Database.from_path(tmp_path / "judge.sqlite3")
+    restarted.initialize()
+    with ResearchUnitOfWork(restarted) as unit:
+        second = unit.factors.judge_evidence_provider().load_snapshot(
+            recipe=second_recipe,
+            panel=_panel_from_frame(golden_frame, recipe=second_recipe),
         )
 
-    assert first.metrics["judge_evidence"]["current_attempt_sequence"] == 1
-    assert second.metrics["judge_evidence"]["current_attempt_sequence"] == 1
-    assert first.id == second.id
+    assert first.current_attempt_sequence == 1
+    assert second.current_attempt_sequence == 2
+    assert first.current_attempt_id != second.current_attempt_id
+
+
+def test_repository_recomputes_exact_judge_output_before_completion(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    recipe = _recipe(name="Forged evaluation")
+    panel = _panel_from_frame(golden_frame, recipe=recipe)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        evaluation = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(recipe, panel)
+        metrics = dict(evaluation.metrics)
+        forged_actual = float(metrics["minimum_rank_ic_20d"]) + 0.001
+        metrics["minimum_rank_ic_20d"] = forged_actual
+        gates = tuple(
+            _gate(gate.code, forged_actual) if gate.code == "minimum_rank_ic_20d" else gate
+            for gate in evaluation.gates
+        )
+        forged = type(evaluation).create(
+            recipe=recipe,
+            id=evaluation.id,
+            factor_version_id=evaluation.factor_version_id,
+            context_snapshot_id=evaluation.context_snapshot_id,
+            data_manifest_checksum=evaluation.data_manifest_checksum,
+            judge_policy_version=evaluation.judge_policy_version,
+            metrics=metrics,
+            gates=gates,
+            artifacts=evaluation.artifacts,
+            verdict=evaluation.verdict,
+            created_at=evaluation.created_at,
+        )
+        with pytest.raises(ValueError, match="deterministic|completion|authority"):
+            unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(forged))
+
+
+def test_exact_completion_is_idempotent_but_conflicting_retry_fails_closed(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    recipe = _recipe(name="Idempotent completion")
+    panel = _panel_from_frame(golden_frame, recipe=recipe)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        first = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(recipe, panel)
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(first))
+        unit.commit()
+
+    with ResearchUnitOfWork(database) as unit:
+        retry = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(recipe, panel)
+        assert retry == first
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(retry))
+        unit.commit()
+
+    changed_metrics = dict(first.metrics)
+    changed_actual = float(changed_metrics["minimum_rank_ic_20d"]) + 0.001
+    changed_metrics["minimum_rank_ic_20d"] = changed_actual
+    changed_gates = tuple(
+        _gate(gate.code, changed_actual) if gate.code == "minimum_rank_ic_20d" else gate
+        for gate in first.gates
+    )
+    conflict = type(first).create(
+        recipe=recipe,
+        id=first.id,
+        factor_version_id=first.factor_version_id,
+        context_snapshot_id=first.context_snapshot_id,
+        data_manifest_checksum=first.data_manifest_checksum,
+        judge_policy_version=first.judge_policy_version,
+        metrics=changed_metrics,
+        gates=changed_gates,
+        artifacts=first.artifacts,
+        verdict=first.verdict,
+        created_at=first.created_at,
+    )
+    with (
+        ResearchUnitOfWork(database) as unit,
+        pytest.raises(ValueError, match="conflict|deterministic|completion"),
+    ):
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(conflict))
+
+
+def test_restart_rejects_a_canonical_self_signed_evaluation_row_after_tamper(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    recipe = _recipe(name="Restart tamper")
+    panel = _panel_from_frame(golden_frame, recipe=recipe)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        evaluation = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(recipe, panel)
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
+        unit.commit()
+
+    metrics = dict(evaluation.metrics)
+    changed_actual = float(metrics["minimum_rank_ic_20d"]) + 0.001
+    metrics["minimum_rank_ic_20d"] = changed_actual
+    gates = tuple(
+        _gate(gate.code, changed_actual) if gate.code == "minimum_rank_ic_20d" else gate
+        for gate in evaluation.gates
+    )
+    forged = type(evaluation).create(
+        recipe=recipe,
+        id=evaluation.id,
+        factor_version_id=evaluation.factor_version_id,
+        context_snapshot_id=evaluation.context_snapshot_id,
+        data_manifest_checksum=evaluation.data_manifest_checksum,
+        judge_policy_version=evaluation.judge_policy_version,
+        metrics=metrics,
+        gates=gates,
+        artifacts=evaluation.artifacts,
+        verdict=evaluation.verdict,
+        created_at=evaluation.created_at,
+    )
+    forged_record = FactorEvaluationRecord.from_domain(forged)
+    with database.session_factory() as session:
+        session.execute(text("DROP TRIGGER trg_factor_evaluations_update_immutable"))
+        session.execute(text("DROP TRIGGER trg_factor_judge_attempt_completions_update_immutable"))
+        row = session.get(FactorEvaluationORM, evaluation.id)
+        attempt = session.get(FactorJudgeAttemptORM, evaluation.id)
+        completion = session.get(FactorJudgeAttemptCompletionORM, evaluation.id)
+        assert row is not None
+        assert attempt is not None
+        assert completion is not None
+        forged_metrics = _plain_json(forged_record.metrics_json)
+        forged_gates = _plain_json(forged_record.gates_json)
+        assert isinstance(forged_metrics, dict)
+        assert isinstance(forged_gates, list)
+        row.metrics_json = forged_metrics
+        row.gates_json = forged_gates
+        row.checksum = forged.checksum
+        metrics_checksum = canonical_checksum(forged_metrics)
+        gates_checksum = canonical_checksum(forged_gates)
+        completion.evaluation_checksum = forged.checksum
+        completion.metrics_checksum = metrics_checksum
+        completion.gates_checksum = gates_checksum
+        completion.completion_checksum = canonical_checksum(
+            {
+                "attempt_id": completion.attempt_id,
+                "reservation_checksum": attempt.reservation_checksum,
+                "evaluation_id": completion.evaluation_id,
+                "evaluation_checksum": forged.checksum,
+                "observed_oos_sharpe": completion.observed_oos_sharpe,
+                "metrics_checksum": metrics_checksum,
+                "gates_checksum": gates_checksum,
+                "holdout_checksum": completion.holdout_checksum,
+                "factor_values_checksum": completion.factor_values_checksum,
+                "completed_at": forged.created_at,
+            }
+        )
+        session.commit()
+
+    restarted = Database.from_path(tmp_path / "judge.sqlite3")
+    with (
+        ResearchUnitOfWork(restarted) as unit,
+        pytest.raises(ValueError, match="deterministic Judge output"),
+    ):
+        unit.factors.get_evaluation(evaluation.id)
+
+
+def test_test_fake_can_evaluate_but_cannot_persist_as_production_authority(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    recipe = _recipe(name="Test fake cannot persist")
+    panel = _panel_from_frame(golden_frame, recipe=recipe)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(recipe))
+        unit.commit()
+    fake_evaluation = FactorJudge(_EvidenceProvider(_snapshot(panel))).evaluate(recipe, panel)
+
+    with (
+        ResearchUnitOfWork(database) as unit,
+        pytest.raises(ValueError, match="repository-issued|authority"),
+    ):
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(fake_evaluation))
+
+
+def test_failed_attempt_counts_as_trial_but_not_as_existing_factor(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    failed_recipe = _recipe(name="Failed holdout")
+    base = _panel_from_frame(golden_frame, recipe=failed_recipe)
+    hostile = golden_frame.copy()
+    hostile.loc[hostile["session"].isin(base.holdout_sessions), "forward_return_20d"] *= -1.0
+    failed_panel = _panel_from_frame(hostile, recipe=failed_recipe)
+    next_recipe = _recipe(name="Next candidate")
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(failed_recipe))
+        unit.factors.add_version(_factor_record(next_recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        failed = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+            failed_recipe, failed_panel
+        )
+        assert failed.verdict == "failed"
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(failed))
+        unit.commit()
+
+    with ResearchUnitOfWork(database) as unit:
+        snapshot = unit.factors.judge_evidence_provider().load_snapshot(
+            recipe=next_recipe,
+            panel=_panel_from_frame(golden_frame, recipe=next_recipe),
+        )
+
+    assert snapshot.current_attempt_sequence == 2
+    assert len(snapshot.completed_trials.trials) == 1
+    assert snapshot.existing_factors.factors == ()
+
+
+def test_qualified_cross_source_factor_values_round_trip_without_current_feature_columns(
+    golden_frame: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    database = _judge_database(tmp_path)
+    legacy_recipe = _recipe(
+        name="Legacy SEC market factor",
+        source_dependencies=(FactorSource.SEC, FactorSource.MARKET),
+        expression={"operator": "column", "name": "legacy_signal"},
+    )
+    legacy_panel = _panel_from_frame(golden_frame, recipe=legacy_recipe)
+    legacy_features = legacy_panel.features.rename(columns={"signal": "legacy_signal"})
+    legacy_coverage = replace(
+        legacy_panel.coverage,
+        applicable_sources=(FactorSource.MARKET.value, FactorSource.SEC.value),
+        sec_quarters=12,
+        source_qualified={FactorSource.MARKET.value: True, FactorSource.SEC.value: True},
+        missing_by_feature={"legacy_signal": 0.0},
+    )
+    legacy_manifest = dict(legacy_panel.manifest)
+    legacy_manifest["coverage"] = _coverage_json(legacy_coverage)
+    legacy_manifest["outputs"] = {
+        **legacy_manifest["outputs"],  # type: ignore[dict-item]
+        "features": {
+            "sha256": _frame_checksum(legacy_features),
+            "schema": _frame_schema(legacy_features),
+        },
+    }
+    legacy_panel = ResearchPanel(
+        factor_version_id=legacy_panel.factor_version_id,
+        context_snapshot_id=legacy_panel.context_snapshot_id,
+        features=legacy_features,
+        forward_returns=legacy_panel.forward_returns,
+        universe=legacy_panel.universe,
+        coverage=legacy_coverage,
+        manifest_checksum=canonical_checksum(legacy_manifest),
+        development_sessions=legacy_panel.development_sessions,
+        holdout_sessions=legacy_panel.holdout_sessions,
+        manifest=legacy_manifest,
+    )
+    current_recipe = _recipe(name="Current price factor")
+    current_panel = _panel_from_frame(golden_frame, recipe=current_recipe)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(_factor_record(legacy_recipe))
+        unit.factors.add_version(_factor_record(current_recipe))
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        legacy = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+            legacy_recipe, legacy_panel
+        )
+        assert legacy.verdict == "qualified"
+        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(legacy))
+        unit.commit()
+
+    with ResearchUnitOfWork(database) as unit:
+        snapshot = unit.factors.judge_evidence_provider().load_snapshot(
+            recipe=current_recipe,
+            panel=current_panel,
+        )
+
+    assert tuple(item.factor_version_id for item in snapshot.existing_factors.factors) == (
+        canonical_factor_id(legacy_recipe),
+    )
+    assert snapshot.existing_factors.factors[0].aligned_values
 
 
 def test_purge_and_embargo_use_ordered_session_positions() -> None:
@@ -984,7 +1341,7 @@ def test_current_attempt_sequence_must_be_exact_and_repository_issued(
     golden_panel: ResearchPanel, sequence: object
 ) -> None:
     with pytest.raises(ValueError, match="sequence"):
-        factor_judge_module._testing_judge_registry_snapshot(
+        factor_judge_module._make_judge_registry_snapshot(
             context_snapshot_id=golden_panel.context_snapshot_id,
             factor_version_id=golden_panel.factor_version_id,
             existing_factors=_empty_existing(golden_panel),
@@ -1276,9 +1633,9 @@ def test_dsr_matches_independent_published_formula_and_penalty_is_monotone() -> 
             for index, value in enumerate((-0.2, 0.0, 0.25, 0.45), start=1)
         )
     )
-    snapshot = factor_judge_module._testing_judge_registry_snapshot(
+    snapshot = factor_judge_module._make_judge_registry_snapshot(
         context_snapshot_id="context",
-        factor_version_id="factor",
+        factor_version_id="f" * 64,
         existing_factors=ExistingFactorRegistryEvidence.empty(()),
         completed_trials=trials,
         current_attempt_id="attempt-5",
@@ -1314,9 +1671,9 @@ def test_dsr_matches_independent_published_formula_and_penalty_is_monotone() -> 
         )
     )
     penalty, dispersion = _trial_penalty(snapshot, horizon=20)
-    more_snapshot = factor_judge_module._testing_judge_registry_snapshot(
+    more_snapshot = factor_judge_module._make_judge_registry_snapshot(
         context_snapshot_id="context",
-        factor_version_id="factor",
+        factor_version_id="f" * 64,
         existing_factors=ExistingFactorRegistryEvidence.empty(()),
         completed_trials=more,
         current_attempt_id="attempt-9",
@@ -1343,9 +1700,9 @@ def test_dsr_floor_survives_adversarial_extremes_then_appended_zeros() -> None:
             )
         )
 
-    first = factor_judge_module._testing_judge_registry_snapshot(
+    first = factor_judge_module._make_judge_registry_snapshot(
         context_snapshot_id="context",
-        factor_version_id="factor",
+        factor_version_id="f" * 64,
         existing_factors=ExistingFactorRegistryEvidence.empty(()),
         completed_trials=history((-1.0, 1.0)),
         current_attempt_id="attempt-3",
@@ -1354,9 +1711,9 @@ def test_dsr_floor_survives_adversarial_extremes_then_appended_zeros() -> None:
         dispersion_floor=0.0,
     )
     first_penalty, first_dispersion = _trial_penalty(first, horizon=20)
-    appended = factor_judge_module._testing_judge_registry_snapshot(
+    appended = factor_judge_module._make_judge_registry_snapshot(
         context_snapshot_id="context",
-        factor_version_id="factor",
+        factor_version_id="f" * 64,
         existing_factors=ExistingFactorRegistryEvidence.empty(()),
         completed_trials=history((-1.0, 1.0, *(0.0 for _ in range(20)))),
         current_attempt_id="attempt-23",
@@ -1425,7 +1782,7 @@ def test_snapshot_registry_must_cover_exact_validation_grid(golden_panel: Resear
         calculate_factor_metrics(
             _recipe(),
             golden_panel,
-            factor_judge_module._testing_judge_registry_snapshot(
+            factor_judge_module._make_judge_registry_snapshot(
                 context_snapshot_id=golden_panel.context_snapshot_id,
                 factor_version_id=golden_panel.factor_version_id,
                 existing_factors=ExistingFactorRegistryEvidence.empty(()),

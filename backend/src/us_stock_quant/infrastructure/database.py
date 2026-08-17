@@ -35,6 +35,8 @@ IMMUTABLE_TABLES = (
     "holding_factor_snapshots",
     "research_context_snapshots",
     "quant_research_timeline",
+    "factor_judge_attempts",
+    "factor_judge_attempt_completions",
 )
 
 _NEWS_UNIVERSE_TABLE = "news_universe_snapshots"
