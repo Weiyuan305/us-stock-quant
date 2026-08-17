@@ -179,6 +179,7 @@ def _qualified_evidence(
             "context_registry_checksum": SHA_B,
             "existing_factor_registry_checksum": SHA_A,
             "completed_trial_registry_checksum": SHA_B,
+            "observed_oos_sharpe": 0.5,
             "penalty_floor": 0.0,
             "dispersion_floor": 0.0,
             "available_at": "2026-08-17T11:00:00+00:00",
@@ -234,6 +235,32 @@ def _qualified_evidence(
             )
         )
     return metrics, tuple(gates)
+
+
+def _plain_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _plain_json(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_plain_json(item) for item in value]
+    return value
+
+
+def _evaluation_row(record: FactorEvaluationRecord) -> FactorEvaluationORM:
+    return FactorEvaluationORM(
+        id=record.id,
+        factor_version_id=record.factor_version_id,
+        context_snapshot_id=record.context_snapshot_id,
+        data_manifest_checksum=record.data_manifest_checksum,
+        judge_policy_version=record.judge_policy_version,
+        metrics_json=_plain_json(record.metrics_json),  # type: ignore[arg-type]
+        gates_json=_plain_json(record.gates_json),  # type: ignore[arg-type]
+        artifacts_manifest_json=_plain_json(  # type: ignore[arg-type]
+            record.artifacts_manifest_json
+        ),
+        verdict=record.verdict,
+        checksum=record.checksum,
+        created_at=record.created_at,
+    )
 
 
 def _add_live_backtest(
@@ -551,7 +578,7 @@ def test_all_repository_records_are_frozen_and_slotted() -> None:
             setattr(record, field.name, getattr(record, field.name))
 
 
-def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
+def test_factor_versions_and_evaluation_records_round_trip_with_ordered_children(
     database: Database,
 ) -> None:
     _add_research_contexts(database)
@@ -588,8 +615,6 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
 
     with ResearchUnitOfWork(database) as unit:
         unit.factors.add_version(version)
-        unit.factors.add_evaluation(evaluations[0])
-        unit.factors.add_evaluation(evaluations[1])
         unit.commit()
 
     with ResearchUnitOfWork(database) as unit:
@@ -597,13 +622,16 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
     assert detail is not None
     assert detail.version == version
     assert detail.domain.recipe == _factor_recipe()
-    assert tuple(item.id for item in detail.evaluations) == ("evaluation-1", "evaluation-2")
+    assert detail.evaluations == ()
+    assert tuple(item.id for item in sorted(evaluations, key=lambda item: item.created_at)) == (
+        "evaluation-1",
+        "evaluation-2",
+    )
     assert isinstance(detail.version.expression_json, MappingProxyType)
-    assert isinstance(detail.evaluations[0].metrics_json, MappingProxyType)
+    assert isinstance(evaluations[0].to_domain().metrics, MappingProxyType)
 
 
-def test_missing_optional_source_coverage_round_trips_as_limited(database: Database) -> None:
-    _add_research_contexts(database)
+def test_missing_optional_source_coverage_round_trips_as_a_limited_record() -> None:
     version = _factor_record()
     recipe = version.to_domain().recipe
     metrics, gates = _qualified_evidence(recipe)
@@ -634,16 +662,65 @@ def test_missing_optional_source_coverage_round_trips_as_limited(database: Datab
         verdict="limited",
         created_at=NOW,
     )
-    with ResearchUnitOfWork(database) as unit:
-        unit.factors.add_version(version)
-        unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
-        unit.commit()
-
-    with ResearchUnitOfWork(database) as unit:
-        stored = unit.factors.get_evaluation(evaluation.id)
-    assert stored is not None
+    stored = FactorEvaluationRecord.from_domain(evaluation)
     assert stored.to_domain().verdict == "limited"
     assert stored.to_domain().metrics[definition.code] is None
+
+
+def test_repository_rejects_a_self_signed_evaluation_without_an_issued_attempt(
+    database: Database,
+) -> None:
+    _add_research_contexts(database)
+    version = _factor_record()
+    recipe = version.to_domain().recipe
+    metrics, gates = _qualified_evidence(recipe)
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="self-signed-evaluation",
+        factor_version_id=version.id,
+        context_snapshot_id="context-1",
+        data_manifest_checksum=SHA_A,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=NOW,
+    )
+
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(version)
+        with pytest.raises(ValueError, match="repository-issued|authority"):
+            unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
+
+
+def test_repository_roundtrip_rejects_a_canonical_self_signed_row(database: Database) -> None:
+    _add_research_contexts(database)
+    version = _factor_record()
+    recipe = version.to_domain().recipe
+    metrics, gates = _qualified_evidence(recipe)
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id="attempt-1",
+        factor_version_id=version.id,
+        context_snapshot_id="context-1",
+        data_manifest_checksum=SHA_A,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=NOW,
+    )
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(version)
+        unit.commit()
+    with database.session_factory() as session:
+        session.add(_evaluation_row(FactorEvaluationRecord.from_domain(evaluation)))
+        session.commit()
+
+    with ResearchUnitOfWork(database) as unit, pytest.raises(ValueError, match="lineage|authority"):
+        unit.factors.get_evaluation(evaluation.id)
 
 
 def test_factor_evaluation_read_revalidates_hostile_orm_json(database: Database) -> None:

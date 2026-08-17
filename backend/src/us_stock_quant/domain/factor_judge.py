@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from statistics import NormalDist
 from types import MappingProxyType
-from typing import Protocol
 
 import exchange_calendars as xcals
 import numpy as np
@@ -38,7 +37,6 @@ from us_stock_quant.domain.research_protocol import (
 from us_stock_quant.domain.signals import canonical_checksum
 
 _HORIZONS = (1, 5, 20, 60)
-_PRIMARY_QUINTILE_HORIZON = 20
 _EULER_MASCHERONI = 0.5772156649015329
 _METRIC_CACHE: dict[tuple[str, str, str], FactorMetricResult] = {}
 
@@ -209,7 +207,7 @@ class TrialEvidence:
     trial_id: str
     sequence: int
     state: str
-    oos_sharpe: float
+    oos_sharpe: float | None
     evaluation_checksum: str
 
     def __post_init__(self) -> None:
@@ -218,12 +216,20 @@ class TrialEvidence:
         _exact_positive_integer(self.sequence, field="trial sequence")
         if self.state != "COMPLETED":
             raise ValueError("historical trial state must be COMPLETED")
-        object.__setattr__(self, "oos_sharpe", _finite(self.oos_sharpe, field="trial OOS Sharpe"))
+        if self.oos_sharpe is not None:
+            object.__setattr__(
+                self, "oos_sharpe", _finite(self.oos_sharpe, field="trial OOS Sharpe")
+            )
         _checksum(self.evaluation_checksum, field="trial evaluation checksum")
 
     @classmethod
     def create(
-        cls, *, trial_id: str, sequence: int, oos_sharpe: float, evaluation_checksum: str
+        cls,
+        *,
+        trial_id: str,
+        sequence: int,
+        oos_sharpe: float | None,
+        evaluation_checksum: str,
     ) -> TrialEvidence:
         return cls(trial_id, sequence, "COMPLETED", oos_sharpe, evaluation_checksum)
 
@@ -346,57 +352,79 @@ class JudgeRegistrySnapshot:
         object.__setattr__(self, "penalty_floor", penalty_floor)
         object.__setattr__(self, "dispersion_floor", dispersion_floor)
 
-    @classmethod
-    def create(
-        cls,
-        *,
-        context_snapshot_id: str,
-        factor_version_id: str,
-        existing_factors: ExistingFactorRegistryEvidence,
-        completed_trials: TrialRegistryEvidence,
-        current_attempt_id: str,
-        current_attempt_sequence: int,
-        penalty_floor: float,
-        dispersion_floor: float,
-    ) -> JudgeRegistrySnapshot:
-        initial = _initial_registry_checksum(existing_factors.full_key_grid)
-        context = canonical_checksum(
-            {
-                "initial_registry_checksum": initial,
-                "existing_factor_registry_checksum": existing_factors.registry_checksum,
-                "completed_trial_registry_checksum": completed_trials.registry_checksum,
-                "current_attempt_id": current_attempt_id,
-                "current_attempt_sequence": current_attempt_sequence,
-            }
-        )
-        snapshot = canonical_checksum(
-            {
-                "context_snapshot_id": context_snapshot_id,
-                "factor_version_id": factor_version_id,
-                "context_registry_checksum": context,
-                "penalty_floor": float(penalty_floor),
-                "dispersion_floor": float(dispersion_floor),
-            }
-        )
-        return cls(
-            context_snapshot_id,
-            factor_version_id,
-            existing_factors,
-            completed_trials,
-            current_attempt_id,
-            current_attempt_sequence,
-            initial,
-            context,
-            penalty_floor,
-            dispersion_floor,
-            snapshot,
-        )
+
+_REPOSITORY_JUDGE_PROVIDER_SEAL = object()
+_TEST_JUDGE_PROVIDER_SEAL = object()
 
 
-class JudgeEvidenceProvider(Protocol):
-    def load_snapshot(
-        self, *, context_snapshot_id: str, factor_version_id: str
-    ) -> JudgeRegistrySnapshot: ...
+class JudgeEvidenceProvider:
+    """Nominal sealed authority; production construction belongs to FactorRepository."""
+
+    __slots__ = ()
+
+    def __init_subclass__(cls, *, _seal: object | None = None, **kwargs: object) -> None:
+        super().__init_subclass__(**kwargs)
+        if _seal not in {_REPOSITORY_JUDGE_PROVIDER_SEAL, _TEST_JUDGE_PROVIDER_SEAL}:
+            raise TypeError("Judge evidence provider implementations are sealed")
+
+    def load_snapshot(self, *, recipe: FactorRecipe, panel: ResearchPanel) -> JudgeRegistrySnapshot:
+        raise NotImplementedError
+
+    def verify_snapshot(self, snapshot: JudgeRegistrySnapshot) -> None:
+        raise NotImplementedError
+
+
+def _make_judge_registry_snapshot(
+    *,
+    context_snapshot_id: str,
+    factor_version_id: str,
+    existing_factors: ExistingFactorRegistryEvidence,
+    completed_trials: TrialRegistryEvidence,
+    current_attempt_id: str,
+    current_attempt_sequence: int,
+    penalty_floor: float,
+    dispersion_floor: float,
+) -> JudgeRegistrySnapshot:
+    initial = _initial_registry_checksum(existing_factors.full_key_grid)
+    context = canonical_checksum(
+        {
+            "initial_registry_checksum": initial,
+            "existing_factor_registry_checksum": existing_factors.registry_checksum,
+            "completed_trial_registry_checksum": completed_trials.registry_checksum,
+            "current_attempt_id": current_attempt_id,
+            "current_attempt_sequence": current_attempt_sequence,
+        }
+    )
+    snapshot = canonical_checksum(
+        {
+            "context_snapshot_id": context_snapshot_id,
+            "factor_version_id": factor_version_id,
+            "context_registry_checksum": context,
+            "penalty_floor": float(penalty_floor),
+            "dispersion_floor": float(dispersion_floor),
+        }
+    )
+    return JudgeRegistrySnapshot(
+        context_snapshot_id,
+        factor_version_id,
+        existing_factors,
+        completed_trials,
+        current_attempt_id,
+        current_attempt_sequence,
+        initial,
+        context,
+        penalty_floor,
+        dispersion_floor,
+        snapshot,
+    )
+
+
+def _repository_judge_registry_snapshot(**values: object) -> JudgeRegistrySnapshot:
+    return _make_judge_registry_snapshot(**values)  # type: ignore[arg-type]
+
+
+def _testing_judge_registry_snapshot(**values: object) -> JudgeRegistrySnapshot:
+    return _make_judge_registry_snapshot(**values)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,6 +449,7 @@ class FactorMetricResult:
     turnover: float | None
     coverage: Mapping[str, float | int | None]
     deflated_sharpe_probability: float | None
+    observed_oos_sharpe: float | None
     oos_sessions: tuple[date, ...]
     holdout_metrics: Mapping[str, object]
     authority_snapshot_checksum: str
@@ -1167,7 +1196,11 @@ def _turnover(frame: pd.DataFrame, direction: int) -> float | None:
 
 
 def _trial_penalty(snapshot: JudgeRegistrySnapshot, *, horizon: int) -> tuple[float, float]:
-    trial_values = [trial.oos_sharpe for trial in snapshot.completed_trials.trials]
+    trial_values = [
+        trial.oos_sharpe
+        for trial in snapshot.completed_trials.trials
+        if trial.oos_sharpe is not None
+    ]
     estimated_dispersion = float(np.std(trial_values, ddof=1)) if len(trial_values) >= 2 else 0.0
     dispersion = max(snapshot.dispersion_floor, estimated_dispersion)
     trial_count = snapshot.current_attempt_sequence
@@ -1179,6 +1212,17 @@ def _trial_penalty(snapshot: JudgeRegistrySnapshot, *, horizon: int) -> tuple[fl
             + _EULER_MASCHERONI * normal.inv_cdf(1.0 - 1.0 / (trial_count * math.e))
         )
     return max(snapshot.penalty_floor, estimated_penalty), dispersion
+
+
+def _annualized_sharpe(returns: pd.Series, *, horizon: int) -> float | None:
+    usable = _numeric(returns).dropna()
+    if len(usable) < 2:
+        return None
+    standard = float(usable.std(ddof=1))
+    if not math.isfinite(standard) or standard <= 0:
+        return None
+    result = float(usable.mean() / standard * math.sqrt(252 / horizon))
+    return result if math.isfinite(result) else None
 
 
 def _deflated_sharpe_probability(
@@ -1313,6 +1357,7 @@ def calculate_factor_metrics(
     dsr = _deflated_sharpe_probability(
         primary_independent, horizon=recipe.primary_horizon, snapshot=snapshot
     )
+    observed_oos_sharpe = _annualized_sharpe(primary_independent, horizon=recipe.primary_horizon)
     dsr_penalty, dsr_dispersion = _trial_penalty(snapshot, horizon=recipe.primary_horizon)
 
     holdout = joined.loc[joined["session"].isin(panel.holdout_sessions)]
@@ -1331,7 +1376,7 @@ def calculate_factor_metrics(
         holdout_pearson = _session_statistic(holdout, return_column, rank=False)
         holdout_rank = _session_statistic(holdout, return_column, rank=True)
         holdout_spread = _quintile_returns(holdout, return_column, recipe.expected_direction)
-        if horizon == _PRIMARY_QUINTILE_HORIZON:
+        if horizon == recipe.primary_horizon:
             holdout_universe = universe.loc[
                 universe["session"].isin(panel.holdout_sessions), ["session", "ticker"]
             ].merge(
@@ -1356,7 +1401,7 @@ def calculate_factor_metrics(
                 session_coverages >= FACTOR_PROMOTION_V1.minimum_fold_coverage
             ]
             holdout_spread = exact_spreads.reindex(eligible_sessions).dropna()
-            holdout_metrics["primary_quintile_horizon"] = _PRIMARY_QUINTILE_HORIZON
+            holdout_metrics["primary_quintile_horizon"] = recipe.primary_horizon
             holdout_metrics["primary_quintile_usable_sessions"] = len(holdout_spread)
             holdout_metrics["primary_quintile_coverage_ratio"] = float(
                 len(holdout_spread) / len(panel.holdout_sessions)
@@ -1424,6 +1469,7 @@ def calculate_factor_metrics(
         turnover=_turnover(oos, recipe.expected_direction),
         coverage=coverage,
         deflated_sharpe_probability=dsr,
+        observed_oos_sharpe=observed_oos_sharpe,
         oos_sessions=validation_sessions,
         holdout_metrics=holdout_metrics,
         authority_snapshot_checksum=snapshot.snapshot_checksum,
@@ -1592,6 +1638,7 @@ def _evaluation_evidence(
             "context_registry_checksum": metrics.context_registry_checksum,
             "existing_factor_registry_checksum": metrics.existing_factor_registry_checksum,
             "completed_trial_registry_checksum": metrics.completed_trial_registry_checksum,
+            "observed_oos_sharpe": metrics.observed_oos_sharpe,
             "penalty_floor": metrics.dsr_penalty,
             "dispersion_floor": metrics.dsr_dispersion,
             "available_at": metrics.evidence_available_at.isoformat(),
@@ -1647,8 +1694,10 @@ class FactorJudge:
         *,
         policy: PromotionPolicy = FACTOR_PROMOTION_V1,
     ) -> None:
-        if not callable(getattr(evidence_provider, "load_snapshot", None)):
-            raise ValueError("Judge evidence provider is invalid")
+        if type(evidence_provider) is JudgeEvidenceProvider or not isinstance(
+            evidence_provider, JudgeEvidenceProvider
+        ):
+            raise ValueError("Judge requires a repository-backed evidence authority")
         self.evidence_provider = evidence_provider
         self.policy = validate_promotion_policy(policy)
 
@@ -1659,12 +1708,10 @@ class FactorJudge:
     ) -> FactorEvaluation:
         if bool(panel.manifest.get("agent_visible")) or not panel.holdout_sessions:
             raise ValueError("factor-promotion-v1 requires the Judge-only holdout panel")
-        snapshot = self.evidence_provider.load_snapshot(
-            context_snapshot_id=panel.context_snapshot_id,
-            factor_version_id=canonical_factor_id(recipe),
-        )
+        snapshot = self.evidence_provider.load_snapshot(recipe=recipe, panel=panel)
         if not isinstance(snapshot, JudgeRegistrySnapshot):
             raise ValueError("Judge evidence provider returned an invalid snapshot")
+        self.evidence_provider.verify_snapshot(snapshot)
         if (
             snapshot.context_snapshot_id != panel.context_snapshot_id
             or snapshot.factor_version_id != canonical_factor_id(recipe)
@@ -1677,24 +1724,7 @@ class FactorJudge:
         visible_sessions = panel.development_sessions + panel.holdout_sessions
         if not visible_sessions:
             raise ValueError("panel has no visible sessions")
-        judge_evidence = evidence["judge_evidence"]
-        assert isinstance(judge_evidence, Mapping)
-        evaluation_id = canonical_checksum(
-            {
-                "factor_version_id": panel.factor_version_id,
-                "context_snapshot_id": panel.context_snapshot_id,
-                "data_manifest_checksum": panel.manifest_checksum,
-                "judge_policy_version": self.policy.version,
-                "authority_snapshot_checksum": snapshot.snapshot_checksum,
-                "current_attempt_id": snapshot.current_attempt_id,
-                "current_attempt_sequence": snapshot.current_attempt_sequence,
-                "initial_registry_checksum": snapshot.initial_registry_checksum,
-                "context_registry_checksum": snapshot.context_registry_checksum,
-                "existing_factor_registry_checksum": snapshot.existing_factors.registry_checksum,
-                "completed_trial_registry_checksum": snapshot.completed_trials.registry_checksum,
-                "judge_evidence_checksum": canonical_checksum(judge_evidence),
-            }
-        )
+        evaluation_id = snapshot.current_attempt_id
         return FactorEvaluation.create(
             recipe=recipe,
             id=evaluation_id,

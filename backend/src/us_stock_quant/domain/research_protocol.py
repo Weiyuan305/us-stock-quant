@@ -377,6 +377,7 @@ _JUDGE_EVIDENCE_KEYS = frozenset(
         "context_registry_checksum",
         "existing_factor_registry_checksum",
         "completed_trial_registry_checksum",
+        "observed_oos_sharpe",
         "penalty_floor",
         "dispersion_floor",
         "available_at",
@@ -440,6 +441,9 @@ def _validate_judge_evidence(value: object) -> Mapping[str, object]:
     _require_nonblank(value["current_attempt_id"], field="current attempt id")  # type: ignore[arg-type]
     if _require_integer(value["current_attempt_sequence"], field="current attempt sequence") <= 0:
         raise ValueError("current attempt sequence must be positive")
+    observed_oos_sharpe = value["observed_oos_sharpe"]
+    if observed_oos_sharpe is not None:
+        _require_finite(observed_oos_sharpe, field="observed OOS Sharpe")
     for key in ("penalty_floor", "dispersion_floor"):
         if _require_finite(value[key], field=key.replace("_", " ")) < 0:
             raise ValueError("Judge penalty and dispersion floors must be nonnegative")
@@ -493,11 +497,11 @@ def _validate_judge_evidence(value: object) -> Mapping[str, object]:
         raise ValueError("holdout evidence available_at must be an aware timestamp")
     if holdout_available_at != available_at:
         raise ValueError("holdout and Judge evidence available_at must match")
-    if (
-        _require_integer(holdout["primary_quintile_horizon"], field="primary quintile horizon")
-        != 20
-    ):
-        raise ValueError("primary quintile horizon must be fixed at 20 sessions")
+    primary_horizon = _require_integer(
+        holdout["primary_quintile_horizon"], field="primary quintile horizon"
+    )
+    if primary_horizon not in {1, 5, 20, 60}:
+        raise ValueError("primary quintile horizon is invalid")
     _require_checksum(
         holdout["primary_quintile_coverages_checksum"],  # type: ignore[arg-type]
         field="primary quintile coverages checksum",
@@ -518,7 +522,7 @@ def _validate_judge_evidence(value: object) -> Mapping[str, object]:
     if coverage_ratio != usable_sessions / 252:
         raise ValueError("primary quintile coverage ratio must match its fixed holdout count")
     direction_pass = holdout["primary_quintile_direction_pass"]
-    primary_spread = holdout["quintile_spread_20d"]
+    primary_spread = holdout[f"quintile_spread_{primary_horizon}d"]
     if direction_pass is None:
         if usable_sessions != 0 or primary_spread is not None:
             raise ValueError(
@@ -527,7 +531,7 @@ def _validate_judge_evidence(value: object) -> Mapping[str, object]:
     elif type(direction_pass) is not bool:
         raise ValueError("primary quintile direction pass must be a boolean or null")
     elif primary_spread is None or direction_pass != (float(primary_spread) > 0):
-        raise ValueError("primary quintile direction must match the strict 20-day spread")
+        raise ValueError("primary quintile direction must match the strict primary spread")
     holdout_checksum = _require_checksum(
         holdout["evidence_checksum"],
         field="holdout evidence checksum",  # type: ignore[arg-type]
@@ -895,6 +899,8 @@ class FactorEvaluation:
         correlation = gates_by_code["maximum_rank_correlation"]
         holdout = judge_evidence["holdout"]
         assert isinstance(holdout, Mapping)
+        if holdout["primary_quintile_horizon"] != self.recipe.primary_horizon:
+            raise ValueError("holdout primary horizon must match factor recipe")
         quintile_gate = gates_by_code["minimum_quintile_fold_ratio"]
         holdout_direction = holdout["primary_quintile_direction_pass"]
         holdout_coverage = float(holdout["primary_quintile_coverage_ratio"])

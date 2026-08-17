@@ -80,7 +80,7 @@ def _source_aware_evidence(
             holdout[f"{metric}_{horizon}d"] = 0.1
     holdout["neutralized_rank_ic"] = 0.1
     holdout["turnover"] = 0.1
-    holdout["primary_quintile_horizon"] = 20
+    holdout["primary_quintile_horizon"] = recipe.primary_horizon
     holdout["primary_quintile_usable_sessions"] = 252
     holdout["primary_quintile_coverage_ratio"] = 1.0
     holdout["primary_quintile_direction_pass"] = True
@@ -98,6 +98,7 @@ def _source_aware_evidence(
             "context_registry_checksum": "c" * 64,
             "existing_factor_registry_checksum": "d" * 64,
             "completed_trial_registry_checksum": "e" * 64,
+            "observed_oos_sharpe": 0.50,
             "penalty_floor": 0.25,
             "dispersion_floor": 0.20,
             "available_at": "2026-08-17T00:00:00+00:00",
@@ -380,7 +381,7 @@ def test_evaluation_cannot_predate_authority_evidence_availability() -> None:
         )
 
 
-def test_judge_evidence_direction_must_match_strict_20_day_holdout_spread() -> None:
+def test_judge_evidence_direction_must_match_strict_primary_holdout_spread() -> None:
     recipe = _recipe()
     metrics, gates = _qualified_evidence(recipe)
     judge_evidence = dict(metrics["judge_evidence"])  # type: ignore[arg-type]
@@ -392,7 +393,7 @@ def test_judge_evidence_direction_must_match_strict_20_day_holdout_spread() -> N
     judge_evidence["holdout"] = holdout
     metrics["judge_evidence"] = judge_evidence
 
-    with pytest.raises(ValueError, match="strict 20-day spread"):
+    with pytest.raises(ValueError, match="strict primary spread"):
         FactorEvaluation.create(
             recipe=recipe,
             id="evaluation-direction-mismatch",
@@ -980,6 +981,34 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
             verdict="qualified",
             created_at=datetime(2026, 8, 17, tzinfo=UTC),
         )
+
+
+@pytest.mark.parametrize("primary_horizon", [1, 5, 60])
+def test_positive_primary_horizon_holdout_can_qualify(primary_horizon: int) -> None:
+    recipe = _recipe(primary_horizon=primary_horizon)
+    metrics, gates = _qualified_evidence(recipe)
+
+    evaluation = FactorEvaluation.create(
+        recipe=recipe,
+        id=f"evaluation-{primary_horizon}d",
+        factor_version_id=canonical_factor_id(recipe),
+        context_snapshot_id="snapshot-1",
+        data_manifest_checksum="b" * 64,
+        judge_policy_version=FACTOR_PROMOTION_V1.version,
+        metrics=metrics,
+        gates=gates,
+        artifacts={},
+        verdict="qualified",
+        created_at=datetime(2026, 8, 17, tzinfo=UTC),
+    )
+
+    assert (
+        evaluation.metrics["judge_evidence"]["holdout"][  # type: ignore[index]
+            "primary_quintile_horizon"
+        ]
+        == primary_horizon
+    )
+    assert evaluation.verdict == "qualified"
 
 
 def test_factor_gate_registry_is_complete_fixed_and_immutable() -> None:
