@@ -4,6 +4,7 @@ import copy
 import json
 import math
 import re
+from bisect import bisect_left
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
@@ -65,6 +66,22 @@ def _deep_frame(frame: pd.DataFrame) -> pd.DataFrame:
     return copied
 
 
+def _coverage_identity(value: CoverageReport) -> dict[str, Any]:
+    return {
+        "applicable_sources": list(value.applicable_sources),
+        "price_market_sessions": value.price_market_sessions,
+        "sec_quarters": value.sec_quarters,
+        "news_sessions": value.news_sessions,
+        "news_clusters": value.news_clusters,
+        "median_coverage": value.median_coverage,
+        "fold_coverages": list(value.fold_coverages),
+        "minimum_fold_coverage": value.minimum_fold_coverage,
+        "source_qualified": dict(value.source_qualified),
+        "missing_by_feature": dict(value.missing_by_feature),
+        "qualified": value.qualified,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class CoverageReport:
     applicable_sources: tuple[str, ...]
@@ -117,6 +134,26 @@ class ResearchPanel:
     ) -> None:
         if _SHA256.fullmatch(manifest_checksum) is None:
             raise ValueError("manifest checksum must be a canonical SHA-256 checksum")
+        materialized_manifest = dict(manifest)
+        if canonical_checksum(materialized_manifest) != manifest_checksum:
+            raise ValueError("manifest checksum does not match its canonical content")
+        if (
+            materialized_manifest.get("factor_version_id") != factor_version_id
+            or materialized_manifest.get("context_snapshot_id") != context_snapshot_id
+            or materialized_manifest.get("coverage") != _coverage_identity(coverage)
+        ):
+            raise ValueError("manifest identity or coverage is stale")
+        outputs = materialized_manifest.get("outputs")
+        expected_outputs = {
+            "features": {"sha256": _frame_checksum(features), "schema": _frame_schema(features)},
+            "forward_returns": {
+                "sha256": _frame_checksum(forward_returns),
+                "schema": _frame_schema(forward_returns),
+            },
+            "universe": {"sha256": _frame_checksum(universe), "schema": _frame_schema(universe)},
+        }
+        if outputs != expected_outputs:
+            raise ValueError("manifest output identity is stale")
         object.__setattr__(self, "factor_version_id", factor_version_id)
         object.__setattr__(self, "context_snapshot_id", context_snapshot_id)
         object.__setattr__(self, "_features", _deep_frame(features))
@@ -343,8 +380,13 @@ class PointInTimePanelBuilder:
         )
         context = self._context_manifest(context_row)
         mode = self._mode(context)
+        required_names = {"bars", "universe_history"}
+        if FactorSource.MARKET in recipe.source_dependencies:
+            required_names.add("market")
+        if FactorSource.SEC in recipe.source_dependencies:
+            required_names.add("sec_facts")
         source_manifest, validated_frames = self._source_manifest(
-            mode, str(context["snapshot_id"]), context
+            mode, str(context["snapshot_id"]), context, required_names
         )
 
         prices, benchmark, context_inputs = self._context_prices(context_row, context)
@@ -383,6 +425,8 @@ class PointInTimePanelBuilder:
             visible_holdout = holdout
 
         news_sessions, news_clusters, news_input = self._news_scope(news_evidence, features)
+        if agent_visible:
+            context_inputs.pop("context:news-evidence.json", None)
         if news_input is not None:
             source_inputs["news_evidence"] = news_input
 
@@ -394,9 +438,11 @@ class PointInTimePanelBuilder:
             news_clusters=news_clusters,
             development_sessions=development,
             universe=universe,
-            price_source_sessions=self._complete_price_sessions(features, universe),
+            price_source_sessions=self._complete_price_sessions(
+                features, universe, allowed_sessions=development
+            ),
             market_source_sessions=self._complete_market_sessions(
-                source_frames.get("market"), recipe
+                source_frames.get("market"), recipe, allowed_sessions=development
             ),
         )
         manifest = {
@@ -408,6 +454,7 @@ class PointInTimePanelBuilder:
             "mode": mode.value,
             "agent_visible": agent_visible,
             "policy": asdict(FACTOR_PROMOTION_V1),
+            "coverage": _coverage_identity(coverage),
             "inputs": {**context_inputs, **source_inputs},
             "outputs": {
                 "features": {
@@ -468,6 +515,7 @@ class PointInTimePanelBuilder:
         mode: DataMode,
         snapshot_id: str,
         context: Mapping[str, Any],
+        required_names: set[str],
     ) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
         source_manifest = self.store.manifest_for(mode, snapshot_id)
         if source_manifest.get("checksum") != context.get("snapshot_checksum"):
@@ -483,11 +531,15 @@ class PointInTimePanelBuilder:
             )
             if row.checksum != expected_data_checksum:
                 raise ValueError("database snapshot checksum disagrees")
-        validated_frames = self.store.validate_manifest(
+        self.store.validate_manifest_structure(
             source_manifest,
             expected_mode=mode,
             expected_snapshot_id=snapshot_id,
         )
+        available = set(source_manifest["files"])
+        if not required_names <= available:
+            raise SnapshotValidationError("source snapshot is missing required research frames")
+        validated_frames = self.store.read_frames(source_manifest, required_names)
         return source_manifest, validated_frames
 
     def _context_manifest(self, row: ResearchContextSnapshotORM) -> dict[str, Any]:
@@ -689,15 +741,21 @@ class PointInTimePanelBuilder:
                 "run_id",
                 "run_status",
                 "provider",
-                "ticker",
                 "started_at",
                 "completed_at",
                 "provider_status",
                 "last_success_at",
+                "requested_providers",
+                "symbols_polled",
+                "symbols_pending",
+                "universe_symbol_count",
+                "universe_tickers",
+                "universe_checksum",
+                "exact_universe_coverage",
             }
             if not isinstance(item, dict) or set(item) != exact:
                 raise ValueError("frozen provider-run evidence does not match its exact schema")
-            identity = (item["run_id"], item["provider"], item["ticker"])
+            identity = (item["run_id"], item["provider"], item["universe_checksum"])
             if any(type(value) is not str or not value for value in identity):
                 raise ValueError("frozen provider-run identity is invalid")
             if identity in health_keys:
@@ -722,6 +780,40 @@ class PointInTimePanelBuilder:
                 raise ValueError("frozen provider terminal timestamps are invalid")
             if item["last_success_at"] is not None:
                 self._evidence_time(item["last_success_at"], "last_success_at")
+            requested = item["requested_providers"]
+            tickers = item["universe_tickers"]
+            counts = (
+                item["symbols_polled"],
+                item["symbols_pending"],
+                item["universe_symbol_count"],
+            )
+            if (
+                not isinstance(requested, list)
+                or requested != sorted(set(requested))
+                or not all(type(value) is str and value for value in requested)
+                or not isinstance(tickers, list)
+                or tickers != sorted(set(tickers))
+                or not tickers
+                or not all(type(value) is str and value for value in tickers)
+                or any(
+                    isinstance(value, bool) or not isinstance(value, int) or value < 0
+                    for value in counts
+                )
+                or item["universe_symbol_count"] != len(tickers)
+                or _SHA256.fullmatch(str(item["universe_checksum"])) is None
+                or canonical_checksum({"tickers": tickers}) != item["universe_checksum"]
+                or type(item["exact_universe_coverage"]) is not bool
+            ):
+                raise ValueError("frozen provider universe identity is invalid")
+            expected_exact = (
+                item["run_status"] in {"succeeded", "partial"}
+                and item["provider_status"] == "succeeded"
+                and item["provider"] in requested
+                and item["symbols_pending"] == 0
+                and item["symbols_polled"] >= item["universe_symbol_count"]
+            )
+            if item["exact_universe_coverage"] and not expected_exact:
+                raise ValueError("frozen provider coverage identity is invalid")
         if health_order != sorted(health_order):
             raise ValueError("frozen provider-run evidence order is not canonical")
 
@@ -809,7 +901,7 @@ class PointInTimePanelBuilder:
         files = manifest.get("files")
         if not isinstance(files, dict):
             raise SnapshotValidationError("source snapshot files are invalid")
-        required_names = {"universe_history"}
+        required_names = {"bars", "universe_history"}
         if FactorSource.MARKET in recipe.source_dependencies:
             required_names.add("market")
         if FactorSource.SEC in recipe.source_dependencies:
@@ -954,13 +1046,7 @@ class PointInTimePanelBuilder:
         facts["ticker"] = facts["ticker"].astype(str).str.upper()
         facts["filed_at"] = _datetime_series(facts, "filed_at")
         _validate_finite(facts, ("value", "fiscal_year"))
-        identity = ["ticker", "accession", "tag", "period_start", "period_end", "filed_at"]
-        conflicts = facts.loc[facts.duplicated(identity, keep=False)]
-        if not conflicts.empty:
-            content_counts = conflicts.groupby(identity, dropna=False)[["value", "unit"]].nunique()
-            if (content_counts > 1).any().any():
-                raise ValueError("duplicate SEC fact identity has conflicting content")
-            facts = facts.drop_duplicates(identity, keep="first")
+        facts = facts.drop_duplicates(list(_SEC_COLUMNS), keep="first")
         facts["feature"] = facts["tag"].map(lambda value: f"sec_{_snake(value)}")
         facts = facts.loc[facts["feature"].isin(expression_columns)].copy()
         tag_mapping = facts.groupby("feature")["tag"].nunique()
@@ -975,57 +1061,48 @@ class PointInTimePanelBuilder:
             units = observations["unit"].dropna().astype(str).unique()
             if len(units) != 1 or not units[0].strip():
                 raise ValueError("SEC feature requires one unambiguous unit")
-            content = [
-                "ticker",
-                "tag",
-                "value",
-                "unit",
-                "period_start",
-                "period_end",
-                "fiscal_year",
-                "fiscal_period",
-                "form",
-                "filed_at",
-            ]
-            observations = observations.drop_duplicates(content, keep="first")
-            ambiguous = observations.duplicated(["ticker", "tag", "filed_at"], keep=False)
-            if ambiguous.any():
-                raise ValueError("SEC period selection is ambiguous at one availability")
             available_name = f"{feature}_available_at"
             filed_name = f"{feature}_filed_at"
             period_name = f"{feature}_period_end"
+            observed_name = f"{feature}_observed_at"
             unit_name = f"{feature}_unit"
             accession_name = f"{feature}_accession"
-            prepared = observations[
-                ["ticker", "filed_at", "value", "period_end", "unit", "accession"]
-            ].rename(
-                columns={
-                    "filed_at": available_name,
-                    "value": feature,
-                    "period_end": period_name,
-                    "unit": unit_name,
-                    "accession": accession_name,
-                }
-            )
-            prepared[filed_name] = prepared[available_name]
-            joined = _visible_join(
-                session_keys,
-                prepared,
-                available_column=available_name,
-            )
+            selected_rows: list[dict[str, Any]] = []
+            for decision in session_keys.itertuples(index=False):
+                decision_at = _require_aware(decision.decision_at, "decision_at")
+                visible = observations.loc[
+                    observations["ticker"].eq(decision.ticker)
+                    & observations["filed_at"].le(decision_at)
+                ]
+                if visible.empty:
+                    selected_rows.append({"session": decision.session, "ticker": decision.ticker})
+                    continue
+                latest_period = visible["period_end"].max()
+                period_rows = visible.loc[visible["period_end"].eq(latest_period)]
+                terminal = period_rows.sort_values(["filed_at", "accession"], kind="stable").iloc[
+                    -1
+                ]
+                terminal_identity = period_rows.loc[
+                    period_rows["filed_at"].eq(terminal["filed_at"])
+                    & period_rows["accession"].eq(terminal["accession"])
+                ]
+                if len(terminal_identity.drop_duplicates(list(_SEC_COLUMNS))) != 1:
+                    raise ValueError("SEC period selection is ambiguous")
+                selected_rows.append(
+                    {
+                        "session": decision.session,
+                        "ticker": decision.ticker,
+                        feature: terminal["value"],
+                        available_name: terminal["filed_at"],
+                        filed_name: terminal["filed_at"],
+                        period_name: terminal["period_end"],
+                        observed_name: terminal["period_end"],
+                        unit_name: terminal["unit"],
+                        accession_name: terminal["accession"],
+                    }
+                )
             result = result.merge(
-                joined[
-                    [
-                        "session",
-                        "ticker",
-                        feature,
-                        available_name,
-                        filed_name,
-                        period_name,
-                        unit_name,
-                        accession_name,
-                    ]
-                ],
+                pd.DataFrame(selected_rows),
                 on=["session", "ticker"],
                 how="left",
                 validate="one_to_one",
@@ -1064,41 +1141,38 @@ class PointInTimePanelBuilder:
             return result, None
         provider_runs = evidence["provider_runs"]
         event_rows = evidence["events"]
-        grouped_health: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        decisions = (
+            result[["session", "decision_at"]]
+            .drop_duplicates()
+            .sort_values("decision_at", kind="stable")
+        )
+        decision_times = [
+            _require_aware(value, "decision_at") for value in decisions["decision_at"]
+        ]
+        sessions = decisions["session"].tolist()
+        terminal_by_session: dict[tuple[date, str], dict[str, Any]] = {}
         for record in provider_runs:
-            grouped_health.setdefault((record["ticker"], record["provider"]), []).append(record)
-
+            completed = self._evidence_time(record["completed_at"], "completed_at")
+            index = bisect_left(decision_times, completed)
+            if index == len(decision_times):
+                continue
+            key = (sessions[index], record["provider"])
+            current = terminal_by_session.get(key)
+            identity = (completed, record["run_id"])
+            if current is None or identity > (
+                self._evidence_time(current["completed_at"], "completed_at"),
+                current["run_id"],
+            ):
+                terminal_by_session[key] = record
         healthy: dict[tuple[date, str], dict[str, dict[str, Any]]] = {}
         evidence_records: list[dict[str, Any]] = []
-        for (ticker, provider), records in sorted(grouped_health.items()):
-            ordered = sorted(
-                records,
-                key=lambda item: (
-                    self._evidence_time(item["completed_at"], "completed_at"),
-                    item["run_id"],
-                ),
-            )
-            ticker_rows = result.loc[result["ticker"].eq(ticker)].sort_values(
-                "decision_at", kind="stable"
-            )
-            for row in ticker_rows.itertuples(index=False):
-                decision_at = _require_aware(row.decision_at, "decision_at")
-                available = [
-                    item
-                    for item in ordered
-                    if self._evidence_time(item["completed_at"], "completed_at") <= decision_at
-                ]
-                if not available:
-                    continue
-                terminal = available[-1]
-                exact_success = (
-                    terminal["run_status"] in {"succeeded", "partial"}
-                    and terminal["provider_status"] == "succeeded"
-                )
+        for (session_date, provider), terminal in sorted(terminal_by_session.items()):
+            exact_success = bool(terminal["exact_universe_coverage"])
+            for ticker in terminal["universe_tickers"]:
                 evidence_records.append(
                     {
                         "kind": "health",
-                        "session": row.session,
+                        "session": session_date,
                         "ticker": ticker,
                         "provider": provider,
                         "status": terminal["provider_status"],
@@ -1118,7 +1192,7 @@ class PointInTimePanelBuilder:
                     }
                 )
                 if exact_success:
-                    healthy.setdefault((row.session, ticker), {})[provider] = terminal
+                    healthy.setdefault((session_date, ticker), {})[provider] = terminal
 
         for session_date, ticker in sorted(healthy):
             mask = result["session"].eq(session_date) & result["ticker"].eq(ticker)
@@ -1238,6 +1312,7 @@ class PointInTimePanelBuilder:
             {
                 "sha256": _frame_checksum(visible),
                 "schema": _frame_schema(visible),
+                "rows": len(visible),
             },
         )
 
@@ -1273,11 +1348,19 @@ class PointInTimePanelBuilder:
         return result.reset_index(drop=True)
 
     @staticmethod
-    def _complete_price_sessions(features: pd.DataFrame, universe: pd.DataFrame) -> int:
+    def _complete_price_sessions(
+        features: pd.DataFrame,
+        universe: pd.DataFrame,
+        *,
+        allowed_sessions: tuple[date, ...] | None = None,
+    ) -> int:
         required = ("open", "high", "low", "adjusted_close", "volume")
         if features.empty or universe.empty or not set(required) <= set(features):
             return 0
-        grid = universe[["session", "ticker"]].merge(
+        expected = universe[["session", "ticker"]]
+        if allowed_sessions is not None:
+            expected = expected.loc[expected["session"].isin(allowed_sessions)]
+        grid = expected.merge(
             features[["session", "ticker", *required]],
             on=["session", "ticker"],
             how="left",
@@ -1287,13 +1370,20 @@ class PointInTimePanelBuilder:
         return int(complete.sum())
 
     @staticmethod
-    def _complete_market_sessions(market: pd.DataFrame | None, recipe: FactorRecipe) -> int | None:
+    def _complete_market_sessions(
+        market: pd.DataFrame | None,
+        recipe: FactorRecipe,
+        *,
+        allowed_sessions: tuple[date, ...] | None = None,
+    ) -> int | None:
         if FactorSource.MARKET not in recipe.source_dependencies:
             return None
         if market is None or market.empty or not {"session", "series", "value"} <= set(market):
             return 0
         frame = market[["session", "series", "value"]].copy(deep=True)
         frame["session"] = pd.to_datetime(frame["session"], errors="raise").dt.date
+        if allowed_sessions is not None:
+            frame = frame.loc[frame["session"].isin(allowed_sessions)]
         frame["series"] = frame["series"].astype(str)
         if frame.duplicated(["session", "series"]).any():
             raise ValueError("duplicate market keys")

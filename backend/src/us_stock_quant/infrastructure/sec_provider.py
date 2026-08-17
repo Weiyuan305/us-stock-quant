@@ -106,7 +106,7 @@ class SecFundamentalProvider:
     def map_company_facts(ticker: str, payload: Mapping[str, Any]) -> list[FinancialFact]:
         cik = int(payload["cik"])
         result: list[FinancialFact] = []
-        identities: set[tuple[str, str, date | None, date, datetime]] = set()
+        identities: set[FinancialFact] = set()
         for taxonomy, tagged in payload.get("facts", {}).items():
             for tag, definition in tagged.items():
                 for unit, entries in definition.get("units", {}).items():
@@ -118,28 +118,26 @@ class SecFundamentalProvider:
                             )
                             end = date.fromisoformat(entry["end"])
                             accession = str(entry.get("accn") or "")
-                            identity = (accession, str(tag), start, end, filed)
-                            if identity in identities:
-                                continue
-                            identities.add(identity)
-                            result.append(
-                                FinancialFact(
-                                    ticker=ticker,
-                                    cik=cik,
-                                    taxonomy=taxonomy,
-                                    tag=tag,
-                                    value=float(entry["val"]),
-                                    unit=unit,
-                                    start=start,
-                                    end=end,
-                                    fiscal_year=int(entry.get("fy") or entry["end"][:4]),
-                                    fiscal_period=str(entry.get("fp") or ""),
-                                    form=str(entry["form"]),
-                                    filed_at=filed,
-                                    accession=accession,
-                                    frame=entry.get("frame"),
-                                )
+                            fact = FinancialFact(
+                                ticker=ticker,
+                                cik=cik,
+                                taxonomy=taxonomy,
+                                tag=tag,
+                                value=float(entry["val"]),
+                                unit=unit,
+                                start=start,
+                                end=end,
+                                fiscal_year=int(entry.get("fy") or entry["end"][:4]),
+                                fiscal_period=str(entry.get("fp") or ""),
+                                form=str(entry["form"]),
+                                filed_at=filed,
+                                accession=accession,
+                                frame=entry.get("frame"),
                             )
+                            if fact in identities:
+                                continue
+                            identities.add(fact)
+                            result.append(fact)
                         except (KeyError, TypeError, ValueError):
                             continue
         return result

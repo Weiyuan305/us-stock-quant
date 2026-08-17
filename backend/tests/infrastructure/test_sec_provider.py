@@ -149,6 +149,31 @@ def test_sec_fact_identity_deduplicates_exact_companyfacts_entries() -> None:
     assert [fact.accession for fact in facts] == ["a", "b", "c", "d"]
 
 
+def test_sec_fact_dedup_retains_rows_that_differ_in_value_unit_or_period() -> None:
+    original = COMPANY_FACTS["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"][0]
+    payload = {
+        **COMPANY_FACTS,
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [original, {**original, "val": 11}],
+                        "shares": [{**original, "val": 12}],
+                    }
+                }
+            }
+        },
+    }
+
+    facts = SecFundamentalProvider.map_company_facts("AAPL", payload)
+
+    assert [(fact.value, fact.unit) for fact in facts] == [
+        (10.0, "USD"),
+        (11.0, "USD"),
+        (12.0, "shares"),
+    ]
+
+
 def test_verified_acceptance_timestamp_replaces_conservative_date_only_availability() -> None:
     payload = {
         **COMPANY_FACTS,

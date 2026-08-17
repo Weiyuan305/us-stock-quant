@@ -229,6 +229,28 @@ class SnapshotStore:
         )
         return {name: self.read_frame(manifest, name) for name in sorted(manifest["files"])}
 
+    def validate_manifest_structure(
+        self,
+        manifest: dict[str, Any],
+        *,
+        expected_mode: DataMode,
+        expected_snapshot_id: str,
+    ) -> None:
+        """Validate the signed manifest without deserializing any parquet frame."""
+        self._validate_manifest_identity(
+            manifest,
+            expected_mode=expected_mode,
+            expected_snapshot_id=expected_snapshot_id,
+        )
+
+    def read_frames(self, manifest: dict[str, Any], names: set[str]) -> dict[str, pd.DataFrame]:
+        self._validate_manifest_identity(
+            manifest,
+            expected_mode=DataMode(manifest["mode"]),
+            expected_snapshot_id=str(manifest["snapshot_id"]),
+        )
+        return {name: self.read_frame(manifest, name) for name in sorted(names)}
+
     def _validate_manifest_identity(
         self,
         manifest: object,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -105,6 +106,7 @@ class Screenings:
         assert mode is DataMode.LIVE
         return {
             "id": "screening-1",
+            "snapshot_id": "live-snapshot-1",
             "rows": [
                 {"ticker": ticker, "rank": index + 1}
                 for index, ticker in enumerate(("AAPL", "AMD", "MSFT", "NVDA", "COST"))
@@ -375,8 +377,73 @@ def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Pa
     ]
     assert evidence["provider_runs"][0]["completed_at"] == completed.isoformat()
     assert evidence["provider_runs"][0]["run_id"] == "news-run-1"
-    assert evidence["provider_runs"][0]["ticker"] == "AAPL"
+    assert evidence["provider_runs"][0]["universe_tickers"] == ["AAPL"]
+    assert evidence["provider_runs"][0]["universe_symbol_count"] == 1
+    assert evidence["provider_runs"][0]["exact_universe_coverage"] is True
     assert "must not be frozen" not in json.dumps(evidence)
+
+
+def test_context_export_pins_all_snapshot_reads_under_live_refresh_lock(tmp_path: Path) -> None:
+    class SwitchingData(Data):
+        def __init__(self) -> None:
+            self.active_id = "snapshot-a"
+            self.locked = False
+            self.exact_reads: list[tuple[str, str]] = []
+
+        @contextmanager
+        def live_refresh_lock(self):  # type: ignore[no-untyped-def]
+            self.locked = True
+            yield
+            self.locked = False
+
+        def active_snapshot(self, mode: DataMode) -> SnapshotRef:
+            assert self.locked
+            selected = self.active_id
+            self.active_id = "snapshot-b"
+            return SnapshotRef(selected, mode, date(2024, 12, 30), DataState.FRESH)
+
+        def manifest_for_snapshot(self, snapshot_id: str, mode: DataMode) -> dict[str, object]:
+            assert self.locked
+            self.exact_reads.append(("manifest", snapshot_id))
+            return {
+                "snapshot_id": snapshot_id,
+                "checksum": "snapshot-a-checksum",
+                "metadata": {"provider": "northstar-live-cascade"},
+            }
+
+        def read_frame_for_snapshot(
+            self, kind: str, snapshot_id: str, mode: DataMode
+        ) -> pd.DataFrame:
+            assert self.locked
+            self.exact_reads.append((kind, snapshot_id))
+            return super().read_frame(kind, mode)
+
+    data = SwitchingData()
+
+    class SwitchingResearch(Research):
+        def strategy_evidence(self, mode: DataMode) -> dict[str, object]:
+            return {**super().strategy_evidence(mode), "snapshot_id": "snapshot-a"}
+
+    class SwitchingScreenings(Screenings):
+        def latest(self, mode: DataMode) -> dict[str, object]:
+            return {**super().latest(mode), "snapshot_id": "snapshot-a"}
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=data,  # type: ignore[arg-type]
+        research=SwitchingResearch(),  # type: ignore[arg-type]
+        screenings=SwitchingScreenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze("quant-run-pinned", question="Pin A.", include_trading_reports=False)
+
+    assert artifact.manifest["snapshot_id"] == "snapshot-a"
+    assert data.exact_reads == [
+        ("manifest", "snapshot-a"),
+        ("bars", "snapshot-a"),
+        ("market", "snapshot-a"),
+    ]
 
 
 def test_context_export_fails_closed_when_common_history_is_insufficient(tmp_path: Path) -> None:

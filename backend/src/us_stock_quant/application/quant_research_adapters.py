@@ -7,10 +7,12 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
+import exchange_calendars as xcals
 import pandas as pd
 from sqlalchemy import and_, select
 
@@ -25,6 +27,7 @@ from us_stock_quant.infrastructure.orm import (
     NewsIngestionRunORM,
     NewsProviderRunItemORM,
     NewsSourceItemORM,
+    NewsUniverseSnapshotORM,
     NewsUniverseSymbolORM,
 )
 
@@ -69,28 +72,66 @@ def _database_time(value: datetime | None, field: str) -> datetime | None:
     return normalized.astimezone(UTC)
 
 
-def build_frozen_news_evidence(database: Database, tickers: list[str]) -> dict[str, object]:
+def build_frozen_news_evidence(
+    database: Database,
+    tickers: list[str],
+    *,
+    first_available_at: datetime | None = None,
+    last_available_at: datetime | None = None,
+) -> dict[str, object]:
     normalized = tuple(sorted({ticker.strip().upper() for ticker in tickers if ticker.strip()}))
     if not normalized:
         return {"schema_version": 1, "mode": "live", "events": [], "provider_runs": []}
+    first_bound = (
+        _database_time(first_available_at, "first_available_at")
+        if first_available_at is not None
+        else None
+    )
+    last_bound = (
+        _database_time(last_available_at, "last_available_at")
+        if last_available_at is not None
+        else None
+    )
     with database.session_factory() as session:
-        health_rows = session.execute(
-            select(NewsIngestionRunORM, NewsProviderRunItemORM, NewsUniverseSymbolORM)
-            .select_from(NewsIngestionRunORM)
-            .join(
-                NewsProviderRunItemORM,
-                NewsProviderRunItemORM.run_id == NewsIngestionRunORM.id,
-            )
-            .join(
-                NewsUniverseSymbolORM,
-                NewsUniverseSymbolORM.universe_id == NewsIngestionRunORM.universe_id,
-            )
-            .where(
-                NewsIngestionRunORM.mode == DataMode.LIVE.value,
-                NewsUniverseSymbolORM.ticker.in_(normalized),
-            )
-        ).all()
-        event_rows = session.execute(
+        relevant_universes = select(NewsUniverseSymbolORM.universe_id).where(
+            NewsUniverseSymbolORM.ticker.in_(normalized)
+        )
+        run_query = select(NewsIngestionRunORM).where(
+            NewsIngestionRunORM.mode == DataMode.LIVE.value,
+            NewsIngestionRunORM.universe_id.in_(relevant_universes),
+            NewsIngestionRunORM.completed_at.is_not(None),
+        )
+        if first_bound is not None:
+            run_query = run_query.where(NewsIngestionRunORM.completed_at >= first_bound)
+        if last_bound is not None:
+            run_query = run_query.where(NewsIngestionRunORM.completed_at <= last_bound)
+        runs = session.scalars(run_query).all()
+        run_ids = tuple(run.id for run in runs)
+        universe_ids = tuple(sorted({run.universe_id for run in runs}))
+        provider_items = (
+            session.scalars(
+                select(NewsProviderRunItemORM).where(NewsProviderRunItemORM.run_id.in_(run_ids))
+            ).all()
+            if run_ids
+            else []
+        )
+        universe_snapshots = (
+            session.scalars(
+                select(NewsUniverseSnapshotORM).where(NewsUniverseSnapshotORM.id.in_(universe_ids))
+            ).all()
+            if universe_ids
+            else []
+        )
+        universe_symbols = (
+            session.scalars(
+                select(NewsUniverseSymbolORM).where(
+                    NewsUniverseSymbolORM.universe_id.in_(universe_ids)
+                )
+            ).all()
+            if universe_ids
+            else []
+        )
+        event_query = (
             select(
                 NewsAiAnalysisORM,
                 NewsEventORM,
@@ -113,39 +154,86 @@ def build_frozen_news_evidence(database: Database, tickers: list[str]) -> dict[s
                 NewsEventSymbolORM.ticker.in_(normalized),
                 NewsSourceItemORM.provider != "demo",
             )
-        ).all()
+        )
+        if first_bound is not None:
+            event_query = event_query.where(NewsEventORM.published_at >= first_bound)
+        if last_bound is not None:
+            event_query = event_query.where(
+                NewsEventORM.published_at <= last_bound,
+                NewsAiAnalysisORM.created_at <= last_bound,
+            )
+        event_rows = session.execute(event_query).all()
 
+    items_by_run: dict[str, list[NewsProviderRunItemORM]] = {}
+    for item in provider_items:
+        items_by_run.setdefault(item.run_id, []).append(item)
+    symbols_by_universe: dict[str, list[str]] = {}
+    for symbol in universe_symbols:
+        symbols_by_universe.setdefault(symbol.universe_id, []).append(str(symbol.ticker).upper())
+    snapshots_by_id = {snapshot.id: snapshot for snapshot in universe_snapshots}
     provider_runs: list[dict[str, object]] = []
-    seen_health: set[tuple[str, str, str]] = set()
-    for run, provider, symbol in sorted(
-        health_rows,
-        key=lambda row: (row[0].id, row[1].provider, str(row[2].ticker).upper()),
-    ):
-        identity = (run.id, provider.provider, str(symbol.ticker).upper())
-        if identity in seen_health:
-            raise ValueError("duplicate frozen news provider-run identity")
-        seen_health.add(identity)
+    for run in sorted(runs, key=lambda value: value.id):
         started_at = _database_time(run.started_at, "news run started_at")
         completed_at = _database_time(run.completed_at, "news run completed_at")
         if started_at is None or completed_at is None:
             continue
-        provider_runs.append(
-            {
-                "run_id": run.id,
-                "run_status": run.status,
-                "provider": provider.provider,
-                "ticker": identity[2],
-                "started_at": started_at.isoformat(),
-                "completed_at": completed_at.isoformat(),
-                "provider_status": provider.status,
-                "last_success_at": (
-                    value.isoformat()
-                    if (value := _database_time(provider.last_success_at, "last_success_at"))
-                    is not None
-                    else None
-                ),
-            }
+        requested = run.requested_providers_json
+        requested_providers = (
+            sorted(requested)
+            if isinstance(requested, list)
+            and requested
+            and len(set(requested)) == len(requested)
+            and all(isinstance(value, str) and value for value in requested)
+            else []
         )
+        items = items_by_run.get(run.id, [])
+        item_providers = [item.provider for item in items]
+        provider_set_complete = (
+            bool(requested_providers)
+            and len(set(item_providers)) == len(item_providers)
+            and set(item_providers) == set(requested_providers)
+        )
+        exact_tickers = tuple(sorted(set(symbols_by_universe.get(run.universe_id, []))))
+        snapshot = snapshots_by_id.get(run.universe_id)
+        exact_count = len(exact_tickers)
+        universe_identity_complete = (
+            snapshot is not None
+            and snapshot.symbol_count == exact_count
+            and run.symbol_count == exact_count
+            and exact_count > 0
+        )
+        for provider in sorted(items, key=lambda value: value.provider):
+            exact_coverage = (
+                provider_set_complete
+                and universe_identity_complete
+                and run.status in {"succeeded", "partial"}
+                and provider.status == "succeeded"
+                and provider.symbols_pending == 0
+                and provider.symbols_polled >= exact_count
+            )
+            provider_runs.append(
+                {
+                    "run_id": run.id,
+                    "run_status": run.status,
+                    "provider": provider.provider,
+                    "started_at": started_at.isoformat(),
+                    "completed_at": completed_at.isoformat(),
+                    "provider_status": provider.status,
+                    "last_success_at": (
+                        value.isoformat()
+                        if (value := _database_time(provider.last_success_at, "last_success_at"))
+                        is not None
+                        else None
+                    ),
+                    "requested_providers": requested_providers,
+                    "symbols_polled": provider.symbols_polled,
+                    "symbols_pending": provider.symbols_pending,
+                    "universe_symbol_count": exact_count,
+                    "universe_tickers": list(exact_tickers),
+                    "universe_checksum": _checksum({"tickers": list(exact_tickers)}),
+                    "exact_universe_coverage": exact_coverage,
+                }
+            )
 
     grouped_events: dict[tuple[str, int, str], dict[str, object]] = {}
     analysis_identities: dict[tuple[str, int, str], tuple[datetime, str]] = {}
@@ -230,21 +318,44 @@ class NorthstarResearchContextExporter:
         question: str,
         include_trading_reports: bool,
     ) -> ResearchContextArtifact:
-        snapshot = self.data.active_snapshot(DataMode.LIVE)  # type: ignore[attr-defined]
-        if snapshot.mode is not DataMode.LIVE:
-            raise ValueError("quantitative research requires a LIVE snapshot")
-        manifest = self.data.manifest(DataMode.LIVE)  # type: ignore[attr-defined]
-        screening = self.screenings.latest(DataMode.LIVE)  # type: ignore[attr-defined]
-        strategy = self.research.strategy_evidence(DataMode.LIVE)  # type: ignore[attr-defined]
-        factors = self.research.factor_studies(DataMode.LIVE)  # type: ignore[attr-defined]
-        portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
-        trading_reports = (
-            self.trading_reports()
-            if include_trading_reports and self.trading_reports is not None
-            else []
-        )
-        frame = self.data.read_frame("bars", DataMode.LIVE).copy()  # type: ignore[attr-defined]
-        market = self.data.read_frame("market", DataMode.LIVE).copy()  # type: ignore[attr-defined]
+        lock_method = getattr(self.data, "live_refresh_lock", None)
+        guard = lock_method() if callable(lock_method) else nullcontext()
+        with guard:
+            snapshot = self.data.active_snapshot(DataMode.LIVE)  # type: ignore[attr-defined]
+            if snapshot.mode is not DataMode.LIVE:
+                raise ValueError("quantitative research requires a LIVE snapshot")
+            exact_manifest = getattr(self.data, "manifest_for_snapshot", None)
+            manifest = (
+                exact_manifest(snapshot.id, DataMode.LIVE)
+                if callable(exact_manifest)
+                else self.data.manifest(DataMode.LIVE)  # type: ignore[attr-defined]
+            )
+            if manifest.get("snapshot_id") != snapshot.id:
+                raise ValueError("LIVE snapshot manifest identity changed during freeze")
+            screening = self.screenings.latest(DataMode.LIVE)  # type: ignore[attr-defined]
+            strategy = self.research.strategy_evidence(DataMode.LIVE)  # type: ignore[attr-defined]
+            if screening.get("snapshot_id") != snapshot.id:
+                raise ValueError("LIVE screening identity changed during freeze")
+            if strategy.get("snapshot_id") != snapshot.id:
+                raise ValueError("LIVE strategy identity changed during freeze")
+            factors = [
+                item
+                for item in self.research.factor_studies(DataMode.LIVE)  # type: ignore[attr-defined]
+                if item.get("snapshot_id") == snapshot.id
+            ]
+            portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
+            trading_reports = (
+                self.trading_reports()
+                if include_trading_reports and self.trading_reports is not None
+                else []
+            )
+            exact_frame = getattr(self.data, "read_frame_for_snapshot", None)
+            if callable(exact_frame):
+                frame = exact_frame("bars", snapshot.id, DataMode.LIVE).copy()
+                market = exact_frame("market", snapshot.id, DataMode.LIVE).copy()
+            else:
+                frame = self.data.read_frame("bars", DataMode.LIVE).copy()  # type: ignore[attr-defined]
+                market = self.data.read_frame("market", DataMode.LIVE).copy()  # type: ignore[attr-defined]
 
         frame["ticker"] = frame["ticker"].astype(str).str.upper()
         screening_symbols = {
@@ -281,7 +392,16 @@ class NorthstarResearchContextExporter:
         assets: list[dict[str, str]] = []
         file_records: list[dict[str, object]] = []
         if self.database is not None:
-            news_evidence = build_frozen_news_evidence(self.database, symbols)
+            calendar = xcals.get_calendar("XNYS")
+            previous = calendar.previous_session(pd.Timestamp(common_sessions[0]))
+            news_evidence = build_frozen_news_evidence(
+                self.database,
+                symbols,
+                first_available_at=calendar.session_close(previous).to_pydatetime(),
+                last_available_at=calendar.session_close(
+                    pd.Timestamp(common_sessions[-1])
+                ).to_pydatetime(),
+            )
             news_path = context_root / "news-evidence.json"
             _write_json(news_path, news_evidence)
             file_records.append(

@@ -164,6 +164,9 @@ class DataService:
         snapshot = self.active_snapshot(mode)
         return self.store.manifest_for(mode, snapshot.id)
 
+    def manifest_for_snapshot(self, snapshot_id: str, mode: DataMode) -> dict[str, Any]:
+        return self.store.manifest_for(mode, snapshot_id)
+
     def read_frame(self, name: str, mode: DataMode) -> pd.DataFrame:
         try:
             snapshot = self.active_snapshot(mode)
@@ -185,6 +188,10 @@ class DataService:
                 ) from None
             raise KeyError(name) from None
         manifest = self.store.manifest_for(mode, snapshot.id)
+        return self.store.read_frame(manifest, name)
+
+    def read_frame_for_snapshot(self, name: str, snapshot_id: str, mode: DataMode) -> pd.DataFrame:
+        manifest = self.store.manifest_for(mode, snapshot_id)
         return self.store.read_frame(manifest, name)
 
     def status(self, mode: DataMode | None = None) -> dict[str, Any]:
