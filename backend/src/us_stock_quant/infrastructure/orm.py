@@ -151,6 +151,9 @@ class ScreeningORM(Base):
     mode: Mapped[str] = mapped_column(String(8))
     session: Mapped[date] = mapped_column(Date)
     strategy: Mapped[str] = mapped_column(String(80))
+    strategy_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+    )
     payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
     idempotency_key: Mapped[str] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -367,6 +370,9 @@ class BacktestORM(Base):
     snapshot_id: Mapped[str] = mapped_column(ForeignKey("data_snapshots.id"))
     mode: Mapped[str] = mapped_column(String(8))
     strategy: Mapped[str] = mapped_column(String(80))
+    strategy_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+    )
     parameters_json: Mapped[dict[str, Any]] = mapped_column(JSON)
     metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON)
     checksum: Mapped[str] = mapped_column(String(64), unique=True)
@@ -419,6 +425,295 @@ class StrategyEvidenceORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class FactorVersionORM(Base):
+    __tablename__ = "factor_versions"
+    __table_args__ = (
+        CheckConstraint(
+            "expected_direction IN (-1, 1)",
+            name="ck_factor_version_direction",
+        ),
+        CheckConstraint(
+            "primary_horizon IN (1, 5, 20, 60)",
+            name="ck_factor_version_horizon",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120))
+    family: Mapped[str] = mapped_column(String(80), index=True)
+    source_dependencies_json: Mapped[list[str]] = mapped_column(JSON)
+    expression_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    observation_policy_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    expected_direction: Mapped[int] = mapped_column(Integer)
+    primary_horizon: Mapped[int] = mapped_column(Integer)
+    code_checksum: Mapped[str] = mapped_column(String(64))
+    parent_factor_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("factor_versions.id", ondelete="RESTRICT"), nullable=True
+    )
+    created_by_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class FactorEvaluationORM(Base):
+    __tablename__ = "factor_evaluations"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_factor_evaluation_checksum"),
+        CheckConstraint(
+            "verdict IN ('blocked', 'failed', 'limited', 'qualified')",
+            name="ck_factor_evaluation_verdict",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    factor_version_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_versions.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    data_manifest_checksum: Mapped[str] = mapped_column(String(64))
+    judge_policy_version: Mapped[str] = mapped_column(String(64))
+    metrics_json: Mapped[dict[str, float | int | None]] = mapped_column(JSON)
+    gates_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    artifacts_manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    verdict: Mapped[str] = mapped_column(String(16), index=True)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class StrategyVersionORM(Base):
+    __tablename__ = "strategy_versions"
+    __table_args__ = (
+        UniqueConstraint("content_checksum", name="uq_strategy_version_content_checksum"),
+        CheckConstraint(
+            "target_size >= 5 AND target_size <= 40",
+            name="ck_strategy_version_target_size",
+        ),
+        CheckConstraint(
+            "rebalance_rule IN ('weekly', 'biweekly', 'monthly')",
+            name="ck_strategy_version_rebalance_rule",
+        ),
+        CheckConstraint(
+            "hard_risk_policy_id = 'northstar-hard-risk-v1'",
+            name="ck_strategy_version_hard_risk",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parent_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+    )
+    target_size: Mapped[int] = mapped_column(Integer)
+    rebalance_rule: Mapped[str] = mapped_column(String(16))
+    hard_risk_policy_id: Mapped[str] = mapped_column(String(64))
+    created_by_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), nullable=True
+    )
+    content_checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class StrategyVersionFactorORM(Base):
+    __tablename__ = "strategy_version_factors"
+    __table_args__ = (
+        UniqueConstraint(
+            "strategy_version_id",
+            "factor_version_id",
+            name="uq_strategy_version_factor",
+        ),
+        CheckConstraint(
+            "weight > 0 AND weight <= 1",
+            name="ck_strategy_factor_weight",
+        ),
+        CheckConstraint(
+            "direction IN (-1, 1)",
+            name="ck_strategy_factor_direction",
+        ),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    factor_version_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_versions.id", ondelete="RESTRICT"), index=True
+    )
+    weight: Mapped[float] = mapped_column(Float)
+    direction: Mapped[int] = mapped_column(Integer)
+    transform_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    missing_policy_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class BacktestScenarioORM(Base):
+    __tablename__ = "backtest_scenarios"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_backtest_scenario_checksum"),
+        CheckConstraint(
+            "protocol IN ('exploration', 'promotion')",
+            name="ck_backtest_scenario_protocol",
+        ),
+        CheckConstraint(
+            "start_session <= end_session",
+            name="ck_backtest_scenario_sessions",
+        ),
+        CheckConstraint("delay_sessions >= 0", name="ck_backtest_scenario_delay"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    backtest_id: Mapped[str] = mapped_column(
+        ForeignKey("backtests.id", ondelete="RESTRICT"), index=True
+    )
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    protocol: Mapped[str] = mapped_column(String(16))
+    scenario: Mapped[str] = mapped_column(String(64))
+    execution_protocol_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    start_session: Mapped[date] = mapped_column(Date)
+    end_session: Mapped[date] = mapped_column(Date)
+    folds_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    costs_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    delay_sessions: Mapped[int] = mapped_column(Integer)
+    capacity_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    metrics_json: Mapped[dict[str, float | int | None]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class BacktestRejectionORM(Base):
+    __tablename__ = "backtest_rejections"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('buy', 'sell')",
+            name="ck_backtest_rejection_action",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scenario_id: Mapped[str] = mapped_column(
+        ForeignKey("backtest_scenarios.id", ondelete="RESTRICT"), index=True
+    )
+    signal_session: Mapped[date] = mapped_column(Date)
+    execution_session: Mapped[date] = mapped_column(Date)
+    ticker: Mapped[str] = mapped_column(String(16))
+    action: Mapped[str] = mapped_column(String(8))
+    requested_shares: Mapped[float] = mapped_column(Float)
+    reason_code: Mapped[str] = mapped_column(String(64))
+    details_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class StrategyVersionEventORM(Base):
+    __tablename__ = "strategy_version_events"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_strategy_version_event_idempotency"),
+        CheckConstraint("mode = 'live'", name="ck_strategy_version_event_live"),
+        CheckConstraint(
+            "event_type IN ('created', 'validation_started', 'validation_failed', "
+            "'shadow_started', 'paper_ready', 'activation_requested', 'activated', "
+            "'superseded', 'rejected', 'rollback_requested', 'reactivated')",
+            name="ck_strategy_version_event_type",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    mode: Mapped[str] = mapped_column(String(8), default="live")
+    event_type: Mapped[str] = mapped_column(String(32), index=True)
+    actor_type: Mapped[str] = mapped_column(String(16))
+    actor_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class StrategyActivationORM(Base):
+    __tablename__ = "strategy_activations"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_strategy_activation_idempotency"),
+        CheckConstraint("mode = 'live'", name="ck_strategy_activation_live"),
+        CheckConstraint(
+            "state IN ('pending', 'activated', 'failed', 'cancelled', 'superseded')",
+            name="ck_strategy_activation_state",
+        ),
+        Index(
+            "uq_strategy_activation_pending_mode",
+            "mode",
+            unique=True,
+            sqlite_where=text("state = 'pending'"),
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    mode: Mapped[str] = mapped_column(String(8), default="live")
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    replaced_strategy_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+    )
+    request_event_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_version_events.id", ondelete="RESTRICT"), nullable=True
+    )
+    approved_by: Mapped[str] = mapped_column(String(128))
+    approved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    evidence_checksum: Mapped[str] = mapped_column(String(64))
+    effective_snapshot_id: Mapped[str | None] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), nullable=True
+    )
+    effective_signal_batch_id: Mapped[str | None] = mapped_column(
+        ForeignKey("signal_batches.id", ondelete="RESTRICT"), nullable=True
+    )
+    rollback_of_activation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_activations.id", ondelete="RESTRICT"), nullable=True
+    )
+    state: Mapped[str] = mapped_column(String(16), index=True)
+    warnings_json: Mapped[list[str]] = mapped_column(JSON)
+    note: Mapped[str] = mapped_column(String(2000))
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    safe_error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ActiveStrategyORM(Base):
+    __tablename__ = "active_strategy"
+    __table_args__ = (
+        CheckConstraint("mode = 'live'", name="ck_active_strategy_live"),
+        CheckConstraint("lock_version >= 1", name="ck_active_strategy_lock_version"),
+    )
+    mode: Mapped[str] = mapped_column(String(8), primary_key=True)
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT")
+    )
+    activation_event_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_version_events.id", ondelete="RESTRICT")
+    )
+    lock_version: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TodayDecisionORM(Base):
+    __tablename__ = "today_decisions"
+    __table_args__ = (
+        UniqueConstraint(
+            "snapshot_id",
+            "strategy_version_id",
+            name="uq_today_decision_identity",
+        ),
+        UniqueConstraint("checksum", name="uq_today_decision_checksum"),
+        CheckConstraint("mode = 'live'", name="ck_today_decision_live"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    mode: Mapped[str] = mapped_column(String(8), default="live")
+    session: Mapped[date] = mapped_column(Date)
+    decision_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class FactorStudyORM(Base):
     __tablename__ = "factor_studies"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -457,6 +752,9 @@ class SignalBatchORM(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     batch_key: Mapped[str] = mapped_column(String(64))
     strategy: Mapped[str] = mapped_column(String(80))
+    strategy_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+    )
     session: Mapped[date] = mapped_column(Date)
     snapshot_id: Mapped[str] = mapped_column(ForeignKey("data_snapshots.id"))
     mode: Mapped[str] = mapped_column(String(8))

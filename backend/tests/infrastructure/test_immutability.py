@@ -2,9 +2,11 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from alembic.config import Config
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.exc import IntegrityError
 
+from alembic import command
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.news import NewsRunPhase, NewsRunStatus
 from us_stock_quant.domain.signals import ExperimentManifest
@@ -24,6 +26,8 @@ from us_stock_quant.infrastructure.repositories import (
     MarketAlertRepository,
     UnitOfWork,
 )
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_experiment_and_signal_tables_reject_update_and_delete(tmp_path: Path) -> None:
@@ -299,3 +303,25 @@ def test_news_cursors_allow_only_operational_progress_updates(tmp_path: Path) ->
         )
     with database.engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
         connection.execute(text("DELETE FROM news_provider_cursors WHERE provider='sec'"))
+
+
+def test_seeded_factor_and_strategy_versions_reject_update_and_delete(tmp_path: Path) -> None:
+    path = tmp_path / "factor-research.sqlite3"
+    config = Config(str(BACKEND_ROOT / "alembic.ini"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{path.resolve()}")
+    command.upgrade(config, "head")
+    engine = create_engine(f"sqlite:///{path.resolve()}", future=True)
+
+    @event.listens_for(engine, "connect")
+    def _enable_foreign_keys(dbapi_connection, _connection_record) -> None:  # type: ignore[no-untyped-def]
+        dbapi_connection.execute("PRAGMA foreign_keys=ON")
+
+    for statement in (
+        "UPDATE factor_versions SET name='changed'",
+        "DELETE FROM factor_versions",
+        "UPDATE strategy_versions SET target_size=10",
+        "DELETE FROM strategy_versions",
+    ):
+        with engine.begin() as connection, pytest.raises(IntegrityError, match="immutable"):
+            connection.execute(text(statement))
+    engine.dispose()
