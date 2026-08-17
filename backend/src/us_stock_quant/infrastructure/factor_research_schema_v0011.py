@@ -649,13 +649,23 @@ def _activation_event_payload_trigger_sql() -> str:
               WHEN json_type(NEW.payload_json) != 'object'
                 OR json_type(NEW.payload_json, '$.activation_id') != 'text'
                 OR trim(json_extract(NEW.payload_json, '$.activation_id')) = ''
-                OR (SELECT COUNT(*) FROM json_each(NEW.payload_json)) != 1
+                OR json_type(NEW.payload_json, '$.effective_snapshot_id') IS NULL
+                OR json_type(NEW.payload_json, '$.effective_snapshot_id')
+                    NOT IN ('text', 'null')
+                OR json_type(NEW.payload_json, '$.effective_signal_batch_id') IS NULL
+                OR json_type(NEW.payload_json, '$.effective_signal_batch_id')
+                    NOT IN ('text', 'null')
+                OR (SELECT COUNT(*) FROM json_each(NEW.payload_json)) != 3
                 THEN 1
               ELSE NOT EXISTS (
                   SELECT 1 FROM strategy_activations AS activation
                   WHERE activation.id = json_extract(NEW.payload_json, '$.activation_id')
                     AND activation.strategy_version_id = NEW.strategy_version_id
                     AND activation.state = 'activated'
+                    AND json_extract(NEW.payload_json, '$.effective_snapshot_id')
+                        IS activation.effective_snapshot_id
+                    AND json_extract(NEW.payload_json, '$.effective_signal_batch_id')
+                        IS activation.effective_signal_batch_id
                     AND (
                         (NEW.event_type = 'activated'
                             AND activation.rollback_of_activation_id IS NULL)
@@ -674,6 +684,21 @@ def _activation_event_payload_trigger_sql() -> str:
 
 
 def _active_strategy_consistency_trigger_sql(operation: str) -> str:
+    update_requirements = ""
+    if operation == "UPDATE":
+        update_requirements = """
+              AND NEW.activation_event_id != OLD.activation_event_id
+              AND activation.id != json_extract(
+                  (SELECT payload_json FROM strategy_version_events
+                   WHERE id = OLD.activation_event_id), '$.activation_id'
+              )
+              AND activation.replaced_strategy_version_id = OLD.strategy_version_id
+              AND julianday(event.created_at) > julianday(
+                  (SELECT created_at FROM strategy_version_events
+                   WHERE id = OLD.activation_event_id)
+              )
+              AND NEW.lock_version = OLD.lock_version + 1
+        """
     return f"""
         CREATE TRIGGER trg_active_strategy_{operation.lower()}_consistency
         BEFORE {operation} ON active_strategy
@@ -684,6 +709,18 @@ def _active_strategy_consistency_trigger_sql(operation: str) -> str:
             WHERE event.id = NEW.activation_event_id
               AND event.strategy_version_id = NEW.strategy_version_id
               AND event.event_type IN ('activated', 'reactivated')
+              AND json_valid(event.payload_json) = 1
+              AND json_type(event.payload_json) = 'object'
+              AND json_type(event.payload_json, '$.activation_id') = 'text'
+              AND json_type(event.payload_json, '$.effective_snapshot_id')
+                  IN ('text', 'null')
+              AND json_type(event.payload_json, '$.effective_signal_batch_id')
+                  IN ('text', 'null')
+              AND (SELECT COUNT(*) FROM json_each(event.payload_json)) = 3
+              AND json_extract(event.payload_json, '$.effective_snapshot_id')
+                  IS activation.effective_snapshot_id
+              AND json_extract(event.payload_json, '$.effective_signal_batch_id')
+                  IS activation.effective_signal_batch_id
               AND activation.strategy_version_id = NEW.strategy_version_id
               AND activation.state = 'activated'
               AND (
@@ -692,6 +729,7 @@ def _active_strategy_consistency_trigger_sql(operation: str) -> str:
                   OR (event.event_type = 'reactivated'
                       AND activation.rollback_of_activation_id IS NOT NULL)
               )
+              {update_requirements}
         )
         BEGIN
             SELECT RAISE(ABORT, 'active strategy requires a matching activated activation');
@@ -1171,7 +1209,7 @@ def _baseline_is_canonical(bind: sa.Connection) -> bool:
             "event_type": "created",
             "actor_type": "system",
             "actor_id": None,
-            "payload_json": {"bootstrap": True},
+            "payload_json": {},
             "idempotency_key": "bootstrap-price-baseline-v2-created",
             "created_at": seeded_at,
         },
@@ -1182,7 +1220,11 @@ def _baseline_is_canonical(bind: sa.Connection) -> bool:
             "event_type": "activated",
             "actor_type": "system",
             "actor_id": None,
-            "payload_json": {"activation_id": BOOTSTRAP_ACTIVATION_ID},
+            "payload_json": {
+                "activation_id": BOOTSTRAP_ACTIVATION_ID,
+                "effective_snapshot_id": None,
+                "effective_signal_batch_id": None,
+            },
             "idempotency_key": "bootstrap-price-baseline-v2-activated",
             "created_at": activated_at,
         },
@@ -1233,8 +1275,16 @@ def _baseline_is_canonical(bind: sa.Connection) -> bool:
             "AND json_type(event.payload_json)='object' "
             "AND json_type(event.payload_json,'$.activation_id')='text' "
             "AND trim(json_extract(event.payload_json,'$.activation_id')) != '' "
-            "AND (SELECT COUNT(*) FROM json_each(event.payload_json))=1 "
+            "AND json_type(event.payload_json,'$.effective_snapshot_id') "
+            "IN ('text','null') "
+            "AND json_type(event.payload_json,'$.effective_signal_batch_id') "
+            "IN ('text','null') "
+            "AND (SELECT COUNT(*) FROM json_each(event.payload_json))=3 "
             "AND activation.strategy_version_id=active.strategy_version_id "
+            "AND json_extract(event.payload_json,'$.effective_snapshot_id') "
+            "IS activation.effective_snapshot_id "
+            "AND json_extract(event.payload_json,'$.effective_signal_batch_id') "
+            "IS activation.effective_signal_batch_id "
             "AND activation.state='activated' AND active.lock_version >= 1 "
             "AND ((event.event_type='activated' "
             "AND activation.rollback_of_activation_id IS NULL) "
@@ -1357,7 +1407,7 @@ def _seed_baseline(bind: sa.Connection) -> None:
                 "event_type": "created",
                 "actor_type": "system",
                 "actor_id": None,
-                "payload_json": {"bootstrap": True},
+                "payload_json": {},
                 "idempotency_key": "bootstrap-price-baseline-v2-created",
                 "created_at": SEEDED_AT,
             },
@@ -1368,7 +1418,11 @@ def _seed_baseline(bind: sa.Connection) -> None:
                 "event_type": "activated",
                 "actor_type": "system",
                 "actor_id": None,
-                "payload_json": {"activation_id": BOOTSTRAP_ACTIVATION_ID},
+                "payload_json": {
+                    "activation_id": BOOTSTRAP_ACTIVATION_ID,
+                    "effective_snapshot_id": None,
+                    "effective_signal_batch_id": None,
+                },
                 "idempotency_key": "bootstrap-price-baseline-v2-activated",
                 "created_at": ACTIVATED_AT,
             },

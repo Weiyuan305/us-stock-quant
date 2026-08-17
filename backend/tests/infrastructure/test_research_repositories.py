@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
 import dataclasses
+import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -12,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
+    FACTOR_GATE_REGISTRY_V1,
     FACTOR_PROMOTION_V1,
     FactorEvaluation,
     FactorGate,
@@ -23,6 +27,7 @@ from us_stock_quant.domain.research_protocol import (
     canonical_strategy_content_checksum,
     canonical_strategy_id,
 )
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     ACTIVATED_EVENT_ID,
@@ -33,6 +38,7 @@ from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
 from us_stock_quant.infrastructure.orm import (
     BacktestORM,
     DataSnapshotORM,
+    FactorEvaluationORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
 )
@@ -44,6 +50,7 @@ from us_stock_quant.infrastructure.research_repositories import (
     FactorVersionRecord,
     ImmutableRecordConflictError,
     ResearchUnitOfWork,
+    ResearchUnitOfWorkLifecycleError,
     StrategyActivationRecord,
     StrategyVersionEventRecord,
     StrategyVersionFactorRecord,
@@ -132,6 +139,24 @@ def _strategy_parts(
     return version, factors
 
 
+def _qualified_evidence() -> tuple[dict[str, float | int], tuple[FactorGate, ...]]:
+    metrics: dict[str, float | int] = {}
+    gates: list[FactorGate] = []
+    for definition in FACTOR_GATE_REGISTRY_V1:
+        metrics[definition.code] = definition.threshold
+        gates.append(
+            FactorGate(
+                definition.code,
+                "passed",
+                definition.threshold,
+                definition.threshold,
+                definition.hard,
+                definition.reason,
+            )
+        )
+    return metrics, tuple(gates)
+
+
 def _add_live_backtest(
     database: Database,
     *,
@@ -175,22 +200,74 @@ def _scenario_record(
     scenario_id: str = "scenario-1",
     backtest_id: str = "backtest-1",
     strategy_version_id: str = BASELINE_ID,
+    scenario: str = "base_open",
 ) -> BacktestScenarioRecord:
+    execution_name, cost_bps, delay_sessions = {
+        "base_open": ("next_open", 15.0, 0),
+        "cost_30": ("next_open", 30.0, 0),
+        "cost_50": ("next_open", 50.0, 0),
+        "next_vwap": ("next_vwap", 15.0, 0),
+        "delay_one_session": ("delayed_open", 15.0, 1),
+    }[scenario]
+    execution = {"execution": execution_name, "whole_shares": True}
+    folds = (
+        {
+            "id": "full",
+            "kind": "full",
+            "start_session": "2021-01-04",
+            "end_session": "2026-08-14",
+            "coverage": 0.9,
+        },
+    )
+    costs = {"cost_bps": cost_bps}
+    capacity = {"maximum_adv_participation": 0.05}
+    metrics = {
+        "holdout_sharpe": 0.8,
+        "holdout_sharpe_gain": 0.2,
+        "holdout_net_return_gain": 0.03,
+        "drawdown_degradation": 0.01,
+        "better_fold_ratio": 0.8,
+        "cost_30bps_ir": 0.1,
+        "stress_holdout_return": 0.01,
+        "delayed_excess_return": 0.01,
+        "breakeven_cost_multiple": 2.5,
+        "maximum_adv_participation": 0.04,
+        "portfolio_valid": 1,
+        "deflated_sharpe_probability": 0.96,
+    }
+    start_session = date(2021, 1, 4)
+    end_session = date(2026, 8, 14)
+    checksum = canonical_checksum(
+        {
+            "backtest_id": backtest_id,
+            "strategy_version_id": strategy_version_id,
+            "protocol": "promotion",
+            "scenario": scenario,
+            "execution_protocol_json": execution,
+            "start_session": start_session,
+            "end_session": end_session,
+            "folds_json": folds,
+            "costs_json": costs,
+            "delay_sessions": delay_sessions,
+            "capacity_json": capacity,
+            "metrics_json": metrics,
+        }
+    )
     return BacktestScenarioRecord(
         id=scenario_id,
         backtest_id=backtest_id,
         strategy_version_id=strategy_version_id,
         protocol="promotion",
-        scenario="base-cost",
-        execution_protocol_json={"execution": "next_session_open", "whole_shares": True},
-        start_session=date(2021, 1, 4),
-        end_session=date(2026, 8, 14),
-        folds_json=({"id": "fold-1", "coverage": 0.9},),
-        costs_json={"commission_bps": 15.0},
-        delay_sessions=1,
-        capacity_json={"maximum_adv_participation": 0.05},
-        metrics_json={"sharpe": 0.8, "missing_metric": None},
-        checksum=SHA_A,
+        scenario=scenario,
+        execution_protocol_json=execution,
+        start_session=start_session,
+        end_session=end_session,
+        folds_json=folds,
+        costs_json=costs,
+        delay_sessions=delay_sessions,
+        capacity_json=capacity,
+        metrics_json=metrics,
+        checksum=checksum,
         created_at=NOW,
     )
 
@@ -204,8 +281,11 @@ def _rejection_record(*, rejection_id: str, ticker: str, offset: int) -> Backtes
         ticker=ticker,
         action="buy",
         requested_shares=10.0,
-        reason_code="capacity_exceeded",
-        details_json={"adv_participation": 0.06},
+        reason_code="adv_participation_exceeded",
+        details_json={
+            "maximum_adv_participation": 0.05,
+            "requested_adv_participation": 0.06,
+        },
         created_at=NOW + timedelta(seconds=offset),
     )
 
@@ -218,7 +298,7 @@ def _event_record(*, event_id: str = "event-candidate-created") -> StrategyVersi
         event_type="activation_requested",
         actor_type="system",
         actor_id=None,
-        payload_json={"source": "repository-test"},
+        payload_json={},
         idempotency_key=f"key-{event_id}",
         created_at=NOW,
     )
@@ -248,14 +328,22 @@ def _activation_record(*, activation_id: str = "activation-pending") -> Strategy
 
 
 def _decision_record(*, decision_id: str = "decision-1") -> TodayDecisionRecord:
+    decision = {"actions": [], "manual_execution": True}
     return TodayDecisionRecord(
         id=decision_id,
         snapshot_id="snapshot-decision",
         strategy_version_id=BASELINE_ID,
         mode=DataMode.LIVE,
         session=date(2026, 8, 17),
-        decision_json={"actions": [], "manual_execution": True},
-        checksum=SHA_B,
+        decision_json=decision,
+        checksum=canonical_checksum(
+            {
+                "snapshot_id": "snapshot-decision",
+                "strategy_version_id": BASELINE_ID,
+                "session": date(2026, 8, 17),
+                "decision_json": decision,
+            }
+        ),
         created_at=NOW,
     )
 
@@ -337,15 +425,15 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
 ) -> None:
     _add_research_contexts(database)
     version = _factor_record()
-    gate = FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated.")
+    metrics, gates = _qualified_evidence()
     first = FactorEvaluation.create(
         id="evaluation-1",
         factor_version_id=version.id,
         context_snapshot_id="context-1",
         data_manifest_checksum=SHA_A,
         judge_policy_version=FACTOR_PROMOTION_V1.version,
-        metrics={"rank_ic": 0.03},
-        gates=(gate,),
+        metrics=metrics,
+        gates=gates,
         artifacts={"report": "artifacts/report.json"},
         verdict="qualified",
         created_at=NOW,
@@ -356,8 +444,8 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
         context_snapshot_id="context-2",
         data_manifest_checksum=SHA_B,
         judge_policy_version=FACTOR_PROMOTION_V1.version,
-        metrics={"rank_ic": 0.04},
-        gates=(gate,),
+        metrics=metrics,
+        gates=gates,
         artifacts={"report": "artifacts/report-2.json"},
         verdict="qualified",
         created_at=NOW + timedelta(seconds=1),
@@ -378,6 +466,33 @@ def test_factor_versions_and_evaluations_round_trip_with_ordered_children(
     assert tuple(item.id for item in detail.evaluations) == ("evaluation-1", "evaluation-2")
     assert isinstance(detail.version.expression_json, MappingProxyType)
     assert isinstance(detail.evaluations[0].metrics_json, MappingProxyType)
+
+
+def test_factor_evaluation_read_revalidates_hostile_orm_json(database: Database) -> None:
+    _add_research_contexts(database)
+    version = _factor_record()
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(version)
+        unit.commit()
+    with database.session_factory() as session:
+        session.add(
+            FactorEvaluationORM(
+                id="hostile-evaluation",
+                factor_version_id=version.id,
+                context_snapshot_id="context-1",
+                data_manifest_checksum=SHA_A,
+                judge_policy_version=FACTOR_PROMOTION_V1.version,
+                metrics_json={"agent_metric": 1.0},
+                gates_json=[],
+                artifacts_manifest_json={},
+                verdict="qualified",
+                checksum=SHA_B,
+                created_at=NOW,
+            )
+        )
+        session.commit()
+    with ResearchUnitOfWork(database) as unit, pytest.raises(ValueError, match="metrics"):
+        unit.factors.get_evaluation("hostile-evaluation")
 
 
 def test_strategy_version_round_trip_orders_factors_and_accepts_only_exact_baseline_alias(
@@ -504,22 +619,13 @@ def test_content_writes_are_idempotent_and_same_id_different_content_conflicts(
     conflicts = (
         lambda unit: unit.factors.add_version(dataclasses.replace(factor, code_checksum=SHA_B)),
         lambda unit: unit.strategies.add_version(
-            dataclasses.replace(strategy, created_at=NOW + timedelta(seconds=1)), links
-        ),
-        lambda unit: unit.strategies.add_version(
             strategy, (dataclasses.replace(links[0], direction=-1),)
         ),
-        lambda unit: unit.backtests.add_scenario(
-            dataclasses.replace(scenario, scenario="stress-cost")
-        ),
         lambda unit: unit.activations.add_event(
-            dataclasses.replace(event_record, payload_json={"source": "different"})
+            dataclasses.replace(event_record, actor_type="user")
         ),
         lambda unit: unit.activations.add_activation(
             dataclasses.replace(activation, note="Different immutable note.")
-        ),
-        lambda unit: unit.today_decisions.add(
-            dataclasses.replace(decision, decision_json={"actions": ["AAPL"]})
         ),
     )
     for operation in conflicts:
@@ -677,28 +783,21 @@ def test_unit_of_work_does_not_autocommit_and_rolls_back_late_failure(
 
 def test_active_pointer_cas_returns_false_only_for_lock_mismatch(database: Database) -> None:
     with ResearchUnitOfWork(database, clock=lambda: NOW) as unit:
-        first = unit.activations.compare_and_set_active(
+        stale = unit.activations.compare_and_set_active(
             DataMode.LIVE,
-            expected_version=1,
-            strategy_version_id=BASELINE_ID,
-            event_id=ACTIVATED_EVENT_ID,
-        )
-        second = unit.activations.compare_and_set_active(
-            DataMode.LIVE,
-            expected_version=1,
+            expected_version=2,
             strategy_version_id="invalid-but-not-evaluated",
             event_id="invalid-but-not-evaluated",
         )
         unit.commit()
-    assert first is True
-    assert second is False
+    assert stale is False
     with ResearchUnitOfWork(database) as unit:
         assert unit.activations.get_active(DataMode.LIVE) == ActiveStrategyRecord(
             mode=DataMode.LIVE,
             strategy_version_id=BASELINE_ID,
             activation_event_id=ACTIVATED_EVENT_ID,
-            lock_version=2,
-            updated_at=NOW,
+            lock_version=1,
+            updated_at=datetime(2026, 8, 17, 0, 0, 1, tzinfo=UTC),
         )
 
 
@@ -753,3 +852,253 @@ def test_uow_propagates_context_exception_and_rolls_back(database: Database) -> 
             raise RuntimeError("late failure")
     with ResearchUnitOfWork(database) as unit:
         assert unit.factors.get_version(record.id) is None
+
+
+def test_promotion_scenario_uses_fixed_registry_strict_evidence_and_canonical_checksum() -> None:
+    record = _scenario_record()
+    assert record.scenario == "base_open"
+    for changes, message in (
+        ({"scenario": "agent_scenario"}, "scenario"),
+        (
+            {
+                "execution_protocol_json": {
+                    "execution": "next_open",
+                    "whole_shares": True,
+                    "order_type": "market",
+                }
+            },
+            "schema",
+        ),
+        ({"costs_json": {"cost_bps": 1.0}}, "cost"),
+        ({"delay_sessions": 1}, "delay"),
+        ({"capacity_json": {"maximum_adv_participation": 0.9}}, "capacity"),
+        ({"folds_json": ({**dict(record.folds_json[0]), "raw": "provider"},)}, "fold"),
+        ({"metrics_json": {**dict(record.metrics_json), "raw_order": 1}}, "metric"),
+        (
+            {
+                "metrics_json": {
+                    **dict(record.metrics_json),
+                    "breakeven_cost_multiple": 1_000_000.0,
+                }
+            },
+            "bounds",
+        ),
+        ({"checksum": SHA_A}, "checksum"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            dataclasses.replace(record, **changes)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "execution", "cost_bps", "delay_sessions"),
+    [
+        ("base_open", "next_open", 15.0, 0),
+        ("cost_30", "next_open", 30.0, 0),
+        ("cost_50", "next_open", 50.0, 0),
+        ("next_vwap", "next_vwap", 15.0, 0),
+        ("delay_one_session", "delayed_open", 15.0, 1),
+    ],
+)
+def test_each_promotion_scenario_has_one_fixed_execution_contract(
+    scenario: str, execution: str, cost_bps: float, delay_sessions: int
+) -> None:
+    record = _scenario_record(scenario=scenario)
+    assert record.execution_protocol_json == {"execution": execution, "whole_shares": True}
+    assert record.costs_json == {"cost_bps": cost_bps}
+    assert record.delay_sessions == delay_sessions
+    assert record.capacity_json == {"maximum_adv_participation": 0.05}
+
+
+def test_scenario_checksum_uses_normalized_numeric_payload() -> None:
+    record = _scenario_record()
+    normalized = dataclasses.replace(
+        record,
+        costs_json={"cost_bps": 15},
+        capacity_json={"maximum_adv_participation": 0.050},
+    )
+    assert normalized.checksum == record.checksum
+    assert normalized.costs_json == {"cost_bps": 15.0}
+
+
+def test_today_decision_requires_manual_safe_actions_and_canonical_checksum() -> None:
+    record = _decision_record()
+    safe_action = {
+        "ticker": "AAPL",
+        "action": "review",
+        "rank": 1,
+        "score": 0.8,
+        "current_holding": True,
+        "target_weight": 0.05,
+        "reason_code": "holding_review",
+    }
+    payload = {"actions": [safe_action], "manual_execution": True}
+    valid = dataclasses.replace(
+        record,
+        decision_json=payload,
+        checksum=canonical_checksum(
+            {
+                "snapshot_id": record.snapshot_id,
+                "strategy_version_id": record.strategy_version_id,
+                "session": record.session,
+                "decision_json": payload,
+            }
+        ),
+    )
+    assert valid.decision_json["manual_execution"] is True
+    for payload in (
+        {"actions": [], "manual_execution": False},
+        {"actions": [], "manual_execution": True, "orders": []},
+        {"actions": [{**safe_action, "provider_payload": {}}], "manual_execution": True},
+        {"actions": [{**safe_action, "credentials": "secret"}], "manual_execution": True},
+    ):
+        with pytest.raises(ValueError, match="decision|action|manual"):
+            dataclasses.replace(record, decision_json=payload)
+    with pytest.raises(ValueError, match="checksum"):
+        dataclasses.replace(record, checksum=SHA_A)
+
+
+@pytest.mark.parametrize(
+    ("event_type", "payload"),
+    [
+        ("created", {"raw": "exception"}),
+        ("activation_requested", {"source": "agent"}),
+        ("validation_failed", {"exception": "provider traceback"}),
+        ("activated", {"activation_id": "a"}),
+        (
+            "activated",
+            {
+                "activation_id": "a",
+                "effective_snapshot_id": "snapshot-a",
+                "effective_signal_batch_id": "batch-a",
+                "extra": True,
+            },
+        ),
+    ],
+)
+def test_strategy_events_reject_arbitrary_or_incomplete_payloads(
+    event_type: str, payload: dict[str, object]
+) -> None:
+    with pytest.raises(ValueError, match="payload"):
+        dataclasses.replace(_event_record(), event_type=event_type, payload_json=payload)
+
+
+def test_backtest_rejection_uses_fixed_reason_details_without_raw_payload() -> None:
+    record = _rejection_record(rejection_id="reject-safe", ticker="AAPL", offset=0)
+    with pytest.raises(ValueError, match="reason"):
+        dataclasses.replace(record, reason_code="broker_rejected")
+    with pytest.raises(ValueError, match="details"):
+        dataclasses.replace(record, details_json={"raw_provider_response": "secret"})
+
+
+def test_content_idempotency_ignores_provenance_but_not_canonical_content(
+    database: Database,
+) -> None:
+    factor = _factor_record()
+    strategy, links = _strategy_parts(factor.id)
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(factor)
+        unit.strategies.add_version(strategy, links)
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        unit.factors.add_version(
+            dataclasses.replace(
+                factor, created_by_run_id="retry-run", created_at=NOW + timedelta(days=1)
+            )
+        )
+        unit.strategies.add_version(
+            dataclasses.replace(
+                strategy, created_by_run_id="retry-run", created_at=NOW + timedelta(days=1)
+            ),
+            links,
+        )
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        assert unit.factors.get_version(factor.id) == factor
+        assert unit.strategies.get_version(strategy.id) == strategy
+
+
+def test_event_and_activation_idempotency_keys_control_identity(database: Database) -> None:
+    event_record = _event_record()
+    activation = _activation_record()
+    with ResearchUnitOfWork(database) as unit:
+        unit.activations.add_event(event_record)
+        unit.activations.add_activation(activation)
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        unit.activations.add_event(
+            dataclasses.replace(
+                event_record, id="event-retry", created_at=NOW + timedelta(seconds=1)
+            )
+        )
+        unit.activations.add_activation(
+            dataclasses.replace(
+                activation, id="activation-retry", created_at=NOW + timedelta(seconds=1)
+            )
+        )
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        assert unit.activations.get_event(event_record.id) == event_record
+        assert unit.activations.get_event("event-retry") is None
+        assert unit.activations.get_activation(activation.id) == activation
+        assert unit.activations.get_activation("activation-retry") is None
+    with ResearchUnitOfWork(database) as unit:
+        with pytest.raises(ImmutableRecordConflictError):
+            unit.activations.add_event(
+                dataclasses.replace(event_record, id="event-conflict", actor_type="user")
+            )
+        with pytest.raises(ImmutableRecordConflictError):
+            unit.activations.add_activation(
+                dataclasses.replace(activation, id="activation-conflict", note="Different note.")
+            )
+
+
+def test_uow_invalidates_all_handles_on_exit_and_rejects_cross_thread_use(
+    database: Database,
+) -> None:
+    unit = ResearchUnitOfWork(database)
+    with unit:
+        factors = unit.factors
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            error = executor.submit(factors.get_version, MOMENTUM_FACTOR_ID).exception()
+        assert isinstance(error, ResearchUnitOfWorkLifecycleError)
+    with pytest.raises(ResearchUnitOfWorkLifecycleError, match="not active"):
+        factors.get_version(MOMENTUM_FACTOR_ID)
+    with pytest.raises(ResearchUnitOfWorkLifecycleError, match="not active"):
+        unit.commit()
+    with unit:
+        assert unit.factors.get_version(MOMENTUM_FACTOR_ID) is not None
+        with pytest.raises(ResearchUnitOfWorkLifecycleError, match="not active"):
+            factors.get_version(MOMENTUM_FACTOR_ID)
+
+
+def test_cursor_is_endpoint_bound_and_size_limited(database: Database) -> None:
+    factors = tuple(_factor_record(name=f"Cursor {index}") for index in range(3))
+    with ResearchUnitOfWork(database) as unit:
+        for factor in factors:
+            unit.factors.add_version(factor)
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        _, factor_cursor = unit.factors.list_factor_versions(2, None)
+        assert factor_cursor is not None
+        with pytest.raises(ValueError, match="cursor"):
+            unit.strategies.list_strategy_versions(2, factor_cursor)
+        with pytest.raises(ValueError, match="cursor"):
+            unit.factors.list_factor_versions(2, "a" * 513)
+        oversized_id_cursor = (
+            base64.urlsafe_b64encode(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "kind": "factor",
+                        "created_at": "2026-08-17T12:00:00Z",
+                        "id": "x" * 65,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            )
+            .decode()
+            .rstrip("=")
+        )
+        with pytest.raises(ValueError, match="cursor"):
+            unit.factors.list_factor_versions(2, oversized_id_cursor)

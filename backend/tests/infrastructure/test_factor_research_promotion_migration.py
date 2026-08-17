@@ -369,19 +369,21 @@ def _seed_strategy_event(
     strategy_id: str,
     event_type: str,
     payload_json: str = "{}",
+    created_at: str = "2026-08-17 03:00:00",
 ) -> None:
     connection.execute(
         text(
             "INSERT INTO strategy_version_events "
             "(id,strategy_version_id,mode,event_type,actor_type,actor_id,payload_json,"
             "idempotency_key,created_at) VALUES "
-            "(:id,:strategy,'live',:event_type,'user','reviewer',:payload,:id,'2026-08-17')"
+            "(:id,:strategy,'live',:event_type,'user','reviewer',:payload,:id,:created_at)"
         ),
         {
             "id": event_id,
             "strategy": strategy_id,
             "event_type": event_type,
             "payload": payload_json,
+            "created_at": created_at,
         },
     )
 
@@ -995,7 +997,7 @@ def test_activation_publication_orders_outcome_pointer_cas_and_today_atomically(
             event_id="activated-a",
             strategy_id="strategy-a",
             event_type="activated",
-            payload_json='{"activation_id":"pending-a"}',
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
         )
         pointer_update = connection.exec_driver_sql(
             "UPDATE active_strategy SET strategy_version_id='strategy-a',"
@@ -1188,6 +1190,7 @@ def test_pending_activation_can_publish_exact_live_snapshot_and_signal_once(tmp_
         "{}",
         '{"activation_id":""}',
         '{"activation_id":"pending-a","extra":true}',
+        '{"activation_id":"pending-a","effective_snapshot_id":"snapshot-wrong","effective_signal_batch_id":"batch-a"}',
         "[]",
         "{",
     ],
@@ -1234,7 +1237,7 @@ def test_activation_outcome_event_rejects_pending_cross_strategy_or_wrong_kind(
             event_id="outcome-a",
             strategy_id="strategy-b" if bad_link == "cross_strategy" else "strategy-a",
             event_type="reactivated" if bad_link == "wrong_event_type" else "activated",
-            payload_json='{"activation_id":"pending-a"}',
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
         )
     engine.dispose()
 
@@ -1249,6 +1252,19 @@ def test_rollback_outcome_event_requires_reactivated_after_publication(tmp_path:
             "UPDATE strategy_activations SET state='activated',"
             "effective_snapshot_id='snapshot-a',effective_signal_batch_id='batch-a',"
             "activated_at='2026-08-17 01:00:00' WHERE id='pending-a'"
+        )
+        _seed_strategy_event(
+            connection,
+            event_id="outcome-a",
+            strategy_id="strategy-a",
+            event_type="activated",
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
+            created_at="2026-08-17 02:00:00",
+        )
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET strategy_version_id='strategy-a',"
+            "activation_event_id='outcome-a',lock_version=2,"
+            "updated_at='2026-08-17 02:00:00' WHERE mode='live'"
         )
         _seed_strategy_event(
             connection,
@@ -1282,7 +1298,7 @@ def test_rollback_outcome_event_requires_reactivated_after_publication(tmp_path:
             event_id="wrong-rollback-outcome",
             strategy_id="strategy-price-baseline-v2",
             event_type="activated",
-            payload_json='{"activation_id":"rollback-a"}',
+            payload_json='{"activation_id":"rollback-a","effective_snapshot_id":"snapshot-rollback-a","effective_signal_batch_id":"batch-rollback-a"}',
         )
     with engine.begin() as connection:
         _seed_strategy_event(
@@ -1290,11 +1306,13 @@ def test_rollback_outcome_event_requires_reactivated_after_publication(tmp_path:
             event_id="rollback-outcome",
             strategy_id="strategy-price-baseline-v2",
             event_type="reactivated",
-            payload_json='{"activation_id":"rollback-a"}',
+            payload_json='{"activation_id":"rollback-a","effective_snapshot_id":"snapshot-rollback-a","effective_signal_batch_id":"batch-rollback-a"}',
+            created_at="2026-08-17 04:00:00",
         )
         connection.exec_driver_sql(
-            "UPDATE active_strategy SET activation_event_id='rollback-outcome',lock_version=2,"
-            "updated_at='2026-08-17 02:00:00' WHERE mode='live'"
+            "UPDATE active_strategy SET strategy_version_id='strategy-price-baseline-v2',"
+            "activation_event_id='rollback-outcome',lock_version=3,"
+            "updated_at='2026-08-17 04:00:00' WHERE mode='live'"
         )
     engine.dispose()
 
@@ -1314,7 +1332,7 @@ def test_active_pointer_requires_event_joined_to_matching_activated_activation(
             event_id="activated-a",
             strategy_id="strategy-a",
             event_type="activated",
-            payload_json='{"activation_id":"pending-a"}',
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
         )
     with engine.begin() as connection, pytest.raises(IntegrityError, match="activated activation"):
         connection.exec_driver_sql(
@@ -1341,7 +1359,7 @@ def test_active_pointer_remains_second_guard_for_wrong_outcome_event(tmp_path: P
             event_id="activated-a",
             strategy_id="strategy-a",
             event_type="activated",
-            payload_json='{"activation_id":"pending-a"}',
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
         )
         connection.exec_driver_sql(
             "DROP TRIGGER trg_strategy_version_events_insert_activation_payload"
@@ -1351,7 +1369,7 @@ def test_active_pointer_remains_second_guard_for_wrong_outcome_event(tmp_path: P
             event_id="reactivated-a",
             strategy_id="strategy-a",
             event_type="reactivated",
-            payload_json='{"activation_id":"pending-a"}',
+            payload_json='{"activation_id":"pending-a","effective_snapshot_id":"snapshot-a","effective_signal_batch_id":"batch-a"}',
         )
         _seed_strategy_event(
             connection,
@@ -1379,6 +1397,160 @@ def test_active_pointer_remains_second_guard_for_wrong_outcome_event(tmp_path: P
                 ),
                 {"event": event_id},
             )
+    engine.dispose()
+
+
+def test_active_pointer_cas_rejects_replay_skipped_predecessor_stale_and_ref_mismatch(
+    tmp_path: Path,
+) -> None:
+    engine = _upgrade(tmp_path / "active-pointer-cas-replay.sqlite3")
+
+    def activated_candidate(
+        connection: Connection,
+        suffix: str,
+        *,
+        replaced: str,
+        event_at: str,
+        payload_snapshot: str | None = None,
+    ) -> str:
+        _seed_candidate_strategy(connection, suffix)
+        _seed_strategy_event(
+            connection,
+            event_id=f"request-{suffix}",
+            strategy_id=f"strategy-{suffix}",
+            event_type="activation_requested",
+        )
+        _insert_pending_activation(
+            connection,
+            activation_id=f"pending-{suffix}",
+            strategy_id=f"strategy-{suffix}",
+            replaced_strategy_id=replaced,
+            request_event_id=f"request-{suffix}",
+            evidence_checksum=suffix * 64,
+        )
+        _seed_live_activation_graph(connection, suffix)
+        connection.exec_driver_sql(
+            "UPDATE strategy_activations SET state='activated',"
+            f"effective_snapshot_id='snapshot-{suffix}',"
+            f"effective_signal_batch_id='batch-{suffix}',"
+            f"activated_at='{event_at}' WHERE id='pending-{suffix}'"
+        )
+        event_id = f"outcome-{suffix}"
+        snapshot = payload_snapshot or f"snapshot-{suffix}"
+        _seed_strategy_event(
+            connection,
+            event_id=event_id,
+            strategy_id=f"strategy-{suffix}",
+            event_type="activated",
+            payload_json=(
+                f'{{"activation_id":"pending-{suffix}",'
+                f'"effective_snapshot_id":"{snapshot}",'
+                f'"effective_signal_batch_id":"batch-{suffix}"}}'
+            ),
+            created_at=event_at,
+        )
+        return event_id
+
+    with engine.begin() as connection:
+        event_a = activated_candidate(
+            connection,
+            "a",
+            replaced="strategy-price-baseline-v2",
+            event_at="2026-08-17 02:00:00",
+        )
+        assert (
+            connection.exec_driver_sql(
+                "UPDATE active_strategy SET strategy_version_id='strategy-a',"
+                "activation_event_id='outcome-a',lock_version=2 "
+                "WHERE mode='live' AND lock_version=1"
+            ).rowcount
+            == 1
+        )
+        assert event_a == "outcome-a"
+
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="active strategy"):
+        connection.exec_driver_sql(
+            "UPDATE active_strategy SET activation_event_id='outcome-a',lock_version=3 "
+            "WHERE mode='live' AND lock_version=2"
+        )
+
+    with engine.begin() as connection:
+        skip_event = activated_candidate(
+            connection,
+            "b",
+            replaced="strategy-price-baseline-v2",
+            event_at="2026-08-17 04:00:00",
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="active strategy"):
+        connection.execute(
+            text(
+                "UPDATE active_strategy SET strategy_version_id='strategy-b',"
+                "activation_event_id=:event,lock_version=3 WHERE mode='live' AND lock_version=2"
+            ),
+            {"event": skip_event},
+        )
+
+    with engine.begin() as connection:
+        stale_event = activated_candidate(
+            connection,
+            "c",
+            replaced="strategy-a",
+            event_at="2026-08-17 01:00:00",
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="active strategy"):
+        connection.execute(
+            text(
+                "UPDATE active_strategy SET strategy_version_id='strategy-c',"
+                "activation_event_id=:event,lock_version=3 WHERE mode='live' AND lock_version=2"
+            ),
+            {"event": stale_event},
+        )
+
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "DROP TRIGGER trg_strategy_version_events_insert_activation_payload"
+        )
+        mismatch_event = activated_candidate(
+            connection,
+            "d",
+            replaced="strategy-a",
+            event_at="2026-08-17 05:00:00",
+            payload_snapshot="snapshot-a",
+        )
+    with engine.begin() as connection, pytest.raises(IntegrityError, match="active strategy"):
+        connection.execute(
+            text(
+                "UPDATE active_strategy SET strategy_version_id='strategy-d',"
+                "activation_event_id=:event,lock_version=3 WHERE mode='live' AND lock_version=2"
+            ),
+            {"event": mismatch_event},
+        )
+
+    with engine.begin() as connection:
+        valid_event = activated_candidate(
+            connection,
+            "e",
+            replaced="strategy-a",
+            event_at="2026-08-17 06:00:00",
+        )
+        assert (
+            connection.execute(
+                text(
+                    "UPDATE active_strategy SET strategy_version_id='strategy-e',"
+                    "activation_event_id=:event,lock_version=3 WHERE mode='live' AND lock_version=2"
+                ),
+                {"event": valid_event},
+            ).rowcount
+            == 1
+        )
+        assert (
+            connection.exec_driver_sql(
+                "UPDATE active_strategy SET strategy_version_id='missing',"
+                "activation_event_id='missing',lock_version=3 "
+                "WHERE mode='live' AND lock_version=2"
+            ).rowcount
+            == 0
+        )
     engine.dispose()
 
 

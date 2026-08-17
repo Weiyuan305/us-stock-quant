@@ -5,6 +5,7 @@ import binascii
 import json
 import math
 import re
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from datetime import UTC, date, datetime
 from types import MappingProxyType, TracebackType
 
 from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from us_stock_quant.domain.models import DataMode
@@ -26,6 +28,7 @@ from us_stock_quant.domain.research_protocol import (
     canonical_strategy_content_checksum,
     canonical_strategy_id,
 )
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     BASELINE_CONTENT_CHECKSUM,
@@ -83,10 +86,88 @@ _BUILTIN_STRATEGY_FACTORS = (
 )
 _CURSOR_VERSION = 1
 _MAX_PAGE_SIZE = 100
+_MAX_CURSOR_LENGTH = 512
+_CURSOR_KINDS = frozenset({"factor", "strategy"})
+_PROMOTION_SCENARIOS = MappingProxyType(
+    {
+        "base_open": ("next_open", 15.0, 0),
+        "cost_30": ("next_open", 30.0, 0),
+        "cost_50": ("next_open", 50.0, 0),
+        "next_vwap": ("next_vwap", 15.0, 0),
+        "delay_one_session": ("delayed_open", 15.0, 1),
+    }
+)
+_PROMOTION_METRICS = frozenset(
+    {
+        "holdout_sharpe",
+        "holdout_sharpe_gain",
+        "holdout_net_return_gain",
+        "drawdown_degradation",
+        "better_fold_ratio",
+        "cost_30bps_ir",
+        "stress_holdout_return",
+        "delayed_excess_return",
+        "breakeven_cost_multiple",
+        "maximum_adv_participation",
+        "portfolio_valid",
+        "deflated_sharpe_probability",
+    }
+)
+_PROMOTION_METRIC_BOUNDS = MappingProxyType(
+    {
+        "holdout_sharpe": (-20.0, 20.0),
+        "holdout_sharpe_gain": (-20.0, 20.0),
+        "holdout_net_return_gain": (-1.0, 10.0),
+        "drawdown_degradation": (-1.0, 1.0),
+        "better_fold_ratio": (0.0, 1.0),
+        "cost_30bps_ir": (-20.0, 20.0),
+        "stress_holdout_return": (-1.0, 10.0),
+        "delayed_excess_return": (-1.0, 10.0),
+        "breakeven_cost_multiple": (0.0, 100.0),
+        "maximum_adv_participation": (0.0, 1.0),
+        "portfolio_valid": (0.0, 1.0),
+        "deflated_sharpe_probability": (0.0, 1.0),
+    }
+)
+_ACTION_TYPES = frozenset({"review", "hold", "initiate", "reduce", "exit", "cash"})
+_ACTOR_TYPES = frozenset({"system", "user", "agent"})
+_ACTION_REASONS = frozenset(
+    {"candidate_rank", "holding_review", "target_rebalance", "cash_reserve"}
+)
+_REJECTION_SCHEMAS = MappingProxyType(
+    {
+        "adv_participation_exceeded": frozenset(
+            {"maximum_adv_participation", "requested_adv_participation"}
+        ),
+        "insufficient_cash": frozenset({"available_cash", "required_cash"}),
+        "missing_execution_price": frozenset({"price_field"}),
+        "invalid_order": frozenset({"validation_code"}),
+        "whole_share_zero": frozenset({"requested_shares"}),
+    }
+)
 
 
 class ImmutableRecordConflictError(RuntimeError):
     """A caller reused an immutable identity for different content."""
+
+
+class ResearchUnitOfWorkLifecycleError(RuntimeError):
+    """A repository handle was used outside its owning active unit of work."""
+
+
+@dataclass(slots=True)
+class _UnitOfWorkToken:
+    generation: int
+    owner_thread_id: int
+    active: bool = True
+
+    def assert_active(self) -> None:
+        if not self.active:
+            raise ResearchUnitOfWorkLifecycleError("research unit of work is not active")
+        if threading.get_ident() != self.owner_thread_id:
+            raise ResearchUnitOfWorkLifecycleError(
+                "research unit of work cannot be reused across threads"
+            )
 
 
 def _nonblank(value: str, field: str, maximum: int | None = None) -> str:
@@ -197,6 +278,158 @@ def _thaw_json(value: object) -> object:
 def _validate_exact_keys(value: Mapping[str, object], keys: frozenset[str], field: str) -> None:
     if set(value) != keys:
         raise ValueError(f"{field} does not match its strict schema")
+
+
+def _bounded_ratio(value: object, field: str) -> float:
+    result = _finite(value, field)  # type: ignore[arg-type]
+    if not 0.0 <= result <= 1.0:
+        raise ValueError(f"{field} must be between zero and one")
+    return result
+
+
+def _scenario_payload(record: BacktestScenarioRecord) -> dict[str, object]:
+    return {
+        "backtest_id": record.backtest_id,
+        "strategy_version_id": record.strategy_version_id,
+        "protocol": record.protocol,
+        "scenario": record.scenario,
+        "execution_protocol_json": _thaw_json(record.execution_protocol_json),
+        "start_session": record.start_session,
+        "end_session": record.end_session,
+        "folds_json": _thaw_json(record.folds_json),
+        "costs_json": _thaw_json(record.costs_json),
+        "delay_sessions": record.delay_sessions,
+        "capacity_json": _thaw_json(record.capacity_json),
+        "metrics_json": _thaw_json(record.metrics_json),
+    }
+
+
+def _validate_promotion_scenario(record: BacktestScenarioRecord) -> None:
+    fixed = _PROMOTION_SCENARIOS.get(record.scenario)
+    if fixed is None:
+        raise ValueError("promotion scenario must use the fixed scenario registry")
+    execution_name, cost_bps, delay_sessions = fixed
+    if record.execution_protocol_json != {
+        "execution": execution_name,
+        "whole_shares": True,
+    }:
+        raise ValueError("promotion execution protocol does not match its fixed scenario")
+    if record.costs_json["cost_bps"] != cost_bps:
+        raise ValueError("promotion cost does not match its fixed scenario")
+    if record.delay_sessions != delay_sessions:
+        raise ValueError("promotion delay does not match its fixed scenario")
+
+
+def _validate_backtest_schema(record: BacktestScenarioRecord) -> None:
+    _validate_exact_keys(
+        record.execution_protocol_json,
+        frozenset({"execution", "whole_shares"}),
+        "execution protocol schema",
+    )
+    execution = record.execution_protocol_json["execution"]
+    if execution not in {"next_open", "next_vwap", "delayed_open"}:
+        raise ValueError("backtest execution is invalid")
+    if record.execution_protocol_json["whole_shares"] is not True:
+        raise ValueError("backtest execution must use whole shares")
+    _validate_exact_keys(record.costs_json, frozenset({"cost_bps"}), "backtest cost schema")
+    cost = _finite(record.costs_json["cost_bps"], "backtest cost")  # type: ignore[arg-type]
+    if not 0.0 <= cost <= 100.0:
+        raise ValueError("backtest cost is out of bounds")
+    _validate_exact_keys(
+        record.capacity_json,
+        frozenset({"maximum_adv_participation"}),
+        "backtest capacity schema",
+    )
+    if record.capacity_json["maximum_adv_participation"] != 0.05:
+        raise ValueError("backtest capacity must use the fixed five percent ADV limit")
+    if record.delay_sessions not in {0, 1}:
+        raise ValueError("backtest delay is out of bounds")
+    expected_delay = 1 if execution == "delayed_open" else 0
+    if record.delay_sessions != expected_delay:
+        raise ValueError("backtest delay does not match execution")
+
+
+def _validate_folds(folds: tuple[Mapping[str, object], ...], start: date, end: date) -> None:
+    if not folds or len(folds) > 512:
+        raise ValueError("backtest folds must contain between one and 512 entries")
+    seen: set[str] = set()
+    for fold in folds:
+        _validate_exact_keys(
+            fold,
+            frozenset({"id", "kind", "start_session", "end_session", "coverage"}),
+            "backtest fold schema",
+        )
+        fold_id = _nonblank(fold["id"], "fold id", 64)  # type: ignore[arg-type]
+        if fold_id in seen:
+            raise ValueError("backtest fold ids must be unique")
+        seen.add(fold_id)
+        if fold["kind"] not in {"full", "walk_forward", "final_holdout"}:
+            raise ValueError("backtest fold kind is invalid")
+        try:
+            fold_start = date.fromisoformat(fold["start_session"])  # type: ignore[arg-type]
+            fold_end = date.fromisoformat(fold["end_session"])  # type: ignore[arg-type]
+        except (TypeError, ValueError) as error:
+            raise ValueError("backtest fold sessions are invalid") from error
+        if not start <= fold_start <= fold_end <= end:
+            raise ValueError("backtest fold sessions are out of bounds")
+        _bounded_ratio(fold["coverage"], "backtest fold coverage")
+
+
+def _validate_backtest_metrics(metrics: Mapping[str, object]) -> None:
+    if set(metrics) != _PROMOTION_METRICS:
+        raise ValueError("backtest metrics must match the exact promotion schema")
+    for key, value in metrics.items():
+        actual = _finite(value, f"backtest metric {key}")  # type: ignore[arg-type]
+        lower, upper = _PROMOTION_METRIC_BOUNDS[key]
+        if not lower <= actual <= upper:
+            raise ValueError(f"backtest metric {key} is out of bounds")
+    if metrics["portfolio_valid"] not in {0, 1} or isinstance(metrics["portfolio_valid"], bool):
+        raise ValueError("portfolio_valid must be zero or one")
+
+
+def _decision_payload(record: TodayDecisionRecord) -> dict[str, object]:
+    return {
+        "snapshot_id": record.snapshot_id,
+        "strategy_version_id": record.strategy_version_id,
+        "session": record.session,
+        "decision_json": _thaw_json(record.decision_json),
+    }
+
+
+def _validate_today_action(value: object) -> Mapping[str, object]:
+    action = _freeze_mapping(value, "today decision action")
+    _validate_exact_keys(
+        action,
+        frozenset(
+            {"ticker", "action", "rank", "score", "current_holding", "target_weight", "reason_code"}
+        ),
+        "today decision action",
+    )
+    ticker = _nonblank(action["ticker"], "action ticker", 16).upper().replace(".", "-")  # type: ignore[arg-type]
+    if action["action"] not in _ACTION_TYPES:
+        raise ValueError("today decision action is invalid")
+    rank = _integer(action["rank"], "action rank", minimum=0)  # type: ignore[arg-type]
+    if rank > 10_000:
+        raise ValueError("today decision action rank is out of bounds")
+    score = _finite(action["score"], "action score")  # type: ignore[arg-type]
+    if not -1_000_000.0 <= score <= 1_000_000.0:
+        raise ValueError("today decision action score is out of bounds")
+    if type(action["current_holding"]) is not bool:
+        raise ValueError("today decision action current_holding must be boolean")
+    target_weight = _bounded_ratio(action["target_weight"], "action target weight")
+    if action["reason_code"] not in _ACTION_REASONS:
+        raise ValueError("today decision action reason is invalid")
+    return MappingProxyType(
+        {
+            "ticker": ticker,
+            "action": action["action"],
+            "rank": rank,
+            "score": score,
+            "current_holding": action["current_holding"],
+            "target_weight": target_weight,
+            "reason_code": action["reason_code"],
+        }
+    )
 
 
 def _factor_recipe_from_record(record: FactorVersionRecord) -> FactorRecipe:
@@ -466,15 +699,56 @@ class BacktestScenarioRecord:
         costs = _freeze_mapping(self.costs_json, "backtest costs")
         capacity = _freeze_mapping(self.capacity_json, "backtest capacity")
         metrics = _freeze_mapping(self.metrics_json, "backtest metrics")
-        for key, value in metrics.items():
-            if value is not None:
-                _finite(value, f"backtest metric {key}")  # type: ignore[arg-type]
         object.__setattr__(self, "execution_protocol_json", execution)
         object.__setattr__(self, "folds_json", folds)
         object.__setattr__(self, "costs_json", costs)
         object.__setattr__(self, "capacity_json", capacity)
         object.__setattr__(self, "metrics_json", metrics)
-        object.__setattr__(self, "checksum", _checksum(self.checksum, "scenario checksum"))
+        _validate_backtest_schema(self)
+        _validate_folds(folds, start, end)
+        _validate_backtest_metrics(metrics)
+        if self.protocol == "promotion":
+            _validate_promotion_scenario(self)
+        execution = MappingProxyType(
+            {"execution": self.execution_protocol_json["execution"], "whole_shares": True}
+        )
+        costs = MappingProxyType(
+            {"cost_bps": float(self.costs_json["cost_bps"])}  # type: ignore[arg-type]
+        )
+        capacity = MappingProxyType({"maximum_adv_participation": 0.05})
+        folds = tuple(
+            MappingProxyType(
+                {
+                    "id": _nonblank(fold["id"], "fold id", 64),  # type: ignore[arg-type]
+                    "kind": fold["kind"],
+                    "start_session": date.fromisoformat(
+                        fold["start_session"]  # type: ignore[arg-type]
+                    ).isoformat(),
+                    "end_session": date.fromisoformat(
+                        fold["end_session"]  # type: ignore[arg-type]
+                    ).isoformat(),
+                    "coverage": float(fold["coverage"]),  # type: ignore[arg-type]
+                }
+            )
+            for fold in folds
+        )
+        metrics = MappingProxyType(
+            {
+                key: (
+                    int(value) if key == "portfolio_valid" else float(value)  # type: ignore[arg-type]
+                )
+                for key, value in metrics.items()
+            }
+        )
+        object.__setattr__(self, "execution_protocol_json", execution)
+        object.__setattr__(self, "folds_json", folds)
+        object.__setattr__(self, "costs_json", costs)
+        object.__setattr__(self, "capacity_json", capacity)
+        object.__setattr__(self, "metrics_json", metrics)
+        checksum = _checksum(self.checksum, "scenario checksum")
+        if checksum != canonical_checksum(_scenario_payload(self)):
+            raise ValueError("scenario checksum must be canonical")
+        object.__setattr__(self, "checksum", checksum)
         object.__setattr__(self, "created_at", _aware(self.created_at, "created_at"))
 
 
@@ -503,6 +777,30 @@ class BacktestRejectionRecord:
             raise ValueError("rejection action is invalid")
         shares = _finite(self.requested_shares, "requested shares", positive=True)
         details = _freeze_mapping(self.details_json, "rejection details")
+        detail_schema = _REJECTION_SCHEMAS.get(self.reason_code)
+        if detail_schema is None:
+            raise ValueError("rejection reason code is invalid")
+        _validate_exact_keys(details, detail_schema, "rejection details")
+        if self.reason_code == "adv_participation_exceeded":
+            maximum = _bounded_ratio(details["maximum_adv_participation"], "maximum ADV")
+            requested = _finite(
+                details["requested_adv_participation"],
+                "requested ADV",  # type: ignore[arg-type]
+            )
+            if requested <= maximum:
+                raise ValueError("rejection details do not exceed the ADV limit")
+        elif self.reason_code == "insufficient_cash":
+            available = _finite(details["available_cash"], "available cash")  # type: ignore[arg-type]
+            required = _finite(details["required_cash"], "required cash")  # type: ignore[arg-type]
+            if available < 0 or required <= available:
+                raise ValueError("rejection details do not show insufficient cash")
+        elif self.reason_code == "missing_execution_price":
+            if details["price_field"] not in {"open", "vwap"}:
+                raise ValueError("rejection details price field is invalid")
+        elif self.reason_code == "invalid_order":
+            _nonblank(details["validation_code"], "validation code", 64)  # type: ignore[arg-type]
+        else:
+            _finite(details["requested_shares"], "requested shares")  # type: ignore[arg-type]
         object.__setattr__(self, "ticker", ticker)
         object.__setattr__(self, "requested_shares", shares)
         object.__setattr__(self, "reason_code", _nonblank(self.reason_code, "reason code", 64))
@@ -534,11 +832,43 @@ class StrategyVersionEventRecord:
         if self.event_type not in _EVENT_TYPES:
             raise ValueError("strategy event type is invalid")
         actor_type = _nonblank(self.actor_type, "actor type", 16)
-        actor_id = None if self.actor_id is None else _nonblank(self.actor_id, "actor id", 128)
+        if actor_type not in _ACTOR_TYPES:
+            raise ValueError("strategy event actor type is invalid")
+        actor_id = None if self.actor_id is None else _safe_text(self.actor_id, "actor id", 128)
         payload = _freeze_mapping(self.payload_json, "event payload")
-        if self.event_type in {"activated", "reactivated"}:
-            _validate_exact_keys(payload, frozenset({"activation_id"}), "activation event payload")
-            _nonblank(payload["activation_id"], "activation id", 64)  # type: ignore[arg-type]
+        payload_schemas = {
+            "created": frozenset(),
+            "validation_started": frozenset({"evaluation_id"}),
+            "validation_failed": frozenset({"failure"}),
+            "shadow_started": frozenset({"snapshot_id"}),
+            "paper_ready": frozenset({"evidence_checksum"}),
+            "activation_requested": frozenset(),
+            "activated": frozenset(
+                {"activation_id", "effective_snapshot_id", "effective_signal_batch_id"}
+            ),
+            "superseded": frozenset({"activation_id"}),
+            "rejected": frozenset({"failure"}),
+            "rollback_requested": frozenset({"rollback_of_activation_id"}),
+            "reactivated": frozenset(
+                {"activation_id", "effective_snapshot_id", "effective_signal_batch_id"}
+            ),
+        }
+        _validate_exact_keys(payload, payload_schemas[self.event_type], "strategy event payload")
+        for key in (
+            "evaluation_id",
+            "snapshot_id",
+            "activation_id",
+            "rollback_of_activation_id",
+        ):
+            if key in payload:
+                _nonblank(payload[key], key.replace("_", " "), 64)  # type: ignore[arg-type]
+        for key in ("effective_snapshot_id", "effective_signal_batch_id"):
+            if payload.get(key) is not None:
+                _nonblank(payload[key], key.replace("_", " "), 64)  # type: ignore[arg-type]
+        if "evidence_checksum" in payload:
+            _checksum(payload["evidence_checksum"], "evidence checksum")  # type: ignore[arg-type]
+        if "failure" in payload and _safe_failure(payload["failure"]) is None:
+            raise ValueError("strategy event failure payload is invalid")
         object.__setattr__(self, "mode", _live(self.mode))
         object.__setattr__(self, "actor_type", actor_type)
         object.__setattr__(self, "actor_id", actor_id)
@@ -681,43 +1011,64 @@ class TodayDecisionRecord:
         )
         object.__setattr__(self, "mode", _live(self.mode))
         _date_only(self.session, "decision session")
-        object.__setattr__(
-            self, "decision_json", _freeze_mapping(self.decision_json, "today decision")
+        decision = _freeze_mapping(self.decision_json, "today decision")
+        _validate_exact_keys(decision, frozenset({"actions", "manual_execution"}), "today decision")
+        if decision["manual_execution"] is not True:
+            raise ValueError("today decision manual_execution must be true")
+        actions = decision["actions"]
+        if not isinstance(actions, tuple) or len(actions) > 1000:
+            raise ValueError("today decision actions must be a list")
+        normalized = MappingProxyType(
+            {
+                "actions": tuple(_validate_today_action(item) for item in actions),
+                "manual_execution": True,
+            }
         )
-        object.__setattr__(self, "checksum", _checksum(self.checksum, "decision checksum"))
+        object.__setattr__(self, "decision_json", normalized)
+        checksum = _checksum(self.checksum, "decision checksum")
+        if checksum != canonical_checksum(_decision_payload(self)):
+            raise ValueError("decision checksum must be canonical")
+        object.__setattr__(self, "checksum", checksum)
         object.__setattr__(self, "created_at", _aware(self.created_at, "created_at"))
 
 
-def _encode_cursor(created_at: datetime, record_id: str) -> str:
+def _encode_cursor(kind: str, created_at: datetime, record_id: str) -> str:
+    if kind not in _CURSOR_KINDS:
+        raise ValueError("cursor kind is invalid")
     payload = {
         "v": _CURSOR_VERSION,
+        "kind": kind,
         "created_at": _aware(created_at, "cursor created_at").isoformat().replace("+00:00", "Z"),
-        "id": _nonblank(record_id, "cursor id"),
+        "id": _nonblank(record_id, "cursor id", 64),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
-def _decode_cursor(cursor: str | None) -> tuple[datetime, str] | None:
+def _decode_cursor(cursor: str | None, kind: str) -> tuple[datetime, str] | None:
     if cursor is None:
         return None
-    if type(cursor) is not str or not cursor or "=" in cursor:
+    if kind not in _CURSOR_KINDS:
+        raise ValueError("cursor kind is invalid")
+    if type(cursor) is not str or not cursor or len(cursor) > _MAX_CURSOR_LENGTH or "=" in cursor:
         raise ValueError("cursor is malformed")
     try:
         raw = base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
         value = json.loads(raw)
         if not isinstance(value, dict):
             raise ValueError
-        _validate_exact_keys(value, frozenset({"v", "created_at", "id"}), "cursor")
+        _validate_exact_keys(value, frozenset({"v", "kind", "created_at", "id"}), "cursor")
         if value["v"] != _CURSOR_VERSION or isinstance(value["v"], bool):
+            raise ValueError
+        if value["kind"] != kind:
             raise ValueError
         created_raw = value["created_at"]
         record_id = value["id"]
         if type(created_raw) is not str or not created_raw.endswith("Z"):
             raise ValueError
         created_at = datetime.fromisoformat(created_raw[:-1] + "+00:00")
-        record_id = _nonblank(record_id, "cursor id")
-        if _encode_cursor(created_at, record_id) != cursor:
+        record_id = _nonblank(record_id, "cursor id", 64)
+        if _encode_cursor(kind, created_at, record_id) != cursor:
             raise ValueError
         return created_at, record_id
     except (
@@ -738,6 +1089,63 @@ def _limit(value: int) -> int:
 
 def _conflict(kind: str, record_id: str) -> ImmutableRecordConflictError:
     return ImmutableRecordConflictError(f"immutable record conflict for {kind} {record_id}")
+
+
+def _factor_content(record: FactorVersionRecord) -> tuple[object, ...]:
+    return (
+        record.id,
+        record.name,
+        record.family,
+        record.source_dependencies_json,
+        record.expression_json,
+        record.observation_policy_json,
+        record.expected_direction,
+        record.primary_horizon,
+        record.code_checksum,
+        record.parent_factor_version_id,
+    )
+
+
+def _strategy_content(record: StrategyVersionRecord) -> tuple[object, ...]:
+    return (
+        record.id,
+        record.parent_version_id,
+        record.target_size,
+        record.rebalance_rule,
+        record.hard_risk_policy_id,
+        record.content_checksum,
+    )
+
+
+def _event_semantics(record: StrategyVersionEventRecord) -> tuple[object, ...]:
+    return (
+        record.strategy_version_id,
+        record.mode,
+        record.event_type,
+        record.actor_type,
+        record.actor_id,
+        record.payload_json,
+    )
+
+
+def _activation_semantics(record: StrategyActivationRecord) -> tuple[object, ...]:
+    return (
+        record.mode,
+        record.strategy_version_id,
+        record.replaced_strategy_version_id,
+        record.request_event_id,
+        record.approved_by,
+        record.approved_at,
+        record.evidence_checksum,
+        record.effective_snapshot_id,
+        record.effective_signal_batch_id,
+        record.rollback_of_activation_id,
+        record.state,
+        record.warnings_json,
+        record.note,
+        record.safe_error_json,
+        record.activated_at,
+    )
 
 
 def _factor_version_from_row(row: FactorVersionORM) -> FactorVersionRecord:
@@ -837,14 +1245,16 @@ def _strategy_detail(
 
 
 class FactorRepository:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, token: _UnitOfWorkToken) -> None:
         self.session = session
+        self.token = token
 
     def add_version(self, record: FactorVersionRecord) -> None:
+        self.token.assert_active()
         record.to_domain()
         existing = self.session.get(FactorVersionORM, record.id)
         if existing is not None:
-            if _factor_version_from_row(existing) != record:
+            if _factor_content(_factor_version_from_row(existing)) != _factor_content(record):
                 raise _conflict("factor version", record.id)
             return
         self.session.add(
@@ -865,6 +1275,7 @@ class FactorRepository:
         )
 
     def add_evaluation(self, record: FactorEvaluationRecord) -> None:
+        self.token.assert_active()
         record.to_domain()
         existing = self.session.get(FactorEvaluationORM, record.id)
         if existing is not None:
@@ -888,14 +1299,17 @@ class FactorRepository:
         )
 
     def get_version(self, version_id: str) -> FactorVersionRecord | None:
+        self.token.assert_active()
         row = self.session.get(FactorVersionORM, version_id)
         return None if row is None else _factor_version_from_row(row)
 
     def get_evaluation(self, evaluation_id: str) -> FactorEvaluationRecord | None:
+        self.token.assert_active()
         row = self.session.get(FactorEvaluationORM, evaluation_id)
         return None if row is None else _evaluation_from_row(row)
 
     def get_detail(self, version_id: str) -> FactorVersionDetail | None:
+        self.token.assert_active()
         row = self.session.get(FactorVersionORM, version_id)
         if row is None:
             return None
@@ -913,8 +1327,9 @@ class FactorRepository:
     def list_factor_versions(
         self, limit: int, cursor: str | None
     ) -> tuple[tuple[FactorVersionRecord, ...], str | None]:
+        self.token.assert_active()
         page_size = _limit(limit)
-        boundary = _decode_cursor(cursor)
+        boundary = _decode_cursor(cursor, "factor")
         statement = select(FactorVersionORM)
         if boundary is not None:
             created_at, record_id = boundary
@@ -931,7 +1346,7 @@ class FactorRepository:
         ).all()
         records = tuple(_factor_version_from_row(row) for row in rows[:page_size])
         next_cursor = (
-            _encode_cursor(records[-1].created_at, records[-1].id)
+            _encode_cursor("factor", records[-1].created_at, records[-1].id)
             if len(rows) > page_size and records
             else None
         )
@@ -939,14 +1354,16 @@ class FactorRepository:
 
 
 class StrategyRepository:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, token: _UnitOfWorkToken) -> None:
         self.session = session
+        self.token = token
 
     def add_version(
         self,
         record: StrategyVersionRecord,
         factors: Sequence[StrategyVersionFactorRecord],
     ) -> None:
+        self.token.assert_active()
         provided = tuple(factors)
         ordered = (
             provided
@@ -986,7 +1403,10 @@ class StrategyRepository:
                 )
                 for item in stored_factors
             )
-            if stored != record or stored_content != incoming_content:
+            if (
+                _strategy_content(stored) != _strategy_content(record)
+                or stored_content != incoming_content
+            ):
                 raise _conflict("strategy version", record.id)
             _strategy_recipe(record, ordered)
             return
@@ -1019,10 +1439,12 @@ class StrategyRepository:
             )
 
     def get_version(self, version_id: str) -> StrategyVersionRecord | None:
+        self.token.assert_active()
         detail = self.get_detail(version_id)
         return None if detail is None else detail.version
 
     def get_detail(self, version_id: str) -> StrategyVersionDetail | None:
+        self.token.assert_active()
         row = self.session.get(StrategyVersionORM, version_id)
         if row is None:
             return None
@@ -1039,8 +1461,9 @@ class StrategyRepository:
     def list_strategy_versions(
         self, limit: int, cursor: str | None
     ) -> tuple[tuple[StrategyVersionRecord, ...], str | None]:
+        self.token.assert_active()
         page_size = _limit(limit)
-        boundary = _decode_cursor(cursor)
+        boundary = _decode_cursor(cursor, "strategy")
         statement = select(StrategyVersionORM)
         if boundary is not None:
             created_at, record_id = boundary
@@ -1072,7 +1495,7 @@ class StrategyRepository:
         )
         records = tuple(detail.version for detail in details)
         next_cursor = (
-            _encode_cursor(records[-1].created_at, records[-1].id)
+            _encode_cursor("strategy", records[-1].created_at, records[-1].id)
             if len(rows) > page_size and records
             else None
         )
@@ -1115,14 +1538,16 @@ def _rejection_from_row(row: BacktestRejectionORM) -> BacktestRejectionRecord:
 
 
 class BacktestRepository:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, token: _UnitOfWorkToken) -> None:
         self.session = session
+        self.token = token
 
     def add_scenario(
         self,
         record: BacktestScenarioRecord,
         rejections: Sequence[BacktestRejectionRecord] = (),
     ) -> None:
+        self.token.assert_active()
         parent = self.session.get(BacktestORM, record.backtest_id)
         if (
             parent is None
@@ -1184,10 +1609,12 @@ class BacktestRepository:
             )
 
     def get_scenario(self, scenario_id: str) -> BacktestScenarioRecord | None:
+        self.token.assert_active()
         row = self.session.get(BacktestScenarioORM, scenario_id)
         return None if row is None else _scenario_from_row(row)
 
     def get_detail(self, scenario_id: str) -> BacktestScenarioDetail | None:
+        self.token.assert_active()
         row = self.session.get(BacktestScenarioORM, scenario_id)
         if row is None:
             return None
@@ -1240,35 +1667,77 @@ def _activation_from_row(row: StrategyActivationORM) -> StrategyActivationRecord
 
 
 class ActivationRepository:
-    def __init__(self, session: Session, clock: Callable[[], datetime]) -> None:
+    def __init__(
+        self, session: Session, clock: Callable[[], datetime], token: _UnitOfWorkToken
+    ) -> None:
         self.session = session
         self.clock = clock
+        self.token = token
 
     def add_event(self, record: StrategyVersionEventRecord) -> None:
+        self.token.assert_active()
+        keyed = self.session.scalar(
+            select(StrategyVersionEventORM).where(
+                StrategyVersionEventORM.idempotency_key == record.idempotency_key
+            )
+        )
+        if keyed is not None:
+            if _event_semantics(_event_from_row(keyed)) != _event_semantics(record):
+                raise _conflict("strategy event idempotency key", record.idempotency_key)
+            return
         existing = self.session.get(StrategyVersionEventORM, record.id)
         if existing is not None:
             if _event_from_row(existing) != record:
                 raise _conflict("strategy event", record.id)
             return
-        self.session.add(
-            StrategyVersionEventORM(
-                id=record.id,
-                strategy_version_id=record.strategy_version_id,
-                mode=record.mode.value,
-                event_type=record.event_type,
-                actor_type=record.actor_type,
-                actor_id=record.actor_id,
-                payload_json=_thaw_json(record.payload_json),
-                idempotency_key=record.idempotency_key,
-                created_at=record.created_at,
-            )
+        row = StrategyVersionEventORM(
+            id=record.id,
+            strategy_version_id=record.strategy_version_id,
+            mode=record.mode.value,
+            event_type=record.event_type,
+            actor_type=record.actor_type,
+            actor_id=record.actor_id,
+            payload_json=_thaw_json(record.payload_json),
+            idempotency_key=record.idempotency_key,
+            created_at=record.created_at,
         )
+        try:
+            with self.session.begin_nested():
+                self.session.add(row)
+                self.session.flush()
+        except IntegrityError as error:
+            if "UNIQUE constraint failed: strategy_version_events.idempotency_key" not in str(
+                error.orig
+            ):
+                if "UNIQUE constraint failed: strategy_version_events.id" in str(error.orig):
+                    raise _conflict("strategy event", record.id) from None
+                raise
+            keyed = self.session.scalar(
+                select(StrategyVersionEventORM).where(
+                    StrategyVersionEventORM.idempotency_key == record.idempotency_key
+                )
+            )
+            if keyed is None:
+                raise
+            if _event_semantics(_event_from_row(keyed)) != _event_semantics(record):
+                raise _conflict("strategy event idempotency key", record.idempotency_key) from None
 
     def get_event(self, event_id: str) -> StrategyVersionEventRecord | None:
+        self.token.assert_active()
         row = self.session.get(StrategyVersionEventORM, event_id)
         return None if row is None else _event_from_row(row)
 
     def add_activation(self, record: StrategyActivationRecord) -> None:
+        self.token.assert_active()
+        keyed = self.session.scalar(
+            select(StrategyActivationORM).where(
+                StrategyActivationORM.idempotency_key == record.idempotency_key
+            )
+        )
+        if keyed is not None:
+            if _activation_semantics(_activation_from_row(keyed)) != _activation_semantics(record):
+                raise _conflict("strategy activation idempotency key", record.idempotency_key)
+            return
         existing = self.session.get(StrategyActivationORM, record.id)
         if existing is not None:
             if _activation_from_row(existing) != record:
@@ -1276,36 +1745,58 @@ class ActivationRepository:
             return
         if record.state != "pending":
             raise ValueError("new strategy activation must be pending")
-        self.session.add(
-            StrategyActivationORM(
-                id=record.id,
-                mode=record.mode.value,
-                strategy_version_id=record.strategy_version_id,
-                replaced_strategy_version_id=record.replaced_strategy_version_id,
-                request_event_id=record.request_event_id,
-                approved_by=record.approved_by,
-                approved_at=record.approved_at,
-                evidence_checksum=record.evidence_checksum,
-                effective_snapshot_id=record.effective_snapshot_id,
-                effective_signal_batch_id=record.effective_signal_batch_id,
-                rollback_of_activation_id=record.rollback_of_activation_id,
-                state=record.state,
-                warnings_json=list(record.warnings_json),
-                note=record.note,
-                idempotency_key=record.idempotency_key,
-                safe_error_json=(
-                    None if record.safe_error_json is None else _thaw_json(record.safe_error_json)
-                ),
-                created_at=record.created_at,
-                activated_at=record.activated_at,
-            )
+        row = StrategyActivationORM(
+            id=record.id,
+            mode=record.mode.value,
+            strategy_version_id=record.strategy_version_id,
+            replaced_strategy_version_id=record.replaced_strategy_version_id,
+            request_event_id=record.request_event_id,
+            approved_by=record.approved_by,
+            approved_at=record.approved_at,
+            evidence_checksum=record.evidence_checksum,
+            effective_snapshot_id=record.effective_snapshot_id,
+            effective_signal_batch_id=record.effective_signal_batch_id,
+            rollback_of_activation_id=record.rollback_of_activation_id,
+            state=record.state,
+            warnings_json=list(record.warnings_json),
+            note=record.note,
+            idempotency_key=record.idempotency_key,
+            safe_error_json=(
+                None if record.safe_error_json is None else _thaw_json(record.safe_error_json)
+            ),
+            created_at=record.created_at,
+            activated_at=record.activated_at,
         )
+        try:
+            with self.session.begin_nested():
+                self.session.add(row)
+                self.session.flush()
+        except IntegrityError as error:
+            if "UNIQUE constraint failed: strategy_activations.idempotency_key" not in str(
+                error.orig
+            ):
+                if "UNIQUE constraint failed: strategy_activations.id" in str(error.orig):
+                    raise _conflict("strategy activation", record.id) from None
+                raise
+            keyed = self.session.scalar(
+                select(StrategyActivationORM).where(
+                    StrategyActivationORM.idempotency_key == record.idempotency_key
+                )
+            )
+            if keyed is None:
+                raise
+            if _activation_semantics(_activation_from_row(keyed)) != _activation_semantics(record):
+                raise _conflict(
+                    "strategy activation idempotency key", record.idempotency_key
+                ) from None
 
     def get_activation(self, activation_id: str) -> StrategyActivationRecord | None:
+        self.token.assert_active()
         row = self.session.get(StrategyActivationORM, activation_id)
         return None if row is None else _activation_from_row(row)
 
     def get_active(self, mode: DataMode) -> ActiveStrategyRecord | None:
+        self.token.assert_active()
         live_mode = _live(mode)
         row = self.session.get(ActiveStrategyORM, live_mode.value)
         if row is None:
@@ -1326,6 +1817,7 @@ class ActivationRepository:
         strategy_version_id: str,
         event_id: str,
     ) -> bool:
+        self.token.assert_active()
         live_mode = _live(mode)
         expected = _integer(expected_version, "expected version", minimum=1)
         statement = (
@@ -1360,10 +1852,12 @@ def _decision_from_row(row: TodayDecisionORM) -> TodayDecisionRecord:
 
 
 class TodayDecisionRepository:
-    def __init__(self, session: Session) -> None:
+    def __init__(self, session: Session, token: _UnitOfWorkToken) -> None:
         self.session = session
+        self.token = token
 
     def add(self, record: TodayDecisionRecord) -> None:
+        self.token.assert_active()
         existing = self.session.get(TodayDecisionORM, record.id)
         if existing is not None:
             if _decision_from_row(existing) != record:
@@ -1383,10 +1877,12 @@ class TodayDecisionRepository:
         )
 
     def get(self, decision_id: str) -> TodayDecisionRecord | None:
+        self.token.assert_active()
         row = self.session.get(TodayDecisionORM, decision_id)
         return None if row is None else _decision_from_row(row)
 
     def list(self, *, limit: int) -> tuple[TodayDecisionRecord, ...]:
+        self.token.assert_active()
         page_size = _limit(limit)
         return tuple(
             _decision_from_row(row)
@@ -1408,26 +1904,33 @@ class ResearchUnitOfWork:
         self.database = database
         self.clock = clock or (lambda: datetime.now(UTC))
         self.session: Session | None = None
+        self._generation = 0
+        self._token: _UnitOfWorkToken | None = None
 
     def __enter__(self) -> ResearchUnitOfWork:
         if self.session is not None:
             raise RuntimeError("research unit of work is already active")
+        self._generation += 1
+        self._token = _UnitOfWorkToken(self._generation, threading.get_ident())
         self.session = self.database.session_factory()
-        self.factors = FactorRepository(self.session)
-        self.strategies = StrategyRepository(self.session)
-        self.backtests = BacktestRepository(self.session)
-        self.activations = ActivationRepository(self.session, self.clock)
-        self.today_decisions = TodayDecisionRepository(self.session)
+        self.factors = FactorRepository(self.session, self._token)
+        self.strategies = StrategyRepository(self.session, self._token)
+        self.backtests = BacktestRepository(self.session, self._token)
+        self.activations = ActivationRepository(self.session, self.clock, self._token)
+        self.today_decisions = TodayDecisionRepository(self.session, self._token)
         return self
 
     def commit(self) -> None:
-        if self.session is None:
-            raise RuntimeError("research unit of work is not active")
+        if self.session is None or self._token is None:
+            raise ResearchUnitOfWorkLifecycleError("research unit of work is not active")
+        self._token.assert_active()
         self.session.commit()
 
     def rollback(self) -> None:
-        if self.session is not None:
-            self.session.rollback()
+        if self.session is None or self._token is None:
+            raise ResearchUnitOfWorkLifecycleError("research unit of work is not active")
+        self._token.assert_active()
+        self.session.rollback()
 
     def __exit__(
         self,
@@ -1441,8 +1944,11 @@ class ResearchUnitOfWork:
             if exc_type is not None:
                 self.session.rollback()
         finally:
+            if self._token is not None:
+                self._token.active = False
             self.session.close()
             self.session = None
+            self._token = None
 
 
 __all__ = [
@@ -1458,6 +1964,7 @@ __all__ = [
     "FactorVersionRecord",
     "ImmutableRecordConflictError",
     "ResearchUnitOfWork",
+    "ResearchUnitOfWorkLifecycleError",
     "StrategyActivationRecord",
     "StrategyRepository",
     "StrategyVersionDetail",

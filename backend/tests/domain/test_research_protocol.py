@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from us_stock_quant.domain.research_protocol import (
+    FACTOR_GATE_REGISTRY_V1,
     FACTOR_PROMOTION_V1,
     FactorEvaluation,
     FactorGate,
@@ -42,6 +43,25 @@ def _recipe(**overrides: object) -> FactorRecipe:
     }
     arguments.update(overrides)
     return FactorRecipe.create(**arguments)  # type: ignore[arg-type]
+
+
+def _qualified_evidence() -> tuple[dict[str, float | int], tuple[FactorGate, ...]]:
+    metrics: dict[str, float | int] = {}
+    gates: list[FactorGate] = []
+    for definition in FACTOR_GATE_REGISTRY_V1:
+        actual = definition.threshold
+        metrics[definition.code] = actual
+        gates.append(
+            FactorGate(
+                definition.code,
+                "passed",
+                actual,
+                definition.threshold,
+                definition.hard,
+                definition.reason,
+            )
+        )
+    return metrics, tuple(gates)
 
 
 def test_promotion_policy_is_exact_and_agent_cannot_override_it() -> None:
@@ -124,19 +144,20 @@ def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
     version = FactorVersion(
         canonical_factor_id(recipe), recipe, "a" * 64, None, datetime(2026, 8, 17, tzinfo=UTC)
     )
+    evidence_metrics, evidence_gates = _qualified_evidence()
     original = FactorEvaluation.create(
         id="evaluation-1",
         factor_version_id=version.id,
         context_snapshot_id="snapshot-1",
         data_manifest_checksum="b" * 64,
         judge_policy_version="factor-promotion-v1",
-        metrics={"rank_ic_20d": 0.03},
-        gates=(FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated."),),
+        metrics=evidence_metrics,
+        gates=evidence_gates,
         artifacts={"summary": "artifact-1"},
         verdict="qualified",
         created_at=datetime(2026, 8, 17, tzinfo=UTC),
     )
-    metrics = {"rank_ic_20d": 0.03}
+    metrics = dict(evidence_metrics)
     direct = FactorEvaluation(
         original.id,
         original.factor_version_id,
@@ -151,8 +172,8 @@ def test_direct_evaluation_construction_freezes_and_verifies_checksum() -> None:
         original.created_at,
     )
 
-    metrics["rank_ic_20d"] = 0.0
-    assert direct.metrics["rank_ic_20d"] == 0.03
+    metrics["minimum_rank_ic_20d"] = 0.0
+    assert direct.metrics["minimum_rank_ic_20d"] == FACTOR_PROMOTION_V1.minimum_rank_ic_20d
     with pytest.raises(TypeError):
         direct.metrics["rank_ic_20d"] = 0.0  # type: ignore[index]
     with pytest.raises(ValueError, match="checksum"):
@@ -221,24 +242,58 @@ def test_factor_version_requires_canonical_id_and_safe_checksum() -> None:
 @pytest.mark.parametrize("actual", [float("nan"), float("inf")])
 def test_factor_gate_rejects_non_finite_metrics(actual: float) -> None:
     with pytest.raises(ValueError, match="finite"):
-        FactorGate("rank_ic", "passed", actual, 0.02, True, "rank IC")
+        definition = FACTOR_GATE_REGISTRY_V1[6]
+        FactorGate(
+            definition.code,
+            "passed",
+            actual,
+            definition.threshold,
+            definition.hard,
+            definition.reason,
+        )
 
 
 def test_factor_gate_rejects_non_boolean_hard_flag_and_invalid_state() -> None:
+    definition = FACTOR_GATE_REGISTRY_V1[6]
     with pytest.raises(ValueError, match="hard"):
-        FactorGate("rank_ic", "passed", 0.03, 0.02, 1, "rank IC")  # type: ignore[arg-type]
+        FactorGate(  # type: ignore[arg-type]
+            definition.code, "passed", 0.03, definition.threshold, 1, definition.reason
+        )
     with pytest.raises(ValueError, match="state"):
-        FactorGate("rank_ic", "ignored", 0.03, 0.02, True, "rank IC")
+        FactorGate(
+            definition.code,
+            "ignored",
+            0.03,
+            definition.threshold,
+            definition.hard,
+            definition.reason,
+        )
 
 
 def test_gate_and_failure_text_must_use_fixed_safe_messages() -> None:
+    definition = FACTOR_GATE_REGISTRY_V1[6]
     with pytest.raises(ValueError, match="reason"):
-        FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Bearer secret-token")
+        FactorGate(
+            definition.code,
+            "passed",
+            0.03,
+            definition.threshold,
+            definition.hard,
+            "Bearer secret-token",
+        )
     with pytest.raises(ValueError, match="message"):
         ResearchFailure("agent_failed", False, "provider returned secret-token")
 
-    assert FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated.").reason == (
-        "Rank IC was evaluated."
+    assert (
+        FactorGate(
+            definition.code,
+            "passed",
+            0.03,
+            definition.threshold,
+            definition.hard,
+            definition.reason,
+        ).reason
+        == definition.reason
     )
     failure = ResearchFailure("lookahead_detected", False, "Look-ahead validation failed.")
     assert failure.message == ("Look-ahead validation failed.")
@@ -249,14 +304,15 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
     version = FactorVersion(
         canonical_factor_id(recipe), recipe, "a" * 64, None, datetime(2026, 8, 17, tzinfo=UTC)
     )
+    evidence_metrics, evidence_gates = _qualified_evidence()
     evaluation = FactorEvaluation.create(
         id="evaluation-1",
         factor_version_id=version.id,
         context_snapshot_id="snapshot-1",
         data_manifest_checksum="b" * 64,
         judge_policy_version="factor-promotion-v1",
-        metrics={"rank_ic_20d": 0.03},
-        gates=(FactorGate("rank_ic", "passed", 0.03, 0.02, True, "Rank IC was evaluated."),),
+        metrics=evidence_metrics,
+        gates=evidence_gates,
         artifacts={"summary": "artifact-1"},
         verdict="qualified",
         created_at=datetime(2026, 8, 17, tzinfo=UTC),
@@ -264,7 +320,7 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
 
     assert evaluation.checksum
     with pytest.raises(TypeError):
-        evaluation.metrics["rank_ic_20d"] = 0.0  # type: ignore[index]
+        evaluation.metrics["minimum_rank_ic_20d"] = 0.0  # type: ignore[index]
     with pytest.raises(ValueError, match="policy"):
         FactorEvaluation.create(
             id="evaluation-2",
@@ -278,6 +334,124 @@ def test_factor_evaluation_freezes_metrics_gates_and_artifacts() -> None:
             verdict="qualified",
             created_at=datetime(2026, 8, 17, tzinfo=UTC),
         )
+
+
+def test_factor_gate_registry_is_complete_fixed_and_immutable() -> None:
+    assert tuple(item.code for item in FACTOR_GATE_REGISTRY_V1) == (
+        "minimum_price_market_sessions",
+        "minimum_sec_quarters",
+        "minimum_news_sessions",
+        "minimum_news_clusters",
+        "minimum_median_coverage",
+        "minimum_fold_coverage",
+        "minimum_rank_ic_20d",
+        "minimum_icir",
+        "minimum_direction_hit_rate",
+        "minimum_aligned_horizons",
+        "maximum_reverse_rank_ic",
+        "minimum_quintile_fold_ratio",
+        "minimum_neutralized_rank_ic",
+        "maximum_rank_correlation",
+        "minimum_ablation_sharpe_gain",
+        "minimum_deflated_sharpe_probability",
+    )
+    assert all(item.hard for item in FACTOR_GATE_REGISTRY_V1)
+    with pytest.raises(FrozenInstanceError):
+        FACTOR_GATE_REGISTRY_V1[0].threshold = 1  # type: ignore[misc]
+
+
+def test_factor_gate_rejects_unknown_code_and_definition_forgery() -> None:
+    definition = FACTOR_GATE_REGISTRY_V1[6]
+    with pytest.raises(ValueError, match="registered"):
+        FactorGate("agent_gate", "passed", 1.0, 1.0, True, "A promotion gate was evaluated.")
+    with pytest.raises(ValueError, match="threshold"):
+        FactorGate(
+            definition.code,
+            "passed",
+            definition.threshold,
+            0.0,
+            definition.hard,
+            definition.reason,
+        )
+    count_definition = FACTOR_GATE_REGISTRY_V1[0]
+    with pytest.raises(ValueError, match="integer"):
+        FactorGate(
+            count_definition.code,
+            "passed",
+            float(count_definition.threshold),
+            count_definition.threshold,
+            count_definition.hard,
+            count_definition.reason,
+        )
+    with pytest.raises(ValueError, match="hard"):
+        FactorGate(
+            definition.code,
+            "passed",
+            definition.threshold,
+            definition.threshold,
+            False,
+            definition.reason,
+        )
+
+
+def test_factor_evaluation_rejects_missing_duplicate_unknown_metrics_and_asserted_verdict() -> None:
+    metrics, gates = _qualified_evidence()
+    common = {
+        "id": "evaluation-hostile",
+        "factor_version_id": "factor-a",
+        "context_snapshot_id": "snapshot-1",
+        "data_manifest_checksum": "b" * 64,
+        "judge_policy_version": FACTOR_PROMOTION_V1.version,
+        "artifacts": {},
+        "created_at": datetime(2026, 8, 17, tzinfo=UTC),
+    }
+    with pytest.raises(ValueError, match="metrics"):
+        FactorEvaluation.create(
+            **common, metrics={**metrics, "agent_metric": 1.0}, gates=gates, verdict="qualified"
+        )  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="gates"):
+        FactorEvaluation.create(**common, metrics=metrics, gates=gates[:-1], verdict="qualified")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="duplicate"):
+        FactorEvaluation.create(
+            **common, metrics=metrics, gates=(*gates, gates[-1]), verdict="qualified"
+        )  # type: ignore[arg-type]
+    failed = replace(gates[6], state="failed", actual=0.0)
+    failed_gates = (*gates[:6], failed, *gates[7:])
+    with pytest.raises(ValueError, match="derived"):
+        FactorEvaluation.create(
+            **common, metrics={**metrics, failed.code: 0.0}, gates=failed_gates, verdict="qualified"
+        )  # type: ignore[arg-type]
+
+
+def test_factor_evaluation_derives_blocked_failed_and_qualified_verdicts() -> None:
+    metrics, gates = _qualified_evidence()
+    common = {
+        "id": "evaluation-derived",
+        "factor_version_id": "factor-a",
+        "context_snapshot_id": "snapshot-1",
+        "data_manifest_checksum": "b" * 64,
+        "judge_policy_version": FACTOR_PROMOTION_V1.version,
+        "artifacts": {},
+        "created_at": datetime(2026, 8, 17, tzinfo=UTC),
+    }
+    qualified = FactorEvaluation.create(**common, metrics=metrics, gates=gates, verdict="qualified")  # type: ignore[arg-type]
+    assert qualified.verdict == "qualified"
+    history_failure = replace(gates[0], state="failed", actual=0)
+    blocked = FactorEvaluation.create(
+        **{**common, "id": "evaluation-blocked"},
+        metrics={**metrics, history_failure.code: 0},
+        gates=(history_failure, *gates[1:]),
+        verdict="blocked",
+    )  # type: ignore[arg-type]
+    assert blocked.verdict == "blocked"
+    evidence_failure = replace(gates[6], state="failed", actual=0.0)
+    failed = FactorEvaluation.create(
+        **{**common, "id": "evaluation-failed"},
+        metrics={**metrics, evidence_failure.code: 0.0},
+        gates=(*gates[:6], evidence_failure, *gates[7:]),
+        verdict="failed",
+    )  # type: ignore[arg-type]
+    assert failed.verdict == "failed"
 
 
 def test_strategy_recipe_accepts_only_agent_editable_fields() -> None:

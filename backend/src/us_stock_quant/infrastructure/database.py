@@ -433,7 +433,12 @@ class Database:
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
-        self.session_factory = sessionmaker(self.engine, expire_on_commit=False, class_=Session)
+        self.session_factory = sessionmaker(
+            self.engine,
+            expire_on_commit=False,
+            close_resets_only=False,
+            class_=Session,
+        )
 
     @classmethod
     def from_path(cls, path: Path) -> Database:

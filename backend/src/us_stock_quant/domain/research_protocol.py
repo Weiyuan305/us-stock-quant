@@ -45,15 +45,13 @@ _APPROVED_FAILURE_CODES = frozenset(
         "agent_failed",
     }
 )
-_GATE_STATES = frozenset({"passed", "failed", "warning"})
+_GATE_STATES = frozenset({"passed", "failed"})
 _VERDICTS = frozenset({"blocked", "failed", "limited", "qualified"})
 _REBALANCE_RULES = frozenset({"weekly", "biweekly", "monthly"})
 _HARD_RISK_POLICY_ID = "northstar-hard-risk-v1"
 _FIXED_OBSERVATION_POLICY = MappingProxyType(
     {"as_of": "session_close", "lag_sessions": 1, "missing": None}
 )
-_GATE_SAFE_REASONS = MappingProxyType({"rank_ic": "Rank IC was evaluated."})
-_DEFAULT_GATE_SAFE_REASON = "A promotion gate was evaluated."
 _FAILURE_SAFE_MESSAGES = MappingProxyType(
     {
         "insufficient_history": "Insufficient history is available.",
@@ -120,7 +118,10 @@ def _validate_observation_policy(value: object) -> Mapping[str, object]:
 
 
 def _safe_gate_reason(code: str) -> str:
-    return _GATE_SAFE_REASONS.get(code, _DEFAULT_GATE_SAFE_REASON)
+    definition = _FACTOR_GATE_BY_CODE.get(code)
+    if definition is None:
+        raise ValueError("gate code must be registered by factor-promotion-v1")
+    return definition.reason
 
 
 def _require_checksum(value: str, *, field: str) -> str:
@@ -282,6 +283,73 @@ def validate_promotion_policy(policy: PromotionPolicy) -> PromotionPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class FactorGateDefinition:
+    code: str
+    threshold: float | int
+    hard: bool
+    direction: str
+    reason: str
+
+    def __post_init__(self) -> None:
+        _require_nonblank(self.code, field="gate definition code")
+        _require_finite(self.threshold, field="gate definition threshold")
+        if type(self.hard) is not bool or not self.hard:
+            raise ValueError("factor-promotion-v1 gates must be hard")
+        if self.direction not in {"minimum", "maximum"}:
+            raise ValueError("gate definition direction is invalid")
+        _require_nonblank(self.reason, field="gate definition reason")
+
+
+_FACTOR_GATE_FIELDS = (
+    "minimum_price_market_sessions",
+    "minimum_sec_quarters",
+    "minimum_news_sessions",
+    "minimum_news_clusters",
+    "minimum_median_coverage",
+    "minimum_fold_coverage",
+    "minimum_rank_ic_20d",
+    "minimum_icir",
+    "minimum_direction_hit_rate",
+    "minimum_aligned_horizons",
+    "maximum_reverse_rank_ic",
+    "minimum_quintile_fold_ratio",
+    "minimum_neutralized_rank_ic",
+    "maximum_rank_correlation",
+    "minimum_ablation_sharpe_gain",
+    "minimum_deflated_sharpe_probability",
+)
+FACTOR_GATE_REGISTRY_V1 = tuple(
+    FactorGateDefinition(
+        code=code,
+        threshold=getattr(FACTOR_PROMOTION_V1, code),
+        hard=True,
+        direction="maximum" if code.startswith("maximum_") else "minimum",
+        reason=f"{code.replace('_', ' ').capitalize()} was evaluated.",
+    )
+    for code in _FACTOR_GATE_FIELDS
+)
+_FACTOR_GATE_BY_CODE = MappingProxyType(
+    {definition.code: definition for definition in FACTOR_GATE_REGISTRY_V1}
+)
+_HISTORY_GATE_CODES = frozenset(_FACTOR_GATE_FIELDS[:6])
+
+
+def _gate_passes(definition: FactorGateDefinition, actual: float | int) -> bool:
+    if definition.direction == "minimum":
+        return actual >= definition.threshold
+    return actual <= definition.threshold
+
+
+def _derived_factor_verdict(gates: tuple[FactorGate, ...]) -> str:
+    failed = {gate.code for gate in gates if gate.state == "failed"}
+    if not failed:
+        return "qualified"
+    if failed & _HISTORY_GATE_CODES:
+        return "blocked"
+    return "failed"
+
+
+@dataclass(frozen=True, slots=True)
 class FactorRecipe:
     name: str
     family: str
@@ -410,17 +478,32 @@ class FactorGate:
     reason: str
 
     def __post_init__(self) -> None:
-        _require_nonblank(self.code, field="gate code")
+        code = _require_nonblank(self.code, field="gate code")
+        definition = _FACTOR_GATE_BY_CODE.get(code)
+        if definition is None:
+            raise ValueError("gate code must be registered by factor-promotion-v1")
         if self.state not in _GATE_STATES:
             raise ValueError("gate state is invalid")
-        if self.actual is not None:
-            _require_finite(self.actual, field="gate actual")
-        if self.threshold is not None:
-            _require_finite(self.threshold, field="gate threshold")
-        if type(self.hard) is not bool:
-            raise ValueError("gate hard flag must be a boolean")
-        if self.reason != _safe_gate_reason(self.code):
+        if self.actual is None:
+            raise ValueError("gate actual must be finite")
+        actual = _require_finite(self.actual, field="gate actual")
+        if type(definition.threshold) is int and type(actual) is not int:
+            raise ValueError("count gate actual must be an integer")
+        if type(definition.threshold) is float:
+            actual = float(actual)
+        if (
+            type(self.threshold) is not type(definition.threshold)
+            or self.threshold != definition.threshold
+        ):
+            raise ValueError("gate threshold must match factor-promotion-v1")
+        if type(self.hard) is not bool or self.hard != definition.hard:
+            raise ValueError("gate hard flag must match factor-promotion-v1")
+        if self.reason != _safe_gate_reason(code):
             raise ValueError("gate reason must be a fixed safe message")
+        expected_state = "passed" if _gate_passes(definition, actual) else "failed"
+        if self.state != expected_state:
+            raise ValueError("gate state must be derived from its fixed threshold")
+        object.__setattr__(self, "actual", actual)
 
 
 def _evaluation_payload(
@@ -488,14 +571,35 @@ class FactorEvaluation:
         frozen_metrics: dict[str, float | int | None] = {}
         for key, value in self.metrics.items():
             _require_nonblank(key, field="metric key")
-            frozen_metrics[key] = (
-                None if value is None else _require_finite(value, field=f"metric {key}")
+            if value is None:
+                raise ValueError(f"metric {key} must be finite")
+            frozen_metrics[key] = _require_finite(value, field=f"metric {key}")
+        if set(frozen_metrics) != set(_FACTOR_GATE_FIELDS):
+            raise ValueError("evaluation metrics must match the exact factor gate allowlist")
+        frozen_metrics = {
+            code: (
+                frozen_metrics[code]
+                if type(_FACTOR_GATE_BY_CODE[code].threshold) is int
+                else float(frozen_metrics[code])  # type: ignore[arg-type]
             )
+            for code in _FACTOR_GATE_FIELDS
+        }
         if not isinstance(self.gates, (tuple, list)) or any(
             not isinstance(gate, FactorGate) for gate in self.gates
         ):
             raise ValueError("evaluation gates must be factor gates")
         gates = tuple(self.gates)
+        gate_codes = tuple(gate.code for gate in gates)
+        if len(gate_codes) != len(set(gate_codes)):
+            raise ValueError("evaluation gates cannot contain duplicate codes")
+        if set(gate_codes) != set(_FACTOR_GATE_FIELDS):
+            raise ValueError("evaluation gates must contain every registered gate exactly once")
+        gates_by_code = {gate.code: gate for gate in gates}
+        gates = tuple(gates_by_code[code] for code in _FACTOR_GATE_FIELDS)
+        if any(frozen_metrics[gate.code] != gate.actual for gate in gates):
+            raise ValueError("evaluation metrics must match gate actuals")
+        if self.verdict != _derived_factor_verdict(gates):
+            raise ValueError("evaluation verdict must be derived from fixed gates")
         if not isinstance(self.artifacts, Mapping):
             raise ValueError("evaluation artifacts must be an object")
         frozen_artifacts: dict[str, str] = {}
