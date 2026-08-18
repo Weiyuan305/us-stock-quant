@@ -513,6 +513,21 @@ class QuantResearchService:
         agent_manifest = context.agent_manifest or context.manifest
         self._require_agent_safe_context(agent_manifest)
         now = datetime.now(UTC)
+        raw_context_created_at = context.manifest.get("created_at")
+        if type(raw_context_created_at) is not str:
+            raise ValueError("research context manifest created_at is invalid")
+        try:
+            context_created_at = datetime.fromisoformat(raw_context_created_at)
+        except ValueError:
+            raise ValueError("research context manifest created_at is invalid") from None
+        if (
+            context_created_at.tzinfo is None
+            or context_created_at.utcoffset() is None
+            or raw_context_created_at != context_created_at.astimezone(UTC).isoformat()
+            or context_created_at > now
+        ):
+            raise ValueError("research context manifest created_at is invalid")
+        context_created_at = context_created_at.astimezone(UTC)
         linked = False
         try:
             engine = self.database.engine
@@ -536,7 +551,7 @@ class QuantResearchService:
                                 checksum=context.checksum,
                                 relative_path=context.relative_path,
                                 manifest_json=context.manifest,
-                                created_at=now,
+                                created_at=context_created_at,
                             )
                         )
                     elif (

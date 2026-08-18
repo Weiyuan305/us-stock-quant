@@ -235,6 +235,60 @@ def test_task4_without_corporate_action_evidence_is_structured_unavailable() -> 
     assert result.trades == ()
 
 
+def test_unavailable_bundle_still_rejects_invalid_or_unbounded_score_frames() -> None:
+    sessions = _sessions()
+    frame = _bars(sessions)
+    evidence = InMemoryPortfolioBacktestEvidenceRepository.from_components(
+        bars=_bar_evidence(frame, actions=_actions(frame, status="unavailable")),
+        membership=_membership(sessions, set("ABCDE")),
+        benchmarks=_benchmarks(sessions),
+    )
+    common = {
+        "strategy": _strategy(),
+        "evidence": evidence,
+        "scenario": ExecutionScenario.next_open(cost_bps=0),
+        "initial_cash": 100_000,
+    }
+
+    with pytest.raises(ValueError, match="resource limit"):
+        PortfolioBacktester(max_rows=1).run(factor_scores=_scores(), **common)
+
+    nonstring = _scores().rename(columns={"risk": 7})
+    with pytest.raises(ValueError, match="column names must be strings"):
+        PortfolioBacktester().run(factor_scores=nonstring, **common)
+
+    duplicate = pd.concat([_scores(), _scores().iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate factor score"):
+        PortfolioBacktester().run(factor_scores=duplicate, **common)
+
+    nonfinite = _scores()
+    nonfinite.loc[0, "quality"] = np.inf
+    with pytest.raises(ValueError, match="finite values or null"):
+        PortfolioBacktester().run(factor_scores=nonfinite, **common)
+
+    naive = _scores()
+    naive["available_at"] = naive["available_at"].astype(object)
+    naive.loc[0, "available_at"] = datetime(2026, 7, 2, 20)
+    with pytest.raises(ValueError, match="timezone-aware"):
+        PortfolioBacktester().run(factor_scores=naive, **common)
+
+    attributed = _scores()
+    attributed.attrs["unbounded"] = "x" * 1_000_000
+    with pytest.raises(ValueError, match="attrs"):
+        PortfolioBacktester().run(factor_scores=attributed, **common)
+
+    class DifferentCalendar(TradingCalendar):
+        @property
+        def evidence_version(self) -> str:
+            return "different-calendar-authority"
+
+    with pytest.raises(ValueError, match="calendar evidence"):
+        PortfolioBacktester(calendar=DifferentCalendar()).run(
+            factor_scores=_scores(),
+            **common,
+        )
+
+
 def test_one_surviving_name_keeps_one_target_slot_and_remaining_cash() -> None:
     sessions = _sessions()
     frame = _bars(sessions)
@@ -665,3 +719,56 @@ def test_fractional_split_outside_simulation_bounds_is_ignored() -> None:
 
     assert result.status == "completed"
     assert all(item.session <= date(2026, 7, 7) for item in result.corporate_actions)
+
+
+def _pending_reverse_split_result(*, whole_shares: bool) -> StrategyBacktestResult:
+    calendar = TradingCalendar()
+    signal = date(2026, 6, 26)
+    execution = date(2026, 6, 29)
+    prior: list[date] = []
+    candidate = signal
+    for _ in range(21):
+        candidate = calendar.previous_session(candidate)
+        prior.append(candidate)
+    sessions = tuple(sorted(prior) + [signal, execution])
+    frame = _bars(sessions)
+    action = CorporateAction.split(
+        ticker="A",
+        ex_session=execution,
+        record_session=signal,
+        available_at=_session_close(signal),
+        ratio=0.001,
+    )
+    scores = _scores()
+    scores["session"] = signal
+    scores["available_at"] = _session_close(signal)
+    evidence = InMemoryPortfolioBacktestEvidenceRepository.from_components(
+        bars=_bar_evidence(frame, actions=_actions(frame, actions=(action,))),
+        membership=_membership(sessions, set("ABCDE")),
+        benchmarks=_benchmarks(sessions),
+    )
+    return PortfolioBacktester().run(
+        strategy=_strategy(),
+        factor_scores=scores,
+        evidence=evidence,
+        scenario=ExecutionScenario.next_open(cost_bps=0, whole_shares=whole_shares),
+        initial_cash=100_000,
+        simulation_bounds=SimulationBounds(execution, execution),
+    )
+
+
+def test_pending_reverse_split_fractional_target_fails_closed_for_whole_shares() -> None:
+    result = _pending_reverse_split_result(whole_shares=True)
+
+    assert result.status == "unavailable"
+    assert result.reason_code == "fractional_split_entitlement_unavailable"
+    assert result.trades == ()
+    assert result.corporate_actions == ()
+
+
+def test_pending_reverse_split_keeps_exact_fractional_basis_when_policy_allows_it() -> None:
+    result = _pending_reverse_split_result(whole_shares=False)
+
+    assert result.status == "completed"
+    split_trade = next(item for item in result.trades if item.ticker == "A")
+    assert split_trade.shares == pytest.approx(100_000 * 0.2 / 100.5 * 0.001)

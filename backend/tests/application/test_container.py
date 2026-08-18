@@ -139,6 +139,7 @@ def test_container_quant_research_run_reaches_formal_factor_and_strategy_rows(
                 relative_path="authorities/container/context/manifest.json",
                 manifest={
                     "mode": "live",
+                    "created_at": datetime.now(UTC).isoformat(),
                     "strategy_id": "strategy-price-baseline-v2",
                 },
                 agent_manifest={

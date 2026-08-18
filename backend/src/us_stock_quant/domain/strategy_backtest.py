@@ -56,6 +56,7 @@ _BENCHMARK_REASONS = frozenset(
 )
 _RESULT_REASONS = frozenset(
     (
+        "benchmark_evidence_unavailable",
         "corporate_action_evidence_unavailable",
         "fractional_split_entitlement_unavailable",
         "provider_vwap_unavailable",
@@ -149,6 +150,8 @@ def _strict_frame_columns(frame: pd.DataFrame, *, field: str) -> frozenset[str]:
         raise ValueError(f"{field} must be a DataFrame")
     if any(type(column) is not str for column in frame.columns):
         raise ValueError(f"{field} column names must be strings")
+    if frame.columns.has_duplicates:
+        raise ValueError(f"{field} column names must be unique")
     return frozenset(frame.columns)
 
 
@@ -1078,6 +1081,8 @@ class PortfolioBacktestEvidenceBundle:
             benchmark.__post_init__()
         if names != sorted(names) or len(names) != len(set(names)):
             raise ValueError("backtest benchmark evidence names are invalid")
+        if not set(names).issubset(_REQUIRED_BENCHMARKS):
+            raise ValueError("backtest benchmark evidence names are invalid")
         if self.status == "completed":
             if self.reason_code is not None:
                 raise ValueError("complete backtest evidence cannot have a reason")
@@ -1086,10 +1091,21 @@ class PortfolioBacktestEvidenceBundle:
             if self.bars.corporate_actions.status != "complete":
                 raise ValueError("complete backtest evidence requires corporate actions")
         elif self.status == "unavailable":
-            if self.reason_code != "corporate_action_evidence_unavailable":
+            if self.reason_code == "corporate_action_evidence_unavailable":
+                if self.bars.corporate_actions.status != "unavailable":
+                    raise ValueError(
+                        "unavailable backtest evidence disagrees with corporate actions"
+                    )
+            elif self.reason_code == "benchmark_evidence_unavailable":
+                if (
+                    self.bars.corporate_actions.status != "complete"
+                    or set(names) == _REQUIRED_BENCHMARKS
+                ):
+                    raise ValueError(
+                        "unavailable backtest evidence disagrees with benchmark evidence"
+                    )
+            else:
                 raise ValueError("unavailable backtest evidence reason is invalid")
-            if self.bars.corporate_actions.status != "unavailable":
-                raise ValueError("unavailable backtest evidence disagrees with corporate actions")
         else:
             raise ValueError("backtest evidence status is invalid")
         if canonical_checksum(self._identity_payload()) != self.checksum:
@@ -1115,10 +1131,15 @@ def _repository_evidence_bundle(
     """Build a bundle after a repository has established persistence authority."""
 
     ordered_benchmarks = tuple(sorted(benchmarks.items()))
-    status: ResultStatus = (
-        "completed" if bars.corporate_actions.status == "complete" else "unavailable"
-    )
-    reason = None if status == "completed" else "corporate_action_evidence_unavailable"
+    benchmark_names = {name for name, _ in ordered_benchmarks}
+    status: ResultStatus = "completed"
+    reason = None
+    if bars.corporate_actions.status != "complete":
+        status = "unavailable"
+        reason = "corporate_action_evidence_unavailable"
+    elif benchmark_names != _REQUIRED_BENCHMARKS:
+        status = "unavailable"
+        reason = "benchmark_evidence_unavailable"
     bundle = object.__new__(PortfolioBacktestEvidenceBundle)
     values = {
         "context_snapshot_id": context_snapshot_id,
@@ -1748,27 +1769,39 @@ def _actions_on(evidence: CorporateActionEvidence, session: date) -> tuple[Corpo
 def _adjust_pending_for_splits(
     batch: _PendingBatch,
     actions: Sequence[CorporateAction],
-) -> _PendingBatch:
+    *,
+    whole_shares: bool,
+) -> tuple[_PendingBatch, str | None]:
     ratios = {
         action.ticker: float(action.ratio)
         for action in actions
         if action.kind == "split" and action.ratio is not None
     }
     if not ratios:
-        return batch
-    return _PendingBatch(
-        tuple(
+        return batch, None
+    adjusted: list[OrderIntent] = []
+    for order in batch.orders:
+        ratio = ratios.get(order.ticker, 1.0)
+        shares = order.shares * ratio
+        target_shares = order.target_shares * ratio
+        if whole_shares and (
+            not math.isclose(shares, round(shares), abs_tol=1e-9)
+            or not math.isclose(target_shares, round(target_shares), abs_tol=1e-9)
+        ):
+            return batch, "fractional_split_entitlement_unavailable"
+        if whole_shares:
+            shares = float(round(shares))
+            target_shares = float(round(target_shares))
+        adjusted.append(
             OrderIntent(
                 order.signal_session,
                 order.session,
                 order.ticker,
-                order.shares * ratios.get(order.ticker, 1.0),
-                order.target_shares * ratios.get(order.ticker, 1.0),
+                shares,
+                target_shares,
             )
-            for order in batch.orders
-        ),
-        batch.sizing_nav,
-    )
+        )
+    return _PendingBatch(tuple(adjusted), batch.sizing_nav), None
 
 
 def _apply_corporate_actions(
@@ -2262,9 +2295,11 @@ def validate_backtest_inputs(
     benchmarks: Mapping[str, BenchmarkInput],
     initial_cash: float,
     calendar: TradingCalendar,
+    calendar_evidence: CalendarEvidence,
     max_rows: int,
     scenario: ExecutionScenario | None = None,
     simulation_bounds: SimulationBounds | None = None,
+    require_complete_benchmarks: bool = True,
 ) -> None:
     if not isinstance(strategy, StrategyRecipe):
         raise ValueError("strategy must be a StrategyRecipe")
@@ -2275,8 +2310,22 @@ def validate_backtest_inputs(
         raise ValueError("bars must be authority-verified BarEvidence")
     if not isinstance(membership, MembershipEvidence):
         raise ValueError("membership must be authority-verified MembershipEvidence")
+    if not isinstance(calendar_evidence, CalendarEvidence):
+        raise ValueError("calendar evidence is invalid")
     if not isinstance(benchmarks, Mapping):
         raise ValueError("benchmarks must be a mapping of BenchmarkInput values")
+    if not all(type(name) is str and name in _REQUIRED_BENCHMARKS for name in benchmarks):
+        raise ValueError("benchmark names must be exact allowlisted strings")
+    score_required = {"session", "ticker", "available_at"} | {
+        factor.factor_version_id for factor in strategy.factors
+    }
+    score_columns = _strict_frame_columns(factor_scores, field="factor score frame")
+    if score_columns != score_required:
+        raise ValueError("factor score columns must match the exact strategy schema")
+    if factor_scores.empty:
+        raise ValueError("factor score frame cannot be empty")
+    if factor_scores.attrs:
+        raise ValueError("factor score frame attrs are not allowlisted")
     bar_frame = bars.to_frame()
     membership_map = membership.as_mapping()
     input_rows = (
@@ -2290,12 +2339,6 @@ def validate_backtest_inputs(
     )
     if input_rows > max_rows:
         raise ValueError("backtest resource limit exceeded")
-    score_required = {"session", "ticker", "available_at"} | {
-        factor.factor_version_id for factor in strategy.factors
-    }
-    score_columns = _strict_frame_columns(factor_scores, field="factor score frame")
-    if score_columns != score_required:
-        raise ValueError("factor score columns must match the exact strategy schema")
     if factor_scores.duplicated(["session", "ticker"]).any():
         raise ValueError("duplicate factor score rows are invalid")
     score_sessions = tuple(
@@ -2328,15 +2371,37 @@ def validate_backtest_inputs(
     for members in membership_map.values():
         if not members.issubset(bar_tickers):
             raise ValueError("historical membership contains unknown symbols")
-    if set(benchmarks) != _REQUIRED_BENCHMARKS:
+    if require_complete_benchmarks and set(benchmarks) != _REQUIRED_BENCHMARKS:
         raise ValueError("SPY, QQQ, and formal_strategy benchmarks are required exactly")
     for name, benchmark in benchmarks.items():
         if not isinstance(benchmark, BenchmarkInput):
             raise ValueError(f"{name} benchmark must be a BenchmarkInput")
     if scenario is not None and not isinstance(scenario, ExecutionScenario):
         raise ValueError("scenario must be an ExecutionScenario")
+    if simulation_bounds is not None and not isinstance(simulation_bounds, SimulationBounds):
+        raise ValueError("simulation bounds are invalid")
     if simulation_bounds is not None:
         _sessions_in_bounds(simulation_bounds, calendar)
+    component_sessions = [
+        *score_sessions,
+        *bar_sessions,
+        *(record.session for record in membership.records),
+        *(level.session for benchmark in benchmarks.values() for level in benchmark.levels_data),
+    ]
+    if simulation_bounds is not None:
+        component_sessions.extend((simulation_bounds.start_session, simulation_bounds.end_session))
+    expected_calendar = CalendarEvidence.from_calendar(
+        calendar,
+        SimulationBounds(min(component_sessions), calendar.next_session(max(component_sessions))),
+    )
+    if calendar_evidence.checksum != expected_calendar.checksum:
+        raise ValueError("repository calendar evidence does not match backtest inputs")
+    _validate_materialized_availability(
+        calendar_evidence,
+        membership=membership,
+        benchmarks=benchmarks,
+        corporate_actions=bars.corporate_actions,
+    )
 
 
 def _resolve_bounds(
@@ -2453,6 +2518,23 @@ class PortfolioBacktester:
         if not isinstance(scenario, ExecutionScenario):
             raise ValueError("scenario must be an ExecutionScenario")
         _finite_number(initial_cash, field="initial_cash", minimum=1e-12)
+        bars = evidence.bars
+        membership = evidence.membership
+        benchmarks = evidence.benchmark_mapping()
+        validate_backtest_inputs(
+            strategy=strategy,
+            factor_scores=factor_scores,
+            bars=bars,
+            membership=membership,
+            benchmarks=benchmarks,
+            initial_cash=initial_cash,
+            calendar=self._calendar,
+            calendar_evidence=evidence.calendar,
+            max_rows=self._max_rows,
+            scenario=scenario,
+            simulation_bounds=simulation_bounds,
+            require_complete_benchmarks=evidence.status == "completed",
+        )
         if evidence.status == "unavailable":
             unavailable_checksum = canonical_checksum(
                 {
@@ -2478,21 +2560,6 @@ class PortfolioBacktester:
                 status="unavailable",
                 reason_code=evidence.reason_code,
             )
-        bars = evidence.bars
-        membership = evidence.membership
-        benchmarks = evidence.benchmark_mapping()
-        validate_backtest_inputs(
-            strategy=strategy,
-            factor_scores=factor_scores,
-            bars=bars,
-            membership=membership,
-            benchmarks=benchmarks,
-            initial_cash=initial_cash,
-            calendar=self._calendar,
-            max_rows=self._max_rows,
-            scenario=scenario,
-            simulation_bounds=simulation_bounds,
-        )
         bounds = _resolve_bounds(
             factor_scores,
             benchmarks,
@@ -2609,6 +2676,33 @@ class PortfolioBacktester:
             session_trades: tuple[StrategyTrade, ...] = ()
             turnover_denominator: dict[date, float] = {}
             actions = _actions_on(bars.corporate_actions, session)
+            batch = pending.pop(session, None)
+            if batch is not None:
+                batch, pending_error = _adjust_pending_for_splits(
+                    batch,
+                    actions,
+                    whole_shares=scenario.whole_shares,
+                )
+                if pending_error is not None:
+                    aligned = align_benchmarks(
+                        daily,
+                        benchmarks,
+                        bars=ordered_bars,
+                        membership=membership,
+                        corporate_actions=bars.corporate_actions,
+                    )
+                    return StrategyBacktestResult.create(
+                        strategy=strategy,
+                        scenario=scenario,
+                        daily=tuple(daily),
+                        trades=tuple(trades),
+                        rejections=tuple(rejections),
+                        benchmarks=aligned,
+                        input_checksum=input_checksum,
+                        status="unavailable",
+                        reason_code=pending_error,
+                        corporate_actions=tuple(corporate_action_applications),
+                    )
             account, applications, action_error = _apply_corporate_actions(
                 account, actions, whole_shares=scenario.whole_shares
             )
@@ -2633,9 +2727,7 @@ class PortfolioBacktester:
                     corporate_actions=tuple(corporate_action_applications),
                 )
             corporate_action_applications.extend(applications)
-            batch = pending.pop(session, None)
             if batch is not None:
-                batch = _adjust_pending_for_splits(batch, actions)
                 accepted, rejected = validate_orders(
                     batch.orders,
                     ordered_bars,

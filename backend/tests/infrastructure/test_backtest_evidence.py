@@ -3,15 +3,22 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import exchange_calendars as xcals
 import pandas as pd
 import pytest
 
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.domain.strategy_backtest import (
+    ExecutionScenario,
+    PortfolioBacktester,
+    SimulationBounds,
+)
 from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
@@ -65,6 +72,14 @@ def _persist_task4_context(
     artifact_after_cutoff: bool = False,
     source_checksum: str | None = None,
     vwap_artifact_provider: str | None = None,
+    complete_backtest_evidence: bool = False,
+    complete_corporate_action_evidence: bool = False,
+    persisted_context_created_offset: timedelta = timedelta(0),
+    persisted_source_created_offset: timedelta = timedelta(0),
+    persisted_run_created_offset: timedelta = timedelta(0),
+    persisted_source_latest_session: date | None = None,
+    persisted_run_state: str = "succeeded",
+    persisted_source_state: str = "fresh",
 ) -> _PersistedContext:
     runtime = tmp_path / "runtime"
     database = Database.from_path(runtime / "quant.sqlite3")
@@ -75,7 +90,7 @@ def _persist_task4_context(
     snapshot_id = "snapshot-live-task4"
     calendar = xcals.get_calendar("XNYS")
     sessions = tuple(
-        item.date() for item in calendar.sessions_in_range(date(2026, 6, 1), date(2026, 7, 2))
+        item.date() for item in calendar.sessions_in_range(date(2026, 5, 18), date(2026, 7, 2))
     )
     symbols = tuple("ABCDE")
     bars = pd.DataFrame(
@@ -94,9 +109,15 @@ def _persist_task4_context(
             for offset, ticker in enumerate(symbols)
         ]
     )
+    market_series = ("SPY", "QQQ") if complete_backtest_evidence else ("SPY",)
     market = pd.DataFrame(
         [
-            {"session": session, "series": "SPY", "value": 500.0 + index}
+            {
+                "session": session,
+                "series": series,
+                "value": (500.0 if series == "SPY" else 400.0) + index,
+            }
+            for series in market_series
             for index, session in enumerate(sessions)
         ]
     )
@@ -199,6 +220,50 @@ def _persist_task4_context(
             "sha256": _sha256(benchmark_path),
         }
     )
+    if complete_backtest_evidence:
+        benchmark_items = []
+        for benchmark_name, source_name, price_basis in (
+            ("SPY", "snapshot.market.SPY.adjusted_close", "adjusted_close"),
+            ("QQQ", "snapshot.market.QQQ.adjusted_close", "adjusted_close"),
+            (
+                "formal_strategy",
+                "research-context.strategy.strategy-price-baseline-v2.nav",
+                "strategy_nav",
+            ),
+        ):
+            if benchmark_name == "formal_strategy":
+                values = [100.0 + index for index in range(len(sessions))]
+            else:
+                values = market.loc[market["series"].eq(benchmark_name), "value"].tolist()
+            exact_benchmark = pd.DataFrame(
+                {
+                    "date": [session.isoformat() for session in sessions],
+                    "level": values,
+                    "available_at": [
+                        calendar.session_close(pd.Timestamp(session)).isoformat()
+                        for session in sessions
+                    ],
+                }
+            )
+            relative = f"benchmarks/{benchmark_name}.levels.csv"
+            path = authority / relative
+            exact_benchmark.to_csv(path, index=False, lineterminator="\n")
+            files.append(
+                {
+                    "path": relative,
+                    "rows": len(exact_benchmark),
+                    "bytes": path.stat().st_size,
+                    "sha256": _sha256(path),
+                }
+            )
+            benchmark_items.append(
+                {
+                    "name": benchmark_name,
+                    "artifact": relative,
+                    "source": source_name,
+                    "price_basis": price_basis,
+                }
+            )
     if vwap_artifact_provider is not None:
         vwap_root = authority / "vwap"
         vwap_root.mkdir()
@@ -262,6 +327,33 @@ def _persist_task4_context(
         }
     )
 
+    corporate_action_evidence: dict[str, object] = {
+        "status": "unavailable",
+        "reason": "source_does_not_publish_point_in_time_actions",
+    }
+    if complete_backtest_evidence or complete_corporate_action_evidence:
+        corporate_action_path = authority / "corporate-actions.json"
+        _write_json(
+            corporate_action_path,
+            {
+                "schema_version": 1,
+                "source": "fixture-point-in-time-actions",
+                "actions": [],
+            },
+        )
+        files.append(
+            {
+                "path": "corporate-actions.json",
+                "rows": 0,
+                "bytes": corporate_action_path.stat().st_size,
+                "sha256": _sha256(corporate_action_path),
+            }
+        )
+        corporate_action_evidence = {
+            "status": "complete",
+            "source": "fixture-point-in-time-actions",
+            "artifact": "corporate-actions.json",
+        }
     market_data = {
         "symbols": list(symbols),
         "prediction_assets": list(symbols),
@@ -274,10 +366,7 @@ def _persist_task4_context(
         "price_basis": "raw_tradeable",
         "volume_basis": "raw_shares",
         "adjusted_close_basis": "split_and_dividend_adjusted",
-        "corporate_action_evidence": {
-            "status": "unavailable",
-            "reason": "source_does_not_publish_point_in_time_actions",
-        },
+        "corporate_action_evidence": corporate_action_evidence,
         "benchmark_source": "snapshot.market.SPY.adjusted_close",
         "membership_manifest": "development-membership.json",
     }
@@ -287,11 +376,18 @@ def _persist_task4_context(
             "artifact": "vwap/provider-vwap.csv",
             "provider": vwap_artifact_provider,
         }
+    if complete_backtest_evidence:
+        market_data["benchmark_evidence"] = {
+            "status": "complete",
+            "items": benchmark_items,
+        }
+    source_created_at = datetime.fromisoformat(str(source_manifest["created_at"])).astimezone(UTC)
+    context_created_at = source_created_at + timedelta(seconds=1)
     without_checksum = {
         "schema_version": 1,
         "mode": context_mode,
         "run_id": run_id,
-        "created_at": datetime(2026, 7, 3, tzinfo=UTC).isoformat(),
+        "created_at": context_created_at.isoformat(),
         "snapshot_id": snapshot_id,
         "snapshot_checksum": source_checksum or source_manifest["checksum"],
         "latest_session": sessions[-1].isoformat(),
@@ -314,18 +410,17 @@ def _persist_task4_context(
     context_manifest = {**without_checksum, "context_checksum": context_checksum}
     _write_json(authority / "manifest.json", context_manifest)
     context_id = f"context-{context_checksum[:24]}"
-    now = datetime(2026, 7, 3, tzinfo=UTC)
     with database.session_factory.begin() as session:
         session.add(
             DataSnapshotORM(
                 id=snapshot_id,
                 mode="live",
-                state="fresh",
-                latest_session=sessions[-1],
+                state=persisted_source_state,
+                latest_session=persisted_source_latest_session or sessions[-1],
                 manifest_json=source_manifest,
                 checksum=source_manifest["checksum"],
                 active=True,
-                created_at=now,
+                created_at=source_created_at + persisted_source_created_offset,
             )
         )
         session.add(
@@ -335,7 +430,7 @@ def _persist_task4_context(
                 question="Test exact repository evidence.",
                 max_rounds=3,
                 include_trading_reports=False,
-                state="succeeded",
+                state=persisted_run_state,
                 current_node="completed",
                 completed_rounds=3,
                 runtime_round_offset=0,
@@ -347,8 +442,8 @@ def _persist_task4_context(
                 stop_reason=None,
                 error_json=None,
                 report_json={},
-                created_at=now,
-                updated_at=now,
+                created_at=context_created_at + persisted_run_created_offset,
+                updated_at=context_created_at,
             )
         )
         session.add(
@@ -358,7 +453,7 @@ def _persist_task4_context(
                 checksum=context_checksum,
                 relative_path=f"authorities/{run_id}/context/manifest.json",
                 manifest_json=context_manifest,
-                created_at=now,
+                created_at=context_created_at + persisted_context_created_offset,
             )
         )
     return _PersistedContext(
@@ -410,25 +505,131 @@ def test_context_artifact_checksum_tamper_is_rejected(tmp_path: Path) -> None:
         context.database.engine.dispose()
 
 
-def test_only_trusted_per_row_vwap_artifact_unlocks_vwap(tmp_path: Path) -> None:
-    trusted = _persist_task4_context(
-        tmp_path / "trusted",
+def test_context_vwap_artifact_cannot_unlock_without_provider_receipt(tmp_path: Path) -> None:
+    allowlisted_label = _persist_task4_context(
+        tmp_path / "allowlisted-label",
         vwap_artifact_provider="polygon-sip-vwap",
     )
-    forged = _persist_task4_context(
-        tmp_path / "forged",
+    arbitrary_label = _persist_task4_context(
+        tmp_path / "arbitrary-label",
         vwap_artifact_provider="forged-provider",
     )
     try:
-        bundle = _repository(trusted).load(trusted.context_id)
-        assert bundle.bars.has_vwap is True
-        assert {record.vwap_provider for record in bundle.bars.records} == {"polygon-sip-vwap"}
-        assert all(record.vwap_available_at is not None for record in bundle.bars.records)
-        with pytest.raises(ValueError, match="not trusted"):
-            _repository(forged).load(forged.context_id)
+        allowlisted = _repository(allowlisted_label).load(allowlisted_label.context_id)
+        arbitrary = _repository(arbitrary_label).load(arbitrary_label.context_id)
+
+        assert allowlisted.bars.has_vwap is False
+        assert arbitrary.bars.has_vwap is False
     finally:
-        trusted.database.engine.dispose()
-        forged.database.engine.dispose()
+        allowlisted_label.database.engine.dispose()
+        arbitrary_label.database.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    (
+        ({"persisted_source_latest_session": date(2026, 7, 6)}, "cutoff"),
+        ({"persisted_source_created_offset": timedelta(seconds=2)}, "created_at"),
+        ({"persisted_context_created_offset": timedelta(microseconds=1)}, "created_at"),
+        ({"persisted_run_created_offset": timedelta(seconds=1)}, "created_at"),
+        ({"persisted_run_state": "running"}, "state"),
+        ({"persisted_source_state": "stale"}, "state"),
+    ),
+)
+def test_persisted_as_of_authority_must_match_exact_context_cutoff(
+    tmp_path: Path,
+    kwargs: dict[str, object],
+    message: str,
+) -> None:
+    context = _persist_task4_context(tmp_path, **kwargs)  # type: ignore[arg-type]
+    try:
+        with pytest.raises(ValueError, match=message):
+            _repository(context).load(context.context_id)
+    finally:
+        context.database.engine.dispose()
+
+
+def test_complete_db_bound_backtest_evidence_runs_end_to_end(tmp_path: Path) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_backtest_evidence=True,
+        vwap_artifact_provider="polygon-sip-vwap",
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+        signal = date(2026, 6, 26)
+        scores = pd.DataFrame(
+            [
+                {
+                    "session": signal,
+                    "ticker": ticker,
+                    "available_at": TradingCalendar()
+                    ._calendar.session_close(pd.Timestamp(signal))  # noqa: SLF001
+                    .to_pydatetime(),
+                    "quality": float(10 - index),
+                    "risk": float(index),
+                }
+                for index, ticker in enumerate(tuple("ABCDE"))
+            ]
+        )
+        strategy = StrategyRecipe.create(
+            factors=(StrategyFactor("quality", 0.6, 1), StrategyFactor("risk", 0.4, -1)),
+            target_size=5,
+            rebalance_rule="weekly",
+            hard_risk_policy_id="northstar-hard-risk-v1",
+        )
+
+        result = PortfolioBacktester().run(
+            strategy=strategy,
+            factor_scores=scores,
+            evidence=bundle,
+            scenario=ExecutionScenario.next_open(cost_bps=0),
+            initial_cash=100_000,
+            simulation_bounds=SimulationBounds(date(2026, 6, 29), date(2026, 6, 29)),
+        )
+        vwap_result = PortfolioBacktester().run(
+            strategy=strategy,
+            factor_scores=scores,
+            evidence=bundle,
+            scenario=ExecutionScenario.next_vwap(cost_bps=0),
+            initial_cash=100_000,
+            simulation_bounds=SimulationBounds(date(2026, 6, 29), date(2026, 6, 29)),
+        )
+
+        assert bundle.status == "completed"
+        assert bundle.bars.has_vwap is False
+        assert {name for name, _ in bundle.benchmarks} == {"SPY", "QQQ", "formal_strategy"}
+        assert result.status == "completed"
+        assert result.trades
+        assert vwap_result.status == "unavailable"
+        assert vwap_result.reason_code == "provider_vwap_unavailable"
+        assert vwap_result.trades == ()
+        assert {name for name, _ in result.benchmarks} == {
+            "SPY",
+            "QQQ",
+            "equal_weight_universe",
+            "formal_strategy",
+        }
+    finally:
+        context.database.engine.dispose()
+
+
+def test_complete_corporate_actions_with_missing_benchmarks_is_typed_unavailable(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_corporate_action_evidence=True,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.bars.corporate_actions.status == "complete"
+        assert bundle.status == "unavailable"
+        assert bundle.reason_code == "benchmark_evidence_unavailable"
+        assert {name for name, _ in bundle.benchmarks} == {"SPY"}
+    finally:
+        context.database.engine.dispose()
 
 
 @pytest.mark.parametrize(

@@ -45,6 +45,7 @@ class ContextExporter:
             relative_path=f"runs/{run_id}/context/manifest.json",
             manifest={
                 "mode": "live",
+                "created_at": datetime.now(UTC).isoformat(),
                 "snapshot_id": "live-snapshot-1",
                 "strategy_id": "price-baseline-v2",
                 "question": question,

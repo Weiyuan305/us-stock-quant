@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from collections.abc import Mapping
@@ -78,6 +79,8 @@ _MARKET_DATA_KEYS = frozenset(
 _FILE_KEYS = frozenset({"path", "rows", "bytes", "sha256"})
 _BAR_COLUMNS = ["date", "open", "high", "low", "close", "adjusted_close", "volume"]
 _VWAP_COLUMNS = ["date", "ticker", "vwap", "vwap_provider", "vwap_available_at"]
+_BENCHMARK_COLUMNS = ["date", "level", "available_at"]
+_REQUIRED_BENCHMARKS = frozenset(("SPY", "QQQ", "formal_strategy"))
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 
 
@@ -171,6 +174,14 @@ def _aware(value: object, *, field: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _persisted_aware(value: object, *, field: str) -> datetime:
+    if not isinstance(value, datetime):
+        raise ValueError(f"{field} is invalid")
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def _session_close(calendar: TradingCalendar, session: date) -> datetime:
     return (
         calendar._calendar.session_close(pd.Timestamp(session))  # noqa: SLF001
@@ -225,17 +236,27 @@ class ResearchContextBacktestEvidenceRepository:
                 "checksum": context.checksum,
                 "relative_path": context.relative_path,
                 "manifest": dict(context.manifest_json),
+                "created_at": context.created_at,
             }
-            run_row = {"id": run.id, "mode": run.mode, "context_id": run.context_id}
+            run_row = {
+                "id": run.id,
+                "mode": run.mode,
+                "state": run.state,
+                "formal_state": run.formal_state,
+                "context_id": run.context_id,
+                "created_at": run.created_at,
+            }
             source_row = (
                 None
                 if source is None
                 else {
                     "id": source.id,
                     "mode": source.mode,
+                    "state": source.state,
                     "latest_session": source.latest_session,
                     "manifest": dict(source.manifest_json),
                     "checksum": source.checksum,
+                    "created_at": source.created_at,
                 }
             )
         manifest, authority, artifacts, records = self._context_authority(row, run_row)
@@ -258,6 +279,8 @@ class ResearchContextBacktestEvidenceRepository:
         run_id = row["run_id"]
         if run["id"] != run_id or run["mode"] != "live" or run["context_id"] != row["id"]:
             raise ValueError("backtest evidence requires a bound LIVE research context")
+        if run["state"] != "succeeded" or run["formal_state"] != "completed":
+            raise ValueError("backtest evidence research run state is invalid")
         expected_relative = f"authorities/{run_id}/context/manifest.json"
         if row["relative_path"] != expected_relative:
             raise ValueError("research context artifact path is invalid")
@@ -279,7 +302,20 @@ class ResearchContextBacktestEvidenceRepository:
             or row["id"] != f"context-{str(checksum)[:24]}"
         ):
             raise ValueError("research context must be an exact LIVE content-addressed manifest")
-        _aware(manifest["created_at"], field="research context created_at")
+        manifest_created_at = _aware(manifest["created_at"], field="research context created_at")
+        persisted_created_at = _persisted_aware(
+            row["created_at"], field="persisted research context created_at"
+        )
+        if (
+            manifest["created_at"] != persisted_created_at.isoformat()
+            or manifest_created_at != persisted_created_at
+        ):
+            raise ValueError("research context manifest created_at disagrees with persistence")
+        run_created_at = _persisted_aware(
+            run["created_at"], field="persisted research run created_at"
+        )
+        if run_created_at > persisted_created_at:
+            raise ValueError("research run created_at follows its bound research context")
         authority = self.context_root.joinpath(*relative.parts[:-1])
         raw_files = manifest.get("files")
         publication = manifest.get("publication")
@@ -303,7 +339,7 @@ class ResearchContextBacktestEvidenceRepository:
             data = _regular_bytes(authority, artifact_relative, field=f"artifact {name}")
             if (
                 type(item["rows"]) is not int
-                or item["rows"] < 1
+                or item["rows"] < 0
                 or item["bytes"] != len(data)
                 or item["sha256"] != _sha256(data)
             ):
@@ -355,6 +391,8 @@ class ResearchContextBacktestEvidenceRepository:
     ) -> tuple[dict[str, Any], dict[str, pd.DataFrame]]:
         if source is None or source["mode"] != "live":
             raise ValueError("research context source snapshot must be LIVE")
+        if source["state"] not in {"fresh", "partial"}:
+            raise ValueError("research context source snapshot state is invalid")
         if (
             source["id"] != context["snapshot_id"]
             or source["checksum"] != context["snapshot_checksum"]
@@ -370,9 +408,36 @@ class ResearchContextBacktestEvidenceRepository:
         if disk_manifest != source["manifest"] or disk_manifest["checksum"] != source["checksum"]:
             raise ValueError("source snapshot manifest disagrees with its database row")
         cutoff = _date(context["latest_session"], field="research context cutoff")
-        if cutoff > source["latest_session"]:  # type: ignore[operator]
-            raise ValueError("research context cutoff exceeds its source snapshot")
+        if source["latest_session"] != cutoff:
+            raise ValueError("research context cutoff must equal its source snapshot cutoff")
+        context_created_at = _aware(context["created_at"], field="research context created_at")
+        source_created_at = _persisted_aware(
+            source["created_at"], field="persisted source snapshot created_at"
+        )
+        disk_created_at = _aware(
+            disk_manifest["created_at"], field="source snapshot manifest created_at"
+        )
+        if source_created_at > context_created_at or disk_created_at > context_created_at:
+            raise ValueError("source snapshot created_at follows its research context")
+        self._validate_source_cutoff(frames, cutoff)
         return disk_manifest, frames
+
+    @staticmethod
+    def _validate_source_cutoff(frames: Mapping[str, pd.DataFrame], cutoff: date) -> None:
+        for name, column in (
+            ("bars", "session"),
+            ("market", "session"),
+            ("universe_history", "effective_date"),
+        ):
+            frame = frames[name]
+            if column not in frame:
+                raise ValueError(f"source snapshot {name} as-of column is missing")
+            try:
+                observed = tuple(pd.Timestamp(value).date() for value in frame[column])
+            except (TypeError, ValueError):
+                raise ValueError(f"source snapshot {name} as-of values are invalid") from None
+            if any(value > cutoff for value in observed):
+                raise ValueError(f"source snapshot {name} content exceeds the context cutoff")
 
     def _materialize(
         self,
@@ -386,10 +451,13 @@ class ResearchContextBacktestEvidenceRepository:
     ) -> PortfolioBacktestEvidenceBundle:
         del authority
         market_data = manifest.get("market_data")
-        if not isinstance(market_data, dict) or set(market_data) not in {
-            _MARKET_DATA_KEYS,
-            _MARKET_DATA_KEYS | {"vwap_evidence"},
-        }:
+        if (
+            not isinstance(market_data, dict)
+            or not _MARKET_DATA_KEYS.issubset(market_data)
+            or not set(market_data).issubset(
+                _MARKET_DATA_KEYS | {"vwap_evidence", "benchmark_evidence"}
+            )
+        ):
             raise ValueError("research context market data manifest is invalid")
         if (
             market_data["calendar"] != "XNYS"
@@ -445,13 +513,21 @@ class ResearchContextBacktestEvidenceRepository:
             tuple(symbols),
             cutoff,
         )
-        bars_frame = self._trusted_vwap(artifacts, market_data, bars_frame)
+        context_created_at = _aware(manifest["created_at"], field="research context created_at")
+        self._validate_unreceipted_vwap(
+            artifacts,
+            market_data,
+            bars_frame,
+            cutoff=cutoff,
+            context_created_at=context_created_at,
+        )
         corporate_actions = self._corporate_actions(
             artifacts,
             market_data["corporate_action_evidence"],
             tuple(symbols),
             min(bars_frame["session"]),
             max(bars_frame["session"]),
+            context_created_at,
         )
         bars = BarEvidence.from_snapshot(
             bars_frame,
@@ -472,6 +548,9 @@ class ResearchContextBacktestEvidenceRepository:
             source_frames["market"],
             sessions,
             calendar,
+            market_data=market_data,
+            strategy_id=str(manifest["strategy_id"]),
+            context_created_at=context_created_at,
         )
         calendar_evidence = CalendarEvidence.from_calendar(
             calendar,
@@ -632,14 +711,17 @@ class ResearchContextBacktestEvidenceRepository:
         return result
 
     @staticmethod
-    def _trusted_vwap(
+    def _validate_unreceipted_vwap(
         artifacts: Mapping[str, bytes],
         market_data: Mapping[str, object],
         bars: pd.DataFrame,
-    ) -> pd.DataFrame:
+        *,
+        cutoff: date,
+        context_created_at: datetime,
+    ) -> None:
         raw = market_data.get("vwap_evidence")
         if raw is None:
-            return bars
+            return
         if (
             not isinstance(raw, dict)
             or set(raw) != {"status", "artifact", "provider"}
@@ -659,11 +741,36 @@ class ResearchContextBacktestEvidenceRepository:
             lambda value: _aware(value, field="VWAP available_at")
         )
         frame = frame.rename(columns={"date": "session"})
+        if frame.duplicated(["session", "ticker"]).any():
+            raise ValueError("VWAP provider artifact rows are duplicated")
+        for value in frame["vwap"]:
+            if isinstance(value, bool):
+                raise ValueError("VWAP artifact values are invalid")
+            try:
+                normalized = float(value)
+            except (TypeError, ValueError):
+                raise ValueError("VWAP artifact values are invalid") from None
+            if not math.isfinite(normalized) or normalized <= 0:
+                raise ValueError("VWAP artifact values are invalid")
+        if any(frame["session"] > cutoff) or any(frame["vwap_available_at"] > context_created_at):
+            raise ValueError("VWAP artifact content exceeds the research context as-of")
+        calendar = TradingCalendar()
+        for session, available_at in frame[["session", "vwap_available_at"]].itertuples(
+            index=False, name=None
+        ):
+            next_open = (
+                calendar._calendar.session_open(  # noqa: SLF001
+                    pd.Timestamp(calendar.next_session(session))
+                )
+                .to_pydatetime()
+                .astimezone(UTC)
+            )
+            if not _session_close(calendar, session) <= available_at < next_open:
+                raise ValueError("VWAP artifact availability is outside the exact session")
         if set(frame[["session", "ticker"]].itertuples(index=False, name=None)) != set(
             bars[["session", "ticker"]].itertuples(index=False, name=None)
         ):
             raise ValueError("VWAP provider artifact does not cover exact bar rows")
-        return bars.merge(frame, on=["session", "ticker"], validate="one_to_one")
 
     @staticmethod
     def _corporate_actions(
@@ -672,6 +779,7 @@ class ResearchContextBacktestEvidenceRepository:
         symbols: tuple[str, ...],
         start: date,
         end: date,
+        context_created_at: datetime,
     ) -> CorporateActionEvidence:
         if raw == {
             "status": "unavailable",
@@ -704,8 +812,11 @@ class ResearchContextBacktestEvidenceRepository:
             or value.get("source") != raw["source"]
         ):
             raise ValueError("corporate action provenance is invalid")
+        raw_actions = value["actions"]
+        if not isinstance(raw_actions, list):
+            raise ValueError("corporate action artifact rows are invalid")
         actions: list[CorporateAction] = []
-        for item in value["actions"]:
+        for item in raw_actions:
             if not isinstance(item, dict):
                 raise ValueError("corporate action artifact row is invalid")
             common = {
@@ -740,6 +851,13 @@ class ResearchContextBacktestEvidenceRepository:
                 )
             else:
                 raise ValueError("corporate action artifact row is invalid")
+        if any(
+            action.ex_session > end
+            or action.record_session > end
+            or action.available_at > context_created_at
+            for action in actions
+        ):
+            raise ValueError("corporate action artifact exceeds the research context as-of")
         return CorporateActionEvidence.complete(
             source=str(raw["source"]),
             source_checksum=_sha256(data),
@@ -756,6 +874,10 @@ class ResearchContextBacktestEvidenceRepository:
         source: pd.DataFrame,
         sessions: tuple[date, ...],
         calendar: TradingCalendar,
+        *,
+        market_data: Mapping[str, object],
+        strategy_id: str,
+        context_created_at: datetime,
     ) -> dict[str, BenchmarkInput]:
         required = {"session", "series", "value"}
         if not required <= set(source):
@@ -763,6 +885,18 @@ class ResearchContextBacktestEvidenceRepository:
         normalized = source.copy()
         normalized["session"] = pd.to_datetime(normalized["session"]).dt.date
         normalized["series"] = normalized["series"].astype(str).str.upper()
+        exact = market_data.get("benchmark_evidence")
+        if exact is not None:
+            return ResearchContextBacktestEvidenceRepository._complete_benchmarks(
+                artifacts,
+                records,
+                normalized,
+                sessions,
+                calendar,
+                exact=exact,
+                strategy_id=strategy_id,
+                context_created_at=context_created_at,
+            )
         name = "benchmarks/SPY.csv"
         if name not in artifacts:
             raise ValueError("research context SPY benchmark artifact is missing")
@@ -795,3 +929,96 @@ class ResearchContextBacktestEvidenceRepository:
                 price_basis="adjusted_close",
             )
         }
+
+    @staticmethod
+    def _complete_benchmarks(
+        artifacts: Mapping[str, bytes],
+        records: Mapping[str, Mapping[str, object]],
+        source: pd.DataFrame,
+        sessions: tuple[date, ...],
+        calendar: TradingCalendar,
+        *,
+        exact: object,
+        strategy_id: str,
+        context_created_at: datetime,
+    ) -> dict[str, BenchmarkInput]:
+        if (
+            not isinstance(exact, dict)
+            or set(exact) != {"status", "items"}
+            or exact["status"] != "complete"
+            or not isinstance(exact["items"], list)
+        ):
+            raise ValueError("research context benchmark evidence is invalid")
+        items = exact["items"]
+        by_name: dict[str, Mapping[str, object]] = {}
+        for item in items:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"name", "artifact", "source", "price_basis"}
+                or type(item["name"]) is not str
+                or item["name"] in by_name
+            ):
+                raise ValueError("research context benchmark evidence item is invalid")
+            by_name[item["name"]] = item
+        if set(by_name) != _REQUIRED_BENCHMARKS:
+            raise ValueError("research context benchmark evidence is incomplete")
+
+        result: dict[str, BenchmarkInput] = {}
+        for benchmark_name in sorted(_REQUIRED_BENCHMARKS):
+            item = by_name[benchmark_name]
+            artifact_name = f"benchmarks/{benchmark_name}.levels.csv"
+            expected_source = (
+                f"research-context.strategy.{strategy_id}.nav"
+                if benchmark_name == "formal_strategy"
+                else f"snapshot.market.{benchmark_name}.adjusted_close"
+            )
+            expected_basis = (
+                "strategy_nav" if benchmark_name == "formal_strategy" else "adjusted_close"
+            )
+            if (
+                item["artifact"] != artifact_name
+                or item["source"] != expected_source
+                or item["price_basis"] != expected_basis
+            ):
+                raise ValueError("research context benchmark provenance is invalid")
+            try:
+                data = artifacts[artifact_name]
+                row_manifest = records[artifact_name]
+            except KeyError:
+                raise ValueError("research context benchmark artifact is missing") from None
+            frame = _csv(data, field=artifact_name)
+            if list(frame.columns) != _BENCHMARK_COLUMNS:
+                raise ValueError("research context benchmark schema is invalid")
+            benchmark_sessions = tuple(
+                _date(value, field="benchmark session") for value in frame["date"]
+            )
+            if benchmark_sessions != sessions or row_manifest["rows"] != len(frame):
+                raise ValueError("research context benchmark axis is invalid")
+            available_at = tuple(
+                _aware(value, field="benchmark available_at") for value in frame["available_at"]
+            )
+            expected_available_at = tuple(_session_close(calendar, session) for session in sessions)
+            if available_at != expected_available_at or any(
+                observed > context_created_at for observed in available_at
+            ):
+                raise ValueError("research context benchmark availability is invalid")
+            if benchmark_name != "formal_strategy":
+                expected_levels = source.loc[
+                    source["series"].eq(benchmark_name) & source["session"].isin(sessions)
+                ].sort_values("session", kind="stable")
+                if tuple(expected_levels["session"]) != sessions or list(
+                    expected_levels["value"]
+                ) != list(frame["level"]):
+                    raise ValueError("research context benchmark disagrees with source snapshot")
+            series = pd.Series(
+                frame["level"].tolist(),
+                index=pd.Index(benchmark_sessions, name="session"),
+            )
+            result[benchmark_name] = BenchmarkInput.levels(
+                series,
+                available_at=dict(zip(sessions, available_at, strict=True)),
+                source=expected_source,
+                source_checksum=_sha256(data),
+                price_basis=expected_basis,
+            )
+        return result
