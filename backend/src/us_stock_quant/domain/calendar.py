@@ -41,6 +41,11 @@ class TradingCalendar:
     def is_session(self, session: date) -> bool:
         return bool(self._calendar.is_session(self._timestamp(session)))
 
+    def session_close(self, session: date) -> datetime:
+        if not self.is_session(session):
+            raise ValueError("session must be an XNYS session")
+        return self._calendar.session_close(self._timestamp(session)).to_pydatetime()
+
     def session_distance(self, older: date, newer: date) -> int:
         if older > newer:
             raise ValueError("older session must not be after newer session")

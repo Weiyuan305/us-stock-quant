@@ -117,6 +117,29 @@ def test_price_baseline_v2_persists_cost_and_benchmark_evidence(tmp_path: Path) 
         container.close()
 
 
+def test_versioned_backtests_route_only_through_fixed_strategy_service(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    calls: list[tuple[str, str, str]] = []
+    expected = object()
+
+    def run(strategy_version_id: str, context_snapshot_id: str, *, protocol: str):
+        calls.append((strategy_version_id, context_snapshot_id, protocol))
+        return expected
+
+    container.strategy_backtests.run = run  # type: ignore[method-assign]
+    try:
+        actual = container.backtests.create_versioned(
+            "strategy-candidate",
+            "context-1",
+            protocol="promotion",
+        )
+    finally:
+        container.close()
+
+    assert actual is expected
+    assert calls == [("strategy-candidate", "context-1", "promotion")]
+
+
 def test_strategy_evidence_without_matching_backtest_is_unvalidated(tmp_path: Path) -> None:
     container = Container.for_demo(tmp_path)
     try:

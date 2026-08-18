@@ -9,6 +9,10 @@ from pydantic import SecretStr
 from us_stock_quant.application.container import Container
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
+from us_stock_quant.application.strategy_backtests import (
+    DatabaseStrategyBacktestInputAuthority,
+    StrategyBacktestService,
+)
 from us_stock_quant.domain.holding_overlay import HoldingSyncState
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.backtest_evidence import (
@@ -44,6 +48,11 @@ def test_container_wires_massive_holding_provider_and_recovers_interrupted_sync(
         assert isinstance(
             container.portfolio_backtests.evidence_repository,
             ResearchContextBacktestEvidenceRepository,
+        )
+        assert isinstance(container.strategy_backtests, StrategyBacktestService)
+        assert isinstance(
+            container.strategy_backtests.input_authority,
+            DatabaseStrategyBacktestInputAuthority,
         )
         with container.database.session_factory.begin() as session:
             session.add(

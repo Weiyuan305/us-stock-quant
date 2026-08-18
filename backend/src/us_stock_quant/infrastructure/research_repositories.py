@@ -151,7 +151,9 @@ _REJECTION_SCHEMAS = MappingProxyType(
             {"maximum_adv_participation", "requested_adv_participation"}
         ),
         "insufficient_cash": frozenset({"available_cash", "required_cash"}),
+        "insufficient_adv_history": frozenset({"requested_shares"}),
         "missing_execution_price": frozenset({"price_field"}),
+        "unknown_symbol": frozenset({"requested_shares"}),
         "invalid_order": frozenset({"validation_code"}),
         "whole_share_zero": frozenset({"requested_shares"}),
     }

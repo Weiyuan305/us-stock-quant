@@ -66,6 +66,8 @@ class _PersistedContext:
 def _persist_task4_context(
     tmp_path: Path,
     *,
+    evidence_start: date = date(2026, 5, 18),
+    evidence_end: date = date(2026, 7, 2),
     context_mode: str = "live",
     dataset_provider: str = "northstar-live-cascade",
     fake_vwap_columns: bool = False,
@@ -90,7 +92,7 @@ def _persist_task4_context(
     snapshot_id = "snapshot-live-task4"
     calendar = xcals.get_calendar("XNYS")
     sessions = tuple(
-        item.date() for item in calendar.sessions_in_range(date(2026, 5, 18), date(2026, 7, 2))
+        item.date() for item in calendar.sessions_in_range(evidence_start, evidence_end)
     )
     symbols = tuple("ABCDE")
     bars = pd.DataFrame(

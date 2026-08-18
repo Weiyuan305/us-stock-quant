@@ -1360,10 +1360,29 @@ class StrategyRejection:
     ticker: str
     code: str
     requested_shares: float
+    details: tuple[tuple[str, object], ...] = ()
 
     def __post_init__(self) -> None:
         if self.code not in _REJECTION_CODES:
             raise ValueError("strategy rejection code is invalid")
+        details = tuple(self.details)
+        if tuple(sorted(details, key=lambda item: item[0])) != details or len(
+            {key for key, _ in details}
+        ) != len(details):
+            raise ValueError("strategy rejection details must be canonical")
+        expected = {
+            "adv_participation_exceeded": {
+                "maximum_adv_participation",
+                "requested_adv_participation",
+            },
+            "insufficient_adv_history": {"requested_shares"},
+            "insufficient_cash": {"available_cash", "required_cash"},
+            "missing_execution_price": {"price_field"},
+            "unknown_symbol": {"requested_shares"},
+        }.get(self.code, set())
+        if {key for key, _ in details} != expected:
+            raise ValueError("strategy rejection details do not match their fixed schema")
+        object.__setattr__(self, "details", details)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1946,6 +1965,7 @@ def validate_orders(
                     order.ticker,
                     "missing_execution_price",
                     order.shares,
+                    (("price_field", price_column),),
                 )
             )
             continue
@@ -1957,6 +1977,7 @@ def validate_orders(
                     order.ticker,
                     "unknown_symbol",
                     order.shares,
+                    (("requested_shares", abs(order.shares)),),
                 )
             )
             continue
@@ -1975,6 +1996,7 @@ def validate_orders(
                     order.ticker,
                     "insufficient_adv_history",
                     order.shares,
+                    (("requested_shares", abs(order.shares)),),
                 )
             )
             continue
@@ -1987,6 +2009,13 @@ def validate_orders(
                     order.ticker,
                     "adv_participation_exceeded",
                     order.shares,
+                    (
+                        (
+                            "maximum_adv_participation",
+                            scenario.maximum_adv_participation,
+                        ),
+                        ("requested_adv_participation", participation),
+                    ),
                 )
             )
             continue
@@ -2020,6 +2049,10 @@ def validate_orders(
         projected_cash -= order.gross_notional + order.total_cost
     if projected_cash < -1e-8 and orders:
         first = orders[0]
+        available_cash = account.cash + sum(
+            order.gross_notional - order.total_cost for order in sells
+        )
+        required_cash = sum(order.gross_notional + order.total_cost for order in buys)
         return (), (
             StrategyRejection(
                 first.signal_session,
@@ -2027,6 +2060,10 @@ def validate_orders(
                 "*",
                 "insufficient_cash",
                 sum(max(0.0, order.shares) for order in orders),
+                (
+                    ("available_cash", available_cash),
+                    ("required_cash", required_cash),
+                ),
             ),
         )
     return tuple((*sells, *buys)), ()

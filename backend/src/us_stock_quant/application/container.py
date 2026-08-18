@@ -43,6 +43,10 @@ from us_stock_quant.application.signal_observation import (
     LiveResearchRefreshService,
     SignalObservationService,
 )
+from us_stock_quant.application.strategy_backtests import (
+    DatabaseStrategyBacktestInputAuthority,
+    StrategyBacktestService,
+)
 from us_stock_quant.application.strategy_compiler import StrategyCompiler
 from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
@@ -103,6 +107,7 @@ class Container:
         portfolios: PortfolioService,
         backtests: BacktestService,
         portfolio_backtests: PortfolioBacktestApplication,
+        strategy_backtests: StrategyBacktestService,
         research: ResearchService,
         quant_research: QuantResearchService,
         factor_research: FactorResearchService,
@@ -132,6 +137,7 @@ class Container:
         self.portfolios = portfolios
         self.backtests = backtests
         self.portfolio_backtests = portfolio_backtests
+        self.strategy_backtests = strategy_backtests
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
@@ -370,9 +376,10 @@ class Container:
         quant_research_root = runtime_path / "quant-research"
         trial_ledger = AgentTrialLedger(database)
         factor_artifacts = ResearchArtifactStore(runtime_path / "factor-research")
+        panel_builder = PointInTimePanelBuilder(database, store, quant_research_root)
         factor_research = FactorResearchService(
             database,
-            panel_builder=PointInTimePanelBuilder(database, store, quant_research_root),
+            panel_builder=panel_builder,
             artifact_store=factor_artifacts,
             trial_ledger=trial_ledger,
         )
@@ -403,6 +410,21 @@ class Container:
             trial_ledger=trial_ledger,
             inline=inline_runs,
         )
+        backtest_evidence = ResearchContextBacktestEvidenceRepository(
+            database,
+            store,
+            quant_research_root,
+        )
+        strategy_backtests = StrategyBacktestService(
+            database,
+            DatabaseStrategyBacktestInputAuthority(
+                database,
+                panel_builder,
+                factor_artifacts,
+            ),
+            backtest_evidence,
+        )
+        backtests.bind_versioned_runner(strategy_backtests)
         return cls(
             database=database,
             data=data,
@@ -412,13 +434,8 @@ class Container:
             stocks=StockService(data, screenings),
             portfolios=portfolios,
             backtests=backtests,
-            portfolio_backtests=PortfolioBacktestApplication(
-                ResearchContextBacktestEvidenceRepository(
-                    database,
-                    store,
-                    quant_research_root,
-                )
-            ),
+            portfolio_backtests=PortfolioBacktestApplication(backtest_evidence),
+            strategy_backtests=strategy_backtests,
             research=research,
             quant_research=quant_research,
             factor_research=factor_research,

@@ -5,7 +5,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, Protocol
 from uuid import uuid4
 
 import numpy as np
@@ -1156,10 +1156,46 @@ class TodayDecisionService:
             return self._get_consistent(mode)
 
 
+class _VersionedBacktestRunner(Protocol):
+    def run(
+        self,
+        strategy_version_id: str,
+        context_snapshot_id: str,
+        *,
+        protocol: str,
+    ) -> object: ...
+
+
 class BacktestService:
-    def __init__(self, database: Database, data: DataService) -> None:
+    def __init__(
+        self,
+        database: Database,
+        data: DataService,
+        versioned_runner: _VersionedBacktestRunner | None = None,
+    ) -> None:
         self.database = database
         self.data = data
+        self._versioned_runner = versioned_runner
+
+    def bind_versioned_runner(self, runner: _VersionedBacktestRunner) -> None:
+        if self._versioned_runner is not None and self._versioned_runner is not runner:
+            raise ValueError("versioned backtest runner is already bound")
+        self._versioned_runner = runner
+
+    def create_versioned(
+        self,
+        strategy_version_id: str,
+        context_snapshot_id: str,
+        *,
+        protocol: str,
+    ) -> object:
+        if self._versioned_runner is None:
+            raise RuntimeError("versioned backtest runner is unavailable")
+        return self._versioned_runner.run(
+            strategy_version_id,
+            context_snapshot_id,
+            protocol=protocol,
+        )
 
     def _mature_signal_batches(self, mode: DataMode) -> int:
         with self.database.session_factory() as session:
