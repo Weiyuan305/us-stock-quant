@@ -470,6 +470,166 @@ def test_context_discard_journal_replays_every_crash_boundary(
         database.engine.dispose()
 
 
+@pytest.mark.parametrize(
+    "crash_point",
+    [
+        "open",
+        "partial_write",
+        "full_write",
+        "fsync",
+        "before_replace",
+        "after_canonical",
+        "update_partial_write",
+    ],
+)
+def test_context_discard_temporary_is_never_recovery_authority(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_point: str,
+) -> None:
+    from us_stock_quant.application import quant_research_adapters as adapters
+
+    run_id = f"quant-run-discard-temp-{crash_point}"
+    database, exporter, artifact = _owned_context_publication(tmp_path, run_id=run_id)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, run_id)
+        assert run is not None
+        run.state = "cancelled"
+        run.current_node = "cancelled"
+        run.execution_owner_id = None
+
+    journal = exporter._discard_journal_path(run_id, artifact.id)
+    temporary = journal.parent / f".{journal.name}.creating"
+    authority = tmp_path / "quant" / "authorities" / run_id / "context"
+    agent = tmp_path / "quant" / "runs" / run_id / "context"
+    original_open = adapters.os.open
+    original_close = adapters.os.close
+    original_write = adapters.os.write
+    original_fsync = adapters.os.fsync
+    original_replace = adapters.os.replace
+    original_unlink = Path.unlink
+    temporary_attempt = 0
+    descriptors: dict[int, int] = {}
+
+    class InjectedCrash(RuntimeError):
+        pass
+
+    def crashing_open(path: object, flags: int, mode: int = 0o777) -> int:
+        nonlocal temporary_attempt
+        descriptor = original_open(path, flags, mode)  # type: ignore[arg-type]
+        if Path(path) == temporary:  # type: ignore[arg-type]
+            temporary_attempt += 1
+            if crash_point == "open" and temporary_attempt == 1:
+                original_close(descriptor)
+                raise InjectedCrash("crash after journal temporary open")
+            descriptors[descriptor] = temporary_attempt
+        return descriptor
+
+    def crashing_write(descriptor: int, value: bytes) -> int:
+        attempt = descriptors.get(descriptor)
+        selected = (crash_point in {"partial_write", "full_write"} and attempt == 1) or (
+            crash_point == "update_partial_write" and attempt == 2
+        )
+        if selected:
+            if crash_point in {"partial_write", "update_partial_write"}:
+                original_write(descriptor, value[: max(1, len(value) // 2)])
+            else:
+                original_write(descriptor, value)
+            raise InjectedCrash(f"crash after journal {crash_point}")
+        return original_write(descriptor, value)
+
+    def crashing_fsync(descriptor: int) -> None:
+        original_fsync(descriptor)
+        if crash_point == "fsync" and descriptors.get(descriptor) == 1:
+            raise InjectedCrash("crash after journal fsync")
+
+    def crashing_replace(source: object, destination: object) -> None:
+        if Path(source) == temporary and Path(destination) == journal:  # type: ignore[arg-type]
+            if crash_point == "before_replace":
+                raise InjectedCrash("crash before canonical journal replace")
+            original_replace(source, destination)
+            if crash_point == "after_canonical":
+                raise InjectedCrash("crash after canonical journal replace")
+            return
+        original_replace(source, destination)
+
+    def preserve_pre_replace_temporary(path: Path, *args: object, **kwargs: object) -> None:
+        if crash_point == "before_replace" and path == temporary:
+            return
+        original_unlink(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    try:
+        with monkeypatch.context() as crash_patch:
+            crash_patch.setattr(adapters.os, "open", crashing_open)
+            crash_patch.setattr(adapters.os, "write", crashing_write)
+            crash_patch.setattr(adapters.os, "fsync", crashing_fsync)
+            crash_patch.setattr(adapters.os, "replace", crashing_replace)
+            crash_patch.setattr(Path, "unlink", preserve_pre_replace_temporary)
+            with pytest.raises(InjectedCrash, match="crash"):
+                exporter.discard(artifact)
+
+        canonical_existed = journal.exists()
+        restarted = NorthstarResearchContextExporter(
+            tmp_path / "quant",
+            data=Data(),  # type: ignore[arg-type]
+            research=Research(),  # type: ignore[arg-type]
+            screenings=Screenings(),  # type: ignore[arg-type]
+            portfolios=Portfolios(),  # type: ignore[arg-type]
+            database=database,
+        )
+        assert not temporary.exists()
+        if canonical_existed:
+            assert not authority.exists()
+            assert not agent.exists()
+        else:
+            assert authority.is_dir()
+            assert agent.is_dir()
+            restarted.discard(artifact)
+        assert not authority.exists()
+        assert not agent.exists()
+        assert not journal.exists()
+        with database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            assert run is not None and run.context_id is None
+            assert session.query(ResearchContextSnapshotORM).count() == 0
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("attack", ["symlink", "hardlink", "special"])
+def test_context_discard_refuses_linked_or_special_exact_temporary(
+    tmp_path: Path,
+    attack: str,
+) -> None:
+    database = Database.from_path(tmp_path / f"discard-temp-{attack}.sqlite3")
+    database.initialize()
+    root = tmp_path / "quant" / ".research-context-discard"
+    root.mkdir(parents=True)
+    temporary = root / f".quant-run-hostile-context-{'a' * 24}.json.creating"
+    outside = tmp_path / f"outside-discard-temp-{attack}.json"
+    outside.write_text("outside\n")
+    if attack == "symlink":
+        temporary.symlink_to(outside)
+    elif attack == "hardlink":
+        os.link(outside, temporary)
+    else:
+        os.mkfifo(temporary)
+    try:
+        with pytest.raises(RuntimeError, match="journal member"):
+            NorthstarResearchContextExporter(
+                tmp_path / "quant",
+                data=Data(),  # type: ignore[arg-type]
+                research=Research(),  # type: ignore[arg-type]
+                screenings=Screenings(),  # type: ignore[arg-type]
+                portfolios=Portfolios(),  # type: ignore[arg-type]
+                database=database,
+            )
+        assert temporary.exists() or temporary.is_symlink()
+        assert outside.read_text() == "outside\n"
+    finally:
+        database.engine.dispose()
+
+
 @pytest.mark.parametrize("attack", ["symlink", "hardlink", "unknown"])
 def test_context_discard_refuses_non_exact_publication_members(
     tmp_path: Path,
@@ -692,6 +852,157 @@ def test_context_export_replays_both_tree_barriers_and_cleanup_after_second_rena
     assert {authority.parent, agent.parent} <= set(fsynced_directories)
     assert not (tmp_path / ".research-context-staging" / run_id).exists()
     assert not (tmp_path / ".research-context-staging" / f".{run_id}.owner.json").exists()
+
+
+def _leave_context_publication_after_internal_owner_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run_id: str,
+) -> tuple[NorthstarResearchContextExporter, Path, Path, Path, Path]:
+    from us_stock_quant.application import quant_research_adapters as adapters
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    staging = tmp_path / ".research-context-staging" / run_id
+    marker = staging.parent / f".{run_id}.owner.json"
+    authority = tmp_path / "authorities" / run_id / "context"
+    agent = tmp_path / "runs" / run_id / "context"
+    original_rmdir = adapters.os.rmdir
+
+    class InjectedCrash(RuntimeError):
+        pass
+
+    def crash_before_empty_staging_rmdir(path: object) -> None:
+        if Path(path) == staging and not tuple(staging.iterdir()):  # type: ignore[arg-type]
+            raise InjectedCrash("crash after internal staging owner unlink")
+        original_rmdir(path)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(adapters.os, "rmdir", crash_before_empty_staging_rmdir)
+        with pytest.raises(InjectedCrash, match="internal staging owner unlink"):
+            exporter.freeze(
+                run_id,
+                question="Recover the exact publication cleanup state.",
+                include_trading_reports=False,
+            )
+    assert authority.is_dir()
+    assert agent.is_dir()
+    assert staging.is_dir()
+    assert not tuple(staging.iterdir())
+    assert marker.is_file()
+    return exporter, staging, marker, authority, agent
+
+
+def test_context_export_recovers_cleanup_crash_after_internal_owner_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    run_id = "quant-run-cleanup-owner-unlinked"
+    exporter, staging, marker, authority, agent = (
+        _leave_context_publication_after_internal_owner_unlink(
+            tmp_path,
+            monkeypatch,
+            run_id=run_id,
+        )
+    )
+
+    artifact = exporter.freeze(
+        run_id,
+        question="Recover the exact publication cleanup state.",
+        include_trading_reports=False,
+    )
+
+    assert artifact.id.startswith("context-")
+    assert authority.is_dir()
+    assert agent.is_dir()
+    assert not staging.exists()
+    assert not marker.exists()
+
+
+def test_context_export_replays_cleanup_parent_barrier_after_marker_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    run_id = "quant-run-cleanup-marker-unlinked"
+    exporter.freeze(
+        run_id,
+        question="Replay the publication cleanup parent barrier.",
+        include_trading_reports=False,
+    )
+    staging_parent = tmp_path / ".research-context-staging"
+    directories: list[Path] = []
+    original_fsync_directory = AutoQuantHarness._fsync_directory
+
+    def record_directory(path: Path) -> None:
+        directories.append(path)
+        original_fsync_directory(path)
+
+    monkeypatch.setattr(
+        AutoQuantHarness,
+        "_fsync_directory",
+        staticmethod(record_directory),
+    )
+
+    exporter.freeze(
+        run_id,
+        question="Replay the publication cleanup parent barrier.",
+        include_trading_reports=False,
+    )
+
+    assert staging_parent in directories
+
+
+@pytest.mark.parametrize("attack", ["unknown", "symlink", "hardlink", "special"])
+def test_context_export_cleanup_crash_state_rejects_nonempty_or_linked_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    attack: str,
+) -> None:
+    run_id = f"quant-run-cleanup-hostile-{attack}"
+    exporter, staging, marker, authority, agent = (
+        _leave_context_publication_after_internal_owner_unlink(
+            tmp_path,
+            monkeypatch,
+            run_id=run_id,
+        )
+    )
+    outside = tmp_path / f"outside-cleanup-{attack}.txt"
+    outside.write_text("outside")
+    hostile = staging / "unknown"
+    if attack == "unknown":
+        hostile.write_text("unknown")
+    elif attack == "symlink":
+        hostile.symlink_to(outside)
+    elif attack == "hardlink":
+        os.link(outside, hostile)
+    else:
+        os.mkfifo(hostile)
+
+    with pytest.raises(RuntimeError, match="staging|ownership|symlink|hardlink|special"):
+        exporter.freeze(
+            run_id,
+            question="Recover the exact publication cleanup state.",
+            include_trading_reports=False,
+        )
+
+    assert staging.is_dir()
+    assert marker.is_file()
+    assert authority.is_dir()
+    assert agent.is_dir()
+    assert outside.read_text() == "outside"
 
 
 def test_existing_context_verification_replays_both_canonical_durability_barriers(

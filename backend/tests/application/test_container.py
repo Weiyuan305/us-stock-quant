@@ -79,6 +79,26 @@ def test_container_wires_massive_holding_provider_and_recovers_interrupted_sync(
         container.close()
 
 
+def test_container_startup_removes_non_authoritative_discard_journal_temporary(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    journal_root = runtime / "quant-research" / ".research-context-discard"
+    journal_root.mkdir(parents=True)
+    temporary = journal_root / f".quant-run-crash-context-{'a' * 24}.json.creating"
+    temporary.write_bytes(b'{"truncated"')
+
+    container = Container.for_demo(
+        runtime,
+        project_root=Path(__file__).parents[3],
+        inline_runs=True,
+    )
+    try:
+        assert not temporary.exists()
+    finally:
+        container.close()
+
+
 def test_container_quant_research_run_reaches_formal_factor_and_strategy_rows(
     tmp_path: Path,
 ) -> None:

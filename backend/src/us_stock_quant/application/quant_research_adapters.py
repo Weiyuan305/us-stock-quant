@@ -645,17 +645,22 @@ class NorthstarResearchContextExporter:
     def _finish_publication_staging(self, staging: Path, run_id: str) -> None:
         marker = self._staging_owner_path(staging, run_id)
         if staging.exists() or staging.is_symlink():
-            self._require_owned_staging(staging, run_id)
+            self._require_owner_marker(staging, run_id)
+            AutoQuantHarness._validate_owned_tree(staging)
             members = {item.name for item in staging.iterdir()}
-            if members != {"owner.json"}:
+            if members == {"owner.json"}:
+                self._require_owned_staging(staging, run_id)
+                (staging / "owner.json").unlink()
+            elif members:
                 raise RuntimeError("research context publication staging is ambiguous")
-            (staging / "owner.json").unlink()
             os.rmdir(staging)
             AutoQuantHarness._fsync_directory(staging.parent)
         if marker.exists() or marker.is_symlink():
             self._require_owner_marker(staging, run_id)
             marker.unlink()
             AutoQuantHarness._fsync_directory(marker.parent)
+        else:
+            AutoQuantHarness._fsync_directory(staging.parent)
 
     def _database_binding_state(self, artifact: ResearchContextArtifact) -> str:
         if self.database is None:
@@ -1364,15 +1369,6 @@ class NorthstarResearchContextExporter:
         return path
 
     @staticmethod
-    def _discard_progress(value: dict[str, Any]) -> tuple[bool, bool, bool, bool]:
-        return (
-            value["authority_moved"],
-            value["agent_moved"],
-            value["authority_deleted"],
-            value["agent_deleted"],
-        )
-
-    @staticmethod
     def _same_discard_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
         state_keys = {
             "authority_moved",
@@ -1387,25 +1383,29 @@ class NorthstarResearchContextExporter:
 
     def _recover_discard_journal_temporaries(self, root: Path) -> None:
         for temporary in sorted(root.glob(".*.json.creating")):
-            pending = self._load_discard_journal(temporary)
-            target = root / temporary.name.removeprefix(".").removesuffix(".creating")
-            if target.exists() or target.is_symlink():
-                current = self._load_discard_journal(target)
-                identity_keys = (
-                    "run_id",
-                    "context_id",
-                    "execution_owner_id",
-                    "execution_fence",
-                    "context_checksum",
-                )
-                if any(current[key] != pending[key] for key in identity_keys):
-                    raise RuntimeError("research context discard journal update is ambiguous")
-                if self._discard_progress(pending) < self._discard_progress(current):
-                    temporary.unlink()
-                    AutoQuantHarness._fsync_directory(root)
-                    continue
-            os.replace(temporary, target)
+            self._discard_journal_target_for_temporary(root, temporary)
+            temporary.unlink()
             AutoQuantHarness._fsync_directory(root)
+
+    def _discard_journal_target_for_temporary(self, root: Path, temporary: Path) -> Path:
+        prefix = "."
+        suffix = ".json.creating"
+        if temporary.parent != root or not temporary.name.startswith(prefix):
+            raise RuntimeError("research context discard journal member is invalid")
+        identity = temporary.name[len(prefix) : -len(suffix)]
+        try:
+            run_id, checksum_prefix = identity.rsplit("-context-", 1)
+            self._validate_run_id(run_id)
+        except (ValueError, AttributeError):
+            raise RuntimeError("research context discard journal member is invalid") from None
+        if len(checksum_prefix) != 24 or any(
+            character not in "0123456789abcdef" for character in checksum_prefix
+        ):
+            raise RuntimeError("research context discard journal member is invalid")
+        target = self._discard_journal_path(run_id, f"context-{checksum_prefix}")
+        if target.parent != root or temporary.name != f".{target.name}.creating":
+            raise RuntimeError("research context discard journal member is invalid")
+        return target
 
     def _journal_path(self, relative: str) -> Path:
         path = Path(relative)
@@ -1678,6 +1678,8 @@ class NorthstarResearchContextExporter:
                 or not (regular_journal or creating_journal)
             ):
                 raise RuntimeError("research context discard journal member is invalid")
+            if creating_journal:
+                self._discard_journal_target_for_temporary(root, member)
         self._recover_discard_journal_temporaries(root)
         for path in sorted(root.glob("*.json")):
             self._execute_discard_journal(self._load_discard_journal(path))
