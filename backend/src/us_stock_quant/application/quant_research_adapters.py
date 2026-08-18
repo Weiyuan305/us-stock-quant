@@ -24,7 +24,10 @@ from sqlalchemy.orm import Session
 
 from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
-from us_stock_quant.application.research_execution import assert_execution_authority
+from us_stock_quant.application.research_execution import (
+    assert_execution_authority,
+    current_execution_authority,
+)
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.domain.signals import canonical_checksum
@@ -40,6 +43,8 @@ from us_stock_quant.infrastructure.orm import (
     NewsSourceItemORM,
     NewsUniverseSnapshotORM,
     NewsUniverseSymbolORM,
+    QuantResearchRunORM,
+    ResearchContextSnapshotORM,
 )
 
 MIN_COMMON_SESSIONS = 240
@@ -326,6 +331,8 @@ class NorthstarResearchContextExporter:
         self.portfolios = portfolios
         self.trading_reports = trading_reports
         self.database = database
+        if self.database is not None:
+            self._replay_discard_journals()
 
     @staticmethod
     def _validate_run_id(run_id: str) -> None:
@@ -477,6 +484,7 @@ class NorthstarResearchContextExporter:
         run_id: str,
         question: str,
         include_trading_reports: bool,
+        publication_state: str = "unbound",
     ) -> ResearchContextArtifact:
         AutoQuantHarness._validate_owned_tree(authority)
         AutoQuantHarness._validate_owned_tree(agent)
@@ -536,6 +544,7 @@ class NorthstarResearchContextExporter:
             "agent_context_sha256": _file_checksum(agent_path),
         }:
             raise RuntimeError("research context publication binding is invalid")
+        execution = current_execution_authority(run_id)
         return ResearchContextArtifact(
             id=f"context-{checksum[:24]}",
             checksum=checksum,
@@ -543,7 +552,38 @@ class NorthstarResearchContextExporter:
             manifest=manifest,
             agent_relative_path=f"runs/{run_id}/context/agent-context.json",
             agent_manifest=agent_manifest,
+            execution_owner_id=None if execution is None else execution.owner_id,
+            execution_fence=None if execution is None else execution.fence,
+            publication_state=publication_state,
         )
+
+    @staticmethod
+    def _same_publication(
+        left: ResearchContextArtifact,
+        right: ResearchContextArtifact,
+    ) -> bool:
+        return (
+            left.id,
+            left.checksum,
+            left.relative_path,
+            left.manifest,
+            left.agent_relative_path,
+            left.agent_manifest,
+        ) == (
+            right.id,
+            right.checksum,
+            right.relative_path,
+            right.manifest,
+            right.agent_relative_path,
+            right.agent_manifest,
+        )
+
+    @staticmethod
+    def _durability_barrier(authority: Path, agent: Path) -> None:
+        AutoQuantHarness._fsync_tree(authority)
+        AutoQuantHarness._fsync_tree(agent)
+        AutoQuantHarness._fsync_directory(authority.parent)
+        AutoQuantHarness._fsync_directory(agent.parent)
 
     def _assert_publication_authority(self, run_id: str, operation) -> None:  # type: ignore[no-untyped-def]
         if self.database is None:
@@ -602,6 +642,46 @@ class NorthstarResearchContextExporter:
         self._staging_owner_path(staging, run_id).unlink()
         AutoQuantHarness._fsync_directory(staging.parent)
 
+    def _finish_publication_staging(self, staging: Path, run_id: str) -> None:
+        marker = self._staging_owner_path(staging, run_id)
+        if staging.exists() or staging.is_symlink():
+            self._require_owned_staging(staging, run_id)
+            members = {item.name for item in staging.iterdir()}
+            if members != {"owner.json"}:
+                raise RuntimeError("research context publication staging is ambiguous")
+            (staging / "owner.json").unlink()
+            os.rmdir(staging)
+            AutoQuantHarness._fsync_directory(staging.parent)
+        if marker.exists() or marker.is_symlink():
+            self._require_owner_marker(staging, run_id)
+            marker.unlink()
+            AutoQuantHarness._fsync_directory(marker.parent)
+
+    def _database_binding_state(self, artifact: ResearchContextArtifact) -> str:
+        if self.database is None:
+            return "unbound"
+        manifest = artifact.manifest
+        run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
+        if type(run_id) is not str:
+            return "conflict"
+        with self.database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            stored = session.get(ResearchContextSnapshotORM, artifact.id)
+            if (
+                run is not None
+                and stored is not None
+                and run.context_id == artifact.id
+                and stored.run_id == run_id
+                and stored.checksum == artifact.checksum
+                and stored.relative_path == artifact.relative_path
+                and stored.manifest_json == artifact.manifest
+                and artifact.agent_relative_path == f"runs/{run_id}/context/agent-context.json"
+            ):
+                return "bound"
+            if run is not None and stored is None and run.context_id is None:
+                return "unbound"
+        return "conflict"
+
     def _recover_publication(
         self,
         run_id: str,
@@ -624,21 +704,27 @@ class NorthstarResearchContextExporter:
                     AutoQuantHarness._fsync_directory(agent.parent)
 
                 self._assert_publication_authority(run_id, publish_agent)
-                owner = staging / "owner.json"
-                if owner.exists():
-                    owner.unlink()
-                if (staging / "authority-context").exists():
-                    raise RuntimeError("research context staging conflict after authority publish")
-                os.rmdir(staging)
-                self._staging_owner_path(staging, run_id).unlink()
-                AutoQuantHarness._fsync_directory(staging.parent)
-            return self._context_artifact(
+            self._durability_barrier(authority, agent)
+            artifact = self._context_artifact(
                 authority,
                 agent,
                 run_id=run_id,
                 question=question,
                 include_trading_reports=include_trading_reports,
+                publication_state="recovered_unbound",
             )
+            state = self._database_binding_state(artifact)
+            if state == "conflict":
+                raise RuntimeError("research context database publication authority conflicts")
+            self._finish_publication_staging(staging, run_id)
+            if state == "bound":
+                return ResearchContextArtifact(
+                    **{
+                        **artifact.__dict__,
+                        "publication_state": "recovered_bound",
+                    }
+                )
+            return artifact
         if agent.exists() or agent.is_symlink():
             raise RuntimeError("research context publication is incomplete")
         return None
@@ -1047,6 +1133,7 @@ class NorthstarResearchContextExporter:
             run_id=run_id,
             question=question,
             include_trading_reports=include_trading_reports,
+            publication_state="new_unbound",
         )
 
     def verify_publication(self, artifact: ResearchContextArtifact) -> None:
@@ -1057,15 +1144,543 @@ class NorthstarResearchContextExporter:
         if type(run_id) is not str or type(question) is not str or type(include) is not bool:
             raise RuntimeError("research context publication identity is invalid")
         _, authority, agent = self._context_paths(run_id)
+        self._durability_barrier(authority, agent)
         exact = self._context_artifact(
             authority,
             agent,
             run_id=run_id,
             question=question,
             include_trading_reports=include,
+            publication_state=artifact.publication_state,
         )
-        if exact != artifact:
+        if (
+            not self._same_publication(exact, artifact)
+            or exact.execution_owner_id != artifact.execution_owner_id
+            or exact.execution_fence != artifact.execution_fence
+        ):
             raise RuntimeError("research context publication changed before database binding")
+
+    def _discard_journal_root(self) -> Path:
+        return self.runtime_root / ".research-context-discard"
+
+    def _discard_journal_path(self, run_id: str, context_id: str) -> Path:
+        return self._discard_journal_root() / f"{run_id}-{context_id}.json"
+
+    @staticmethod
+    def _discard_journal_checksum(value: dict[str, Any]) -> str:
+        payload = dict(value)
+        payload.pop("journal_checksum", None)
+        return _checksum(payload)
+
+    def _discard_journal_payload(
+        self,
+        artifact: ResearchContextArtifact,
+    ) -> dict[str, Any]:
+        manifest = artifact.manifest
+        run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
+        publication = manifest.get("publication") if isinstance(manifest, dict) else None
+        if (
+            type(run_id) is not str
+            or artifact.execution_owner_id is None
+            or artifact.execution_fence is None
+            or not isinstance(publication, dict)
+            or type(publication.get("agent_context_sha256")) is not str
+            or artifact.agent_relative_path != f"runs/{run_id}/context/agent-context.json"
+        ):
+            raise RuntimeError("research context cleanup authority is incomplete")
+        _, authority, agent = self._context_paths(run_id)
+        tombstone_name = f".context.discard-{artifact.id[:24]}-{artifact.execution_fence}"
+        payload: dict[str, Any] = {
+            "schema_version": 1,
+            "authority": "northstar-research-context-discard-v1",
+            "run_id": run_id,
+            "context_id": artifact.id,
+            "execution_owner_id": artifact.execution_owner_id,
+            "execution_fence": artifact.execution_fence,
+            "context_checksum": artifact.checksum,
+            "manifest": manifest,
+            "authority_relative": authority.relative_to(self.runtime_root).as_posix(),
+            "agent_relative": agent.relative_to(self.runtime_root).as_posix(),
+            "authority_tombstone_relative": (
+                authority.with_name(tombstone_name).relative_to(self.runtime_root).as_posix()
+            ),
+            "agent_tombstone_relative": (
+                agent.with_name(tombstone_name).relative_to(self.runtime_root).as_posix()
+            ),
+            "agent_context_sha256": publication["agent_context_sha256"],
+            "authority_moved": False,
+            "agent_moved": False,
+            "authority_deleted": False,
+            "agent_deleted": False,
+        }
+        payload["journal_checksum"] = self._discard_journal_checksum(payload)
+        return payload
+
+    def _validate_discard_journal(self, value: object) -> dict[str, Any]:
+        keys = {
+            "schema_version",
+            "authority",
+            "run_id",
+            "context_id",
+            "execution_owner_id",
+            "execution_fence",
+            "context_checksum",
+            "manifest",
+            "authority_relative",
+            "agent_relative",
+            "authority_tombstone_relative",
+            "agent_tombstone_relative",
+            "agent_context_sha256",
+            "authority_moved",
+            "agent_moved",
+            "authority_deleted",
+            "agent_deleted",
+            "journal_checksum",
+        }
+        if not isinstance(value, dict) or set(value) != keys:
+            raise RuntimeError("research context discard journal is invalid")
+        run_id = value["run_id"]
+        context_id = value["context_id"]
+        owner_id = value["execution_owner_id"]
+        fence = value["execution_fence"]
+        manifest = value["manifest"]
+        checksum = value["context_checksum"]
+        if (
+            value["schema_version"] != 1
+            or value["authority"] != "northstar-research-context-discard-v1"
+            or type(run_id) is not str
+            or type(context_id) is not str
+            or type(owner_id) is not str
+            or not owner_id
+            or type(fence) is not int
+            or fence < 1
+            or type(checksum) is not str
+            or len(checksum) != 64
+            or not isinstance(manifest, dict)
+            or manifest.get("run_id") != run_id
+            or manifest.get("context_checksum") != checksum
+            or context_id != f"context-{checksum[:24]}"
+            or self._discard_journal_checksum(value) != value["journal_checksum"]
+            or any(
+                type(value[key]) is not bool for key in keys if key.endswith(("_moved", "_deleted"))
+            )
+            or value["authority_deleted"]
+            and not value["authority_moved"]
+            or value["agent_deleted"]
+            and not value["agent_moved"]
+        ):
+            raise RuntimeError("research context discard journal is invalid")
+        without_checksum = dict(manifest)
+        without_checksum.pop("context_checksum", None)
+        if _checksum(without_checksum) != checksum:
+            raise RuntimeError("research context discard journal is invalid")
+        publication = manifest.get("publication")
+        agent_sha = value["agent_context_sha256"]
+        if (
+            not isinstance(publication, dict)
+            or publication.get("agent_context_sha256") != agent_sha
+            or type(agent_sha) is not str
+            or len(agent_sha) != 64
+        ):
+            raise RuntimeError("research context discard journal is invalid")
+        _, authority, agent = self._context_paths(run_id)
+        tombstone_name = f".context.discard-{context_id[:24]}-{fence}"
+        expected_paths = {
+            "authority_relative": authority.relative_to(self.runtime_root).as_posix(),
+            "agent_relative": agent.relative_to(self.runtime_root).as_posix(),
+            "authority_tombstone_relative": (
+                authority.with_name(tombstone_name).relative_to(self.runtime_root).as_posix()
+            ),
+            "agent_tombstone_relative": (
+                agent.with_name(tombstone_name).relative_to(self.runtime_root).as_posix()
+            ),
+        }
+        if any(value[key] != expected for key, expected in expected_paths.items()):
+            raise RuntimeError("research context discard journal paths are invalid")
+        return value
+
+    def _load_discard_journal(self, path: Path) -> dict[str, Any]:
+        try:
+            metadata = os.lstat(path)
+            if (
+                stat.S_ISLNK(metadata.st_mode)
+                or not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_nlink != 1
+            ):
+                raise ValueError
+            raw = path.read_bytes()
+            value = json.loads(raw)
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            raise RuntimeError("research context discard journal is invalid") from None
+        validated = self._validate_discard_journal(value)
+        if raw != (_canonical_json(validated) + "\n").encode():
+            raise RuntimeError("research context discard journal is not canonical")
+        return validated
+
+    def _persist_discard_journal(self, value: dict[str, Any]) -> Path:
+        payload = dict(value)
+        payload["journal_checksum"] = self._discard_journal_checksum(payload)
+        payload = self._validate_discard_journal(payload)
+        value["journal_checksum"] = payload["journal_checksum"]
+        root = self._discard_journal_root()
+        AutoQuantHarness._ensure_safe_workspace_parent(root)
+        path = self._discard_journal_path(payload["run_id"], payload["context_id"])
+        if path.exists() or path.is_symlink():
+            current = self._load_discard_journal(path)
+            if not self._same_discard_identity(current, payload) or any(
+                current[key] and not payload[key]
+                for key in (
+                    "authority_moved",
+                    "agent_moved",
+                    "authority_deleted",
+                    "agent_deleted",
+                )
+            ):
+                raise RuntimeError("research context discard journal update is invalid")
+        temporary = root / f".{path.name}.creating"
+        if temporary.exists() or temporary.is_symlink():
+            raise RuntimeError("research context discard journal update is ambiguous")
+        encoded = (_canonical_json(payload) + "\n").encode()
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            written = 0
+            while written < len(encoded):
+                written += os.write(descriptor, encoded[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        AutoQuantHarness._fsync_directory(root)
+        try:
+            os.replace(temporary, path)
+            AutoQuantHarness._fsync_directory(root)
+        finally:
+            if temporary.exists() and not temporary.is_symlink():
+                temporary.unlink()
+                AutoQuantHarness._fsync_directory(root)
+        return path
+
+    @staticmethod
+    def _discard_progress(value: dict[str, Any]) -> tuple[bool, bool, bool, bool]:
+        return (
+            value["authority_moved"],
+            value["agent_moved"],
+            value["authority_deleted"],
+            value["agent_deleted"],
+        )
+
+    @staticmethod
+    def _same_discard_identity(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        state_keys = {
+            "authority_moved",
+            "agent_moved",
+            "authority_deleted",
+            "agent_deleted",
+            "journal_checksum",
+        }
+        return {key: value for key, value in left.items() if key not in state_keys} == {
+            key: value for key, value in right.items() if key not in state_keys
+        }
+
+    def _recover_discard_journal_temporaries(self, root: Path) -> None:
+        for temporary in sorted(root.glob(".*.json.creating")):
+            pending = self._load_discard_journal(temporary)
+            target = root / temporary.name.removeprefix(".").removesuffix(".creating")
+            if target.exists() or target.is_symlink():
+                current = self._load_discard_journal(target)
+                identity_keys = (
+                    "run_id",
+                    "context_id",
+                    "execution_owner_id",
+                    "execution_fence",
+                    "context_checksum",
+                )
+                if any(current[key] != pending[key] for key in identity_keys):
+                    raise RuntimeError("research context discard journal update is ambiguous")
+                if self._discard_progress(pending) < self._discard_progress(current):
+                    temporary.unlink()
+                    AutoQuantHarness._fsync_directory(root)
+                    continue
+            os.replace(temporary, target)
+            AutoQuantHarness._fsync_directory(root)
+
+    def _journal_path(self, relative: str) -> Path:
+        path = Path(relative)
+        if (
+            path.is_absolute()
+            or not path.parts
+            or any(part in {"", ".", ".."} for part in path.parts)
+        ):
+            raise RuntimeError("research context discard journal path is invalid")
+        return self.runtime_root.joinpath(*path.parts)
+
+    @staticmethod
+    def _expected_discard_members(
+        journal: dict[str, Any],
+        kind: str,
+    ) -> tuple[dict[str, str], set[str]]:
+        if kind == "agent":
+            files = {"agent-context.json": journal["agent_context_sha256"]}
+        else:
+            manifest = journal["manifest"]
+            records = manifest.get("files")
+            if not isinstance(records, list):
+                raise RuntimeError("research context discard journal manifest is invalid")
+            files = {
+                "manifest.json": hashlib.sha256(
+                    (_canonical_json(manifest) + "\n").encode()
+                ).hexdigest()
+            }
+            for item in records:
+                if (
+                    not isinstance(item, dict)
+                    or set(item) != {"path", "rows", "bytes", "sha256"}
+                    or type(item["path"]) is not str
+                    or type(item["sha256"]) is not str
+                ):
+                    raise RuntimeError("research context discard journal manifest is invalid")
+                files[item["path"]] = item["sha256"]
+        directories = {
+            Path(relative).parent.as_posix()
+            for relative in files
+            if Path(relative).parent.as_posix() != "."
+        }
+        directories |= {
+            parent.as_posix()
+            for relative in tuple(directories)
+            for parent in Path(relative).parents
+            if parent.as_posix() != "."
+        }
+        return files, directories
+
+    def _validate_discard_tree(
+        self,
+        root: Path,
+        journal: dict[str, Any],
+        kind: str,
+        *,
+        allow_partial: bool,
+    ) -> None:
+        try:
+            root_metadata = os.lstat(root)
+        except OSError:
+            raise RuntimeError("research context discard tree is missing") from None
+        if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+            raise RuntimeError("research context discard tree is invalid")
+        expected_files, expected_directories = self._expected_discard_members(journal, kind)
+        actual_files: set[str] = set()
+        actual_directories: set[str] = set()
+        for path in sorted(root.rglob("*")):
+            metadata = os.lstat(path)
+            relative = path.relative_to(root).as_posix()
+            if stat.S_ISLNK(metadata.st_mode):
+                raise RuntimeError("research context discard tree contains a symlink")
+            if stat.S_ISREG(metadata.st_mode):
+                if (
+                    metadata.st_nlink != 1
+                    or relative not in expected_files
+                    or _file_checksum(path) != expected_files[relative]
+                ):
+                    raise RuntimeError("research context discard tree contains an unknown file")
+                actual_files.add(relative)
+            elif stat.S_ISDIR(metadata.st_mode):
+                if relative not in expected_directories:
+                    raise RuntimeError(
+                        "research context discard tree contains an unknown directory"
+                    )
+                actual_directories.add(relative)
+            else:
+                raise RuntimeError("research context discard tree contains a special file")
+        if not allow_partial and (
+            actual_files != set(expected_files) or actual_directories != expected_directories
+        ):
+            raise RuntimeError("research context discard tree members are invalid")
+
+    def _journal_binding_state(
+        self,
+        session: Session,
+        journal: dict[str, Any],
+    ) -> str:
+        run = session.get(QuantResearchRunORM, journal["run_id"])
+        stored = session.get(ResearchContextSnapshotORM, journal["context_id"])
+        if (
+            run is not None
+            and stored is not None
+            and run.context_id == journal["context_id"]
+            and stored.run_id == journal["run_id"]
+            and stored.checksum == journal["context_checksum"]
+            and stored.relative_path == journal["authority_relative"] + "/manifest.json"
+            and stored.manifest_json == journal["manifest"]
+        ):
+            return "bound"
+        if (
+            run is not None
+            and stored is None
+            and run.context_id is None
+            and run.execution_fence == journal["execution_fence"]
+            and run.execution_owner_id in {None, journal["execution_owner_id"]}
+        ):
+            return "unbound"
+        return "conflict"
+
+    def _with_discard_database_lock(self, journal: dict[str, Any], operation) -> None:  # type: ignore[no-untyped-def]
+        assert self.database is not None
+        with self.database.engine.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                operation(self._journal_binding_state(session, journal))
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def _move_discard_tree(
+        self,
+        source: Path,
+        tombstone: Path,
+        journal: dict[str, Any],
+        kind: str,
+    ) -> None:
+        self._validate_discard_tree(source, journal, kind, allow_partial=False)
+        if tombstone.exists() or tombstone.is_symlink():
+            raise RuntimeError("research context discard tombstone conflict")
+        os.replace(source, tombstone)
+        AutoQuantHarness._fsync_directory(source.parent)
+
+    def _delete_discard_tree(
+        self,
+        tombstone: Path,
+        journal: dict[str, Any],
+        kind: str,
+    ) -> None:
+        self._validate_discard_tree(tombstone, journal, kind, allow_partial=True)
+        shutil.rmtree(tombstone)
+        AutoQuantHarness._fsync_directory(tombstone.parent)
+
+    def _remove_discard_journal(self, journal: dict[str, Any]) -> None:
+        path = self._discard_journal_path(journal["run_id"], journal["context_id"])
+        if path.exists() or path.is_symlink():
+            exact = self._load_discard_journal(path)
+            if exact != journal:
+                raise RuntimeError("research context discard journal changed")
+            path.unlink()
+            AutoQuantHarness._fsync_directory(path.parent)
+
+    def _restore_bound_discard(self, journal: dict[str, Any]) -> None:
+        for kind in ("authority", "agent"):
+            source = self._journal_path(journal[f"{kind}_relative"])
+            tombstone = self._journal_path(journal[f"{kind}_tombstone_relative"])
+            source_exists = source.exists() or source.is_symlink()
+            tombstone_exists = tombstone.exists() or tombstone.is_symlink()
+            if source_exists and not tombstone_exists:
+                self._validate_discard_tree(source, journal, kind, allow_partial=False)
+                continue
+            if tombstone_exists and not source_exists:
+                self._validate_discard_tree(tombstone, journal, kind, allow_partial=False)
+                os.replace(tombstone, source)
+                AutoQuantHarness._fsync_directory(source.parent)
+                continue
+            raise RuntimeError("bound research context discard state is inconsistent")
+        self._remove_discard_journal(journal)
+
+    def _move_discard_publication(self, journal: dict[str, Any]) -> dict[str, Any]:
+        updated = dict(journal)
+        for kind in ("authority", "agent"):
+            source = self._journal_path(updated[f"{kind}_relative"])
+            tombstone = self._journal_path(updated[f"{kind}_tombstone_relative"])
+            source_exists = source.exists() or source.is_symlink()
+            tombstone_exists = tombstone.exists() or tombstone.is_symlink()
+            if source_exists and tombstone_exists:
+                raise RuntimeError("research context discard move is ambiguous")
+            if source_exists:
+                self._move_discard_tree(source, tombstone, updated, kind)
+            elif tombstone_exists:
+                self._validate_discard_tree(tombstone, updated, kind, allow_partial=False)
+            elif updated[f"{kind}_moved"]:
+                updated[f"{kind}_deleted"] = True
+            else:
+                raise RuntimeError("research context discard source is missing")
+            updated[f"{kind}_moved"] = True
+            self._persist_discard_journal(updated)
+        return updated
+
+    def _delete_discard_publication(self, journal: dict[str, Any]) -> dict[str, Any]:
+        updated = dict(journal)
+        for kind in ("authority", "agent"):
+            source = self._journal_path(updated[f"{kind}_relative"])
+            tombstone = self._journal_path(updated[f"{kind}_tombstone_relative"])
+            if source.exists() or source.is_symlink():
+                raise RuntimeError("research context discard canonical tree reappeared")
+            if tombstone.exists() or tombstone.is_symlink():
+                self._delete_discard_tree(tombstone, updated, kind)
+            elif not updated[f"{kind}_moved"]:
+                raise RuntimeError("research context discard tombstone is missing")
+            updated[f"{kind}_deleted"] = True
+            self._persist_discard_journal(updated)
+        return updated
+
+    def _execute_discard_journal(self, journal: dict[str, Any]) -> None:
+        journal = self._validate_discard_journal(journal)
+
+        def move_or_restore(state: str) -> None:
+            nonlocal journal
+            if state == "bound":
+                self._restore_bound_discard(journal)
+                return
+            if state != "unbound":
+                raise RuntimeError("research context discard database authority conflicts")
+            journal = self._move_discard_publication(journal)
+
+        self._with_discard_database_lock(journal, move_or_restore)
+        path = self._discard_journal_path(journal["run_id"], journal["context_id"])
+        if not path.exists() and not path.is_symlink():
+            return
+        journal = self._load_discard_journal(path)
+
+        def delete_or_restore(state: str) -> None:
+            nonlocal journal
+            if state == "bound":
+                self._restore_bound_discard(journal)
+                return
+            if state != "unbound":
+                raise RuntimeError("research context discard database authority conflicts")
+            journal = self._delete_discard_publication(journal)
+            self._remove_discard_journal(journal)
+
+        self._with_discard_database_lock(journal, delete_or_restore)
+
+    def _replay_discard_journals(self) -> None:
+        root = self._discard_journal_root()
+        if not root.exists() and not root.is_symlink():
+            return
+        metadata = os.lstat(root)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError("research context discard journal root is invalid")
+        for member in root.iterdir():
+            member_metadata = os.lstat(member)
+            regular_journal = member.name.endswith(".json") and not member.name.startswith(".")
+            creating_journal = member.name.startswith(".") and member.name.endswith(
+                ".json.creating"
+            )
+            if (
+                stat.S_ISLNK(member_metadata.st_mode)
+                or not stat.S_ISREG(member_metadata.st_mode)
+                or member_metadata.st_nlink != 1
+                or not (regular_journal or creating_journal)
+            ):
+                raise RuntimeError("research context discard journal member is invalid")
+        self._recover_discard_journal_temporaries(root)
+        for path in sorted(root.glob("*.json")):
+            self._execute_discard_journal(self._load_discard_journal(path))
 
     def discard(self, artifact: ResearchContextArtifact) -> None:
         manifest = artifact.manifest
@@ -1075,19 +1690,34 @@ class NorthstarResearchContextExporter:
         if type(run_id) is not str or type(question) is not str or type(include) is not bool:
             raise RuntimeError("research context publication identity is invalid")
         _, authority, agent = self._context_paths(run_id)
+        self._durability_barrier(authority, agent)
         exact = self._context_artifact(
             authority,
             agent,
             run_id=run_id,
             question=question,
             include_trading_reports=include,
+            publication_state=artifact.publication_state,
         )
-        if exact != artifact:
+        if not self._same_publication(exact, artifact):
             raise RuntimeError("research context publication changed before cleanup")
-        AutoQuantHarness._remove_owned_staging(agent)
-        AutoQuantHarness._fsync_directory(agent.parent)
-        AutoQuantHarness._remove_owned_staging(authority)
-        AutoQuantHarness._fsync_directory(authority.parent)
+        if self.database is None:
+            raise RuntimeError("research context cleanup requires database authority")
+        state = self._database_binding_state(artifact)
+        if state == "bound":
+            return
+        if state != "unbound":
+            raise RuntimeError("research context cleanup is not provably unbound")
+        journal = self._discard_journal_payload(artifact)
+        journal_path = self._discard_journal_path(run_id, artifact.id)
+        if journal_path.exists() or journal_path.is_symlink():
+            existing = self._load_discard_journal(journal_path)
+            if not self._same_discard_identity(existing, journal):
+                raise RuntimeError("research context discard journal authority conflicts")
+            journal = existing
+        else:
+            self._persist_discard_journal(journal)
+        self._execute_discard_journal(journal)
 
     @staticmethod
     def _adjusted_asset_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1936,6 +2566,7 @@ class AutoQuantHarness:
         workspace_base = authority_root.parent
         self._ensure_safe_workspace_parent(workspace_base)
         pending: list[tuple[str, str]] = []
+        evidence_by_attempt: dict[str, Path] = {}
         for boundary in self.trial_ledger.continuations(run_id, context_id):
             session_boundary = self.trial_ledger.continuation_session(boundary.id)
             if session_boundary is None:
@@ -2019,11 +2650,9 @@ class AutoQuantHarness:
                         reservation = self.trial_ledger.reservation_for(
                             run_id, context_id, absolute
                         )
-                        try:
-                            self.trial_ledger.completion(reservation.id)
-                            continue
-                        except KeyError:
-                            pass
+                        if reservation.id in evidence_by_attempt:
+                            raise ValueError
+                        evidence_by_attempt[reservation.id] = turn
                         result = json.loads(result_path.read_text())
                         verdict = result.get("verdict") if isinstance(result, dict) else None
                         proposal = self.trial_ledger.proposal(reservation.id)
@@ -2045,7 +2674,13 @@ class AutoQuantHarness:
                             or response != expected
                         ):
                             raise ValueError
-                        pending.append((reservation.id, verdict))
+                        try:
+                            completion = self.trial_ledger.completion(reservation.id)
+                        except KeyError:
+                            pending.append((reservation.id, verdict))
+                        else:
+                            if completion.verdict != verdict:
+                                raise ValueError
             except (
                 KeyError,
                 OSError,
@@ -2055,5 +2690,5 @@ class AutoQuantHarness:
                 json.JSONDecodeError,
             ):
                 raise RuntimeError("AutoQuant continuation evidence is invalid") from None
-        for attempt_id, verdict in pending:
-            self.trial_ledger.complete(attempt_id, verdict=verdict)
+        if pending:
+            self.trial_ledger.complete_batch(tuple(pending))

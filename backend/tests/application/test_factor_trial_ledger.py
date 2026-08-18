@@ -172,6 +172,37 @@ def test_invalid_or_failed_agent_attempt_closes_with_fixed_safe_evidence(tmp_pat
         database.engine.dispose()
 
 
+def test_trial_completion_batch_rolls_back_earlier_write_on_late_conflict(
+    tmp_path: Path,
+) -> None:
+    database = database_with_context(tmp_path / "batch-conflict.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        first = ledger.reserve("quant-run-1", "context-1", 1)
+        ledger.record_proposal(first.id, proposal_payload(20))
+        ledger.complete(first.id, verdict="KEEP")
+        second = ledger.reserve("quant-run-1", "context-1", 2)
+        ledger.record_proposal(second.id, proposal_payload(21))
+
+        with pytest.raises(ValueError, match="immutable Agent trial completion"):
+            ledger.complete_batch(
+                (
+                    (second.id, "REVERT"),
+                    (first.id, "REVERT"),
+                )
+            )
+
+        with pytest.raises(KeyError):
+            ledger.completion(second.id)
+        assert ledger.completion(first.id).verdict == "KEEP"
+        with database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            assert run.runtime_round_offset == 1
+    finally:
+        database.engine.dispose()
+
+
 def test_proposal_integrity_race_never_accepts_different_persisted_content(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

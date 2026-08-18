@@ -17,6 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from alembic import command
 from us_stock_quant.domain import factors as factor_module
 from us_stock_quant.domain import statistics as statistics_module
+from us_stock_quant.infrastructure import factor_research_runtime_schema_v0013 as schema_v0013
 from us_stock_quant.infrastructure import factor_research_schema_v0011 as schema_v0011
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import Base
@@ -1213,6 +1214,127 @@ def test_historical_0013_metadata_is_unchanged_by_future_live_orm_column(
     frozen = importlib.reload(factor_research_runtime_schema_v0013)
 
     assert "future_runtime_note" not in frozen.V0013_METADATA.tables["autoquant_continuations"].c
+
+
+def test_historical_0013_freezes_the_full_0010_research_context_snapshot_schema() -> None:
+    table = schema_v0013.V0013_METADATA.tables["research_context_snapshots"]
+
+    assert tuple(
+        (
+            column.name,
+            str(column.type),
+            column.nullable,
+            column.primary_key,
+            column.default,
+            column.server_default,
+        )
+        for column in table.columns
+    ) == (
+        ("id", "VARCHAR(64)", False, True, None, None),
+        ("run_id", "VARCHAR(64)", False, False, None, None),
+        ("checksum", "VARCHAR(64)", False, False, None, None),
+        ("relative_path", "TEXT", False, False, None, None),
+        ("manifest_json", "JSON", False, False, None, None),
+        ("created_at", "DATETIME", False, False, None, None),
+    )
+    assert {
+        (
+            tuple(foreign_key.parent.name for foreign_key in constraint.elements),
+            constraint.referred_table.name,
+            tuple(foreign_key.column.name for foreign_key in constraint.elements),
+            constraint.ondelete,
+        )
+        for constraint in table.foreign_key_constraints
+    } == {(("run_id",), "quant_research_runs", ("id",), "CASCADE")}
+    assert {
+        (constraint.name, tuple(column.name for column in constraint.columns))
+        for constraint in table.constraints
+        if isinstance(constraint, sa.UniqueConstraint)
+    } == {("uq_research_context_run", ("run_id",))}
+    assert {
+        (index.name, tuple(column.name for column in index.columns), index.unique)
+        for index in table.indexes
+    } == {("ix_research_context_snapshots_run_id", ("run_id",), False)}
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "column_type",
+        "column_default",
+        "column_nullability",
+        "primary_key",
+        "foreign_key",
+        "index",
+        "table_sql",
+    ],
+)
+def test_0013_context_snapshot_exact_audit_rejects_every_schema_dimension_unchanged(
+    tmp_path: Path,
+    damage: str,
+) -> None:
+    path = tmp_path / f"context-snapshot-audit-{damage}.sqlite3"
+    command.upgrade(_config(path), HEAD_REVISION)
+    engine = _engine(path)
+    with engine.connect() as connection:
+        if damage == "index":
+            connection.exec_driver_sql("DROP INDEX ix_research_context_snapshots_run_id")
+        else:
+            ddl = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='table' "
+                "AND name='research_context_snapshots'"
+            ).scalar_one()
+            source, target = {
+                "column_type": ("checksum VARCHAR(64) NOT NULL", "checksum VARCHAR(63) NOT NULL"),
+                "column_default": (
+                    "checksum VARCHAR(64) NOT NULL",
+                    "checksum VARCHAR(64) DEFAULT 'unsafe' NOT NULL",
+                ),
+                "column_nullability": (
+                    "checksum VARCHAR(64) NOT NULL",
+                    "checksum VARCHAR(64)",
+                ),
+                "primary_key": ("PRIMARY KEY (id)", "PRIMARY KEY (id, run_id)"),
+                "foreign_key": (
+                    "FOREIGN KEY(run_id) REFERENCES quant_research_runs (id) ON DELETE CASCADE",
+                    "FOREIGN KEY(run_id) REFERENCES quant_research_runs (id) ON DELETE RESTRICT",
+                ),
+                "table_sql": (
+                    "relative_path TEXT NOT NULL",
+                    "relative_path TEXT COLLATE NOCASE NOT NULL",
+                ),
+            }[damage]
+            assert source in ddl
+            connection.exec_driver_sql("PRAGMA writable_schema=ON")
+            connection.exec_driver_sql(
+                "UPDATE sqlite_master SET sql=? WHERE type='table' "
+                "AND name='research_context_snapshots'",
+                (ddl.replace(source, target),),
+            )
+            connection.exec_driver_sql("PRAGMA writable_schema=OFF")
+        connection.exec_driver_sql("UPDATE alembic_version SET version_num='20260818_0012'")
+        connection.commit()
+        before = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+    engine.dispose()
+
+    with pytest.raises(RuntimeError, match="current ORM parity"):
+        command.upgrade(_config(path), HEAD_REVISION)
+
+    engine = _engine(path)
+    with engine.connect() as connection:
+        after = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+        assert after == before
+    engine.dispose()
 
 
 def test_unique_checks_pending_pointer_and_today_decision_boundaries(tmp_path: Path) -> None:
@@ -2645,6 +2767,7 @@ def test_0013_runtime_authority_migration_and_runtime_bootstrap_are_in_exact_par
     audited = (
         "runs",
         "quant_research_runs",
+        "research_context_snapshots",
         "factor_judge_attempt_failures",
         "agent_trial_attempts",
         "agent_trial_proposals",

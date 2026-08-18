@@ -17,6 +17,7 @@ RUNTIME_AUTHORITY_TABLES = (
     "factor_candidate_lock_completions",
 )
 _EXISTING_IMMUTABLE_TABLES = (
+    "research_context_snapshots",
     "factor_versions",
     "factor_evaluations",
     "factor_judge_attempts",
@@ -37,6 +38,21 @@ sa.Table(
     "research_context_snapshots",
     V0013_METADATA,
     sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    sa.Column("checksum", sa.String(64), nullable=False),
+    sa.Column("relative_path", sa.Text(), nullable=False),
+    sa.Column("manifest_json", sa.JSON(), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("run_id", name="uq_research_context_run"),
+)
+sa.Index(
+    "ix_research_context_snapshots_run_id",
+    V0013_METADATA.tables["research_context_snapshots"].c.run_id,
 )
 sa.Table(
     "runs",

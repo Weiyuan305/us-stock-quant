@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,9 +17,15 @@ import pytest
 from sqlalchemy import text
 
 from us_stock_quant.application.factor_research import AgentTrialLedger
+from us_stock_quant.application.quant_research import ResearchContextArtifact
 from us_stock_quant.application.quant_research_adapters import (
     AutoQuantHarness,
     NorthstarResearchContextExporter,
+)
+from us_stock_quant.application.research_execution import (
+    ResearchExecutionAuthority,
+    bind_execution_authority,
+    reset_execution_authority,
 )
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.universe_history import membership_frame
@@ -142,6 +149,60 @@ class Portfolios:
         }
 
 
+def _owned_context_publication(
+    tmp_path: Path,
+    *,
+    run_id: str,
+) -> tuple[Database, NorthstarResearchContextExporter, ResearchContextArtifact]:
+    database = Database.from_path(tmp_path / f"{run_id}.sqlite3")
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id=run_id,
+                mode="live",
+                question="Exercise exact context publication recovery.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="freeze_context",
+                completed_rounds=0,
+                runtime_round_offset=0,
+                formal_state="pending",
+                execution_owner_id="owner-context-1",
+                execution_fence=7,
+                context_id=None,
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+    exporter = NorthstarResearchContextExporter(
+        tmp_path / "quant",
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+        database=database,
+    )
+    token = bind_execution_authority(ResearchExecutionAuthority(run_id, "owner-context-1", 7))
+    try:
+        artifact = exporter.freeze(
+            run_id,
+            question="Exercise exact context publication recovery.",
+            include_trading_reports=False,
+        )
+    finally:
+        reset_execution_authority(token)
+    assert artifact.execution_owner_id == "owner-context-1"
+    assert artifact.execution_fence == 7
+    return database, exporter, artifact
+
+
 def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Path) -> None:
     exporter = NorthstarResearchContextExporter(
         tmp_path,
@@ -256,6 +317,260 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         exporter.verify_publication(artifact)
 
 
+def test_context_discard_never_removes_exact_database_bound_recovered_publication(
+    tmp_path: Path,
+) -> None:
+    run_id = "quant-run-db-bound-context"
+    database, exporter, artifact = _owned_context_publication(tmp_path, run_id=run_id)
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    try:
+        with database.session_factory.begin() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            assert run is not None
+            session.add(
+                ResearchContextSnapshotORM(
+                    id=artifact.id,
+                    run_id=run_id,
+                    checksum=artifact.checksum,
+                    relative_path=artifact.relative_path,
+                    manifest_json=artifact.manifest,
+                    created_at=now,
+                )
+            )
+            run.context_id = artifact.id
+            run.state = "cancelled"
+            run.current_node = "cancelled"
+            run.execution_owner_id = None
+
+        exporter.discard(artifact)
+
+        authority = tmp_path / "quant" / "authorities" / run_id / "context"
+        agent = tmp_path / "quant" / "runs" / run_id / "context"
+        assert authority.is_dir()
+        assert agent.is_dir()
+        restarted = NorthstarResearchContextExporter(
+            tmp_path / "quant",
+            data=Data(),  # type: ignore[arg-type]
+            research=Research(),  # type: ignore[arg-type]
+            screenings=Screenings(),  # type: ignore[arg-type]
+            portfolios=Portfolios(),  # type: ignore[arg-type]
+            database=database,
+        )
+        recovered = restarted.freeze(
+            run_id,
+            question="Exercise exact context publication recovery.",
+            include_trading_reports=False,
+        )
+        assert recovered.publication_state == "recovered_bound"
+        assert (
+            recovered.id,
+            recovered.checksum,
+            recovered.relative_path,
+            recovered.agent_relative_path,
+            recovered.manifest,
+            recovered.agent_manifest,
+        ) == (
+            artifact.id,
+            artifact.checksum,
+            artifact.relative_path,
+            artifact.agent_relative_path,
+            artifact.manifest,
+            artifact.agent_manifest,
+        )
+        restarted.discard(recovered)
+        assert authority.is_dir()
+        assert agent.is_dir()
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "crash_point",
+    ["journal", "first_move", "second_move", "delete"],
+)
+def test_context_discard_journal_replays_every_crash_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    crash_point: str,
+) -> None:
+    from us_stock_quant.application import quant_research_adapters as adapters
+
+    run_id = f"quant-run-discard-{crash_point}"
+    database, exporter, artifact = _owned_context_publication(tmp_path, run_id=run_id)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, run_id)
+        assert run is not None
+        run.state = "cancelled"
+        run.current_node = "cancelled"
+        run.execution_owner_id = None
+
+    class InjectedCrash(RuntimeError):
+        pass
+
+    original_replace = adapters.os.replace
+    original_rmtree = shutil.rmtree
+    crashed = False
+
+    def crashing_replace(source: object, destination: object) -> None:
+        nonlocal crashed
+        original_replace(source, destination)
+        source_path = Path(source)  # type: ignore[arg-type]
+        destination_path = Path(destination)  # type: ignore[arg-type]
+        journal = destination_path.parent.name == ".research-context-discard"
+        authority_move = "authorities" in source_path.parts and destination_path.name.startswith(
+            ".context.discard-"
+        )
+        agent_move = "runs" in source_path.parts and destination_path.name.startswith(
+            ".context.discard-"
+        )
+        selected = {
+            "journal": journal,
+            "first_move": authority_move,
+            "second_move": agent_move,
+            "delete": False,
+        }[crash_point]
+        if selected and not crashed:
+            crashed = True
+            raise InjectedCrash(f"crash after {crash_point}")
+
+    def crashing_rmtree(path: object, *args: object, **kwargs: object) -> None:
+        nonlocal crashed
+        original_rmtree(path, *args, **kwargs)  # type: ignore[arg-type]
+        if (
+            crash_point == "delete"
+            and Path(path).name.startswith(".context.discard-")
+            and not crashed
+        ):
+            crashed = True
+            raise InjectedCrash("crash after delete")
+
+    try:
+        with monkeypatch.context() as crash_patch:
+            crash_patch.setattr(adapters.os, "replace", crashing_replace)
+            crash_patch.setattr(adapters.shutil, "rmtree", crashing_rmtree)
+            with pytest.raises(InjectedCrash, match="crash after"):
+                exporter.discard(artifact)
+        assert crashed is True
+
+        NorthstarResearchContextExporter(
+            tmp_path / "quant",
+            data=Data(),  # type: ignore[arg-type]
+            research=Research(),  # type: ignore[arg-type]
+            screenings=Screenings(),  # type: ignore[arg-type]
+            portfolios=Portfolios(),  # type: ignore[arg-type]
+            database=database,
+        )
+
+        assert not (tmp_path / "quant" / "authorities" / run_id / "context").exists()
+        assert not (tmp_path / "quant" / "runs" / run_id / "context").exists()
+        assert not list((tmp_path / "quant").rglob(".context.discard-*"))
+        journal_root = tmp_path / "quant" / ".research-context-discard"
+        assert not journal_root.exists() or not tuple(journal_root.iterdir())
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("attack", ["symlink", "hardlink", "unknown"])
+def test_context_discard_refuses_non_exact_publication_members(
+    tmp_path: Path,
+    attack: str,
+) -> None:
+    run_id = f"quant-run-discard-hostile-{attack}"
+    database, exporter, artifact = _owned_context_publication(tmp_path, run_id=run_id)
+    authority = tmp_path / "quant" / "authorities" / run_id / "context"
+    outside = tmp_path / f"outside-{attack}.txt"
+    outside.write_text("outside")
+    if attack == "symlink":
+        (authority / "hostile").symlink_to(outside)
+    elif attack == "hardlink":
+        os.link(outside, authority / "hostile")
+    else:
+        (authority / "hostile").write_text("unknown")
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, run_id)
+        assert run is not None
+        run.state = "cancelled"
+        run.current_node = "cancelled"
+        run.execution_owner_id = None
+    try:
+        with pytest.raises(RuntimeError, match="publication|hardlink|symlink|members"):
+            exporter.discard(artifact)
+        assert authority.is_dir()
+        assert outside.read_text() == "outside"
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("attack", ["symlink", "hardlink", "unknown"])
+def test_context_discard_replay_refuses_unknown_or_linked_journal_members(
+    tmp_path: Path,
+    attack: str,
+) -> None:
+    database = Database.from_path(tmp_path / f"journal-root-{attack}.sqlite3")
+    database.initialize()
+    journal_root = tmp_path / "quant" / ".research-context-discard"
+    journal_root.mkdir(parents=True)
+    outside = tmp_path / f"outside-journal-{attack}.json"
+    outside.write_text("{}\n")
+    hostile = journal_root / "unknown"
+    if attack == "symlink":
+        hostile.symlink_to(outside)
+    elif attack == "hardlink":
+        os.link(outside, hostile)
+    else:
+        hostile.write_text("unknown")
+    try:
+        with pytest.raises(RuntimeError, match="journal root|journal member"):
+            NorthstarResearchContextExporter(
+                tmp_path / "quant",
+                data=Data(),  # type: ignore[arg-type]
+                research=Research(),  # type: ignore[arg-type]
+                screenings=Screenings(),  # type: ignore[arg-type]
+                portfolios=Portfolios(),  # type: ignore[arg-type]
+                database=database,
+            )
+        assert hostile.exists() or hostile.is_symlink()
+        assert outside.read_text() == "{}\n"
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("attack", ["symlink", "hardlink", "unknown"])
+def test_context_discard_refuses_existing_non_authoritative_exact_journal(
+    tmp_path: Path,
+    attack: str,
+) -> None:
+    run_id = f"quant-run-hostile-journal-{attack}"
+    database, exporter, artifact = _owned_context_publication(tmp_path, run_id=run_id)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, run_id)
+        assert run is not None
+        run.state = "cancelled"
+        run.current_node = "cancelled"
+        run.execution_owner_id = None
+    journal_root = tmp_path / "quant" / ".research-context-discard"
+    journal_root.mkdir()
+    journal = exporter._discard_journal_path(run_id, artifact.id)
+    outside = tmp_path / f"outside-exact-journal-{attack}.json"
+    outside.write_text("{}\n")
+    if attack == "symlink":
+        journal.symlink_to(outside)
+    elif attack == "hardlink":
+        os.link(outside, journal)
+    else:
+        journal.write_text("unknown")
+    authority = tmp_path / "quant" / "authorities" / run_id / "context"
+    agent = tmp_path / "quant" / "runs" / run_id / "context"
+    try:
+        with pytest.raises(RuntimeError, match="journal"):
+            exporter.discard(artifact)
+        assert authority.is_dir()
+        assert agent.is_dir()
+        assert outside.read_text() == "{}\n"
+    finally:
+        database.engine.dispose()
+
+
 def test_context_export_restarts_exactly_after_first_canonical_rename(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -306,6 +621,118 @@ def test_context_export_restarts_exactly_after_first_canonical_rename(
     assert artifact.manifest == json.loads((authority / "manifest.json").read_text())
     assert artifact.agent_manifest == json.loads((agent / "agent-context.json").read_text())
     assert not (tmp_path / ".research-context-staging" / "quant-run-rename-restart").exists()
+
+
+def test_context_export_replays_both_tree_barriers_and_cleanup_after_second_rename_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    run_id = "quant-run-second-rename-restart"
+    authority = tmp_path / "authorities" / run_id / "context"
+    agent = tmp_path / "runs" / run_id / "context"
+    original_fsync_directory = AutoQuantHarness._fsync_directory
+    crashed = False
+
+    def crash_after_second_rename(path: Path) -> None:
+        nonlocal crashed
+        if path == agent.parent and agent.is_dir() and not crashed:
+            crashed = True
+            raise RuntimeError("second rename completed before parent fsync")
+        original_fsync_directory(path)
+
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(
+            AutoQuantHarness,
+            "_fsync_directory",
+            staticmethod(crash_after_second_rename),
+        )
+        with pytest.raises(RuntimeError, match="second rename completed"):
+            exporter.freeze(
+                run_id,
+                question="Recover both canonical context trees after the second rename.",
+                include_trading_reports=False,
+            )
+    assert authority.is_dir()
+    assert agent.is_dir()
+
+    fsynced_trees: list[Path] = []
+    fsynced_directories: list[Path] = []
+    original_fsync_tree = AutoQuantHarness._fsync_tree
+
+    def record_tree(path: Path) -> None:
+        fsynced_trees.append(path)
+        original_fsync_tree(path)
+
+    def record_directory(path: Path) -> None:
+        fsynced_directories.append(path)
+        original_fsync_directory(path)
+
+    with monkeypatch.context() as record_patch:
+        record_patch.setattr(AutoQuantHarness, "_fsync_tree", staticmethod(record_tree))
+        record_patch.setattr(
+            AutoQuantHarness,
+            "_fsync_directory",
+            staticmethod(record_directory),
+        )
+        artifact = exporter.freeze(
+            run_id,
+            question="Recover both canonical context trees after the second rename.",
+            include_trading_reports=False,
+        )
+
+    assert artifact.id.startswith("context-")
+    assert {authority, agent} <= set(fsynced_trees)
+    assert {authority.parent, agent.parent} <= set(fsynced_directories)
+    assert not (tmp_path / ".research-context-staging" / run_id).exists()
+    assert not (tmp_path / ".research-context-staging" / f".{run_id}.owner.json").exists()
+
+
+def test_existing_context_verification_replays_both_canonical_durability_barriers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    run_id = "quant-run-existing-verify-barrier"
+    artifact = exporter.freeze(
+        run_id,
+        question="Replay durability before accepting an existing context.",
+        include_trading_reports=False,
+    )
+    authority = tmp_path / "authorities" / run_id / "context"
+    agent = tmp_path / "runs" / run_id / "context"
+    trees: list[Path] = []
+    directories: list[Path] = []
+    original_tree = AutoQuantHarness._fsync_tree
+    original_directory = AutoQuantHarness._fsync_directory
+
+    monkeypatch.setattr(
+        AutoQuantHarness,
+        "_fsync_tree",
+        staticmethod(lambda path: (trees.append(path), original_tree(path))[1]),
+    )
+    monkeypatch.setattr(
+        AutoQuantHarness,
+        "_fsync_directory",
+        staticmethod(lambda path: (directories.append(path), original_directory(path))[1]),
+    )
+
+    exporter.verify_publication(artifact)
+
+    assert {authority, agent} <= set(trees)
+    assert {authority.parent, agent.parent} <= set(directories)
 
 
 def test_context_export_recovers_owned_mkdir_crash_but_never_deletes_unknown_staging(
@@ -2027,6 +2454,187 @@ def test_continuation_recovery_validates_hostile_result_tree_before_ledger_mutat
             ledger.completion(attempt.id)
         with database.session_factory() as session:
             assert session.get(AgentTrialAttemptCompletionORM, attempt.id) is None
+    finally:
+        database.engine.dispose()
+
+
+def _continuation_recovery_case(
+    tmp_path: Path,
+) -> tuple[
+    Database,
+    AgentTrialLedger,
+    AutoQuantHarness,
+    Path,
+    object,
+    dict[str, object],
+]:
+    from tests.application.test_autoquant_model_researcher import model_proposal
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Recover one exact continuation batch.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    boundary = ledger.prepare_continuation("quant-run-1", "context-1", 0, "autoquant-workspace")
+    ledger.bind_continuation_session(boundary.id, "session-1")
+    exact = model_proposal()
+    attempt = ledger.reserve("quant-run-1", "context-1", 1)
+    proposal = ledger.record_proposal(attempt.id, exact)
+    workspace = authority_root.parent / "autoquant-workspace"
+    project = workspace / "projects" / "northstar"
+    (project / "sessions" / "session-1" / "campaigns").mkdir(parents=True)
+    (workspace / "autoquant-workspace.json").write_text(
+        json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+    )
+    (project / "autoquant.json").write_text(json.dumps({"schemaVersion": 1, "id": "northstar"}))
+    (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+    (project / "sessions" / "session-1" / "session.json").write_text(
+        json.dumps({"schemaVersion": 1, "id": "session-1"})
+    )
+    response = {
+        "schema_version": 1,
+        "action": "propose",
+        "strategy": proposal.proposal_checksum,
+        "hypothesis": exact["conclusion"],
+        "expected_effect": "Evaluate the validated AST on development-only evidence.",
+    }
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    return database, ledger, harness, authority_root, attempt, response
+
+
+def _write_recovery_turn(
+    authority_root: Path,
+    *,
+    campaign: str,
+    relative_round: int,
+    response: dict[str, object],
+    verdict: str,
+) -> Path:
+    turn = (
+        authority_root.parent
+        / "autoquant-workspace"
+        / "projects"
+        / "northstar"
+        / "sessions"
+        / "session-1"
+        / "campaigns"
+        / campaign
+        / "turns"
+        / f"turn-{relative_round:04d}"
+    )
+    turn.mkdir(parents=True)
+    (turn / "response.json").write_text(json.dumps(response))
+    (turn / "result.json").write_text(
+        json.dumps({"experimentId": f"exp-{relative_round}", "verdict": verdict})
+    )
+    return turn
+
+
+@pytest.mark.parametrize("second_verdict", ["KEEP", "REVERT"])
+def test_continuation_recovery_rejects_multiple_directories_for_one_absolute_attempt(
+    tmp_path: Path,
+    second_verdict: str,
+) -> None:
+    database, ledger, harness, authority_root, attempt, response = _continuation_recovery_case(
+        tmp_path
+    )
+    _write_recovery_turn(
+        authority_root,
+        campaign="campaign-canonical",
+        relative_round=1,
+        response=response,
+        verdict="KEEP",
+    )
+    _write_recovery_turn(
+        authority_root,
+        campaign=".campaign-recovery.creating",
+        relative_round=1,
+        response=response,
+        verdict=second_verdict,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="continuation evidence"):
+            harness._recover_continuation_results(
+                authority_root,
+                run_id="quant-run-1",
+                context_id="context-1",
+            )
+        with pytest.raises(KeyError):
+            ledger.completion(attempt.id)  # type: ignore[attr-defined]
+    finally:
+        database.engine.dispose()
+
+
+def test_continuation_recovery_validates_later_candidate_before_any_batch_write(
+    tmp_path: Path,
+) -> None:
+    database, ledger, harness, authority_root, attempt, response = _continuation_recovery_case(
+        tmp_path
+    )
+    _write_recovery_turn(
+        authority_root,
+        campaign="campaign-first",
+        relative_round=1,
+        response=response,
+        verdict="KEEP",
+    )
+    invalid = _write_recovery_turn(
+        authority_root,
+        campaign="campaign-second",
+        relative_round=2,
+        response=response,
+        verdict="REVERT",
+    )
+    (invalid / "response.json").write_text("{")
+    try:
+        with pytest.raises(RuntimeError, match="continuation evidence"):
+            harness._recover_continuation_results(
+                authority_root,
+                run_id="quant-run-1",
+                context_id="context-1",
+            )
+        with pytest.raises(KeyError):
+            ledger.completion(attempt.id)  # type: ignore[attr-defined]
     finally:
         database.engine.dispose()
 

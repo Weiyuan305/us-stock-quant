@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -212,6 +213,107 @@ def test_cancel_during_freeze_cannot_link_or_leave_published_context(tmp_path: P
         assert exporter.returned is True
         assert exporter.discarded is True
         assert not (tmp_path / "quant-research" / "runs" / run_id / "context").exists()
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
+def test_restart_cancel_after_context_db_commit_never_discards_bound_publication(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "bound-context-restart.sqlite3")
+    database.initialize()
+    runtime_root = tmp_path / "quant-research"
+    run_id = "quant-run-bound-before-checkpoint"
+    question = "Preserve a context committed before the graph checkpoint."
+    base_exporter = ContextExporter(runtime_root)
+    artifact = base_exporter.freeze(
+        run_id,
+        question=question,
+        include_trading_reports=False,
+    )
+    now = datetime.now(UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id=run_id,
+                mode="live",
+                question=question,
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="freeze_context",
+                completed_rounds=0,
+                runtime_round_offset=0,
+                formal_state="pending",
+                execution_owner_id=None,
+                execution_fence=1,
+                context_id=artifact.id,
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id=artifact.id,
+                run_id=run_id,
+                checksum=artifact.checksum,
+                relative_path=artifact.relative_path,
+                manifest_json=artifact.manifest,
+                created_at=now,
+            )
+        )
+
+    class RecoveredCancellingExporter:
+        service: QuantResearchService
+        discarded = False
+
+        def freeze(self, *_args: object, **_kwargs: object) -> ResearchContextArtifact:
+            self.service.cancel(run_id)
+            return artifact
+
+        def discard(self, _artifact: ResearchContextArtifact) -> None:
+            self.discarded = True
+
+    exporter = RecoveredCancellingExporter()
+    research = QuantResearchService(
+        database,
+        runtime_root,
+        exporter=exporter,  # type: ignore[arg-type]
+        harness=Harness(),
+        inline=True,
+    )
+    exporter.service = research
+    state = {
+        "run_id": run_id,
+        "question": question,
+        "max_rounds": 3,
+        "include_trading_reports": False,
+    }
+    try:
+        assert research.recover_interrupted() == 1
+        with database.session_factory.begin() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            assert run is not None
+            run.state = "queued"
+        with pytest.raises(RuntimeError, match="not active|stale"):
+            research._execute_with_lease(run_id, research._freeze_context, state)
+
+        assert exporter.discarded is False
+        assert (runtime_root / "runs" / run_id / "context").is_dir()
+        run = research.get(run_id)
+        assert run is not None
+        assert run["state"] == "cancelled"
+        assert run["context"]["id"] == artifact.id
+        assert run["context"]["checksum"] == artifact.checksum
+        with database.session_factory() as session:
+            stored = session.get(ResearchContextSnapshotORM, artifact.id)
+            assert stored is not None
+            assert stored.manifest_json == artifact.manifest
     finally:
         research.close()
         database.engine.dispose()

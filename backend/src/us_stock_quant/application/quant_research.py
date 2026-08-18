@@ -69,6 +69,7 @@ class ResearchContextArtifact:
     agent_manifest: dict[str, Any] | None = None
     execution_owner_id: str | None = None
     execution_fence: int | None = None
+    publication_state: str = "unbound"
 
 
 @dataclass(frozen=True)
@@ -559,7 +560,7 @@ class QuantResearchService:
                 finally:
                     session.close()
         except BaseException:
-            if not linked:
+            if not linked and self._context_binding_state(run_id, context) == "unbound":
                 discard = getattr(self.exporter, "discard", None)
                 if callable(discard):
                     discard(context)
@@ -581,6 +582,31 @@ class QuantResearchService:
             "agent_context_relative_path": context.agent_relative_path or context.relative_path,
             "agent_context_manifest": agent_manifest,
         }
+
+    def _context_binding_state(
+        self,
+        run_id: str,
+        artifact: ResearchContextArtifact,
+    ) -> str:
+        try:
+            with self.database.session_factory() as session:
+                run = session.get(QuantResearchRunORM, run_id)
+                stored = session.get(ResearchContextSnapshotORM, artifact.id)
+                if (
+                    run is not None
+                    and stored is not None
+                    and run.context_id == artifact.id
+                    and stored.run_id == run_id
+                    and stored.checksum == artifact.checksum
+                    and stored.relative_path == artifact.relative_path
+                    and stored.manifest_json == artifact.manifest
+                ):
+                    return "bound"
+                if run is not None and stored is None and run.context_id is None:
+                    return "unbound"
+        except Exception:
+            return "unknown"
+        return "unknown"
 
     @classmethod
     def _require_agent_safe_context(cls, value: object) -> None:
@@ -668,6 +694,7 @@ class QuantResearchService:
             agent_manifest=state["agent_context_manifest"],
             execution_owner_id=None,
             execution_fence=None,
+            publication_state="recovered_bound",
         )
         authority = current_execution_authority(run_id)
         if authority is not None:
@@ -680,6 +707,7 @@ class QuantResearchService:
                 agent_manifest=context.agent_manifest,
                 execution_owner_id=authority.owner_id,
                 execution_fence=authority.fence,
+                publication_state=context.publication_state,
             )
         self._append_timeline(
             run_id,

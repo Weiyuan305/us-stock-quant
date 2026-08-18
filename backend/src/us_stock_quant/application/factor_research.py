@@ -515,6 +515,59 @@ class AgentTrialLedger:
             raise ValueError("Agent trial verdict is invalid")
         return self._complete(attempt_id, verdict=verdict, safe_error_code=None)
 
+    def complete_batch(
+        self,
+        completions: tuple[tuple[str, str], ...],
+    ) -> tuple[AgentTrialCompletion, ...]:
+        if (
+            not completions
+            or any(
+                type(attempt_id) is not str or verdict not in _RUNTIME_VERDICTS
+                for attempt_id, verdict in completions
+            )
+            or len({attempt_id for attempt_id, _verdict in completions}) != len(completions)
+        ):
+            raise ValueError("Agent trial completion batch is invalid")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                attempts: list[tuple[AgentTrialAttemptORM, str]] = []
+                runs: dict[str, QuantResearchRunORM] = {}
+                for attempt_id, verdict in completions:
+                    attempt = session.get(AgentTrialAttemptORM, attempt_id)
+                    if attempt is None:
+                        raise KeyError(attempt_id)
+                    run = session.get(QuantResearchRunORM, attempt.run_id)
+                    if run is None or run.state != "running":
+                        raise RuntimeError("quantitative research run is not active")
+                    self._assert_execution(run)
+                    attempts.append((attempt, verdict))
+                    runs[run.id] = run
+                if len(runs) != 1:
+                    raise ValueError("Agent trial completion batch must bind one run")
+                result = tuple(
+                    self._complete_in_session(
+                        session,
+                        attempt,
+                        verdict=verdict,
+                        safe_error_code=None,
+                    )
+                    for attempt, verdict in attempts
+                )
+                for run in runs.values():
+                    self._advance_runtime_offset(session, run)
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
+                return result
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
     def fail(self, attempt_id: str, *, code: str = "agent_trial_failed") -> AgentTrialCompletion:
         if code not in _SAFE_TRIAL_ERRORS:
             raise ValueError("Agent trial safe error code is invalid")
