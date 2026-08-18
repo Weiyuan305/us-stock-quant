@@ -20,9 +20,11 @@ from uuid import uuid4
 import exchange_calendars as xcals
 import pandas as pd
 from sqlalchemy import and_, or_, select
+from sqlalchemy.orm import Session
 
 from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
+from us_stock_quant.application.research_execution import assert_execution_authority
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.domain.signals import canonical_checksum
@@ -325,6 +327,322 @@ class NorthstarResearchContextExporter:
         self.trading_reports = trading_reports
         self.database = database
 
+    @staticmethod
+    def _validate_run_id(run_id: str) -> None:
+        if (
+            type(run_id) is not str
+            or not run_id
+            or len(run_id) > 64
+            or any(
+                character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+                for character in run_id
+            )
+        ):
+            raise ValueError("invalid quantitative research run identity")
+
+    def _context_paths(self, run_id: str) -> tuple[Path, Path, Path]:
+        staging = self.runtime_root / ".research-context-staging" / run_id
+        authority = self.runtime_root / "authorities" / run_id / "context"
+        agent = self.runtime_root / "runs" / run_id / "context"
+        return staging, authority, agent
+
+    @staticmethod
+    def _staging_owner_payload(run_id: str) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "authority": "northstar-research-context-staging-v1",
+            "run_id": run_id,
+        }
+        payload["checksum"] = _checksum(payload)
+        return payload
+
+    @staticmethod
+    def _staging_owner_path(staging: Path, run_id: str) -> Path:
+        return staging.parent / f".{run_id}.owner.json"
+
+    @staticmethod
+    def _staging_owner_temporary_prefix(run_id: str) -> str:
+        return f".{run_id}.owner.json.creating-"
+
+    @classmethod
+    def _require_owner_marker(cls, staging: Path, run_id: str) -> None:
+        path = cls._staging_owner_path(staging, run_id)
+        try:
+            metadata = os.lstat(path)
+        except OSError:
+            raise RuntimeError("research context staging ownership is invalid") from None
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or AutoQuantHarness._validated_json_file(path) != cls._staging_owner_payload(run_id)
+        ):
+            raise RuntimeError("research context staging ownership is invalid")
+        if metadata.st_nlink == 2:
+            linked_temporaries = []
+            prefix = cls._staging_owner_temporary_prefix(run_id)
+            for candidate in path.parent.iterdir():
+                if not candidate.name.startswith(prefix):
+                    continue
+                candidate_metadata = os.lstat(candidate)
+                if (
+                    stat.S_ISREG(candidate_metadata.st_mode)
+                    and candidate_metadata.st_dev == metadata.st_dev
+                    and candidate_metadata.st_ino == metadata.st_ino
+                ):
+                    linked_temporaries.append(candidate)
+            if len(linked_temporaries) != 1:
+                raise RuntimeError("research context staging ownership is invalid")
+            linked_temporaries[0].unlink()
+            AutoQuantHarness._fsync_directory(path.parent)
+            metadata = os.lstat(path)
+        if metadata.st_nlink != 1:
+            raise RuntimeError("research context staging ownership is invalid")
+        AutoQuantHarness._fsync_directory(path.parent)
+
+    @classmethod
+    def _create_owner_marker(cls, staging: Path, run_id: str) -> None:
+        path = cls._staging_owner_path(staging, run_id)
+        if path.exists() or path.is_symlink():
+            cls._require_owner_marker(staging, run_id)
+            return
+        encoded = (_canonical_json(cls._staging_owner_payload(run_id)) + "\n").encode()
+        temporary = path.parent / (cls._staging_owner_temporary_prefix(run_id) + uuid4().hex)
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            written = 0
+            while written < len(encoded):
+                written += os.write(descriptor, encoded[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        AutoQuantHarness._fsync_directory(temporary.parent)
+        try:
+            try:
+                os.link(temporary, path, follow_symlinks=False)
+            except FileExistsError:
+                cls._require_owner_marker(staging, run_id)
+            else:
+                AutoQuantHarness._fsync_directory(path.parent)
+        finally:
+            if temporary.exists() and not temporary.is_symlink():
+                temporary.unlink()
+                AutoQuantHarness._fsync_directory(temporary.parent)
+
+    @classmethod
+    def _require_owned_staging(
+        cls,
+        staging: Path,
+        run_id: str,
+        *,
+        require_internal: bool = True,
+    ) -> None:
+        cls._require_owner_marker(staging, run_id)
+        AutoQuantHarness._validate_owned_tree(staging)
+        internal = staging / "owner.json"
+        if require_internal:
+            try:
+                valid = AutoQuantHarness._validated_json_file(
+                    internal
+                ) == cls._staging_owner_payload(run_id)
+            except RuntimeError:
+                valid = False
+            if not valid:
+                raise RuntimeError("research context staging ownership is invalid")
+
+    def _prepare_staging(self, run_id: str) -> tuple[Path, Path, Path]:
+        staging, authority, agent = self._context_paths(run_id)
+        AutoQuantHarness._ensure_safe_workspace_parent(staging.parent)
+        if staging.exists() or staging.is_symlink():
+            self._require_owned_staging(staging, run_id, require_internal=False)
+            AutoQuantHarness._remove_owned_staging(staging)
+            AutoQuantHarness._fsync_directory(staging.parent)
+        else:
+            self._create_owner_marker(staging, run_id)
+        os.mkdir(staging, 0o700)
+        AutoQuantHarness._fsync_directory(staging.parent)
+        _write_json(staging / "owner.json", self._staging_owner_payload(run_id))
+        os.mkdir(staging / "authority-context", 0o700)
+        os.mkdir(staging / "agent-context", 0o700)
+        return staging, authority, agent
+
+    @staticmethod
+    def _context_artifact(
+        authority: Path,
+        agent: Path,
+        *,
+        run_id: str,
+        question: str,
+        include_trading_reports: bool,
+    ) -> ResearchContextArtifact:
+        AutoQuantHarness._validate_owned_tree(authority)
+        AutoQuantHarness._validate_owned_tree(agent)
+        manifest = AutoQuantHarness._validated_json_file(authority / "manifest.json")
+        agent_manifest = AutoQuantHarness._validated_json_file(agent / "agent-context.json")
+        if (
+            manifest.get("run_id") != run_id
+            or manifest.get("question") != question
+            or manifest.get("include_trading_reports") is not include_trading_reports
+            or type(manifest.get("context_checksum")) is not str
+        ):
+            raise RuntimeError("research context publication identity is invalid")
+        checksum = str(manifest["context_checksum"])
+        without_checksum = dict(manifest)
+        without_checksum.pop("context_checksum", None)
+        if _checksum(without_checksum) != checksum:
+            raise RuntimeError("research context publication checksum is invalid")
+        files = manifest.get("files")
+        if not isinstance(files, list):
+            raise RuntimeError("research context publication manifest is invalid")
+        expected = {"manifest.json"}
+        for item in files:
+            if not isinstance(item, dict) or set(item) != {"path", "rows", "bytes", "sha256"}:
+                raise RuntimeError("research context publication manifest is invalid")
+            relative = Path(str(item["path"]))
+            if (
+                relative.is_absolute()
+                or not relative.parts
+                or any(part in {"", ".", ".."} for part in relative.parts)
+            ):
+                raise RuntimeError("research context publication path is invalid")
+            path = authority.joinpath(*relative.parts)
+            metadata = os.lstat(path)
+            if (
+                stat.S_ISLNK(metadata.st_mode)
+                or not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_nlink != 1
+                or metadata.st_size != item["bytes"]
+                or _file_checksum(path) != item["sha256"]
+            ):
+                raise RuntimeError("research context publication file is invalid")
+            expected.add(relative.as_posix())
+        actual = {
+            path.relative_to(authority).as_posix()
+            for path in authority.rglob("*")
+            if path.is_file()
+        }
+        if actual != expected:
+            raise RuntimeError("research context publication members are invalid")
+        agent_files = tuple(agent.iterdir())
+        if len(agent_files) != 1 or agent_files[0].name != "agent-context.json":
+            raise RuntimeError("research Agent context publication members are invalid")
+        agent_path = agent / "agent-context.json"
+        publication = manifest.get("publication")
+        if not isinstance(publication, dict) or publication != {
+            "authority_files_checksum": _checksum(files),
+            "agent_context_sha256": _file_checksum(agent_path),
+        }:
+            raise RuntimeError("research context publication binding is invalid")
+        return ResearchContextArtifact(
+            id=f"context-{checksum[:24]}",
+            checksum=checksum,
+            relative_path=f"authorities/{run_id}/context/manifest.json",
+            manifest=manifest,
+            agent_relative_path=f"runs/{run_id}/context/agent-context.json",
+            agent_manifest=agent_manifest,
+        )
+
+    def _assert_publication_authority(self, run_id: str, operation) -> None:  # type: ignore[no-untyped-def]
+        if self.database is None:
+            operation()
+            return
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+                run = session.get(QuantResearchRunORM, run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
+                operation()
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def _publish_staging(
+        self,
+        staging: Path,
+        authority: Path,
+        agent: Path,
+        *,
+        run_id: str,
+    ) -> None:
+        self._require_owned_staging(staging, run_id)
+        authority_stage = staging / "authority-context"
+        agent_stage = staging / "agent-context"
+        AutoQuantHarness._fsync_tree(authority_stage)
+        AutoQuantHarness._fsync_tree(agent_stage)
+        AutoQuantHarness._fsync_directory(staging)
+        AutoQuantHarness._ensure_safe_workspace_parent(authority.parent)
+        AutoQuantHarness._ensure_safe_workspace_parent(agent.parent)
+
+        def publish() -> None:
+            if authority.exists() or authority.is_symlink():
+                raise RuntimeError("research context canonical authority conflict")
+            os.replace(authority_stage, authority)
+            AutoQuantHarness._fsync_directory(authority.parent)
+            if agent.exists() or agent.is_symlink():
+                raise RuntimeError("research Agent context canonical conflict")
+            os.replace(agent_stage, agent)
+            AutoQuantHarness._fsync_directory(agent.parent)
+
+        self._assert_publication_authority(run_id, publish)
+        (staging / "owner.json").unlink()
+        os.rmdir(staging)
+        self._staging_owner_path(staging, run_id).unlink()
+        AutoQuantHarness._fsync_directory(staging.parent)
+
+    def _recover_publication(
+        self,
+        run_id: str,
+        *,
+        question: str,
+        include_trading_reports: bool,
+    ) -> ResearchContextArtifact | None:
+        staging, authority, agent = self._context_paths(run_id)
+        if authority.exists() or authority.is_symlink():
+            if not agent.exists() and not agent.is_symlink():
+                self._require_owned_staging(staging, run_id)
+                agent_stage = staging / "agent-context"
+                AutoQuantHarness._fsync_tree(agent_stage)
+                AutoQuantHarness._ensure_safe_workspace_parent(agent.parent)
+
+                def publish_agent() -> None:
+                    if agent.exists() or agent.is_symlink():
+                        raise RuntimeError("research Agent context canonical conflict")
+                    os.replace(agent_stage, agent)
+                    AutoQuantHarness._fsync_directory(agent.parent)
+
+                self._assert_publication_authority(run_id, publish_agent)
+                owner = staging / "owner.json"
+                if owner.exists():
+                    owner.unlink()
+                if (staging / "authority-context").exists():
+                    raise RuntimeError("research context staging conflict after authority publish")
+                os.rmdir(staging)
+                self._staging_owner_path(staging, run_id).unlink()
+                AutoQuantHarness._fsync_directory(staging.parent)
+            return self._context_artifact(
+                authority,
+                agent,
+                run_id=run_id,
+                question=question,
+                include_trading_reports=include_trading_reports,
+            )
+        if agent.exists() or agent.is_symlink():
+            raise RuntimeError("research context publication is incomplete")
+        return None
+
     def freeze(
         self,
         run_id: str,
@@ -332,6 +650,14 @@ class NorthstarResearchContextExporter:
         question: str,
         include_trading_reports: bool,
     ) -> ResearchContextArtifact:
+        self._validate_run_id(run_id)
+        recovered = self._recover_publication(
+            run_id,
+            question=question,
+            include_trading_reports=include_trading_reports,
+        )
+        if recovered is not None:
+            return recovered
         lock_method = getattr(self.data, "live_refresh_lock", None)
         guard = lock_method() if callable(lock_method) else nullcontext()
         with guard:
@@ -467,8 +793,8 @@ class NorthstarResearchContextExporter:
                         }
                     )
 
-        context_root = self.runtime_root / "authorities" / run_id / "context"
-        context_root.mkdir(parents=True, exist_ok=False)
+        staging, authority_root, agent_canonical_root = self._prepare_staging(run_id)
+        context_root = staging / "authority-context"
         ohlcv_root = context_root / "ohlcv"
         ohlcv_root.mkdir()
         assets: list[dict[str, str]] = []
@@ -647,6 +973,25 @@ class NorthstarResearchContextExporter:
             if raw_strategy_id.startswith("strategy-")
             else f"strategy-{raw_strategy_id}"
         )
+        coverage_by_symbol = []
+        for symbol in symbols:
+            expected = sum(symbol in item["symbols"] for item in membership_rows)  # type: ignore[operator]
+            observed = frame.loc[frame["ticker"] == symbol, "session"].nunique()
+            coverage_by_symbol.append(float(observed) / float(expected))
+        agent_manifest = {
+            "schema_version": 1,
+            "mode": "live",
+            "strategy": {"id": strategy_id},
+            "development": {
+                "sources": ["price_volume"],
+                "coverage": {
+                    "median": float(median(coverage_by_symbol)),
+                    "minimum_fold": min(coverage_by_symbol),
+                },
+            },
+            "trading_reports": trading_reports,
+        }
+        agent_bytes = (_canonical_json(agent_manifest) + "\n").encode()
         context_without_checksum = {
             "schema_version": 1,
             "mode": "live",
@@ -677,6 +1022,10 @@ class NorthstarResearchContextExporter:
                 "membership_manifest": "development-membership.json",
             },
             "files": file_records,
+            "publication": {
+                "authority_files_checksum": _checksum(file_records),
+                "agent_context_sha256": hashlib.sha256(agent_bytes).hexdigest(),
+            },
         }
         context_checksum = _checksum(context_without_checksum)
         context_manifest = json.loads(
@@ -684,35 +1033,61 @@ class NorthstarResearchContextExporter:
         )
         manifest_path = context_root / "manifest.json"
         _write_json(manifest_path, context_manifest)
-        coverage_by_symbol = []
-        for symbol in symbols:
-            expected = sum(symbol in item["symbols"] for item in membership_rows)  # type: ignore[operator]
-            observed = frame.loc[frame["ticker"] == symbol, "session"].nunique()
-            coverage_by_symbol.append(float(observed) / float(expected))
-        agent_manifest = {
-            "schema_version": 1,
-            "mode": "live",
-            "strategy": {"id": strategy_id},
-            "development": {
-                "sources": ["price_volume"],
-                "coverage": {
-                    "median": float(median(coverage_by_symbol)),
-                    "minimum_fold": min(coverage_by_symbol),
-                },
-            },
-            "trading_reports": trading_reports,
-        }
-        agent_root = self.runtime_root / "runs" / run_id / "context"
-        agent_root.mkdir(parents=True, exist_ok=False)
+        agent_root = staging / "agent-context"
         _write_json(agent_root / "agent-context.json", agent_manifest)
-        return ResearchContextArtifact(
-            id=f"context-{context_checksum[:24]}",
-            checksum=context_checksum,
-            relative_path=f"authorities/{run_id}/context/manifest.json",
-            manifest=context_manifest,
-            agent_relative_path=f"runs/{run_id}/context/agent-context.json",
-            agent_manifest=agent_manifest,
+        self._publish_staging(
+            staging,
+            authority_root,
+            agent_canonical_root,
+            run_id=run_id,
         )
+        return self._context_artifact(
+            authority_root,
+            agent_canonical_root,
+            run_id=run_id,
+            question=question,
+            include_trading_reports=include_trading_reports,
+        )
+
+    def verify_publication(self, artifact: ResearchContextArtifact) -> None:
+        manifest = artifact.manifest
+        run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
+        question = manifest.get("question") if isinstance(manifest, dict) else None
+        include = manifest.get("include_trading_reports") if isinstance(manifest, dict) else None
+        if type(run_id) is not str or type(question) is not str or type(include) is not bool:
+            raise RuntimeError("research context publication identity is invalid")
+        _, authority, agent = self._context_paths(run_id)
+        exact = self._context_artifact(
+            authority,
+            agent,
+            run_id=run_id,
+            question=question,
+            include_trading_reports=include,
+        )
+        if exact != artifact:
+            raise RuntimeError("research context publication changed before database binding")
+
+    def discard(self, artifact: ResearchContextArtifact) -> None:
+        manifest = artifact.manifest
+        run_id = manifest.get("run_id") if isinstance(manifest, dict) else None
+        question = manifest.get("question") if isinstance(manifest, dict) else None
+        include = manifest.get("include_trading_reports") if isinstance(manifest, dict) else None
+        if type(run_id) is not str or type(question) is not str or type(include) is not bool:
+            raise RuntimeError("research context publication identity is invalid")
+        _, authority, agent = self._context_paths(run_id)
+        exact = self._context_artifact(
+            authority,
+            agent,
+            run_id=run_id,
+            question=question,
+            include_trading_reports=include,
+        )
+        if exact != artifact:
+            raise RuntimeError("research context publication changed before cleanup")
+        AutoQuantHarness._remove_owned_staging(agent)
+        AutoQuantHarness._fsync_directory(agent.parent)
+        AutoQuantHarness._remove_owned_staging(authority)
+        AutoQuantHarness._fsync_directory(authority.parent)
 
     @staticmethod
     def _adjusted_asset_frame(frame: pd.DataFrame) -> pd.DataFrame:
@@ -992,6 +1367,8 @@ class AutoQuantHarness:
     ) -> None:
         if workspace.exists() or workspace.is_symlink():
             identity = self._validate_complete_workspace(workspace)
+            self._fsync_tree(workspace)
+            self._fsync_directory(workspace.parent)
             if boundary is not None:
                 assert self.trial_ledger is not None
                 self.trial_ledger.publish_continuation_workspace(boundary.id, identity)
@@ -1556,16 +1933,27 @@ class AutoQuantHarness:
         context_id: str,
     ) -> None:
         assert self.trial_ledger is not None
-        workspace_base = authority_root.parent.resolve()
+        workspace_base = authority_root.parent
+        self._ensure_safe_workspace_parent(workspace_base)
+        pending: list[tuple[str, str]] = []
         for boundary in self.trial_ledger.continuations(run_id, context_id):
             session_boundary = self.trial_ledger.continuation_session(boundary.id)
             if session_boundary is None:
                 continue
             try:
                 workspace_relative = Path(boundary.workspace_relative)
-                workspace = (workspace_base / workspace_relative).resolve()
-                if workspace_relative.is_absolute() or not workspace.is_relative_to(workspace_base):
+                if (
+                    workspace_relative.is_absolute()
+                    or not workspace_relative.parts
+                    or any(part in {"", ".", ".."} for part in workspace_relative.parts)
+                ):
                     raise ValueError
+                workspace = workspace_base.joinpath(*workspace_relative.parts)
+                self._validate_complete_workspace(workspace)
+                self._require_session(
+                    workspace / "projects" / "northstar",
+                    session_boundary.session_id,
+                )
                 campaigns = (
                     workspace
                     / "projects"
@@ -1574,26 +1962,59 @@ class AutoQuantHarness:
                     / session_boundary.session_id
                     / "campaigns"
                 )
-                if not campaigns.is_dir():
+                if not campaigns.exists():
                     continue
+                campaigns_metadata = os.lstat(campaigns)
+                if stat.S_ISLNK(campaigns_metadata.st_mode) or not stat.S_ISDIR(
+                    campaigns_metadata.st_mode
+                ):
+                    raise ValueError
                 roots = [
                     item
                     for item in campaigns.iterdir()
-                    if item.is_dir()
-                    and (
+                    if (
                         item.name.startswith("campaign-")
                         or (item.name.startswith(".campaign-") and item.name.endswith(".creating"))
                     )
                 ]
                 for campaign in sorted(roots, key=lambda item: item.name):
+                    campaign_metadata = os.lstat(campaign)
+                    if stat.S_ISLNK(campaign_metadata.st_mode) or not stat.S_ISDIR(
+                        campaign_metadata.st_mode
+                    ):
+                        raise ValueError
                     turns = campaign / "turns"
-                    if not turns.is_dir():
+                    if not turns.exists():
                         continue
-                    for turn in sorted(turns.glob("turn-*"), key=lambda item: item.name):
-                        relative = int(turn.name.removeprefix("turn-"))
+                    turns_metadata = os.lstat(turns)
+                    if stat.S_ISLNK(turns_metadata.st_mode) or not stat.S_ISDIR(
+                        turns_metadata.st_mode
+                    ):
+                        raise ValueError
+                    for turn in sorted(turns.iterdir(), key=lambda item: item.name):
+                        if not turn.name.startswith("turn-"):
+                            raise ValueError
+                        turn_metadata = os.lstat(turn)
+                        if stat.S_ISLNK(turn_metadata.st_mode) or not stat.S_ISDIR(
+                            turn_metadata.st_mode
+                        ):
+                            raise ValueError
+                        suffix = turn.name.removeprefix("turn-")
+                        if len(suffix) != 4 or not suffix.isdigit() or int(suffix) < 1:
+                            raise ValueError
+                        relative = int(suffix)
                         result_path = turn / "result.json"
-                        if not result_path.is_file():
+                        if not result_path.exists() and not result_path.is_symlink():
                             continue
+                        response_path = turn / "response.json"
+                        for evidence_path in (result_path, response_path):
+                            metadata = os.lstat(evidence_path)
+                            if (
+                                stat.S_ISLNK(metadata.st_mode)
+                                or not stat.S_ISREG(metadata.st_mode)
+                                or metadata.st_nlink != 1
+                            ):
+                                raise ValueError
                         absolute = boundary.round_offset + relative
                         reservation = self.trial_ledger.reservation_for(
                             run_id, context_id, absolute
@@ -1603,28 +2024,36 @@ class AutoQuantHarness:
                             continue
                         except KeyError:
                             pass
-                        try:
-                            result = json.loads(result_path.read_text())
-                            verdict = result.get("verdict") if isinstance(result, dict) else None
-                            proposal = self.trial_ledger.proposal(reservation.id)
-                            response = json.loads((turn / "response.json").read_text())
-                            expected = {
-                                "schema_version": 1,
-                                "action": "propose",
-                                "strategy": proposal.proposal_checksum,
-                                "hypothesis": proposal.proposal.conclusion,
-                                "expected_effect": (
-                                    "Evaluate the validated AST on development-only evidence."
-                                ),
-                            }
-                            if verdict not in {"KEEP", "REVERT", "CRASH"} or response != expected:
-                                raise ValueError
-                        except (OSError, TypeError, ValueError, json.JSONDecodeError):
-                            self.trial_ledger.fail(
-                                reservation.id,
-                                code="agent_runtime_failed",
-                            )
-                            continue
-                        self.trial_ledger.complete(reservation.id, verdict=verdict)
-            except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+                        result = json.loads(result_path.read_text())
+                        verdict = result.get("verdict") if isinstance(result, dict) else None
+                        proposal = self.trial_ledger.proposal(reservation.id)
+                        response = json.loads(response_path.read_text())
+                        expected = {
+                            "schema_version": 1,
+                            "action": "propose",
+                            "strategy": proposal.proposal_checksum,
+                            "hypothesis": proposal.proposal.conclusion,
+                            "expected_effect": (
+                                "Evaluate the validated AST on development-only evidence."
+                            ),
+                        }
+                        if (
+                            set(result) != {"experimentId", "verdict"}
+                            or type(result.get("experimentId")) is not str
+                            or not result["experimentId"].startswith("exp-")
+                            or verdict not in {"KEEP", "REVERT", "CRASH"}
+                            or response != expected
+                        ):
+                            raise ValueError
+                        pending.append((reservation.id, verdict))
+            except (
+                KeyError,
+                OSError,
+                RuntimeError,
+                TypeError,
+                ValueError,
+                json.JSONDecodeError,
+            ):
                 raise RuntimeError("AutoQuant continuation evidence is invalid") from None
+        for attempt_id, verdict in pending:
+            self.trial_ledger.complete(attempt_id, verdict=verdict)

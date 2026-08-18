@@ -4,8 +4,6 @@ import sqlalchemy as sa
 from sqlalchemy import CheckConstraint, UniqueConstraint
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from us_stock_quant.infrastructure.orm import Base
-
 RUNTIME_AUTHORITY_TABLES = (
     "factor_judge_attempt_failures",
     "agent_trial_attempts",
@@ -32,12 +30,515 @@ _AUDITED_TABLES = (
     "runs",
 )
 
-# Freeze the exact Task-6 head schema once, independently of later mutations to
-# the application's live ORM metadata.  Both Alembic 0013 and production startup
-# consume this same authority.
+# Explicit historical schema.  This module must remain independent of the live
+# declarative Base so future ORM columns cannot rewrite revision 0013.
 V0013_METADATA = sa.MetaData()
-for _table in Base.metadata.tables.values():
-    _table.to_metadata(V0013_METADATA)
+sa.Table(
+    "research_context_snapshots",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+)
+sa.Table(
+    "runs",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column("kind", sa.String(40), nullable=False),
+    sa.Column("state", sa.String(16), nullable=False),
+    sa.Column("progress", sa.Float(), nullable=False),
+    sa.Column("result_id", sa.String(64)),
+    sa.Column("error_json", sa.JSON()),
+    sa.Column("completed_at", sa.DateTime(timezone=True)),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+)
+sa.Index("ix_runs_state", V0013_METADATA.tables["runs"].c.state)
+sa.Table(
+    "quant_research_runs",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column("mode", sa.String(8), nullable=False),
+    sa.Column("question", sa.String(2000), nullable=False),
+    sa.Column("max_rounds", sa.Integer(), nullable=False),
+    sa.Column("include_trading_reports", sa.Boolean(), nullable=False),
+    sa.Column("state", sa.String(24), nullable=False),
+    sa.Column("current_node", sa.String(64), nullable=False),
+    sa.Column("completed_rounds", sa.Integer(), nullable=False),
+    sa.Column("runtime_round_offset", sa.Integer(), nullable=False),
+    sa.Column("formal_state", sa.String(32), nullable=False),
+    sa.Column("execution_owner_id", sa.String(64)),
+    sa.Column("execution_fence", sa.Integer(), nullable=False),
+    sa.Column("context_id", sa.String(64)),
+    sa.Column("campaign_id", sa.String(96)),
+    sa.Column("stop_reason", sa.String(1000)),
+    sa.Column("error_json", sa.JSON()),
+    sa.Column("report_json", sa.JSON()),
+    sa.Column("formal_factor_version_ids_json", sa.JSON()),
+    sa.Column("formal_evaluation_ids_json", sa.JSON()),
+    sa.Column(
+        "formal_strategy_version_id",
+        sa.String(64),
+        sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+    ),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
+    sa.CheckConstraint("mode = 'live'", name="ck_quant_research_run_live_mode"),
+    sa.CheckConstraint(
+        "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
+        "'cancel_requested', 'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
+        name="ck_quant_research_run_state",
+    ),
+    sa.CheckConstraint(
+        "max_rounds >= 3 AND max_rounds <= 20",
+        name="ck_quant_research_run_round_budget",
+    ),
+    sa.CheckConstraint(
+        "completed_rounds >= 0 AND completed_rounds <= max_rounds",
+        name="ck_quant_research_run_completed_rounds",
+    ),
+    sa.CheckConstraint(
+        "runtime_round_offset >= 0 AND runtime_round_offset <= max_rounds",
+        name="ck_quant_research_run_runtime_offset",
+    ),
+    sa.CheckConstraint(
+        "formal_state IN ('pending', 'agent_running', 'agent_completed', 'formalizing', "
+        "'candidate_completed', 'strategy_compiled', 'completed')",
+        name="ck_quant_research_run_formal_state",
+    ),
+    sa.CheckConstraint("execution_fence >= 0", name="ck_quant_research_run_execution_fence"),
+)
+for _column in ("mode", "state", "created_at"):
+    sa.Index(
+        f"ix_quant_research_runs_{_column}",
+        V0013_METADATA.tables["quant_research_runs"].c[_column],
+    )
+sa.Table(
+    "factor_versions",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column("name", sa.String(120), nullable=False),
+    sa.Column("family", sa.String(80), nullable=False),
+    sa.Column("source_dependencies_json", sa.JSON(), nullable=False),
+    sa.Column("expression_json", sa.JSON(), nullable=False),
+    sa.Column("observation_policy_json", sa.JSON(), nullable=False),
+    sa.Column("expected_direction", sa.Integer(), nullable=False),
+    sa.Column("primary_horizon", sa.Integer(), nullable=False),
+    sa.Column("code_checksum", sa.String(64), nullable=False),
+    sa.Column(
+        "parent_factor_version_id",
+        sa.String(64),
+        sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+    ),
+    sa.Column(
+        "created_by_run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+    ),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.CheckConstraint("expected_direction IN (-1, 1)", name="ck_factor_version_direction"),
+    sa.CheckConstraint("primary_horizon IN (1, 5, 20, 60)", name="ck_factor_version_horizon"),
+)
+for _column in ("family", "created_at"):
+    sa.Index(
+        f"ix_factor_versions_{_column}",
+        V0013_METADATA.tables["factor_versions"].c[_column],
+    )
+sa.Table(
+    "strategy_versions",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "parent_version_id",
+        sa.String(64),
+        sa.ForeignKey("strategy_versions.id", ondelete="RESTRICT"),
+    ),
+    sa.Column("target_size", sa.Integer(), nullable=False),
+    sa.Column("rebalance_rule", sa.String(16), nullable=False),
+    sa.Column("hard_risk_policy_id", sa.String(64), nullable=False),
+    sa.Column(
+        "created_by_run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+    ),
+    sa.Column("content_checksum", sa.String(64), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("content_checksum", name="uq_strategy_version_content_checksum"),
+    sa.CheckConstraint(
+        "target_size >= 5 AND target_size <= 40",
+        name="ck_strategy_version_target_size",
+    ),
+    sa.CheckConstraint(
+        "rebalance_rule IN ('weekly', 'biweekly', 'monthly')",
+        name="ck_strategy_version_rebalance_rule",
+    ),
+    sa.CheckConstraint(
+        "hard_risk_policy_id = 'northstar-hard-risk-v1'",
+        name="ck_strategy_version_hard_risk",
+    ),
+)
+sa.Index(
+    "ix_strategy_versions_created_at",
+    V0013_METADATA.tables["strategy_versions"].c.created_at,
+)
+sa.Table(
+    "factor_evaluations",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "factor_version_id",
+        sa.String(64),
+        sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "context_snapshot_id",
+        sa.String(64),
+        sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column("data_manifest_checksum", sa.String(64), nullable=False),
+    sa.Column("judge_policy_version", sa.String(64), nullable=False),
+    sa.Column("metrics_json", sa.JSON(), nullable=False),
+    sa.Column("gates_json", sa.JSON(), nullable=False),
+    sa.Column("artifacts_manifest_json", sa.JSON(), nullable=False),
+    sa.Column("verdict", sa.String(16), nullable=False),
+    sa.Column("checksum", sa.String(64), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("checksum", name="uq_factor_evaluation_checksum"),
+    sa.CheckConstraint(
+        "verdict IN ('blocked', 'failed', 'limited', 'qualified')",
+        name="ck_factor_evaluation_verdict",
+    ),
+)
+for _column in ("factor_version_id", "context_snapshot_id", "verdict", "created_at"):
+    sa.Index(
+        f"ix_factor_evaluations_{_column}",
+        V0013_METADATA.tables["factor_evaluations"].c[_column],
+    )
+sa.Table(
+    "factor_judge_attempts",
+    V0013_METADATA,
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "context_snapshot_id",
+        sa.String(64),
+        sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "factor_version_id",
+        sa.String(64),
+        sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column("sequence", sa.Integer(), nullable=False),
+    sa.Column("idempotency_key", sa.String(64), nullable=False),
+    sa.Column("panel_manifest_checksum", sa.String(64), nullable=False),
+    sa.Column("panel_manifest_json", sa.JSON(), nullable=False),
+    sa.Column("panel_evidence_json", sa.JSON(), nullable=False),
+    sa.Column("panel_evidence_checksum", sa.String(64), nullable=False),
+    sa.Column("factor_recipe_checksum", sa.String(64), nullable=False),
+    sa.Column("factor_code_checksum", sa.String(64), nullable=False),
+    sa.Column("judge_policy_version", sa.String(64), nullable=False),
+    sa.Column("judge_policy_checksum", sa.String(64), nullable=False),
+    sa.Column("context_checksum", sa.String(64), nullable=False),
+    sa.Column("context_manifest_checksum", sa.String(64), nullable=False),
+    sa.Column("existing_factors_json", sa.JSON(), nullable=False),
+    sa.Column("existing_factor_registry_checksum", sa.String(64), nullable=False),
+    sa.Column("completed_trials_json", sa.JSON(), nullable=False),
+    sa.Column("completed_trial_registry_checksum", sa.String(64), nullable=False),
+    sa.Column("authority_parent_checksum", sa.String(64), nullable=False),
+    sa.Column("penalty_floor", sa.Float(), nullable=False),
+    sa.Column("dispersion_floor", sa.Float(), nullable=False),
+    sa.Column("reservation_checksum", sa.String(64), nullable=False),
+    sa.Column("issued_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("context_snapshot_id", "sequence", name="uq_factor_judge_attempt_sequence"),
+    sa.UniqueConstraint("idempotency_key", name="uq_factor_judge_attempt_idempotency"),
+    sa.UniqueConstraint("reservation_checksum", name="uq_factor_judge_attempt_checksum"),
+    sa.CheckConstraint("sequence >= 1", name="ck_factor_judge_attempt_sequence"),
+    sa.CheckConstraint(
+        "penalty_floor >= 0 AND dispersion_floor >= 0",
+        name="ck_factor_judge_attempt_floors",
+    ),
+)
+for _column in ("context_snapshot_id", "factor_version_id"):
+    sa.Index(
+        f"ix_factor_judge_attempts_{_column}",
+        V0013_METADATA.tables["factor_judge_attempts"].c[_column],
+    )
+sa.Table(
+    "factor_judge_attempt_completions",
+    V0013_METADATA,
+    sa.Column(
+        "attempt_id",
+        sa.String(64),
+        sa.ForeignKey("factor_judge_attempts.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column(
+        "evaluation_id",
+        sa.String(64),
+        sa.ForeignKey("factor_evaluations.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column("evaluation_checksum", sa.String(64), nullable=False),
+    sa.Column("observed_oos_sharpe", sa.Float()),
+    sa.Column("metrics_checksum", sa.String(64), nullable=False),
+    sa.Column("gates_checksum", sa.String(64), nullable=False),
+    sa.Column("holdout_checksum", sa.String(64), nullable=False),
+    sa.Column("factor_values_json", sa.JSON(), nullable=False),
+    sa.Column("factor_values_checksum", sa.String(64), nullable=False),
+    sa.Column("completion_checksum", sa.String(64), nullable=False),
+    sa.Column("completed_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("evaluation_id", name="uq_factor_judge_completion_evaluation"),
+    sa.UniqueConstraint("completion_checksum", name="uq_factor_judge_completion_checksum"),
+)
+sa.Index(
+    "ix_factor_judge_attempt_completions_evaluation_id",
+    V0013_METADATA.tables["factor_judge_attempt_completions"].c.evaluation_id,
+)
+sa.Table(
+    "factor_judge_attempt_failures",
+    V0013_METADATA,
+    sa.Column(
+        "attempt_id",
+        sa.String(64),
+        sa.ForeignKey("factor_judge_attempts.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column("terminal_state", sa.String(16), nullable=False),
+    sa.Column("safe_error_code", sa.String(64), nullable=False),
+    sa.Column("failure_checksum", sa.String(64), nullable=False),
+    sa.Column("completed_at", sa.DateTime(timezone=True), nullable=False),
+    sa.CheckConstraint(
+        "terminal_state IN ('cancelled', 'failed')",
+        name="ck_factor_judge_failure_terminal_state",
+    ),
+    sa.CheckConstraint(
+        "safe_error_code IN ('run_cancelled', 'judge_panel_failed', "
+        "'judge_execution_failed', 'judge_artifact_failed', 'judge_serialization_failed')",
+        name="ck_factor_judge_failure_safe_error",
+    ),
+    sa.UniqueConstraint("failure_checksum", name="uq_factor_judge_failure_checksum"),
+)
+
+
+def _runtime_table(name: str, *items: sa.SchemaItem) -> sa.Table:
+    return sa.Table(name, V0013_METADATA, *items)
+
+
+_runtime_table(
+    "agent_trial_attempts",
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "context_snapshot_id",
+        sa.String(64),
+        sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column("sequence", sa.Integer(), nullable=False),
+    sa.Column("reservation_checksum", sa.String(64), nullable=False),
+    sa.Column("issued_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("run_id", "sequence", name="uq_agent_trial_run_sequence"),
+    sa.UniqueConstraint("context_snapshot_id", "sequence", name="uq_agent_trial_context_sequence"),
+    sa.UniqueConstraint("reservation_checksum", name="uq_agent_trial_reservation_checksum"),
+    sa.CheckConstraint("sequence >= 1", name="ck_agent_trial_sequence"),
+)
+for _column in ("run_id", "context_snapshot_id"):
+    sa.Index(
+        f"ix_agent_trial_attempts_{_column}",
+        V0013_METADATA.tables["agent_trial_attempts"].c[_column],
+    )
+_runtime_table(
+    "agent_trial_proposals",
+    sa.Column(
+        "attempt_id",
+        sa.String(64),
+        sa.ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column("proposal_json", sa.JSON(), nullable=False),
+    sa.Column("proposal_checksum", sa.String(64), nullable=False),
+    sa.Column("recorded_at", sa.DateTime(timezone=True), nullable=False),
+)
+_runtime_table(
+    "agent_trial_attempt_completions",
+    sa.Column(
+        "attempt_id",
+        sa.String(64),
+        sa.ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column("verdict", sa.String(16), nullable=False),
+    sa.Column("safe_error_code", sa.String(64)),
+    sa.Column("evaluation_checksum", sa.String(64), nullable=False),
+    sa.Column("completion_checksum", sa.String(64), nullable=False),
+    sa.Column("completed_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("completion_checksum", name="uq_agent_trial_completion_checksum"),
+    sa.CheckConstraint(
+        "verdict IN ('KEEP', 'REVERT', 'CRASH', 'INVALID', 'FAILED')",
+        name="ck_agent_trial_completion_verdict",
+    ),
+)
+_runtime_table(
+    "autoquant_continuations",
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "context_snapshot_id",
+        sa.String(64),
+        sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column("round_offset", sa.Integer(), nullable=False),
+    sa.Column("generation", sa.Integer(), nullable=False),
+    sa.Column("workspace_relative", sa.String(512), nullable=False),
+    sa.Column("staging_relative", sa.String(512), nullable=False),
+    sa.Column("boundary_checksum", sa.String(64), nullable=False),
+    sa.Column("prepared_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("run_id", "round_offset", name="uq_autoquant_continuation_round"),
+    sa.UniqueConstraint("boundary_checksum", name="uq_autoquant_continuation_checksum"),
+    sa.CheckConstraint("round_offset >= 0", name="ck_autoquant_continuation_offset"),
+    sa.CheckConstraint("generation >= 1", name="ck_autoquant_continuation_generation"),
+)
+for _column in ("run_id", "context_snapshot_id"):
+    sa.Index(
+        f"ix_autoquant_continuations_{_column}",
+        V0013_METADATA.tables["autoquant_continuations"].c[_column],
+    )
+_runtime_table(
+    "autoquant_continuation_sessions",
+    sa.Column(
+        "continuation_id",
+        sa.String(64),
+        sa.ForeignKey("autoquant_continuations.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column("session_id", sa.String(128), nullable=False),
+    sa.Column("session_checksum", sa.String(64), nullable=False),
+    sa.Column("bound_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("session_id", name="uq_autoquant_continuation_session_id"),
+    sa.UniqueConstraint("session_checksum", name="uq_autoquant_continuation_session_checksum"),
+)
+_runtime_table(
+    "autoquant_workspace_publications",
+    sa.Column(
+        "continuation_id",
+        sa.String(64),
+        sa.ForeignKey("autoquant_continuations.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column("canonical_relative", sa.String(512), nullable=False),
+    sa.Column("staging_relative", sa.String(512), nullable=False),
+    sa.Column("tree_checksum", sa.String(64), nullable=False),
+    sa.Column("publication_checksum", sa.String(64), nullable=False),
+    sa.Column("published_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("publication_checksum", name="uq_autoquant_workspace_publication_checksum"),
+)
+_runtime_table(
+    "factor_development_evaluations",
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "factor_version_id",
+        sa.String(64),
+        sa.ForeignKey("factor_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "context_snapshot_id",
+        sa.String(64),
+        sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "agent_attempt_id",
+        sa.String(64),
+        sa.ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"),
+    ),
+    sa.Column("protocol", sa.String(16), nullable=False),
+    sa.Column("data_manifest_checksum", sa.String(64), nullable=False),
+    sa.Column("metrics_json", sa.JSON(), nullable=False),
+    sa.Column("checksum", sa.String(64), nullable=False),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint(
+        "agent_attempt_id",
+        "factor_version_id",
+        name="uq_factor_development_attempt_factor",
+    ),
+    sa.UniqueConstraint("checksum", name="uq_factor_development_checksum"),
+    sa.CheckConstraint("protocol = 'development'", name="ck_factor_development_protocol"),
+)
+for _column in (
+    "factor_version_id",
+    "context_snapshot_id",
+    "run_id",
+    "agent_attempt_id",
+    "created_at",
+):
+    sa.Index(
+        f"ix_factor_development_evaluations_{_column}",
+        V0013_METADATA.tables["factor_development_evaluations"].c[_column],
+    )
+_runtime_table(
+    "factor_candidate_locks",
+    sa.Column("id", sa.String(64), primary_key=True),
+    sa.Column(
+        "run_id",
+        sa.String(64),
+        sa.ForeignKey("quant_research_runs.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column(
+        "context_snapshot_id",
+        sa.String(64),
+        sa.ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"),
+        nullable=False,
+    ),
+    sa.Column("context_checksum", sa.String(64), nullable=False),
+    sa.Column("generation", sa.Integer(), nullable=False),
+    sa.Column("proposal_checksum", sa.String(64), nullable=False),
+    sa.Column("proposal_json", sa.JSON(), nullable=False),
+    sa.Column("factor_version_ids_json", sa.JSON(), nullable=False),
+    sa.Column("lock_checksum", sa.String(64), nullable=False),
+    sa.Column("locked_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("run_id", name="uq_factor_candidate_lock_run"),
+    sa.UniqueConstraint("lock_checksum", name="uq_factor_candidate_lock_checksum"),
+    sa.CheckConstraint("generation >= 1", name="ck_factor_candidate_lock_generation"),
+)
+for _column in ("run_id", "context_snapshot_id"):
+    sa.Index(
+        f"ix_factor_candidate_locks_{_column}",
+        V0013_METADATA.tables["factor_candidate_locks"].c[_column],
+    )
+_runtime_table(
+    "factor_candidate_lock_completions",
+    sa.Column(
+        "lock_id",
+        sa.String(64),
+        sa.ForeignKey("factor_candidate_locks.id", ondelete="RESTRICT"),
+        primary_key=True,
+    ),
+    sa.Column("evaluation_ids_json", sa.JSON(), nullable=False),
+    sa.Column("completion_checksum", sa.String(64), nullable=False),
+    sa.Column("completed_at", sa.DateTime(timezone=True), nullable=False),
+    sa.UniqueConstraint("completion_checksum", name="uq_factor_candidate_completion_checksum"),
+)
 _ACTIVE_RUN_INSERT_TRIGGERS = {
     "trg_factor_judge_attempts_require_running": (
         "factor_judge_attempts",

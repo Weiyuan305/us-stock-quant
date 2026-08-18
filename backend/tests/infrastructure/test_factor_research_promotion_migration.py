@@ -1182,6 +1182,39 @@ def test_historical_0011_uses_frozen_schema_when_current_orm_has_future_column(
     assert "infrastructure.orm import Base" not in migration_source
 
 
+def test_historical_0013_schema_has_no_live_orm_metadata_dependency() -> None:
+    schema_source = (
+        BACKEND_ROOT / "src/us_stock_quant/infrastructure/factor_research_runtime_schema_v0013.py"
+    ).read_text(encoding="utf-8")
+    migration_source = (
+        BACKEND_ROOT / "alembic/versions/20260818_0013_factor_research_runtime_authority.py"
+    ).read_text(encoding="utf-8")
+
+    assert "infrastructure.orm import Base" not in schema_source
+    assert ".to_metadata(" not in schema_source
+    assert "V0013_METADATA" not in migration_source
+
+
+def test_historical_0013_metadata_is_unchanged_by_future_live_orm_column(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    from us_stock_quant.infrastructure import factor_research_runtime_schema_v0013
+
+    future_metadata = sa.MetaData()
+    for table in Base.metadata.tables.values():
+        table.to_metadata(future_metadata)
+    future_metadata.tables["autoquant_continuations"].append_column(
+        sa.Column("future_runtime_note", sa.String(32), nullable=True)
+    )
+    monkeypatch.setattr(Base, "metadata", future_metadata)
+
+    frozen = importlib.reload(factor_research_runtime_schema_v0013)
+
+    assert "future_runtime_note" not in frozen.V0013_METADATA.tables["autoquant_continuations"].c
+
+
 def test_unique_checks_pending_pointer_and_today_decision_boundaries(tmp_path: Path) -> None:
     path = tmp_path / "boundaries.sqlite3"
     engine = _upgrade(path)

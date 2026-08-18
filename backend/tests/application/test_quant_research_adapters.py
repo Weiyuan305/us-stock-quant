@@ -24,6 +24,7 @@ from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    AgentTrialAttemptCompletionORM,
     NewsAiAnalysisORM,
     NewsEventORM,
     NewsEventSourceORM,
@@ -250,6 +251,137 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert "holdout" not in agent_text
     assert "demo" not in agent_text
 
+    (agent_root / "agent-context.json").write_text(json.dumps(agent_context, indent=2) + "\n")
+    with pytest.raises(RuntimeError, match="publication binding"):
+        exporter.verify_publication(artifact)
+
+
+def test_context_export_restarts_exactly_after_first_canonical_rename(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from us_stock_quant.application import quant_research_adapters as adapters
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    original_replace = adapters.os.replace
+    crashed = False
+
+    def crash_before_agent_publish(source: object, destination: object) -> None:
+        nonlocal crashed
+        source_path = Path(source)  # type: ignore[arg-type]
+        destination_path = Path(destination)  # type: ignore[arg-type]
+        if (
+            not crashed
+            and source_path.name == "agent-context"
+            and destination_path.name == "context"
+        ):
+            crashed = True
+            raise RuntimeError("injected rename crash")
+        original_replace(source, destination)
+
+    monkeypatch.setattr(adapters.os, "replace", crash_before_agent_publish)
+    with pytest.raises(RuntimeError, match="injected rename crash"):
+        exporter.freeze(
+            "quant-run-rename-restart",
+            question="Recover the exact frozen context after a rename crash.",
+            include_trading_reports=False,
+        )
+    authority = tmp_path / "authorities" / "quant-run-rename-restart" / "context"
+    agent = tmp_path / "runs" / "quant-run-rename-restart" / "context"
+    assert authority.is_dir()
+    assert not agent.exists()
+
+    artifact = exporter.freeze(
+        "quant-run-rename-restart",
+        question="Recover the exact frozen context after a rename crash.",
+        include_trading_reports=False,
+    )
+
+    assert artifact.manifest == json.loads((authority / "manifest.json").read_text())
+    assert artifact.agent_manifest == json.loads((agent / "agent-context.json").read_text())
+    assert not (tmp_path / ".research-context-staging" / "quant-run-rename-restart").exists()
+
+
+def test_context_export_recovers_owned_mkdir_crash_but_never_deletes_unknown_staging(
+    tmp_path: Path,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    staging_parent = tmp_path / ".research-context-staging"
+    staging_parent.mkdir()
+    run_id = "quant-run-owned-mkdir"
+    owner = exporter._staging_owner_payload(run_id)
+    (staging_parent / f".{run_id}.owner.json").write_text(
+        json.dumps(owner, separators=(",", ":"), sort_keys=True) + "\n"
+    )
+    owned_staging = staging_parent / run_id
+    owned_staging.mkdir()
+    (owned_staging / "owner.json").write_text("{")
+
+    artifact = exporter.freeze(
+        run_id,
+        question="Recover an owned staging mkdir crash.",
+        include_trading_reports=False,
+    )
+
+    assert artifact.manifest["run_id"] == run_id
+    assert not (staging_parent / run_id).exists()
+    assert not (staging_parent / f".{run_id}.owner.json").exists()
+
+    unknown_run = "quant-run-unknown-staging"
+    unknown = staging_parent / unknown_run
+    unknown.mkdir()
+    (unknown / "private.txt").write_text("unknown")
+    with pytest.raises(RuntimeError, match="ownership"):
+        exporter.freeze(
+            unknown_run,
+            question="Never remove an unknown staging tree.",
+            include_trading_reports=False,
+        )
+    assert (unknown / "private.txt").read_text() == "unknown"
+
+
+def test_context_export_repairs_owner_marker_link_left_by_sigkill(tmp_path: Path) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+    run_id = "quant-run-owner-link"
+    staging_parent = tmp_path / ".research-context-staging"
+    staging_parent.mkdir()
+    temporary = staging_parent / (exporter._staging_owner_temporary_prefix(run_id) + "sigkill")
+    temporary.write_text(
+        json.dumps(exporter._staging_owner_payload(run_id), separators=(",", ":"), sort_keys=True)
+        + "\n"
+    )
+    marker = staging_parent / f".{run_id}.owner.json"
+    os.link(temporary, marker)
+    assert marker.stat().st_nlink == 2
+
+    artifact = exporter.freeze(
+        run_id,
+        question="Replay owner publication after hard-link and before unlink.",
+        include_trading_reports=False,
+    )
+
+    assert artifact.manifest["run_id"] == run_id
+    assert not temporary.exists()
+    assert not marker.exists()
+
 
 def test_agent_context_bytes_do_not_change_when_holdout_derived_strategy_status_changes(
     tmp_path: Path,
@@ -457,6 +589,25 @@ def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Pa
     completed = datetime(2023, 8, 1, 20, 15, tzinfo=UTC)
     published = completed - timedelta(hours=2)
     with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-news",
+                mode="live",
+                question="Use frozen news.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="freeze_context",
+                completed_rounds=0,
+                context_id=None,
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=published,
+                updated_at=published,
+            )
+        )
         session.add(
             NewsUniverseSnapshotORM(
                 id="universe-news",
@@ -1758,6 +1909,224 @@ def test_autoquant_replay_counts_failed_terminal_round_without_calling_model(
         }
     finally:
         database.engine.dispose()
+
+
+@pytest.mark.parametrize("attack", ["symlink", "hardlink", "corrupt"])
+def test_continuation_recovery_validates_hostile_result_tree_before_ledger_mutation(
+    tmp_path: Path,
+    attack: str,
+) -> None:
+    from tests.application.test_autoquant_model_researcher import model_proposal
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Reject hostile continuation evidence before consuming it.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    boundary = ledger.prepare_continuation("quant-run-1", "context-1", 0, "autoquant-workspace")
+    ledger.bind_continuation_session(boundary.id, "session-1")
+    exact = model_proposal()
+    attempt = ledger.reserve("quant-run-1", "context-1", 1)
+    proposal = ledger.record_proposal(attempt.id, exact)
+    turn = (
+        authority_root.parent
+        / "autoquant-workspace"
+        / "projects"
+        / "northstar"
+        / "sessions"
+        / "session-1"
+        / "campaigns"
+        / "campaign-1"
+        / "turns"
+        / "turn-0001"
+    )
+    turn.mkdir(parents=True)
+    workspace = authority_root.parent / "autoquant-workspace"
+    (workspace / "autoquant-workspace.json").write_text(
+        json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+    )
+    project = workspace / "projects" / "northstar"
+    (project / "autoquant.json").write_text(json.dumps({"schemaVersion": 1, "id": "northstar"}))
+    (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+    (project / "sessions" / "session-1" / "session.json").write_text(
+        json.dumps({"schemaVersion": 1, "id": "session-1"})
+    )
+    (turn / "response.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "action": "propose",
+                "strategy": proposal.proposal_checksum,
+                "hypothesis": exact["conclusion"],
+                "expected_effect": "Evaluate the validated AST on development-only evidence.",
+            }
+        )
+    )
+    valid_result = json.dumps({"experimentId": "exp-1", "verdict": "KEEP"})
+    result_path = turn / "result.json"
+    if attack == "symlink":
+        outside = tmp_path / "outside-result.json"
+        outside.write_text(valid_result)
+        result_path.symlink_to(outside)
+    elif attack == "hardlink":
+        outside = tmp_path / "outside-result.json"
+        outside.write_text(valid_result)
+        os.link(outside, result_path)
+    else:
+        result_path.write_text("{")
+
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="continuation evidence"):
+            harness._recover_continuation_results(
+                authority_root,
+                run_id="quant-run-1",
+                context_id="context-1",
+            )
+        with pytest.raises(KeyError):
+            ledger.completion(attempt.id)
+        with database.session_factory() as session:
+            assert session.get(AgentTrialAttemptCompletionORM, attempt.id) is None
+    finally:
+        database.engine.dispose()
+
+
+def test_existing_canonical_workspace_is_fsynced_before_database_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    project = workspace / "projects" / "northstar"
+    project.mkdir(parents=True)
+    (workspace / "autoquant-workspace.json").write_text(
+        json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+    )
+    (project / "autoquant.json").write_text(json.dumps({"schemaVersion": 1, "id": "northstar"}))
+    (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+    events: list[str] = []
+
+    class Ledger:
+        def publish_continuation_workspace(self, _continuation_id: str, _identity: str) -> None:
+            events.append("publish")
+
+    harness = AutoQuantHarness(project_root, tmp_path / "runtime")
+    harness.trial_ledger = Ledger()  # type: ignore[assignment]
+    monkeypatch.setattr(harness, "_fsync_tree", lambda _path: events.append("tree"))
+    monkeypatch.setattr(harness, "_fsync_directory", lambda _path: events.append("parent"))
+
+    harness._ensure_workspace(
+        workspace,
+        staging_workspace=tmp_path / ".workspace.staging",
+        request_path=tmp_path / "request.json",
+        dataset_path=tmp_path / "dataset.json",
+        boundary=SimpleNamespace(id="continuation-1"),
+    )
+
+    assert events == ["tree", "parent", "publish"]
+
+
+def test_workspace_restart_replays_parent_fsync_after_rename_crash_before_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class InjectedCrash(RuntimeError):
+        pass
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    staging = tmp_path / ".workspace.staging"
+    publications: list[str] = []
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        target = Path(command[5])
+        if command[3:5] == ["workspace", "init"]:
+            (target / "projects").mkdir(parents=True)
+            (target / "autoquant-workspace.json").write_text(
+                json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+            )
+        elif command[3:5] == ["project", "intake"]:
+            project = target / "projects" / "northstar"
+            project.mkdir()
+            (project / "autoquant.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "northstar"})
+            )
+            (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+        return Completed(json.dumps({"data": {"id": "ok"}}))
+
+    class Ledger:
+        def publish_continuation_workspace(self, _continuation_id: str, _identity: str) -> None:
+            publications.append("published")
+
+    harness = AutoQuantHarness(project_root, tmp_path / "runtime", runner=runner)
+    harness.trial_ledger = Ledger()  # type: ignore[assignment]
+    original_fsync = harness._fsync_directory
+    crashed = False
+
+    def crash_once_after_rename(path: Path) -> None:
+        nonlocal crashed
+        if path == workspace.parent and workspace.exists() and not crashed:
+            crashed = True
+            raise InjectedCrash("rename completed before parent fsync")
+        original_fsync(path)
+
+    monkeypatch.setattr(harness, "_fsync_directory", crash_once_after_rename)
+    arguments = {
+        "staging_workspace": staging,
+        "request_path": tmp_path / "request.json",
+        "dataset_path": tmp_path / "dataset.json",
+        "boundary": SimpleNamespace(id="continuation-1"),
+    }
+    with pytest.raises(InjectedCrash, match="before parent fsync"):
+        harness._ensure_workspace(workspace, **arguments)
+    assert workspace.is_dir()
+    assert publications == []
+
+    harness._ensure_workspace(workspace, **arguments)
+
+    assert publications == ["published"]
 
 
 def test_autoquant_trial_response_must_bind_exact_durable_proposal_identity(

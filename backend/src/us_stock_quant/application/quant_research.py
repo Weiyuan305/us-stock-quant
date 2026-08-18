@@ -512,27 +512,58 @@ class QuantResearchService:
         agent_manifest = context.agent_manifest or context.manifest
         self._require_agent_safe_context(agent_manifest)
         now = datetime.now(UTC)
+        linked = False
         try:
-            with self.database.session_factory.begin() as session:
-                session.add(
-                    ResearchContextSnapshotORM(
-                        id=context.id,
-                        run_id=run_id,
-                        checksum=context.checksum,
-                        relative_path=context.relative_path,
-                        manifest_json=context.manifest,
-                        created_at=now,
-                    )
-                )
-                row = session.get(QuantResearchRunORM, run_id)
-                if row is None:
-                    raise KeyError(run_id)
-                row.context_id = context.id
-                row.updated_at = now
-        except IntegrityError:
-            stored = self._context_for_run(run_id)
-            if stored is None or stored.checksum != context.checksum:
-                raise
+            engine = self.database.engine
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                session = Session(bind=connection, expire_on_commit=False)
+                try:
+                    row = session.get(QuantResearchRunORM, run_id)
+                    if row is None or row.state != "running":
+                        raise RuntimeError("quantitative research run is not active")
+                    assert_execution_authority(row)
+                    verifier = getattr(self.exporter, "verify_publication", None)
+                    if callable(verifier):
+                        verifier(context)
+                    stored = session.get(ResearchContextSnapshotORM, context.id)
+                    if stored is None:
+                        session.add(
+                            ResearchContextSnapshotORM(
+                                id=context.id,
+                                run_id=run_id,
+                                checksum=context.checksum,
+                                relative_path=context.relative_path,
+                                manifest_json=context.manifest,
+                                created_at=now,
+                            )
+                        )
+                    elif (
+                        stored.run_id != run_id
+                        or stored.checksum != context.checksum
+                        or stored.relative_path != context.relative_path
+                        or stored.manifest_json != context.manifest
+                    ):
+                        raise ValueError("immutable research context publication conflict")
+                    if row.context_id not in {None, context.id}:
+                        raise ValueError("quantitative research run context changed")
+                    row.context_id = context.id
+                    row.updated_at = now
+                    session.flush()
+                    connection.exec_driver_sql("COMMIT")
+                    linked = True
+                except BaseException:
+                    if connection.in_transaction():
+                        connection.exec_driver_sql("ROLLBACK")
+                    raise
+                finally:
+                    session.close()
+        except BaseException:
+            if not linked:
+                discard = getattr(self.exporter, "discard", None)
+                if callable(discard):
+                    discard(context)
+            raise
         self._append_timeline(
             run_id,
             1,

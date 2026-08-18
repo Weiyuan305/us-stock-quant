@@ -196,6 +196,18 @@ class _AgentTrialEvidence:
     completion_checksum: str
 
 
+@dataclass(frozen=True, slots=True)
+class JudgeAttemptFailureRecord:
+    attempt_id: str
+    sequence: int
+    terminal_state: str
+    safe_error_code: str
+    failure_checksum: str
+    penalty_floor: float
+    dispersion_floor: float
+    completed_at: datetime
+
+
 def _nonblank(value: str, field: str, maximum: int | None = None) -> str:
     if type(value) is not str:
         raise ValueError(f"{field} must be a string")
@@ -1463,6 +1475,83 @@ class FactorRepository:
         from us_stock_quant.infrastructure.judge_evidence import RepositoryJudgeEvidenceProvider
 
         return RepositoryJudgeEvidenceProvider(self)
+
+    @classmethod
+    def complete_issued_judge_failure_in_session(
+        cls,
+        session: Session,
+        attempt_id: str,
+        *,
+        terminal_state: str,
+        safe_error_code: str,
+        completed_at: datetime,
+    ) -> JudgeAttemptFailureRecord:
+        if terminal_state not in {"cancelled", "failed"}:
+            raise ValueError("Judge failure terminal state is invalid")
+        if safe_error_code not in {
+            "run_cancelled",
+            "judge_panel_failed",
+            "judge_execution_failed",
+            "judge_artifact_failed",
+            "judge_serialization_failed",
+        }:
+            raise ValueError("Judge failure safe error code is invalid")
+        attempt = session.get(FactorJudgeAttemptORM, attempt_id)
+        if attempt is None:
+            raise ValueError("Judge failure requires a repository-issued attempt")
+        repository = cls.__new__(cls)
+        repository.session = session
+        repository._validate_attempt_row(session, attempt)
+        if session.get(FactorJudgeAttemptCompletionORM, attempt_id) is not None:
+            raise ValueError("completed Judge attempt cannot also fail")
+        payload = {
+            "authority": "northstar-factor-judge-failure-v1",
+            "attempt_id": attempt.id,
+            "reservation_checksum": attempt.reservation_checksum,
+            "terminal_state": terminal_state,
+            "safe_error_code": safe_error_code,
+        }
+        checksum = canonical_checksum(payload)
+        existing = session.get(FactorJudgeAttemptFailureORM, attempt_id)
+        if existing is None:
+            existing = FactorJudgeAttemptFailureORM(
+                attempt_id=attempt.id,
+                terminal_state=terminal_state,
+                safe_error_code=safe_error_code,
+                failure_checksum=checksum,
+                completed_at=_aware(completed_at, "Judge failure completed_at"),
+            )
+            session.add(existing)
+            session.flush()
+        elif (
+            existing.terminal_state != terminal_state
+            or existing.safe_error_code != safe_error_code
+            or existing.failure_checksum != checksum
+        ):
+            raise ValueError("immutable Judge failure conflict")
+        return JudgeAttemptFailureRecord(
+            attempt.id,
+            attempt.sequence,
+            existing.terminal_state,
+            existing.safe_error_code,
+            existing.failure_checksum,
+            attempt.penalty_floor,
+            attempt.dispersion_floor,
+            _from_db_time(existing.completed_at),
+        )
+
+    def get_judge_failure(self, attempt_id: str) -> JudgeAttemptFailureRecord | None:
+        self.token.assert_active()
+        failure = self.session.get(FactorJudgeAttemptFailureORM, attempt_id)
+        if failure is None:
+            return None
+        return self.complete_issued_judge_failure_in_session(
+            self.session,
+            attempt_id,
+            terminal_state=failure.terminal_state,
+            safe_error_code=failure.safe_error_code,
+            completed_at=failure.completed_at,
+        )
 
     @staticmethod
     def _agent_trial_id(run_id: str, context_snapshot_id: str, sequence: int) -> str:

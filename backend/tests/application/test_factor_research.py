@@ -41,6 +41,7 @@ from us_stock_quant.infrastructure.orm import (
     StrategyVersionORM,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
+from us_stock_quant.infrastructure.research_repositories import ResearchUnitOfWork
 
 
 def recipe(*, window: int = 20, parent: str | None = None) -> FactorRecipe:
@@ -829,6 +830,7 @@ def test_cancel_during_final_judge_seals_attempt_and_rejects_all_late_publicatio
             assert run is not None and run.state == "cancelled"
             assert session.query(FactorJudgeAttemptORM).count() == 1
             failure = session.query(FactorJudgeAttemptFailureORM).one()
+            failed_attempt_id = failure.attempt_id
             assert failure.safe_error_code == "run_cancelled"
             assert session.query(FactorJudgeAttemptCompletionORM).count() == 0
             assert session.query(FactorCandidateLockCompletionORM).count() == 0
@@ -836,6 +838,11 @@ def test_cancel_during_final_judge_seals_attempt_and_rejects_all_late_publicatio
                 session.query(StrategyVersionORM).filter_by(created_by_run_id="quant-run-1").count()
                 == 0
             )
+        with ResearchUnitOfWork(database) as unit:
+            formal_failure = unit.factors.get_judge_failure(failed_attempt_id)
+            assert formal_failure is not None
+            assert formal_failure.sequence == 2
+            assert formal_failure.safe_error_code == "run_cancelled"
         assert list((tmp_path / "runtime/research/factor-evaluations").glob("[!.]*")) == []
     finally:
         release_judge.set()
@@ -923,7 +930,7 @@ def test_failed_artifact_publication_discards_unreferenced_final_judge_directory
         database.engine.dispose()
 
 
-def test_panel_failure_is_a_safe_terminal_counted_judge_attempt_after_restart(
+def test_panel_failure_before_repository_issue_does_not_invent_judge_attempt_after_restart(
     tmp_path: Path,
 ) -> None:
     database_path = tmp_path / "failed-panel.sqlite3"
@@ -970,20 +977,10 @@ def test_panel_failure_is_a_safe_terminal_counted_judge_attempt_after_restart(
             run = session.get(QuantResearchRunORM, "quant-run-1")
             assert run is not None and run.state == "failed"
             attempts = session.query(FactorJudgeAttemptORM).all()
-            assert len(attempts) == 1
-            assert attempts[0].sequence == 1
-            failure = session.get(FactorJudgeAttemptFailureORM, attempts[0].id)
-            assert failure is not None
-            assert failure.terminal_state == "failed"
-            assert failure.safe_error_code == "judge_panel_failed"
+            assert attempts == []
+            assert session.query(FactorJudgeAttemptFailureORM).count() == 0
             assert session.query(FactorJudgeAttemptCompletionORM).count() == 0
             assert "raw provider" not in str(run.error_json)
-            open_count = sum(
-                session.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
-                and session.get(FactorJudgeAttemptFailureORM, attempt.id) is None
-                for attempt in attempts
-            )
-            assert open_count == 0
     finally:
         restarted.engine.dispose()
 
@@ -1105,17 +1102,27 @@ def test_each_final_judge_operational_failure_is_counted_closed_and_safe_after_r
             assert "raw" not in str(run.stop_reason)
             assert session.query(AgentTrialAttemptORM).count() == 1
             judge_attempts = session.query(FactorJudgeAttemptORM).all()
-            assert len(judge_attempts) == 1
-            assert judge_attempts[0].sequence == 2
-            failure = session.get(FactorJudgeAttemptFailureORM, judge_attempts[0].id)
-            assert failure is not None
-            assert failure.terminal_state == "failed"
-            assert failure.safe_error_code == safe_error_code
             assert session.query(FactorJudgeAttemptCompletionORM).count() == 0
-            assert all(
-                session.get(FactorJudgeAttemptFailureORM, attempt.id) is not None
-                for attempt in judge_attempts
-            )
+            if failure_phase == "panel":
+                assert judge_attempts == []
+                issued_attempt_id = None
+            else:
+                assert len(judge_attempts) == 1
+                assert judge_attempts[0].sequence == 2
+                failure = session.get(FactorJudgeAttemptFailureORM, judge_attempts[0].id)
+                assert failure is not None
+                assert failure.terminal_state == "failed"
+                assert failure.safe_error_code == safe_error_code
+                issued_attempt_id = judge_attempts[0].id
+        if issued_attempt_id is not None:
+            with ResearchUnitOfWork(restarted) as unit:
+                formal_failure = unit.factors.get_judge_failure(issued_attempt_id)
+                assert formal_failure is not None
+                assert formal_failure.attempt_id == issued_attempt_id
+                assert formal_failure.sequence == 2
+                assert formal_failure.safe_error_code == safe_error_code
+                assert formal_failure.penalty_floor >= 0
+                assert formal_failure.dispersion_floor >= 0
         evaluation_root = tmp_path / "runtime/research/factor-evaluations"
         assert not evaluation_root.exists() or list(evaluation_root.glob("[!.]*")) == []
     finally:

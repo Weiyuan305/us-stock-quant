@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Protocol
@@ -18,7 +18,6 @@ from us_stock_quant.application.strategy_compiler import (
 )
 from us_stock_quant.domain.factor_judge import FactorJudge, evaluate_expression
 from us_stock_quant.domain.research_protocol import (
-    FACTOR_PROMOTION_V1,
     FactorEvaluation,
     FactorRecipe,
     FactorVersion,
@@ -47,6 +46,7 @@ from us_stock_quant.infrastructure.orm import (
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
 from us_stock_quant.infrastructure.research_repositories import (
     FactorEvaluationRecord,
+    FactorRepository,
     FactorVersionRecord,
     ResearchUnitOfWork,
 )
@@ -1224,32 +1224,15 @@ class FactorResearchService:
                 if failure is not None:
                     raise ValueError("Judge attempt has conflicting terminal evidence")
                 continue
-            payload = {
-                "authority": "northstar-factor-judge-failure-v1",
-                "attempt_id": attempt.id,
-                "reservation_checksum": attempt.reservation_checksum,
-                "terminal_state": "cancelled",
-                "safe_error_code": "run_cancelled",
-            }
-            checksum = canonical_checksum(payload)
-            if failure is not None:
-                if (
-                    failure.terminal_state != "cancelled"
-                    or failure.safe_error_code != "run_cancelled"
-                    or failure.failure_checksum != checksum
-                ):
-                    raise ValueError("immutable Judge failure conflict")
-                continue
-            session.add(
-                FactorJudgeAttemptFailureORM(
-                    attempt_id=attempt.id,
-                    terminal_state="cancelled",
-                    safe_error_code="run_cancelled",
-                    failure_checksum=checksum,
-                    completed_at=self.clock(),
-                )
+            FactorRepository.complete_issued_judge_failure_in_session(
+                session,
+                attempt.id,
+                terminal_state="cancelled",
+                safe_error_code="run_cancelled",
+                completed_at=self.clock() if failure is None else failure.completed_at,
             )
-            sealed += 1
+            if failure is None:
+                sealed += 1
         session.flush()
         return sealed
 
@@ -1556,122 +1539,6 @@ class FactorResearchService:
                     .where(FactorJudgeAttemptORM.context_snapshot_id == context_id)
                     .order_by(FactorJudgeAttemptORM.sequence)
                 ).all()
-                open_attempts = [
-                    attempt
-                    for attempt in attempts
-                    if session.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
-                    and session.get(FactorJudgeAttemptFailureORM, attempt.id) is None
-                ]
-                if not open_attempts:
-                    factor = session.get(FactorVersionORM, factor_version_id)
-                    if factor is None:
-                        raise RuntimeError("Judge factor authority is unavailable")
-                    agent_attempts = session.scalars(
-                        select(AgentTrialAttemptORM)
-                        .where(AgentTrialAttemptORM.context_snapshot_id == context_id)
-                        .order_by(AgentTrialAttemptORM.sequence)
-                    ).all()
-                    sequence = len(agent_attempts) + len(attempts) + 1
-                    panel_manifest = {
-                        "authority": "northstar-unavailable-judge-panel-v1",
-                        "context_snapshot_id": context_id,
-                        "factor_version_id": factor_version_id,
-                    }
-                    panel_checksum = canonical_checksum(panel_manifest)
-                    panel_evidence = {
-                        "authority": "northstar-unavailable-judge-panel-evidence-v1",
-                        "panel_manifest_checksum": panel_checksum,
-                    }
-                    panel_evidence_checksum = canonical_checksum(panel_evidence)
-                    policy_checksum = canonical_checksum(asdict(FACTOR_PROMOTION_V1))
-                    context_manifest_checksum = canonical_checksum(context.manifest_json)
-                    idempotency_key = canonical_checksum(
-                        {
-                            "authority": "northstar-failed-panel-attempt-v1",
-                            "context_snapshot_id": context_id,
-                            "factor_version_id": factor_version_id,
-                            "panel_manifest_checksum": panel_checksum,
-                            "panel_evidence_checksum": panel_evidence_checksum,
-                            "context_checksum": context.checksum,
-                        }
-                    )
-                    attempt_id = canonical_checksum(
-                        {
-                            "authority": "factor-repository-judge-attempt-v2",
-                            "idempotency_key": idempotency_key,
-                            "sequence": sequence,
-                        }
-                    )
-                    authority_parent_checksum = (
-                        attempts[-1].reservation_checksum
-                        if attempts
-                        else canonical_checksum(
-                            {
-                                "authority": "northstar-failed-panel-lineage-v1",
-                                "context_snapshot_id": context_id,
-                                "context_checksum": context.checksum,
-                                "agent_trial_completion_checksums": [
-                                    completion.completion_checksum
-                                    for attempt in agent_attempts
-                                    if (
-                                        completion := session.get(
-                                            AgentTrialAttemptCompletionORM, attempt.id
-                                        )
-                                    )
-                                    is not None
-                                ],
-                            }
-                        )
-                    )
-                    completed_trials: list[dict[str, object]] = []
-                    completed_trial_checksum = canonical_checksum(completed_trials)
-                    existing_factors = {"full_key_grid": [], "factors": []}
-                    existing_factor_checksum = canonical_checksum(existing_factors)
-                    reservation_checksum = canonical_checksum(
-                        {
-                            "authority": "northstar-failed-panel-reservation-v1",
-                            "attempt_id": attempt_id,
-                            "sequence": sequence,
-                            "idempotency_key": idempotency_key,
-                            "panel_manifest_checksum": panel_checksum,
-                            "panel_evidence_checksum": panel_evidence_checksum,
-                            "factor_recipe_checksum": factor_version_id,
-                            "factor_code_checksum": factor.code_checksum,
-                            "judge_policy_checksum": policy_checksum,
-                            "context_checksum": context.checksum,
-                            "context_manifest_checksum": context_manifest_checksum,
-                            "authority_parent_checksum": authority_parent_checksum,
-                        }
-                    )
-                    synthetic = FactorJudgeAttemptORM(
-                        id=attempt_id,
-                        context_snapshot_id=context_id,
-                        factor_version_id=factor_version_id,
-                        sequence=sequence,
-                        idempotency_key=idempotency_key,
-                        panel_manifest_checksum=panel_checksum,
-                        panel_manifest_json=panel_manifest,
-                        panel_evidence_json=panel_evidence,
-                        panel_evidence_checksum=panel_evidence_checksum,
-                        factor_recipe_checksum=factor_version_id,
-                        factor_code_checksum=factor.code_checksum,
-                        judge_policy_version=FACTOR_PROMOTION_V1.version,
-                        judge_policy_checksum=policy_checksum,
-                        context_checksum=context.checksum,
-                        context_manifest_checksum=context_manifest_checksum,
-                        existing_factors_json=existing_factors,
-                        existing_factor_registry_checksum=existing_factor_checksum,
-                        completed_trials_json=completed_trials,
-                        completed_trial_registry_checksum=completed_trial_checksum,
-                        authority_parent_checksum=authority_parent_checksum,
-                        penalty_floor=0.0,
-                        dispersion_floor=0.0,
-                        reservation_checksum=reservation_checksum,
-                        issued_at=self.clock(),
-                    )
-                    session.add(synthetic)
-                    session.flush()
-                    attempts.append(synthetic)
                 for attempt in attempts:
                     completion = session.get(FactorJudgeAttemptCompletionORM, attempt.id)
                     failure = session.get(FactorJudgeAttemptFailureORM, attempt.id)
@@ -1679,30 +1546,27 @@ class FactorResearchService:
                         if failure is not None:
                             raise ValueError("Judge attempt has conflicting terminal evidence")
                         continue
-                    payload = {
-                        "authority": "northstar-factor-judge-failure-v1",
-                        "attempt_id": attempt.id,
-                        "reservation_checksum": attempt.reservation_checksum,
-                        "terminal_state": "failed",
-                        "safe_error_code": safe_error_code,
-                    }
-                    checksum = canonical_checksum(payload)
                     if failure is None:
-                        session.add(
-                            FactorJudgeAttemptFailureORM(
-                                attempt_id=attempt.id,
-                                terminal_state="failed",
-                                safe_error_code=safe_error_code,
-                                failure_checksum=checksum,
-                                completed_at=self.clock(),
-                            )
+                        FactorRepository.complete_issued_judge_failure_in_session(
+                            session,
+                            attempt.id,
+                            terminal_state="failed",
+                            safe_error_code=safe_error_code,
+                            completed_at=self.clock(),
                         )
                     elif (
                         failure.terminal_state != "failed"
                         or failure.safe_error_code != safe_error_code
-                        or failure.failure_checksum != checksum
                     ):
                         raise ValueError("immutable Judge failure conflict")
+                    else:
+                        FactorRepository.complete_issued_judge_failure_in_session(
+                            session,
+                            attempt.id,
+                            terminal_state="failed",
+                            safe_error_code=safe_error_code,
+                            completed_at=failure.completed_at,
+                        )
                 run.state = "failed"
                 run.current_node = "failed"
                 run.stop_reason = "The fixed Judge stopped at a safe terminal boundary."

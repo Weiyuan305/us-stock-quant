@@ -14,6 +14,7 @@ from us_stock_quant.application.quant_research import (
     ResearchContextArtifact,
 )
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import QuantResearchRunORM, ResearchContextSnapshotORM
 
 
 class ContextExporter:
@@ -159,6 +160,61 @@ def test_create_freezes_live_context_and_reaches_durable_approval(service) -> No
         "diagnose",
         "approval",
     ]
+
+
+def test_cancel_during_freeze_cannot_link_or_leave_published_context(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "cancel-during-freeze.sqlite3")
+    database.initialize()
+
+    class CancellingExporter(ContextExporter):
+        service: QuantResearchService
+        discarded = False
+        returned = False
+
+        def freeze(self, run_id: str, **kwargs: object) -> ResearchContextArtifact:
+            artifact = super().freeze(run_id, **kwargs)  # type: ignore[arg-type]
+            try:
+                self.service.cancel(run_id)
+            except RuntimeError:
+                # A real concurrent cancellation cannot inject its caller-side
+                # timeline race into this worker; only the durable state matters.
+                pass
+            self.returned = True
+            return artifact
+
+        def discard(self, artifact: ResearchContextArtifact) -> None:
+            self.discarded = True
+            directory = self.root / Path(artifact.relative_path).parent
+            directory.rmdir()
+
+    exporter = CancellingExporter(tmp_path / "quant-research")
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=exporter,
+        harness=Harness(),
+        inline=True,
+    )
+    exporter.service = research
+    try:
+        run_id = research.create(
+            question="Cancel while the immutable context is freezing.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+
+        with database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            assert run is not None
+            assert run.state == "cancelled"
+            assert run.context_id is None
+            assert session.query(ResearchContextSnapshotORM).count() == 0
+        assert exporter.returned is True
+        assert exporter.discarded is True
+        assert not (tmp_path / "quant-research" / "runs" / run_id / "context").exists()
+    finally:
+        research.close()
+        database.engine.dispose()
 
 
 def test_approval_resumes_same_checkpoint_and_persists_real_harness_evidence(service) -> None:  # type: ignore[no-untyped-def]
