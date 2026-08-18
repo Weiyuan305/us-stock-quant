@@ -142,3 +142,19 @@ def test_missing_top_reference_close_is_replaced_by_next_valid_candidate() -> No
 
     assert len(candidates) == 2
     assert {candidate.ticker for candidate in candidates} == {"B", "C"}
+
+
+def test_legacy_backtest_uses_only_split_adjusted_execution_and_mark_fields() -> None:
+    bars = make_bars()
+    changed = bars.copy()
+    changed["open"] = 1.0
+    changed["close"] = 1.0
+
+    original = run_price_baseline_backtest(
+        bars, make_benchmark(bars), universe_by_session=make_universe(bars)
+    )
+    with_unadjusted_noise = run_price_baseline_backtest(
+        changed, make_benchmark(bars), universe_by_session=make_universe(bars)
+    )
+
+    assert original == with_unadjusted_noise

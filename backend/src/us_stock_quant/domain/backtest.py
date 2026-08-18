@@ -11,6 +11,11 @@ from us_stock_quant.domain.factors import compute_price_factors, score_price_str
 from us_stock_quant.domain.portfolio import PortfolioCandidate, build_target_portfolio
 from us_stock_quant.domain.signals import PriceSignalCandidate
 
+# Legacy ``price-baseline-v2`` deliberately remains on the same explicit
+# split-adjusted fields as the generalized simulator.  Raw provider ``open``
+# and ``close`` columns must never influence either execution or marking.
+SPLIT_ADJUSTED_EXECUTION_FIELDS = ("adjusted_open", "adjusted_close")
+
 
 class HistoricalUniverseRequiredError(ValueError):
     pass
