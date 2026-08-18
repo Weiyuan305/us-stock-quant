@@ -28,6 +28,7 @@ from us_stock_quant.domain.research_protocol import (
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    AgentTrialAttemptORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
     FactorDevelopmentEvaluationORM,
@@ -901,8 +902,224 @@ def test_failed_artifact_publication_discards_unreferenced_final_judge_directory
                 attempt_id=attempt.id,
             )
         assert list((tmp_path / "runtime/research/factor-evaluations").glob("[!.]*")) == []
+        with database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            assert run.state == "failed"
+            assert run.error_json == {
+                "code": "quant_research_failed",
+                "message": "The quantitative research run failed.",
+                "details": {},
+                "retryable": False,
+            }
+            attempt = session.query(FactorJudgeAttemptORM).one()
+            failure = session.get(FactorJudgeAttemptFailureORM, attempt.id)
+            assert failure is not None
+            assert failure.terminal_state == "failed"
+            assert failure.safe_error_code == "judge_artifact_failed"
+            assert session.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
+            assert "injected" not in str(failure)
     finally:
         database.engine.dispose()
+
+
+def test_panel_failure_is_a_safe_terminal_counted_judge_attempt_after_restart(
+    tmp_path: Path,
+) -> None:
+    database_path = tmp_path / "failed-panel.sqlite3"
+    database = database_with_run(database_path)
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.context_id = "golden-context"
+        session.add(
+            ResearchContextSnapshotORM(
+                id="golden-context",
+                run_id="quant-run-1",
+                checksum="b" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    candidate = judge_recipe()
+
+    class FailingBuilder:
+        def build(self, *_args: object, agent_visible: bool) -> ResearchPanel:
+            assert not agent_visible
+            raise RuntimeError("raw provider and panel details must not persist")
+
+    service = FactorResearchService(
+        database,
+        panel_builder=FailingBuilder(),
+        artifact_store=ResearchArtifactStore(tmp_path / "runtime"),
+        clock=lambda: now,
+    )
+    version = service.register(candidate, "quant-run-1")
+    try:
+        with pytest.raises(RuntimeError, match="raw provider"):
+            service._evaluate_final_locked(version.id, "golden-context")
+    finally:
+        database.engine.dispose()
+
+    restarted = Database.from_path(database_path)
+    restarted.initialize()
+    try:
+        with restarted.session_factory() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None and run.state == "failed"
+            attempts = session.query(FactorJudgeAttemptORM).all()
+            assert len(attempts) == 1
+            assert attempts[0].sequence == 1
+            failure = session.get(FactorJudgeAttemptFailureORM, attempts[0].id)
+            assert failure is not None
+            assert failure.terminal_state == "failed"
+            assert failure.safe_error_code == "judge_panel_failed"
+            assert session.query(FactorJudgeAttemptCompletionORM).count() == 0
+            assert "raw provider" not in str(run.error_json)
+            open_count = sum(
+                session.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
+                and session.get(FactorJudgeAttemptFailureORM, attempt.id) is None
+                for attempt in attempts
+            )
+            assert open_count == 0
+    finally:
+        restarted.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("failure_phase", "safe_error_code"),
+    (
+        ("panel", "judge_panel_failed"),
+        ("execution", "judge_execution_failed"),
+        ("artifact", "judge_artifact_failed"),
+        ("serialization", "judge_serialization_failed"),
+    ),
+)
+def test_each_final_judge_operational_failure_is_counted_closed_and_safe_after_restart(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_phase: str,
+    safe_error_code: str,
+) -> None:
+    from us_stock_quant.application import factor_research as factor_research_module
+    from us_stock_quant.domain import factor_judge
+
+    database_path = tmp_path / f"failed-{failure_phase}.sqlite3"
+    database = database_with_run(database_path)
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.context_id = "golden-context"
+        session.add(
+            ResearchContextSnapshotORM(
+                id="golden-context",
+                run_id="quant-run-1",
+                checksum="b" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    candidate = judge_recipe()
+    code_checksum = canonical_checksum(
+        {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
+    )
+
+    class Builder:
+        def build(self, *_args: object, agent_visible: bool) -> ResearchPanel:
+            if not agent_visible and failure_phase == "panel":
+                raise RuntimeError("raw panel exception must not persist")
+            return (
+                development_panel(candidate, code_checksum)
+                if agent_visible
+                else judge_panel(candidate, code_checksum)
+            )
+
+    class PhaseArtifactStore(ResearchArtifactStore):
+        def write_evaluation(self, evaluation_id: str, frames):  # type: ignore[no-untyped-def]
+            result = super().write_evaluation(evaluation_id, frames)
+            if failure_phase == "artifact":
+                raise RuntimeError("raw artifact exception must not persist")
+            return result
+
+    if failure_phase == "execution":
+
+        def fail_execution(*_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("raw execution exception must not persist")
+
+        monkeypatch.setattr(factor_judge, "_evaluate_with_snapshot", fail_execution)
+    elif failure_phase == "serialization":
+
+        class FailingEvaluationSerialization:
+            @classmethod
+            def create(cls, **_kwargs: object) -> object:
+                raise RuntimeError("raw serialization exception must not persist")
+
+        monkeypatch.setattr(
+            factor_research_module,
+            "FactorEvaluation",
+            FailingEvaluationSerialization,
+        )
+
+    artifact_store = PhaseArtifactStore(tmp_path / "runtime")
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    service = FactorResearchService(
+        database,
+        panel_builder=Builder(),
+        artifact_store=artifact_store,
+        trial_ledger=ledger,
+        clock=lambda: now,
+    )
+    service.register(candidate, "quant-run-1")
+    agent_attempt = ledger.reserve("quant-run-1", "golden-context", 1)
+    ledger.record_proposal(agent_attempt.id, decode_agent_proposal(proposal(candidate)))
+    ledger.complete(agent_attempt.id, verdict="KEEP")
+    service.process_trial("quant-run-1", agent_attempt.id)
+    try:
+        with pytest.raises(RuntimeError, match=f"raw {failure_phase} exception"):
+            service.lock_candidate(
+                "quant-run-1",
+                proposal(candidate),
+                attempt_id=agent_attempt.id,
+            )
+    finally:
+        database.engine.dispose()
+
+    restarted = Database.from_path(database_path)
+    restarted.initialize()
+    try:
+        with restarted.session_factory() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            assert run.state == "failed"
+            assert run.error_json == {
+                "code": "quant_research_failed",
+                "message": "The quantitative research run failed.",
+                "details": {},
+                "retryable": False,
+            }
+            assert "raw" not in str(run.error_json)
+            assert "raw" not in str(run.stop_reason)
+            assert session.query(AgentTrialAttemptORM).count() == 1
+            judge_attempts = session.query(FactorJudgeAttemptORM).all()
+            assert len(judge_attempts) == 1
+            assert judge_attempts[0].sequence == 2
+            failure = session.get(FactorJudgeAttemptFailureORM, judge_attempts[0].id)
+            assert failure is not None
+            assert failure.terminal_state == "failed"
+            assert failure.safe_error_code == safe_error_code
+            assert session.query(FactorJudgeAttemptCompletionORM).count() == 0
+            assert all(
+                session.get(FactorJudgeAttemptFailureORM, attempt.id) is not None
+                for attempt in judge_attempts
+            )
+        evaluation_root = tmp_path / "runtime/research/factor-evaluations"
+        assert not evaluation_root.exists() or list(evaluation_root.glob("[!.]*")) == []
+    finally:
+        restarted.engine.dispose()
 
 
 def test_register_and_candidate_lock_are_linearized_against_post_lock_children(

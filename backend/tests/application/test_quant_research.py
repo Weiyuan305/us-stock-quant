@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -563,6 +564,119 @@ def test_restart_preserves_open_formal_attempt_for_same_absolute_round(tmp_path:
             ledger.completion(attempt.id)
     finally:
         research.close()
+        database.engine.dispose()
+
+
+def test_concurrent_resume_dispatches_only_the_transactional_paused_to_queued_winner(
+    tmp_path: Path,
+) -> None:
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    database = Database.from_path(tmp_path / "resume-cas.sqlite3")
+    database.initialize()
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=ContextExporter(tmp_path / "quant-research"),
+        harness=Harness(),
+        inline=True,
+    )
+    try:
+        run_id = research.create(
+            question="Dispatch one exact resume winner only.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        with database.session_factory.begin() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            row.state = "paused"
+            row.current_node = "resume"
+        dispatches: list[str] = []
+        research._dispatch = lambda _operation, selected: dispatches.append(selected)  # type: ignore[method-assign]
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            outcomes = tuple(executor.map(research.resume, (run_id, run_id)))
+
+        assert outcomes == ("queued", "queued")
+        assert dispatches == [run_id]
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
+def test_process_shared_execution_lease_allows_one_model_dispatch_and_monotonic_takeover_fence(
+    tmp_path: Path,
+) -> None:
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    database = Database.from_path(tmp_path / "execution-lease.sqlite3")
+    database.initialize()
+    runtime = tmp_path / "quant-research"
+    first = QuantResearchService(
+        database,
+        runtime,
+        exporter=ContextExporter(runtime),
+        harness=Harness(),
+        inline=True,
+    )
+    second = QuantResearchService(
+        database,
+        runtime,
+        exporter=ContextExporter(runtime),
+        harness=Harness(),
+        inline=True,
+    )
+    started = Event()
+    release = Event()
+
+    class BlockingGraph:
+        calls = 0
+
+        def invoke(self, *_args: object, **_kwargs: object) -> None:
+            self.calls += 1
+            started.set()
+            assert release.wait(timeout=5)
+
+    graph = BlockingGraph()
+    try:
+        run_id = first.create(
+            question="Fence duplicate model execution across services.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        first._graph = graph  # type: ignore[assignment]
+        second._graph = graph  # type: ignore[assignment]
+        with database.session_factory.begin() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            initial_fence = row.execution_fence
+            row.state = "queued"
+            row.current_node = "resume"
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            owner = executor.submit(first._resume_from_checkpoint, run_id)
+            assert started.wait(timeout=5)
+            duplicate = executor.submit(second._resume_from_checkpoint, run_id)
+            duplicate.result(timeout=2)
+            assert graph.calls == 1
+            release.set()
+            owner.result(timeout=5)
+        with database.session_factory() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            assert row.execution_fence == initial_fence + 1
+            assert row.execution_owner_id is None
+
+        first._graph = SimpleNamespace(invoke=lambda *_args, **_kwargs: None)  # type: ignore[assignment]
+        first._resume_from_checkpoint(run_id)
+        with database.session_factory() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            assert row.execution_fence == initial_fence + 2
+    finally:
+        release.set()
+        first.close()
+        second.close()
         database.engine.dispose()
 
 

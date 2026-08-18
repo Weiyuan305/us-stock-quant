@@ -16,6 +16,7 @@ from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from us_stock_quant.application.research_execution import assert_execution_authority
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
@@ -2450,6 +2451,7 @@ class FactorRepository:
                 )
                 if locked_run is None or locked_run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(locked_run)
                 existing_row = locked.scalar(
                     select(FactorJudgeAttemptORM).where(
                         FactorJudgeAttemptORM.idempotency_key == idempotency_key
@@ -2634,6 +2636,7 @@ class FactorRepository:
         run = None if context is None else self.session.get(QuantResearchRunORM, context.run_id)
         if run is None or run.state != "running":
             raise RuntimeError("quantitative research run is not active")
+        assert_execution_authority(run)
         parent_row = self.session.get(FactorVersionORM, record.factor_version_id)
         if parent_row is None:
             raise ValueError("factor evaluation requires its persisted factor recipe")

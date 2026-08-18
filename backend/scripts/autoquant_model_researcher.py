@@ -25,9 +25,15 @@ def main() -> int:
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--context-id", required=True)
     parser.add_argument("--round-offset", type=int, required=True)
+    parser.add_argument("--execution-owner-id")
+    parser.add_argument("--execution-fence", type=int)
     arguments = parser.parse_args()
     database = Database.from_path(Path(arguments.database_path))
-    ledger = AgentTrialLedger(database)
+    ledger = AgentTrialLedger(
+        database,
+        execution_owner_id=arguments.execution_owner_id,
+        execution_fence=arguments.execution_fence,
+    )
     attempt_id: str | None = None
     raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
     if len(raw) > MAX_STDIN_BYTES:

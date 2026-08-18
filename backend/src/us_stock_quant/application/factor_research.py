@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Protocol
@@ -11,12 +11,14 @@ import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from us_stock_quant.application.research_execution import assert_execution_authority
 from us_stock_quant.application.strategy_compiler import (
     AgentStrategyProposal,
     decode_agent_proposal,
 )
 from us_stock_quant.domain.factor_judge import FactorJudge, evaluate_expression
 from us_stock_quant.domain.research_protocol import (
+    FACTOR_PROMOTION_V1,
     FactorEvaluation,
     FactorRecipe,
     FactorVersion,
@@ -30,6 +32,7 @@ from us_stock_quant.infrastructure.orm import (
     AgentTrialProposalORM,
     AutoQuantContinuationORM,
     AutoQuantContinuationSessionORM,
+    AutoQuantWorkspacePublicationORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
     FactorDevelopmentEvaluationORM,
@@ -57,6 +60,14 @@ _SAFE_TRIAL_ERRORS = frozenset(
         "agent_artifact_failed",
         "agent_trial_failed",
         "agent_cancelled",
+    }
+)
+_SAFE_JUDGE_ERRORS = frozenset(
+    {
+        "judge_panel_failed",
+        "judge_execution_failed",
+        "judge_artifact_failed",
+        "judge_serialization_failed",
     }
 )
 
@@ -115,6 +126,7 @@ class AutoQuantContinuationBoundary:
     round_offset: int
     generation: int
     workspace_relative: str
+    staging_relative: str
     boundary_checksum: str
     prepared_at: datetime
 
@@ -167,9 +179,26 @@ class AgentTrialLedger:
         database: Database,
         *,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
+        execution_owner_id: str | None = None,
+        execution_fence: int | None = None,
     ) -> None:
+        if (execution_owner_id is None) != (execution_fence is None):
+            raise ValueError("Agent trial execution authority is incomplete")
+        if execution_fence is not None and (
+            type(execution_fence) is not int or execution_fence < 1
+        ):
+            raise ValueError("Agent trial execution fence is invalid")
         self.database = database
         self.clock = clock
+        self.execution_owner_id = execution_owner_id
+        self.execution_fence = execution_fence
+
+    def _assert_execution(self, run: QuantResearchRunORM) -> None:
+        assert_execution_authority(
+            run,
+            owner_id=self.execution_owner_id,
+            fence=self.execution_fence,
+        )
 
     @staticmethod
     def _attempt_id(run_id: str, context_id: str, sequence: int) -> str:
@@ -230,6 +259,7 @@ class AgentTrialLedger:
                     if run is not None and run.state != "running":
                         raise RuntimeError("quantitative research run is not active")
                     raise ValueError("Agent trial requires the run's frozen LIVE context")
+                self._assert_execution(run)
                 if (
                     session.scalar(
                         select(FactorCandidateLockORM).where(
@@ -301,6 +331,7 @@ class AgentTrialLedger:
                 run = session.get(QuantResearchRunORM, attempt.run_id)
                 if run is None or run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                self._assert_execution(run)
                 existing = session.get(AgentTrialProposalORM, attempt_id)
                 if existing is None:
                     if session.get(AgentTrialAttemptCompletionORM, attempt_id) is not None:
@@ -377,6 +408,7 @@ class AgentTrialLedger:
                 run = session.get(QuantResearchRunORM, attempt.run_id)
                 if run is None or run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                self._assert_execution(run)
                 result = self._complete_in_session(
                     session,
                     attempt,
@@ -648,6 +680,7 @@ class AgentTrialLedger:
             "round_offset": row.round_offset,
             "generation": row.generation,
             "workspace_relative": row.workspace_relative,
+            "staging_relative": row.staging_relative,
         }
 
     @classmethod
@@ -660,6 +693,7 @@ class AgentTrialLedger:
                 "round_offset": row.round_offset,
                 "generation": row.generation,
                 "workspace_relative": row.workspace_relative,
+                "staging_relative": row.staging_relative,
             }
         )
         if row.id != expected_id or row.boundary_checksum != canonical_checksum(
@@ -673,6 +707,7 @@ class AgentTrialLedger:
             row.round_offset,
             row.generation,
             row.workspace_relative,
+            row.staging_relative,
             row.boundary_checksum,
             _from_db_time(row.prepared_at),
         )
@@ -689,7 +724,7 @@ class AgentTrialLedger:
         if (
             type(workspace_relative) is not str
             or not workspace_relative
-            or len(workspace_relative) > 512
+            or len(workspace_relative) > 480
             or workspace_relative.startswith("/")
             or ".." in workspace_relative.split("/")
         ):
@@ -709,6 +744,7 @@ class AgentTrialLedger:
                     or context.run_id != run_id
                 ):
                     raise RuntimeError("quantitative research run is not active")
+                self._assert_execution(run)
                 row = session.scalar(
                     select(AutoQuantContinuationORM).where(
                         AutoQuantContinuationORM.run_id == run_id,
@@ -717,6 +753,19 @@ class AgentTrialLedger:
                 )
                 if row is None:
                     generation = 1
+                    staging_relative = (
+                        f"{workspace_relative}.staging-"
+                        + canonical_checksum(
+                            {
+                                "authority": "northstar-autoquant-workspace-staging-v1",
+                                "run_id": run_id,
+                                "context_snapshot_id": context_id,
+                                "round_offset": round_offset,
+                                "generation": generation,
+                                "workspace_relative": workspace_relative,
+                            }
+                        )[:16]
+                    )
                     identity = canonical_checksum(
                         {
                             "authority": "northstar-autoquant-continuation-id-v1",
@@ -725,6 +774,7 @@ class AgentTrialLedger:
                             "round_offset": round_offset,
                             "generation": generation,
                             "workspace_relative": workspace_relative,
+                            "staging_relative": staging_relative,
                         }
                     )
                     row = AutoQuantContinuationORM(
@@ -734,6 +784,7 @@ class AgentTrialLedger:
                         round_offset=round_offset,
                         generation=generation,
                         workspace_relative=workspace_relative,
+                        staging_relative=staging_relative,
                         boundary_checksum="",
                         prepared_at=self.clock(),
                     )
@@ -748,6 +799,66 @@ class AgentTrialLedger:
                     raise ValueError("immutable AutoQuant continuation boundary conflict")
                 connection.exec_driver_sql("COMMIT")
                 return result
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def publish_continuation_workspace(
+        self,
+        continuation_id: str,
+        tree_checksum: str,
+    ) -> None:
+        if (
+            type(tree_checksum) is not str
+            or len(tree_checksum) != 64
+            or any(character not in "0123456789abcdef" for character in tree_checksum)
+        ):
+            raise ValueError("AutoQuant workspace checksum is invalid")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                boundary = session.get(AutoQuantContinuationORM, continuation_id)
+                if boundary is None:
+                    raise KeyError(continuation_id)
+                run = session.get(QuantResearchRunORM, boundary.run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                self._assert_execution(run)
+                payload = {
+                    "authority": "northstar-autoquant-workspace-publication-v1",
+                    "continuation_id": boundary.id,
+                    "boundary_checksum": boundary.boundary_checksum,
+                    "canonical_relative": boundary.workspace_relative,
+                    "staging_relative": boundary.staging_relative,
+                    "tree_checksum": tree_checksum,
+                }
+                checksum = canonical_checksum(payload)
+                existing = session.get(AutoQuantWorkspacePublicationORM, continuation_id)
+                if existing is None:
+                    session.add(
+                        AutoQuantWorkspacePublicationORM(
+                            continuation_id=continuation_id,
+                            canonical_relative=boundary.workspace_relative,
+                            staging_relative=boundary.staging_relative,
+                            tree_checksum=tree_checksum,
+                            publication_checksum=checksum,
+                            published_at=self.clock(),
+                        )
+                    )
+                elif (
+                    existing.canonical_relative != boundary.workspace_relative
+                    or existing.staging_relative != boundary.staging_relative
+                    or existing.tree_checksum != tree_checksum
+                    or existing.publication_checksum != checksum
+                ):
+                    raise ValueError("immutable AutoQuant workspace publication conflict")
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
             except BaseException:
                 if connection.in_transaction():
                     connection.exec_driver_sql("ROLLBACK")
@@ -786,6 +897,7 @@ class AgentTrialLedger:
                 run = session.get(QuantResearchRunORM, boundary.run_id)
                 if run is None or run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                self._assert_execution(run)
                 checksum = canonical_checksum(
                     self._continuation_session_payload(boundary, session_id)
                 )
@@ -904,6 +1016,7 @@ class FactorResearchService:
                     raise KeyError(run_id)
                 if run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
                 if run.mode != "live":
                     raise ValueError("factor creator must be a LIVE research run")
                 locked = session.scalar(
@@ -1051,6 +1164,7 @@ class FactorResearchService:
                 run = session.get(QuantResearchRunORM, run_id)
                 if run is None or run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
                 stored = session.get(FactorDevelopmentEvaluationORM, identity)
                 if stored is None:
                     session.add(row)
@@ -1111,6 +1225,7 @@ class FactorResearchService:
                     raise ValueError("Judge attempt has conflicting terminal evidence")
                 continue
             payload = {
+                "authority": "northstar-factor-judge-failure-v1",
                 "attempt_id": attempt.id,
                 "reservation_checksum": attempt.reservation_checksum,
                 "terminal_state": "cancelled",
@@ -1258,6 +1373,7 @@ class FactorResearchService:
                 run = session.get(QuantResearchRunORM, incoming.run_id)
                 if run is None or run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
                 existing = session.scalar(
                     select(FactorCandidateLockORM).where(
                         FactorCandidateLockORM.run_id == incoming.run_id
@@ -1307,6 +1423,7 @@ class FactorResearchService:
                 run = session.get(QuantResearchRunORM, lock.run_id)
                 if run is None or run.state != "running":
                     raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
                 payload = {
                     "lock_id": lock_id,
                     "lock_checksum": lock.lock_checksum,
@@ -1361,21 +1478,24 @@ class FactorResearchService:
                 expected_metadata=self._artifact_metadata(existing),
             )
             return existing
-        self._require_active_context(context_id)
-        panel = self.panel_builder.build(version_id, context_id, agent_visible=False)
-        self._require_active_context(context_id)
+        failure_code = "judge_panel_failed"
         published_id: str | None = None
         try:
+            panel = self.panel_builder.build(version_id, context_id, agent_visible=False)
+            self._require_active_context(context_id)
+            failure_code = "judge_execution_failed"
             with ResearchUnitOfWork(self.database) as unit:
                 judged = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
                     detail.domain.recipe, panel
                 )
                 self._require_active_context(context_id)
                 published_id = judged.id
+                failure_code = "judge_artifact_failed"
                 artifacts = self.artifact_store.write_evaluation(
                     judged.id, self._artifact_frames(judged)
                 )
                 self._require_active_context(context_id)
+                failure_code = "judge_serialization_failed"
                 evaluation = FactorEvaluation.create(
                     recipe=judged.recipe,
                     id=judged.id,
@@ -1398,7 +1518,209 @@ class FactorResearchService:
                     referenced = session.get(FactorEvaluationORM, published_id) is not None
                 if not referenced:
                     self.artifact_store.discard_evaluation(published_id)
+            self._seal_final_judge_failure(version_id, context_id, failure_code)
             raise
+
+    def _seal_final_judge_failure(
+        self,
+        factor_version_id: str,
+        context_id: str,
+        safe_error_code: str,
+    ) -> None:
+        if safe_error_code not in _SAFE_JUDGE_ERRORS:
+            raise ValueError("Judge safe error code is invalid")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                context = session.get(ResearchContextSnapshotORM, context_id)
+                run = None if context is None else session.get(QuantResearchRunORM, context.run_id)
+                if run is None:
+                    raise RuntimeError("quantitative research context authority is unavailable")
+                if run.state in {
+                    "stopped_early",
+                    "succeeded",
+                    "rejected",
+                    "cancelled",
+                    "failed",
+                    "cancel_requested",
+                }:
+                    connection.exec_driver_sql("COMMIT")
+                    return
+                if run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
+                attempts = session.scalars(
+                    select(FactorJudgeAttemptORM)
+                    .where(FactorJudgeAttemptORM.context_snapshot_id == context_id)
+                    .order_by(FactorJudgeAttemptORM.sequence)
+                ).all()
+                open_attempts = [
+                    attempt
+                    for attempt in attempts
+                    if session.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
+                    and session.get(FactorJudgeAttemptFailureORM, attempt.id) is None
+                ]
+                if not open_attempts:
+                    factor = session.get(FactorVersionORM, factor_version_id)
+                    if factor is None:
+                        raise RuntimeError("Judge factor authority is unavailable")
+                    agent_attempts = session.scalars(
+                        select(AgentTrialAttemptORM)
+                        .where(AgentTrialAttemptORM.context_snapshot_id == context_id)
+                        .order_by(AgentTrialAttemptORM.sequence)
+                    ).all()
+                    sequence = len(agent_attempts) + len(attempts) + 1
+                    panel_manifest = {
+                        "authority": "northstar-unavailable-judge-panel-v1",
+                        "context_snapshot_id": context_id,
+                        "factor_version_id": factor_version_id,
+                    }
+                    panel_checksum = canonical_checksum(panel_manifest)
+                    panel_evidence = {
+                        "authority": "northstar-unavailable-judge-panel-evidence-v1",
+                        "panel_manifest_checksum": panel_checksum,
+                    }
+                    panel_evidence_checksum = canonical_checksum(panel_evidence)
+                    policy_checksum = canonical_checksum(asdict(FACTOR_PROMOTION_V1))
+                    context_manifest_checksum = canonical_checksum(context.manifest_json)
+                    idempotency_key = canonical_checksum(
+                        {
+                            "authority": "northstar-failed-panel-attempt-v1",
+                            "context_snapshot_id": context_id,
+                            "factor_version_id": factor_version_id,
+                            "panel_manifest_checksum": panel_checksum,
+                            "panel_evidence_checksum": panel_evidence_checksum,
+                            "context_checksum": context.checksum,
+                        }
+                    )
+                    attempt_id = canonical_checksum(
+                        {
+                            "authority": "factor-repository-judge-attempt-v2",
+                            "idempotency_key": idempotency_key,
+                            "sequence": sequence,
+                        }
+                    )
+                    authority_parent_checksum = (
+                        attempts[-1].reservation_checksum
+                        if attempts
+                        else canonical_checksum(
+                            {
+                                "authority": "northstar-failed-panel-lineage-v1",
+                                "context_snapshot_id": context_id,
+                                "context_checksum": context.checksum,
+                                "agent_trial_completion_checksums": [
+                                    completion.completion_checksum
+                                    for attempt in agent_attempts
+                                    if (
+                                        completion := session.get(
+                                            AgentTrialAttemptCompletionORM, attempt.id
+                                        )
+                                    )
+                                    is not None
+                                ],
+                            }
+                        )
+                    )
+                    completed_trials: list[dict[str, object]] = []
+                    completed_trial_checksum = canonical_checksum(completed_trials)
+                    existing_factors = {"full_key_grid": [], "factors": []}
+                    existing_factor_checksum = canonical_checksum(existing_factors)
+                    reservation_checksum = canonical_checksum(
+                        {
+                            "authority": "northstar-failed-panel-reservation-v1",
+                            "attempt_id": attempt_id,
+                            "sequence": sequence,
+                            "idempotency_key": idempotency_key,
+                            "panel_manifest_checksum": panel_checksum,
+                            "panel_evidence_checksum": panel_evidence_checksum,
+                            "factor_recipe_checksum": factor_version_id,
+                            "factor_code_checksum": factor.code_checksum,
+                            "judge_policy_checksum": policy_checksum,
+                            "context_checksum": context.checksum,
+                            "context_manifest_checksum": context_manifest_checksum,
+                            "authority_parent_checksum": authority_parent_checksum,
+                        }
+                    )
+                    synthetic = FactorJudgeAttemptORM(
+                        id=attempt_id,
+                        context_snapshot_id=context_id,
+                        factor_version_id=factor_version_id,
+                        sequence=sequence,
+                        idempotency_key=idempotency_key,
+                        panel_manifest_checksum=panel_checksum,
+                        panel_manifest_json=panel_manifest,
+                        panel_evidence_json=panel_evidence,
+                        panel_evidence_checksum=panel_evidence_checksum,
+                        factor_recipe_checksum=factor_version_id,
+                        factor_code_checksum=factor.code_checksum,
+                        judge_policy_version=FACTOR_PROMOTION_V1.version,
+                        judge_policy_checksum=policy_checksum,
+                        context_checksum=context.checksum,
+                        context_manifest_checksum=context_manifest_checksum,
+                        existing_factors_json=existing_factors,
+                        existing_factor_registry_checksum=existing_factor_checksum,
+                        completed_trials_json=completed_trials,
+                        completed_trial_registry_checksum=completed_trial_checksum,
+                        authority_parent_checksum=authority_parent_checksum,
+                        penalty_floor=0.0,
+                        dispersion_floor=0.0,
+                        reservation_checksum=reservation_checksum,
+                        issued_at=self.clock(),
+                    )
+                    session.add(synthetic)
+                    session.flush()
+                    attempts.append(synthetic)
+                for attempt in attempts:
+                    completion = session.get(FactorJudgeAttemptCompletionORM, attempt.id)
+                    failure = session.get(FactorJudgeAttemptFailureORM, attempt.id)
+                    if completion is not None:
+                        if failure is not None:
+                            raise ValueError("Judge attempt has conflicting terminal evidence")
+                        continue
+                    payload = {
+                        "authority": "northstar-factor-judge-failure-v1",
+                        "attempt_id": attempt.id,
+                        "reservation_checksum": attempt.reservation_checksum,
+                        "terminal_state": "failed",
+                        "safe_error_code": safe_error_code,
+                    }
+                    checksum = canonical_checksum(payload)
+                    if failure is None:
+                        session.add(
+                            FactorJudgeAttemptFailureORM(
+                                attempt_id=attempt.id,
+                                terminal_state="failed",
+                                safe_error_code=safe_error_code,
+                                failure_checksum=checksum,
+                                completed_at=self.clock(),
+                            )
+                        )
+                    elif (
+                        failure.terminal_state != "failed"
+                        or failure.safe_error_code != safe_error_code
+                        or failure.failure_checksum != checksum
+                    ):
+                        raise ValueError("immutable Judge failure conflict")
+                run.state = "failed"
+                run.current_node = "failed"
+                run.stop_reason = "The fixed Judge stopped at a safe terminal boundary."
+                run.error_json = {
+                    "code": "quant_research_failed",
+                    "message": "The quantitative research run failed.",
+                    "details": {},
+                    "retryable": False,
+                }
+                run.updated_at = self.clock()
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
 
     def _require_active_context(self, context_id: str) -> str:
         with self.database.session_factory() as session:
@@ -1406,6 +1728,7 @@ class FactorResearchService:
             run = None if context is None else session.get(QuantResearchRunORM, context.run_id)
             if run is None or run.state != "running":
                 raise RuntimeError("quantitative research run is not active")
+            assert_execution_authority(run)
             return run.id
 
     def _recipe(self, version_id: str) -> FactorRecipe:

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from us_stock_quant.application.quant_research import HarnessResult, ResearchCon
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.domain.universe_history import membership_by_session
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     NewsAiAnalysisORM,
@@ -344,10 +346,7 @@ class NorthstarResearchContextExporter:
             )
             if manifest.get("snapshot_id") != snapshot.id:
                 raise ValueError("LIVE snapshot manifest identity changed during freeze")
-            screening = self.screenings.latest(DataMode.LIVE)  # type: ignore[attr-defined]
             strategy = self.research.strategy_evidence(DataMode.LIVE)  # type: ignore[attr-defined]
-            if screening.get("snapshot_id") != snapshot.id:
-                raise ValueError("LIVE screening identity changed during freeze")
             if strategy.get("snapshot_id") != snapshot.id:
                 raise ValueError("LIVE strategy identity changed during freeze")
             factors = [
@@ -361,16 +360,17 @@ class NorthstarResearchContextExporter:
             if callable(exact_frame):
                 frame = exact_frame("bars", snapshot.id, DataMode.LIVE).copy()
                 market = exact_frame("market", snapshot.id, DataMode.LIVE).copy()
+                universe_history = exact_frame(
+                    "universe_history", snapshot.id, DataMode.LIVE
+                ).copy()
             else:
                 frame = self.data.read_frame("bars", DataMode.LIVE).copy()  # type: ignore[attr-defined]
                 market = self.data.read_frame("market", DataMode.LIVE).copy()  # type: ignore[attr-defined]
+                universe_history = self.data.read_frame(  # type: ignore[attr-defined]
+                    "universe_history", DataMode.LIVE
+                ).copy()
 
         frame["ticker"] = frame["ticker"].astype(str).str.upper()
-        screening_symbols = {
-            str(item["ticker"]).strip().upper()
-            for item in screening["rows"]
-            if isinstance(item, dict) and item.get("ticker")
-        } - {"SPY"}
         required_market = {"session", "series", "value"}
         if not required_market <= set(market.columns):
             raise ValueError("LIVE research market data is missing required fields")
@@ -378,11 +378,6 @@ class NorthstarResearchContextExporter:
         spy = market.loc[market["series"] == "SPY", ["session", "value"]].copy()
         if spy.empty:
             raise ValueError("LIVE research benchmark SPY is unavailable")
-        symbols = sorted(screening_symbols)
-        if not 5 <= len(symbols) <= MAX_ASSETS:
-            raise ValueError("LIVE research universe is outside the supported asset bound")
-
-        frame = frame.loc[frame["ticker"].isin(screening_symbols)].copy()
         frame["session"] = pd.to_datetime(frame["session"]).dt.date
         spy["session"] = pd.to_datetime(spy["session"]).dt.date
         if spy.duplicated("session").any():
@@ -403,9 +398,42 @@ class NorthstarResearchContextExporter:
         if len(complete_sessions) < minimum_total:
             raise ValueError("LIVE research history cannot isolate the fixed final sample")
         expected_sessions = complete_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
+        history = membership_by_session(universe_history)
+        membership_rows: list[dict[str, object]] = []
+        for session in expected_sessions:
+            applicable = [effective for effective in history if effective <= session]
+            if not applicable:
+                raise ValueError("historical universe has no applicable development membership")
+            members = sorted(history[max(applicable)] - {"SPY"})
+            if not 5 <= len(members) <= MAX_ASSETS:
+                raise ValueError("historical development universe is outside the supported bound")
+            membership_rows.append({"session": session.isoformat(), "symbols": members})
+        symbols = sorted(
+            {symbol for item in membership_rows for symbol in item["symbols"]}  # type: ignore[misc]
+        )
+        if not 5 <= len(symbols) <= MAX_ASSETS:
+            raise ValueError("historical development asset union is outside the supported bound")
+        member_grid = {
+            (date.fromisoformat(str(item["session"])), symbol)
+            for item in membership_rows
+            for symbol in item["symbols"]  # type: ignore[union-attr]
+        }
+        frame = frame.loc[
+            [
+                (session, ticker) in member_grid
+                for session, ticker in frame[["session", "ticker"]].itertuples(
+                    index=False, name=None
+                )
+            ]
+        ].copy()
         counts = frame.groupby("session")["ticker"].nunique()
-        prediction_sessions = set(counts[counts == len(screening_symbols)].index)
-        common_sessions = sorted(prediction_sessions.intersection(expected_sessions))
+        expected_counts = {
+            date.fromisoformat(str(item["session"])): len(item["symbols"])  # type: ignore[arg-type]
+            for item in membership_rows
+        }
+        common_sessions = sorted(
+            session for session, count in counts.items() if count == expected_counts.get(session)
+        )
         if len(common_sessions) < FACTOR_PROMOTION_V1.minimum_price_market_sessions:
             raise ValueError("LIVE research development history is below the fixed minimum")
         frame = frame.loc[frame["session"].isin(expected_sessions)].copy()
@@ -445,6 +473,24 @@ class NorthstarResearchContextExporter:
         ohlcv_root.mkdir()
         assets: list[dict[str, str]] = []
         file_records: list[dict[str, object]] = []
+        membership_manifest = {
+            "schema_version": 1,
+            "calendar": "XNYS",
+            "first_session": expected_sessions[0].isoformat(),
+            "last_session": expected_sessions[-1].isoformat(),
+            "asset_union": symbols,
+            "membership": membership_rows,
+        }
+        membership_path = context_root / "development-membership.json"
+        _write_json(membership_path, membership_manifest)
+        file_records.append(
+            {
+                "path": "development-membership.json",
+                "rows": len(membership_rows),
+                "bytes": membership_path.stat().st_size,
+                "sha256": _file_checksum(membership_path),
+            }
+        )
         if self.database is not None:
             previous = calendar.previous_session(pd.Timestamp(expected_sessions[0]))
             news_evidence = build_frozen_news_evidence(
@@ -565,6 +611,7 @@ class NorthstarResearchContextExporter:
             ],
             "constraints": [
                 "Use only the frozen LIVE context.",
+                "Use the exact development-membership manifest and member-day rows only.",
                 "Do not change the universe, horizon, costs, Judge, or risk mandate.",
                 "Treat the frozen SPY close series as read-only formal-strategy context.",
                 "No live trading or order authority.",
@@ -608,7 +655,6 @@ class NorthstarResearchContextExporter:
             "snapshot_id": snapshot.id,
             "snapshot_checksum": str(manifest.get("checksum", "")),
             "latest_session": expected_sessions[-1].isoformat(),
-            "screening_id": screening["id"],
             "strategy_id": strategy_id,
             "strategy_status": strategy["status"],
             "strategy_evidence": strategy,
@@ -628,6 +674,7 @@ class NorthstarResearchContextExporter:
                 "last_session": str(expected_sessions[-1]),
                 "price_adjustment": "split-and-dividend-adjusted",
                 "benchmark_source": "snapshot.market.SPY.adjusted_close",
+                "membership_manifest": "development-membership.json",
             },
             "files": file_records,
         }
@@ -637,11 +684,11 @@ class NorthstarResearchContextExporter:
         )
         manifest_path = context_root / "manifest.json"
         _write_json(manifest_path, context_manifest)
-        coverage_by_symbol = [
-            float(frame.loc[frame["ticker"] == symbol, "session"].nunique())
-            / float(len(expected_sessions))
-            for symbol in symbols
-        ]
+        coverage_by_symbol = []
+        for symbol in symbols:
+            expected = sum(symbol in item["symbols"] for item in membership_rows)  # type: ignore[operator]
+            observed = frame.loc[frame["ticker"] == symbol, "session"].nunique()
+            coverage_by_symbol.append(float(observed) / float(expected))
         agent_manifest = {
             "schema_version": 1,
             "mode": "live",
@@ -775,6 +822,8 @@ class AutoQuantHarness:
             raise RuntimeError("durable Agent round cursor exceeds the fixed budget")
         if round_offset == max_rounds:
             return self._replayed_result(states, max_rounds=max_rounds)
+        execution_owner_id = getattr(context, "execution_owner_id", None)
+        execution_fence = getattr(context, "execution_fence", None)
         workspace_relative = (
             "autoquant-workspace"
             if round_offset == 0
@@ -792,10 +841,17 @@ class AutoQuantHarness:
             )
             workspace = authority_root.parent / boundary.workspace_relative
             self._write_continuation_cache(authority_root, boundary, session=None)
+        staging_workspace = (
+            workspace.with_name(f".{workspace.name}.staging")
+            if boundary is None
+            else authority_root.parent / boundary.staging_relative
+        )
         self._ensure_workspace(
             workspace,
+            staging_workspace=staging_workspace,
             request_path=request_path,
             dataset_path=dataset_path,
+            boundary=boundary,
         )
         session_id = self._resume_or_start_session(workspace, boundary=boundary)
         agent_command = shlex.join(
@@ -815,6 +871,16 @@ class AutoQuantHarness:
                     context.id,
                     "--round-offset",
                     str(round_offset),
+                    *(
+                        [
+                            "--execution-owner-id",
+                            str(execution_owner_id),
+                            "--execution-fence",
+                            str(execution_fence),
+                        ]
+                        if execution_owner_id is not None and execution_fence is not None
+                        else []
+                    ),
                 ]
                 if self.database_path is not None
                 else []
@@ -919,39 +985,137 @@ class AutoQuantHarness:
         self,
         workspace: Path,
         *,
+        staging_workspace: Path,
         request_path: Path,
         dataset_path: Path,
+        boundary: object | None,
     ) -> None:
-        manifest_path = workspace / "autoquant-workspace.json"
-        if not workspace.exists() or (workspace.is_dir() and not any(workspace.iterdir())):
-            self._run_cli("workspace", "init", str(workspace))
-        else:
-            if workspace.is_symlink() or not workspace.is_dir():
-                raise RuntimeError("AutoQuant workspace cache is invalid")
-            manifest = self._validated_json_file(manifest_path)
-            if manifest.get("schemaVersion") != 1 or not (workspace / "projects").is_dir():
-                raise RuntimeError("AutoQuant workspace cache is invalid")
-        project = workspace / "projects" / "northstar"
-        if not project.exists():
-            self._run_cli(
-                "project",
-                "intake",
-                str(workspace),
-                "northstar",
-                "--request",
-                str(request_path),
-                "--dataset",
-                str(dataset_path),
-                "--template",
-                "ohlcv-research-desk",
-            )
+        if workspace.exists() or workspace.is_symlink():
+            identity = self._validate_complete_workspace(workspace)
+            if boundary is not None:
+                assert self.trial_ledger is not None
+                self.trial_ledger.publish_continuation_workspace(boundary.id, identity)
             return
-        if project.is_symlink() or not project.is_dir():
+        self._ensure_safe_workspace_parent(workspace.parent)
+        if staging_workspace.exists() or staging_workspace.is_symlink():
+            self._remove_owned_staging(staging_workspace)
+        self._run_cli("workspace", "init", str(staging_workspace))
+        self._run_cli(
+            "project",
+            "intake",
+            str(staging_workspace),
+            "northstar",
+            "--request",
+            str(request_path),
+            "--dataset",
+            str(dataset_path),
+            "--template",
+            "ohlcv-research-desk",
+        )
+        identity = self._validate_complete_workspace(staging_workspace)
+        self._fsync_tree(staging_workspace)
+        if workspace.exists() or workspace.is_symlink():
+            raise RuntimeError("AutoQuant canonical workspace publication conflict")
+        os.replace(staging_workspace, workspace)
+        self._fsync_directory(workspace.parent)
+        if boundary is not None:
+            assert self.trial_ledger is not None
+            self.trial_ledger.publish_continuation_workspace(boundary.id, identity)
+
+    @staticmethod
+    def _ensure_safe_workspace_parent(parent: Path) -> None:
+        missing: list[Path] = []
+        cursor = parent
+        while not cursor.exists() and not cursor.is_symlink():
+            missing.append(cursor)
+            cursor = cursor.parent
+        metadata = os.lstat(cursor)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise RuntimeError("AutoQuant workspace parent is invalid")
+        for directory in reversed(missing):
+            os.mkdir(directory)
+            metadata = os.lstat(directory)
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+                raise RuntimeError("AutoQuant workspace parent is invalid")
+            AutoQuantHarness._fsync_directory(directory.parent)
+
+    @staticmethod
+    def _validate_owned_tree(root: Path) -> None:
+        try:
+            root_metadata = os.lstat(root)
+        except OSError:
+            raise RuntimeError("AutoQuant owned staging is invalid") from None
+        if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+            raise RuntimeError("AutoQuant owned staging is invalid")
+        for path in sorted(root.rglob("*")):
+            metadata = os.lstat(path)
+            if stat.S_ISLNK(metadata.st_mode):
+                raise RuntimeError("AutoQuant owned staging contains a symlink")
+            if stat.S_ISREG(metadata.st_mode):
+                if metadata.st_nlink != 1:
+                    raise RuntimeError("AutoQuant owned staging contains a hardlink")
+            elif not stat.S_ISDIR(metadata.st_mode):
+                raise RuntimeError("AutoQuant owned staging contains a special file")
+
+    @classmethod
+    def _remove_owned_staging(cls, root: Path) -> None:
+        cls._validate_owned_tree(root)
+        shutil.rmtree(root)
+
+    @classmethod
+    def _validate_complete_workspace(cls, workspace: Path) -> str:
+        cls._validate_owned_tree(workspace)
+        manifest = cls._validated_json_file(workspace / "autoquant-workspace.json")
+        schema_version = manifest.get("schemaVersion", manifest.get("schema_version"))
+        projects_directory = manifest.get("projectsDirectory", manifest.get("projects_directory"))
+        projects = workspace / "projects"
+        if schema_version != 1 or projects_directory not in {None, "projects"}:
+            raise RuntimeError("AutoQuant workspace cache is invalid")
+        projects_metadata = os.lstat(projects)
+        if stat.S_ISLNK(projects_metadata.st_mode) or not stat.S_ISDIR(projects_metadata.st_mode):
+            raise RuntimeError("AutoQuant workspace cache is invalid")
+        project = projects / "northstar"
+        project_metadata = os.lstat(project)
+        if stat.S_ISLNK(project_metadata.st_mode) or not stat.S_ISDIR(project_metadata.st_mode):
             raise RuntimeError("AutoQuant project cache is invalid")
-        project_manifest = self._validated_json_file(project / "autoquant.json")
-        self._validated_json_file(project / "intake.json")
-        if project_manifest.get("schemaVersion") != 1 or project_manifest.get("id") != "northstar":
+        project_manifest = cls._validated_json_file(project / "autoquant.json")
+        intake = cls._validated_json_file(project / "intake.json")
+        project_schema = project_manifest.get(
+            "schemaVersion", project_manifest.get("schema_version")
+        )
+        intake_schema = intake.get("schemaVersion", intake.get("schema_version"))
+        if project_schema != 1 or project_manifest.get("id") != "northstar" or intake_schema != 1:
             raise RuntimeError("AutoQuant project cache is invalid")
+        identity = {
+            "workspace_manifest": _file_checksum(workspace / "autoquant-workspace.json"),
+            "project_manifest": _file_checksum(project / "autoquant.json"),
+            "intake_manifest": _file_checksum(project / "intake.json"),
+        }
+        return _checksum(identity)
+
+    @staticmethod
+    def _fsync_directory(path: Path) -> None:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    @classmethod
+    def _fsync_tree(cls, root: Path) -> None:
+        cls._validate_owned_tree(root)
+        directories = [root]
+        for path in sorted(root.rglob("*")):
+            if path.is_dir():
+                directories.append(path)
+            else:
+                descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+        for directory in reversed(directories):
+            cls._fsync_directory(directory)
 
     def _resume_or_start_session(self, workspace: Path, *, boundary: object | None) -> str:
         project = workspace / "projects" / "northstar"
@@ -1332,6 +1496,7 @@ class AutoQuantHarness:
             "round_offset": boundary.round_offset,  # type: ignore[attr-defined]
             "generation": boundary.generation,  # type: ignore[attr-defined]
             "workspace": boundary.workspace_relative,  # type: ignore[attr-defined]
+            "staging": boundary.staging_relative,  # type: ignore[attr-defined]
             "boundary_checksum": boundary.boundary_checksum,  # type: ignore[attr-defined]
             "session_id": None if session is None else session.session_id,  # type: ignore[attr-defined]
             "session_checksum": (

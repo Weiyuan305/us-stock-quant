@@ -107,6 +107,35 @@ def test_every_trial_is_reserved_before_proposal_and_next_turn_cannot_bypass_ope
         database.engine.dispose()
 
 
+def test_stale_execution_fence_rejects_late_agent_callback_after_takeover(tmp_path: Path) -> None:
+    database = database_with_context(tmp_path / "stale-fence.sqlite3")
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.execution_owner_id = "owner-one"
+        run.execution_fence = 1
+    stale = AgentTrialLedger(
+        database,
+        clock=lambda: datetime(2026, 8, 18, tzinfo=UTC),
+        execution_owner_id="owner-one",
+        execution_fence=1,
+    )
+    try:
+        attempt = stale.reserve("quant-run-1", "context-1", 1)
+        with database.session_factory.begin() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            run.execution_owner_id = "owner-two"
+            run.execution_fence = 2
+
+        with pytest.raises(RuntimeError, match="stale.*fence"):
+            stale.record_proposal(attempt.id, proposal_payload())
+        with pytest.raises(RuntimeError, match="stale.*fence"):
+            stale.fail(attempt.id, code="agent_runtime_failed")
+    finally:
+        database.engine.dispose()
+
+
 @pytest.mark.parametrize("verdict", ["KEEP", "REVERT", "CRASH"])
 def test_trial_completion_is_exact_idempotent_and_counts_every_runtime_verdict(
     tmp_path: Path, verdict: str

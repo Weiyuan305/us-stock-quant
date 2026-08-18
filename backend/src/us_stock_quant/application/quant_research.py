@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import fcntl
 import json
+import os
 import sqlite3
+import stat
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -24,6 +27,13 @@ from us_stock_quant.application.autoquant_model_researcher import validate_agent
 from us_stock_quant.application.factor_research import (
     AgentTrialLedger,
     FactorResearchService,
+)
+from us_stock_quant.application.research_execution import (
+    ResearchExecutionAuthority,
+    assert_execution_authority,
+    bind_execution_authority,
+    current_execution_authority,
+    reset_execution_authority,
 )
 from us_stock_quant.application.strategy_compiler import (
     StrategyCompiler,
@@ -57,6 +67,8 @@ class ResearchContextArtifact:
     manifest: dict[str, Any]
     agent_relative_path: str | None = None
     agent_manifest: dict[str, Any] | None = None
+    execution_owner_id: str | None = None
+    execution_fence: int | None = None
 
 
 @dataclass(frozen=True)
@@ -124,6 +136,8 @@ class QuantResearchService:
         self.database = database
         self.runtime_root = runtime_root.resolve()
         self.runtime_root.mkdir(parents=True, exist_ok=True)
+        self._execution_lock_root = self.runtime_root / "execution-locks"
+        self._execution_lock_root.mkdir(parents=True, exist_ok=True)
         self.exporter = exporter
         self.harness = harness
         formal_dependencies = (factor_research, strategy_compiler, trial_ledger)
@@ -241,6 +255,9 @@ class QuantResearchService:
         self._executor.submit(operation, *args)
 
     def _invoke(self, state: QuantResearchState, run_id: str) -> None:
+        self._execute_with_lease(run_id, self._invoke_owned, state, run_id)
+
+    def _invoke_owned(self, state: QuantResearchState, run_id: str) -> None:
         try:
             self._graph.invoke(state, config=self._config(run_id))
         except Exception:
@@ -249,16 +266,37 @@ class QuantResearchService:
     def approve(self, run_id: str, *, approved: bool = True, note: str | None = None) -> None:
         if type(approved) is not bool:
             raise ValueError("approval must be boolean")
-        run = self.get(run_id)
-        if run is None:
-            raise KeyError(run_id)
-        if run["state"] != "awaiting_approval":
-            raise ValueError("run is not awaiting approval")
         safe_note = None
         if note is not None:
             if type(note) is not str or not note.strip() or len(note.strip()) > 500:
                 raise ValueError("approval note is invalid")
             safe_note = note.strip()
+        dispatch = False
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                row = session.get(QuantResearchRunORM, run_id)
+                if row is None:
+                    raise KeyError(run_id)
+                if row.state == "awaiting_approval":
+                    row.state = "queued"
+                    row.current_node = "approval_resume"
+                    row.updated_at = datetime.now(UTC)
+                    dispatch = True
+                elif row.state not in {"queued", "running"}:
+                    raise ValueError("run is not awaiting approval")
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+        if not dispatch:
+            return
         self._append_timeline(
             run_id,
             4,
@@ -271,25 +309,133 @@ class QuantResearchService:
         self._dispatch(self._resume_approval, run_id, approved)
 
     def _resume_approval(self, run_id: str, approved: bool) -> None:
+        self._execute_with_lease(run_id, self._resume_approval_owned, run_id, approved)
+
+    def _resume_approval_owned(self, run_id: str, approved: bool) -> None:
         try:
             self._graph.invoke(Command(resume=approved), config=self._config(run_id))
         except Exception:
             self._fail(run_id)
 
-    def resume(self, run_id: str) -> None:
-        run = self.get(run_id)
-        if run is None:
-            raise KeyError(run_id)
-        if run["state"] != "paused":
-            raise ValueError("run is not paused")
-        self._update(run_id, state="queued", current_node="resume")
-        self._dispatch(self._resume_from_checkpoint, run_id)
+    def resume(self, run_id: str) -> str:
+        dispatch = False
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                row = session.get(QuantResearchRunORM, run_id)
+                if row is None:
+                    raise KeyError(run_id)
+                if row.state == "paused":
+                    row.state = "queued"
+                    row.current_node = "resume"
+                    row.updated_at = datetime.now(UTC)
+                    dispatch = True
+                elif row.state not in {"queued", "running"}:
+                    raise ValueError("run is not paused")
+                session.flush()
+                state = row.state
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+        if dispatch:
+            self._dispatch(self._resume_from_checkpoint, run_id)
+        return state
 
     def _resume_from_checkpoint(self, run_id: str) -> None:
+        self._execute_with_lease(run_id, self._resume_from_checkpoint_owned, run_id)
+
+    def _resume_from_checkpoint_owned(self, run_id: str) -> None:
         try:
             self._graph.invoke(None, config=self._config(run_id))
         except Exception:
             self._fail(run_id)
+
+    def _execute_with_lease(self, run_id: str, operation, *args: object) -> bool:  # type: ignore[no-untyped-def]
+        if (
+            type(run_id) is not str
+            or not run_id
+            or len(run_id) > 64
+            or any(
+                character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+                for character in run_id
+            )
+        ):
+            raise ValueError("invalid quantitative research run identity")
+        lock_path = self._execution_lock_root / f"{run_id}.lock"
+        descriptor = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            metadata = os.fstat(descriptor)
+            if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                raise RuntimeError("quantitative research execution lock is invalid")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            owner_id = uuid4().hex
+            engine = self.database.engine
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                session = Session(bind=connection, expire_on_commit=False)
+                try:
+                    row = session.get(QuantResearchRunORM, run_id)
+                    if row is None:
+                        raise KeyError(run_id)
+                    if row.state in {*TERMINAL_STATES, "cancel_requested", "paused"}:
+                        connection.exec_driver_sql("COMMIT")
+                        return False
+                    row.execution_fence += 1
+                    row.execution_owner_id = owner_id
+                    row.updated_at = datetime.now(UTC)
+                    session.flush()
+                    authority = ResearchExecutionAuthority(run_id, owner_id, row.execution_fence)
+                    connection.exec_driver_sql("COMMIT")
+                except BaseException:
+                    if connection.in_transaction():
+                        connection.exec_driver_sql("ROLLBACK")
+                    raise
+                finally:
+                    session.close()
+            token = bind_execution_authority(authority)
+            try:
+                operation(*args)
+            finally:
+                reset_execution_authority(token)
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                    connection.exec_driver_sql("BEGIN IMMEDIATE")
+                    session = Session(bind=connection, expire_on_commit=False)
+                    try:
+                        row = session.get(QuantResearchRunORM, run_id)
+                        if (
+                            row is not None
+                            and row.execution_owner_id == authority.owner_id
+                            and row.execution_fence == authority.fence
+                        ):
+                            row.execution_owner_id = None
+                            row.updated_at = datetime.now(UTC)
+                            session.flush()
+                        connection.exec_driver_sql("COMMIT")
+                    except BaseException:
+                        if connection.in_transaction():
+                            connection.exec_driver_sql("ROLLBACK")
+                        raise
+                    finally:
+                        session.close()
+            return True
+        finally:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_UN)
+            finally:
+                os.close(descriptor)
 
     def cancel(self, run_id: str) -> None:
         transitioned = False
@@ -313,6 +459,7 @@ class QuantResearchService:
                 row.completed_rounds = offset
                 row.state = "cancelled"
                 row.current_node = "cancelled"
+                row.execution_owner_id = None
                 row.stop_reason = "Cancelled by user"
                 row.updated_at = datetime.now(UTC)
                 session.flush()
@@ -488,7 +635,21 @@ class QuantResearchService:
             manifest=state["context_manifest"],
             agent_relative_path=state["agent_context_relative_path"],
             agent_manifest=state["agent_context_manifest"],
+            execution_owner_id=None,
+            execution_fence=None,
         )
+        authority = current_execution_authority(run_id)
+        if authority is not None:
+            context = ResearchContextArtifact(
+                id=context.id,
+                checksum=context.checksum,
+                relative_path=context.relative_path,
+                manifest=context.manifest,
+                agent_relative_path=context.agent_relative_path,
+                agent_manifest=context.agent_manifest,
+                execution_owner_id=authority.owner_id,
+                execution_fence=authority.fence,
+            )
         self._append_timeline(
             run_id,
             5,
@@ -774,6 +935,7 @@ class QuantResearchService:
             row = session.get(QuantResearchRunORM, run_id)
             if row is None or row.state in {*TERMINAL_STATES, "cancel_requested"}:
                 raise RuntimeError("quantitative research run is not active")
+            assert_execution_authority(row)
 
     def _fail(self, run_id: str) -> None:
         run = self.get(run_id)
@@ -831,6 +993,7 @@ class QuantResearchService:
                 raise KeyError(run_id)
             if only_if_active and row.state in {*TERMINAL_STATES, "cancel_requested"}:
                 raise RuntimeError("quantitative research run is not active")
+            assert_execution_authority(row)
             for key, value in values.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now(UTC)
@@ -846,6 +1009,7 @@ class QuantResearchService:
                 raise KeyError(run_id)
             if row.state in {*TERMINAL_STATES, "cancel_requested"}:
                 raise RuntimeError("quantitative research run is not active")
+            assert_execution_authority(row)
             try:
                 current_index = _FORMAL_STATES.index(row.formal_state)
             except ValueError:
@@ -866,6 +1030,11 @@ class QuantResearchService:
     ) -> None:
         try:
             with self.database.session_factory.begin() as session:
+                run = session.get(QuantResearchRunORM, run_id)
+                if run is None:
+                    raise KeyError(run_id)
+                if current_execution_authority(run_id) is not None:
+                    assert_execution_authority(run)
                 session.add(
                     QuantResearchTimelineORM(
                         id=f"{run_id}-{sequence:04d}",

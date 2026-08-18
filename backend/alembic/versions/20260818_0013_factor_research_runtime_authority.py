@@ -9,8 +9,12 @@ from sqlalchemy import CheckConstraint, UniqueConstraint
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from alembic import op
-from us_stock_quant.infrastructure.factor_research_schema_v0011 import V0011_METADATA
-from us_stock_quant.infrastructure.orm import Base
+from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
+    V0013_METADATA,
+)
+from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
+    assert_current_factor_research_runtime_schema_v0013 as _assert_current_schema,
+)
 
 revision = "20260818_0013"
 down_revision = "20260818_0012"
@@ -24,6 +28,7 @@ _IMMUTABLE_TABLES = (
     "agent_trial_attempt_completions",
     "autoquant_continuations",
     "autoquant_continuation_sessions",
+    "autoquant_workspace_publications",
     "factor_development_evaluations",
     "factor_candidate_locks",
     "factor_candidate_lock_completions",
@@ -39,6 +44,8 @@ _RUN_COLUMNS = (
     "completed_rounds",
     "runtime_round_offset",
     "formal_state",
+    "execution_owner_id",
+    "execution_fence",
     "context_id",
     "campaign_id",
     "stop_reason",
@@ -110,6 +117,12 @@ _ACTIVE_RUN_INSERT_TRIGGERS = {
         "factor_candidate_locks",
         "NOT EXISTS (SELECT 1 FROM quant_research_runs r "
         "WHERE r.id = NEW.run_id AND r.state = 'running')",
+    ),
+    "trg_autoquant_workspace_publications_require_running": (
+        "autoquant_workspace_publications",
+        "NOT EXISTS (SELECT 1 FROM autoquant_continuations c "
+        "JOIN quant_research_runs r ON r.id = c.run_id "
+        "WHERE c.id = NEW.continuation_id AND r.state = 'running')",
     ),
     "trg_factor_candidate_completions_require_running": (
         "factor_candidate_lock_completions",
@@ -350,9 +363,7 @@ def _expected_active_trigger_sql(name: str, table: str, predicate: str) -> str:
 
 
 def _expected_table(name: str) -> sa.Table:
-    if name in {"factor_versions", "factor_evaluations", "strategy_versions"}:
-        return V0011_METADATA.tables[name]
-    return Base.metadata.tables[name]
+    return V0013_METADATA.tables[name]
 
 
 def _allowed_table_ddl(name: str, expected_sql: object) -> set[tuple[str, ...]]:
@@ -371,7 +382,7 @@ def _allowed_table_ddl(name: str, expected_sql: object) -> set[tuple[str, ...]]:
     return allowed
 
 
-def _assert_current_schema(
+def _unused_local_assert_current_schema(
     bind: sa.engine.Connection,
     *,
     require_active_triggers: bool = True,
@@ -474,6 +485,10 @@ def upgrade() -> None:
         batch.add_column(
             sa.Column("formal_state", sa.String(32), nullable=False, server_default="pending")
         )
+        batch.add_column(sa.Column("execution_owner_id", sa.String(64), nullable=True))
+        batch.add_column(
+            sa.Column("execution_fence", sa.Integer(), nullable=False, server_default="0")
+        )
         batch.create_check_constraint(
             "ck_quant_research_run_state",
             "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
@@ -488,6 +503,10 @@ def upgrade() -> None:
             "formal_state IN ('pending', 'agent_running', 'agent_completed', 'formalizing', "
             "'candidate_completed', 'strategy_compiled', 'completed')",
         )
+        batch.create_check_constraint(
+            "ck_quant_research_run_execution_fence",
+            "execution_fence >= 0",
+        )
         batch.create_foreign_key(
             "fk_quant_research_run_formal_strategy",
             "strategy_versions",
@@ -498,6 +517,7 @@ def upgrade() -> None:
     with op.batch_alter_table("quant_research_runs", recreate="always") as batch:
         batch.alter_column("runtime_round_offset", server_default=None)
         batch.alter_column("formal_state", server_default=None)
+        batch.alter_column("execution_fence", server_default=None)
     with op.batch_alter_table(
         "runs", recreate="always", partial_reordering=(_RUNS_COLUMNS,)
     ) as batch:
@@ -511,11 +531,13 @@ def upgrade() -> None:
         sa.Column("failure_checksum", sa.String(64), nullable=False),
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
-            "terminal_state = 'cancelled'",
+            "terminal_state IN ('cancelled', 'failed')",
             name="ck_factor_judge_failure_terminal_state",
         ),
         sa.CheckConstraint(
-            "safe_error_code = 'run_cancelled'",
+            "safe_error_code IN ('run_cancelled', 'judge_panel_failed', "
+            "'judge_execution_failed', 'judge_artifact_failed', "
+            "'judge_serialization_failed')",
             name="ck_factor_judge_failure_safe_error",
         ),
         sa.UniqueConstraint("failure_checksum", name="uq_factor_judge_failure_checksum"),
@@ -578,6 +600,7 @@ def upgrade() -> None:
         sa.Column("round_offset", sa.Integer(), nullable=False),
         sa.Column("generation", sa.Integer(), nullable=False),
         sa.Column("workspace_relative", sa.String(512), nullable=False),
+        sa.Column("staging_relative", sa.String(512), nullable=False),
         sa.Column("boundary_checksum", sa.String(64), nullable=False),
         sa.Column("prepared_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint("round_offset >= 0", name="ck_autoquant_continuation_offset"),
@@ -606,6 +629,21 @@ def upgrade() -> None:
         ),
         sa.UniqueConstraint("session_id", name="uq_autoquant_continuation_session_id"),
         sa.UniqueConstraint("session_checksum", name="uq_autoquant_continuation_session_checksum"),
+    )
+    op.create_table(
+        "autoquant_workspace_publications",
+        sa.Column("continuation_id", sa.String(64), primary_key=True),
+        sa.Column("canonical_relative", sa.String(512), nullable=False),
+        sa.Column("staging_relative", sa.String(512), nullable=False),
+        sa.Column("tree_checksum", sa.String(64), nullable=False),
+        sa.Column("publication_checksum", sa.String(64), nullable=False),
+        sa.Column("published_at", sa.DateTime(timezone=True), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["continuation_id"], ["autoquant_continuations.id"], ondelete="RESTRICT"
+        ),
+        sa.UniqueConstraint(
+            "publication_checksum", name="uq_autoquant_workspace_publication_checksum"
+        ),
     )
     op.create_table(
         "factor_development_evaluations",
@@ -690,6 +728,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     for name in _ACTIVE_RUN_INSERT_TRIGGERS:
         op.execute(sa.text(f"DROP TRIGGER IF EXISTS {name}"))
+    op.drop_table("autoquant_workspace_publications")
     op.drop_table("autoquant_continuation_sessions")
     op.drop_table("autoquant_continuations")
     op.drop_table("factor_candidate_lock_completions")
@@ -707,6 +746,9 @@ def downgrade() -> None:
         batch.drop_constraint("ck_quant_research_run_formal_state", type_="check")
         batch.drop_constraint("ck_quant_research_run_runtime_offset", type_="check")
         batch.drop_constraint("ck_quant_research_run_state", type_="check")
+        batch.drop_constraint("ck_quant_research_run_execution_fence", type_="check")
+        batch.drop_column("execution_fence")
+        batch.drop_column("execution_owner_id")
         batch.drop_column("formal_strategy_version_id")
         batch.drop_column("formal_evaluation_ids_json")
         batch.drop_column("formal_factor_version_ids_json")

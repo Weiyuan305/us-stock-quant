@@ -21,6 +21,7 @@ from us_stock_quant.application.quant_research_adapters import (
     NorthstarResearchContextExporter,
 )
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     NewsAiAnalysisORM,
@@ -85,6 +86,15 @@ class Data:
                 frame.loc[frame["ticker"] == "SPY", ["session", "adjusted_close"]]
                 .rename(columns={"adjusted_close": "value"})
                 .assign(series="SPY")
+            )
+        if kind == "universe_history":
+            return membership_frame(
+                {
+                    date(2018, 1, 1): {"AAPL", "AMD", "COST", "MSFT", "NVDA"},
+                },
+                source="test-history",
+                version="test-v1",
+                checksum="a" * 64,
             )
         raise AssertionError(kind)
 
@@ -281,6 +291,102 @@ def test_agent_context_bytes_do_not_change_when_holdout_derived_strategy_status_
         encoded.append((root / "runs" / run_id / "context" / "agent-context.json").read_bytes())
 
     assert encoded[0] == encoded[1]
+
+
+def test_autoquant_development_inputs_use_exact_historical_membership_not_current_or_holdout(
+    tmp_path: Path,
+) -> None:
+    sessions = tuple(
+        item.date()
+        for item in xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")
+    )
+    first_holdout = sessions[-252]
+
+    class HistoricalData(Data):
+        def __init__(self, *, development_members: set[str]) -> None:
+            self.development_members = development_members
+
+        def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+            if kind == "universe_history":
+                return membership_frame(
+                    {
+                        sessions[0]: self.development_members,
+                        first_holdout: {"AAPL", "AMD", "COST", "MSFT", "NVDA", "TSLA"},
+                    },
+                    source="test-history",
+                    version="test-v1",
+                    checksum="b" * 64,
+                )
+            frame = super().read_frame(kind, mode)
+            if kind == "bars":
+                tsla = frame.loc[frame["ticker"].eq("NVDA")].copy()
+                tsla["ticker"] = "TSLA"
+                return pd.concat([frame, tsla], ignore_index=True)
+            return frame
+
+    class CurrentScreening(Screenings):
+        def __init__(self, tickers: tuple[str, ...]) -> None:
+            self.tickers = tickers
+
+        def latest(self, mode: DataMode) -> dict[str, object]:
+            raise AssertionError(
+                f"development export must not read current screening: {self.tickers!r}"
+            )
+
+    def exported(
+        name: str,
+        *,
+        data: HistoricalData,
+        screening: CurrentScreening,
+    ) -> dict[str, bytes]:
+        root = tmp_path / name
+        exporter = NorthstarResearchContextExporter(
+            root,
+            data=data,  # type: ignore[arg-type]
+            research=Research(),  # type: ignore[arg-type]
+            screenings=screening,  # type: ignore[arg-type]
+            portfolios=Portfolios(),  # type: ignore[arg-type]
+        )
+        exporter.freeze(
+            "quant-run-membership",
+            question="Use exact point-in-time development membership.",
+            include_trading_reports=False,
+        )
+        authority = root / "authorities" / "quant-run-membership" / "context"
+        return {
+            "agent": (
+                root / "runs" / "quant-run-membership" / "context" / "agent-context.json"
+            ).read_bytes(),
+            "dataset": (authority / "dataset-package.json").read_bytes(),
+            "request": (authority / "research-request.json").read_bytes(),
+            "membership": (authority / "development-membership.json").read_bytes(),
+            **{
+                f"ohlcv/{path.name}": path.read_bytes()
+                for path in sorted((authority / "ohlcv").iterdir())
+            },
+        }
+
+    historical = HistoricalData(development_members={"AAPL", "AMD", "COST", "MSFT", "NVDA"})
+    first = exported(
+        "first",
+        data=historical,
+        screening=CurrentScreening(("AAPL", "AMD", "COST", "MSFT", "NVDA")),
+    )
+    changed_current = exported(
+        "changed-current",
+        data=historical,
+        screening=CurrentScreening(("AAPL", "AMD", "MSFT", "NVDA", "TSLA")),
+    )
+    assert first == changed_current
+    assert "TSLA" not in json.loads(first["membership"])["asset_union"]
+
+    changed_development = exported(
+        "changed-development",
+        data=HistoricalData(development_members={"AAPL", "AMD", "COST", "MSFT", "NVDA", "TSLA"}),
+        screening=CurrentScreening(("AAPL", "AMD", "COST", "MSFT", "NVDA")),
+    )
+    assert first != changed_development
+    assert "TSLA" in json.loads(changed_development["membership"])["asset_union"]
 
 
 def test_trading_report_signature_mismatch_fails_instead_of_silent_omission(
@@ -596,6 +702,7 @@ def test_context_export_pins_all_snapshot_reads_under_live_refresh_lock(tmp_path
         ("manifest", "snapshot-a"),
         ("bars", "snapshot-a"),
         ("market", "snapshot-a"),
+        ("universe_history", "snapshot-a"),
     ]
 
 
@@ -634,6 +741,28 @@ class Completed:
     returncode: int = 0
 
 
+def materialize_autoquant_initialization(command: list[str]) -> bool:
+    """Model the pinned CLI's durable workspace side effects in harness tests."""
+    operation = command[3]
+    if operation not in {"workspace", "project"}:
+        return False
+    target = Path(command[5])
+    if operation == "workspace":
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "projects").mkdir(exist_ok=True)
+        (target / "autoquant-workspace.json").write_text(
+            json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+        )
+    else:
+        project = target / "projects" / "northstar"
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "autoquant.json").write_text(json.dumps({"schemaVersion": 1, "id": "northstar"}))
+        (project / "intake.json").write_text(
+            json.dumps({"schemaVersion": 1, "projectId": "northstar"})
+        )
+    return True
+
+
 def test_autoquant_harness_uses_same_interpreter_and_parses_fixed_judge_evidence(
     tmp_path: Path,
 ) -> None:
@@ -649,6 +778,8 @@ def test_autoquant_harness_uses_same_interpreter_and_parses_fixed_judge_evidence
 
     def runner(command, **kwargs):  # type: ignore[no-untyped-def]
         calls.append({"command": command, **kwargs})
+        if materialize_autoquant_initialization(command):
+            return Completed(json.dumps({"data": {"id": "ok"}}))
         if "session" in command and "start" in command:
             return Completed(json.dumps({"data": {"session": {"id": "session-1"}}}))
         if "research" in command and "run" in command:
@@ -790,6 +921,8 @@ def test_autoquant_harness_roundtrips_exact_durable_proposal_from_legacy_envelop
 
     def runner(command, **kwargs):  # type: ignore[no-untyped-def]
         calls.append(command)
+        if materialize_autoquant_initialization(command):
+            return Completed(json.dumps({"data": {"id": "ok"}}))
         if "session" in command and "start" in command:
             return Completed(json.dumps({"data": {"session": {"id": "session-1"}}}))
         if "research" in command and "run" in command:
@@ -934,6 +1067,8 @@ def test_autoquant_restart_uses_absolute_round_offset_and_replays_completed_pref
 
     def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(command)
+        if materialize_autoquant_initialization(command):
+            return Completed(json.dumps({"data": {"id": "ok"}}))
         if "session" in command and "start" in command:
             return Completed(json.dumps({"data": {"session": {"id": "session-2"}}}))
         if "research" in command and "run" in command:
@@ -1272,14 +1407,15 @@ def test_autoquant_restart_resumes_exact_db_boundary_without_reinitializing_none
         stage = operation if operation != "project" else action
         if crashed:
             retry_calls.append(stage)
+        target = Path(command[5]) if operation in {"workspace", "project", "session"} else workspace
         if operation == "workspace":
-            workspace.mkdir(parents=True, exist_ok=True)
-            (workspace / "projects").mkdir(exist_ok=True)
-            (workspace / "autoquant-workspace.json").write_text(
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "projects").mkdir(exist_ok=True)
+            (target / "autoquant-workspace.json").write_text(
                 json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
             )
         elif operation == "project":
-            project = workspace / "projects" / "northstar"
+            project = target / "projects" / "northstar"
             (project / "sessions").mkdir(parents=True, exist_ok=True)
             (project / "autoquant.json").write_text(
                 json.dumps({"schemaVersion": 1, "id": "northstar"})
@@ -1288,7 +1424,7 @@ def test_autoquant_restart_resumes_exact_db_boundary_without_reinitializing_none
                 json.dumps({"schemaVersion": 1, "projectId": "northstar"})
             )
         elif operation == "session":
-            session_root = workspace / "projects" / "northstar" / "sessions" / "session-1"
+            session_root = target / "projects" / "northstar" / "sessions" / "session-1"
             session_root.mkdir(parents=True, exist_ok=True)
             (session_root / "session.json").write_text(
                 json.dumps({"schemaVersion": 1, "id": "session-1"})
@@ -1359,15 +1495,179 @@ def test_autoquant_restart_resumes_exact_db_boundary_without_reinitializing_none
         )
 
         assert result.rounds_completed == 0
-        assert "workspace" not in retry_calls
-        if crash_after in {"intake", "session"}:
-            assert "intake" not in retry_calls
-        if crash_after == "session":
-            assert "session" not in retry_calls
+        if crash_after in {"workspace", "intake"}:
+            assert retry_calls[:2] == ["workspace", "intake"]
+        else:
+            assert retry_calls[0] == "research"
         assert retry_calls[-1] == "research"
         rebuilt_cache = json.loads(cache_files[0].read_text())
         assert rebuilt_cache["schema_version"] == 2
         assert rebuilt_cache["session_id"] == "session-1"
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("crash_point", ["mkdir", "projects", "manifest"])
+def test_workspace_initialization_crash_never_publishes_partial_canonical_tree(
+    tmp_path: Path,
+    crash_point: str,
+) -> None:
+    class InjectedCrash(RuntimeError):
+        pass
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    agent_root = runtime_root / "runs" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    agent_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (authority_root / name).write_text("{}\n")
+    (agent_root / "agent-context.json").write_text("{}\n")
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Publish only a complete AutoQuant workspace.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    canonical = authority_root.parent / "autoquant-workspace"
+    crashed = False
+    init_targets: list[Path] = []
+
+    def complete_workspace(target: Path) -> None:
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "projects").mkdir(exist_ok=True)
+        (target / "autoquant-workspace.json").write_text(
+            json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+        )
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal crashed
+        operation = command[3]
+        if operation == "workspace":
+            target = Path(command[5])
+            init_targets.append(target)
+            if not crashed:
+                crashed = True
+                target.mkdir(parents=True)
+                if crash_point in {"projects", "manifest"}:
+                    (target / "projects").mkdir()
+                if crash_point == "manifest":
+                    (target / "autoquant-workspace.json").write_text("{}")
+                raise InjectedCrash
+            assert not target.exists(), "owned partial staging must be removed before rebuild"
+            complete_workspace(target)
+        elif operation == "project":
+            target = Path(command[5])
+            project = target / "projects" / "northstar"
+            (project / "sessions").mkdir(parents=True)
+            (project / "autoquant.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "northstar"})
+            )
+            (project / "intake.json").write_text(
+                json.dumps({"schemaVersion": 1, "projectId": "northstar"})
+            )
+        elif operation == "session":
+            target = Path(command[5])
+            session_root = target / "projects" / "northstar" / "sessions" / "session-1"
+            session_root.mkdir(parents=True)
+            (session_root / "session.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "session-1"})
+            )
+            return Completed(json.dumps({"data": {"session": {"id": "session-1"}}}))
+        elif operation == "research":
+            return Completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "result": {
+                                "id": "campaign-recovered",
+                                "status": "stopped",
+                                "reason": "Recovered staged workspace",
+                                "turnsCompleted": 0,
+                                "experiments": [],
+                                "verdicts": {"KEEP": 0, "REVERT": 0, "CRASH": 0},
+                            }
+                        }
+                    }
+                )
+            )
+        return Completed(json.dumps({"data": {"id": "ok"}}))
+
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        runner=runner,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    context = SimpleNamespace(
+        id="context-1",
+        checksum="a" * 64,
+        relative_path="authorities/quant-run-1/context/manifest.json",
+        manifest={"mode": "live"},
+        agent_relative_path="runs/quant-run-1/context/agent-context.json",
+    )
+    try:
+        with pytest.raises(InjectedCrash):
+            harness.run(
+                context,
+                question="Publish only a complete AutoQuant workspace.",
+                max_rounds=3,
+                run_id="quant-run-1",
+            )
+        assert not canonical.exists()
+        assert len(init_targets) == 1 and init_targets[0] != canonical
+
+        result = harness.run(
+            context,
+            question="Publish only a complete AutoQuant workspace.",
+            max_rounds=3,
+            run_id="quant-run-1",
+        )
+
+        assert result.rounds_completed == 0
+        assert canonical.is_dir()
+        assert not init_targets[-1].exists()
+        with database.engine.connect() as connection:
+            publication = connection.execute(
+                text(
+                    "SELECT continuation_id,canonical_relative,staging_relative "
+                    "FROM autoquant_workspace_publications"
+                )
+            ).one()
+            assert publication.canonical_relative == "autoquant-workspace"
+            assert publication.staging_relative != publication.canonical_relative
     finally:
         database.engine.dispose()
 

@@ -4,7 +4,12 @@ from pathlib import Path
 
 from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.schema import CreateIndex, CreateTable
 
+from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
+    RUNTIME_AUTHORITY_TABLES,
+    assert_current_factor_research_runtime_schema_v0013,
+)
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     assert_current_factor_research_orm_parity,
     bootstrap_factor_research_schema_v0011,
@@ -12,6 +17,57 @@ from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     prepare_absent_factor_research_schema_v0011,
 )
 from us_stock_quant.infrastructure.orm import Base
+
+_EMPTY_LEGACY_RUNTIME_TABLES = frozenset(RUNTIME_AUTHORITY_TABLES) - {
+    "autoquant_workspace_publications"
+}
+_EMPTY_LEGACY_RUNTIME_COLUMNS = {
+    table: frozenset(column.name for column in Base.metadata.tables[table].columns)
+    for table in _EMPTY_LEGACY_RUNTIME_TABLES
+}
+_EMPTY_LEGACY_RUNTIME_COLUMNS["autoquant_continuations"] -= {"staging_relative"}
+_EMPTY_LEGACY_QUANT_RUN_COLUMNS = frozenset(
+    {
+        "id",
+        "mode",
+        "question",
+        "max_rounds",
+        "include_trading_reports",
+        "state",
+        "current_node",
+        "completed_rounds",
+        "context_id",
+        "campaign_id",
+        "stop_reason",
+        "error_json",
+        "report_json",
+        "created_at",
+        "updated_at",
+    }
+)
+_EMPTY_LEGACY_RUN_COLUMNS = frozenset(
+    {
+        "id",
+        "kind",
+        "state",
+        "progress",
+        "result_id",
+        "error_json",
+        "created_at",
+        "updated_at",
+    }
+)
+_EMPTY_LEGACY_DROP_ORDER = (
+    "factor_candidate_lock_completions",
+    "factor_candidate_locks",
+    "factor_development_evaluations",
+    "autoquant_continuation_sessions",
+    "autoquant_continuations",
+    "agent_trial_attempt_completions",
+    "agent_trial_proposals",
+    "agent_trial_attempts",
+    "factor_judge_attempt_failures",
+)
 
 IMMUTABLE_TABLES = (
     "experiments",
@@ -43,6 +99,7 @@ IMMUTABLE_TABLES = (
     "agent_trial_attempt_completions",
     "autoquant_continuations",
     "autoquant_continuation_sessions",
+    "autoquant_workspace_publications",
     "factor_development_evaluations",
     "factor_candidate_locks",
     "factor_candidate_lock_completions",
@@ -81,6 +138,12 @@ _ACTIVE_RUN_INSERT_TRIGGERS = {
         "factor_candidate_locks",
         "NOT EXISTS (SELECT 1 FROM quant_research_runs r "
         "WHERE r.id = NEW.run_id AND r.state = 'running')",
+    ),
+    "trg_autoquant_workspace_publications_require_running": (
+        "autoquant_workspace_publications",
+        "NOT EXISTS (SELECT 1 FROM autoquant_continuations c "
+        "JOIN quant_research_runs r ON r.id = c.run_id "
+        "WHERE c.id = NEW.continuation_id AND r.state = 'running')",
     ),
     "trg_factor_candidate_completions_require_running": (
         "factor_candidate_lock_completions",
@@ -192,6 +255,124 @@ def _create_active_run_insert_triggers(connection: Connection) -> None:
                 """
             )
         )
+
+
+def _is_empty_legacy_runtime_bootstrap(
+    connection: Connection,
+    existing_tables: set[str],
+) -> bool:
+    runtime_tables = set(RUNTIME_AUTHORITY_TABLES).intersection(existing_tables)
+    if runtime_tables != set(_EMPTY_LEGACY_RUNTIME_TABLES):
+        return False
+    inspector = inspect(connection)
+    for table, expected in _EMPTY_LEGACY_RUNTIME_COLUMNS.items():
+        actual = frozenset(column["name"] for column in inspector.get_columns(table))
+        if actual != expected:
+            return False
+        if connection.exec_driver_sql(f'SELECT COUNT(*) FROM "{table}"').scalar_one() != 0:
+            return False
+    if (
+        frozenset(column["name"] for column in inspector.get_columns("quant_research_runs"))
+        != _EMPTY_LEGACY_QUANT_RUN_COLUMNS
+        or frozenset(column["name"] for column in inspector.get_columns("runs"))
+        != _EMPTY_LEGACY_RUN_COLUMNS
+    ):
+        return False
+    failure_sql = _normalize_schema_sql(
+        connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='factor_judge_attempt_failures'"
+        ).scalar_one()
+    )
+    continuation_sql = _normalize_schema_sql(
+        connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='autoquant_continuations'"
+        ).scalar_one()
+    )
+    return (
+        "terminal_state = 'cancelled'" in failure_sql
+        and "safe_error_code = 'run_cancelled'" in failure_sql
+        and "staging_relative" not in continuation_sql
+    )
+
+
+def _has_legacy_run_schema(connection: Connection) -> bool:
+    inspector = inspect(connection)
+    tables = set(inspector.get_table_names())
+    if not {"quant_research_runs", "runs"} <= tables:
+        return False
+    return (
+        frozenset(column["name"] for column in inspector.get_columns("quant_research_runs"))
+        == _EMPTY_LEGACY_QUANT_RUN_COLUMNS
+        and frozenset(column["name"] for column in inspector.get_columns("runs"))
+        == _EMPTY_LEGACY_RUN_COLUMNS
+    )
+
+
+def _rebuild_legacy_run_tables(connection: Connection) -> None:
+    connection.exec_driver_sql("PRAGMA legacy_alter_table=ON")
+    quant_table = Base.metadata.tables["quant_research_runs"]
+    quant_sql = str(CreateTable(quant_table).compile(dialect=connection.dialect))
+    quant_sql = quant_sql.replace(
+        "CREATE TABLE quant_research_runs",
+        "CREATE TABLE _quant_research_runs_v0013",
+        1,
+    )
+    connection.exec_driver_sql(quant_sql)
+    legacy_columns = ",".join(_EMPTY_LEGACY_QUANT_RUN_COLUMNS)
+    connection.exec_driver_sql(
+        "INSERT INTO _quant_research_runs_v0013 ("
+        f"{legacy_columns},formal_factor_version_ids_json,formal_evaluation_ids_json,"
+        "formal_strategy_version_id,runtime_round_offset,formal_state,execution_owner_id,"
+        "execution_fence) SELECT "
+        f"{legacy_columns},NULL,NULL,NULL,0,'pending',NULL,0 FROM quant_research_runs"
+    )
+    connection.exec_driver_sql("DROP TABLE quant_research_runs")
+    connection.exec_driver_sql(
+        "ALTER TABLE _quant_research_runs_v0013 RENAME TO quant_research_runs"
+    )
+    for index in quant_table.indexes:
+        connection.exec_driver_sql(str(CreateIndex(index).compile(dialect=connection.dialect)))
+
+    run_table = Base.metadata.tables["runs"]
+    run_sql = str(CreateTable(run_table).compile(dialect=connection.dialect))
+    run_sql = run_sql.replace("CREATE TABLE runs", "CREATE TABLE _runs_v0013", 1)
+    connection.exec_driver_sql(run_sql)
+    legacy_run_columns = ",".join(_EMPTY_LEGACY_RUN_COLUMNS)
+    connection.exec_driver_sql(
+        f"INSERT INTO _runs_v0013 ({legacy_run_columns},completed_at) "
+        f"SELECT {legacy_run_columns},NULL FROM runs"
+    )
+    connection.exec_driver_sql("DROP TABLE runs")
+    connection.exec_driver_sql("ALTER TABLE _runs_v0013 RENAME TO runs")
+    for index in run_table.indexes:
+        connection.exec_driver_sql(str(CreateIndex(index).compile(dialect=connection.dialect)))
+    connection.exec_driver_sql("PRAGMA legacy_alter_table=OFF")
+
+
+def _upgrade_legacy_runtime_bootstrap(
+    connection: Connection,
+    *,
+    drop_empty_runtime: bool,
+) -> None:
+    connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+    connection.exec_driver_sql("BEGIN IMMEDIATE")
+    try:
+        if drop_empty_runtime:
+            for trigger in _ACTIVE_RUN_INSERT_TRIGGERS:
+                connection.exec_driver_sql(f'DROP TRIGGER IF EXISTS "{trigger}"')
+            for table in _EMPTY_LEGACY_DROP_ORDER:
+                connection.exec_driver_sql(f'DROP TABLE "{table}"')
+        _rebuild_legacy_run_tables(connection)
+        connection.exec_driver_sql("COMMIT")
+    except BaseException:
+        if connection.in_transaction():
+            connection.exec_driver_sql("ROLLBACK")
+        raise
+    finally:
+        connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+    if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+        raise RuntimeError("empty legacy runtime bootstrap produced foreign key violations")
 
 
 def _unsupported_news_universe_schema(reason: str) -> RuntimeError:
@@ -534,11 +715,29 @@ class Database:
     def initialize(self) -> None:
         assert_current_factor_research_orm_parity(Base.metadata)
         with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            existing_tables = set(inspect(connection).get_table_names())
             factor_schema_state = factor_research_schema_state(connection)
             if factor_schema_state == "unseeded":
                 bootstrap_factor_research_schema_v0011(
                     connection,
                     allow_unseeded=False,
+                )
+            runtime_tables = set(RUNTIME_AUTHORITY_TABLES).intersection(existing_tables)
+            if runtime_tables:
+                if runtime_tables == set(RUNTIME_AUTHORITY_TABLES):
+                    assert_current_factor_research_runtime_schema_v0013(connection)
+                elif _is_empty_legacy_runtime_bootstrap(connection, existing_tables):
+                    _upgrade_legacy_runtime_bootstrap(
+                        connection,
+                        drop_empty_runtime=True,
+                    )
+                    existing_tables = set(inspect(connection).get_table_names())
+                else:
+                    raise RuntimeError("partial factor research runtime authority is unsupported")
+            elif _has_legacy_run_schema(connection):
+                _upgrade_legacy_runtime_bootstrap(
+                    connection,
+                    drop_empty_runtime=False,
                 )
             migrate_legacy_news_universe_state(connection)
             connection.execute(text("PRAGMA journal_mode=WAL"))
@@ -554,3 +753,5 @@ class Database:
         install_active_run_insert_triggers(self.engine)
         install_market_alert_triggers(self.engine)
         install_news_triggers(self.engine)
+        with self.engine.connect() as connection:
+            assert_current_factor_research_runtime_schema_v0013(connection)

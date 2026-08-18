@@ -10,6 +10,7 @@ from typing import Protocol
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from us_stock_quant.application.research_execution import assert_execution_authority
 from us_stock_quant.domain.research_protocol import (
     FactorRecipe,
     StrategyFactor,
@@ -193,6 +194,7 @@ class CandidateLockAuthorityValidator:
                 run = session.get(QuantResearchRunORM, run_id)
                 if run is None or run.mode != "live" or run.state != "running":
                     raise ValueError
+                assert_execution_authority(run)
                 context = (
                     None
                     if run.context_id is None
@@ -471,6 +473,7 @@ class _DatabaseStrategyCatalog:
                 )
                 if run is None or run.mode != "live" or run.state != "running":
                     raise ValueError("strategy creator must be an active LIVE research run")
+                assert_execution_authority(run)
                 existing = session.get(StrategyVersionORM, record.id)
                 if existing is None:
                     session.add(

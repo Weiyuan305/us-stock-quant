@@ -100,6 +100,10 @@ class QuantResearchRunORM(Base):
             "'formalizing', 'candidate_completed', 'strategy_compiled', 'completed')",
             name="ck_quant_research_run_formal_state",
         ),
+        CheckConstraint(
+            "execution_fence >= 0",
+            name="ck_quant_research_run_execution_fence",
+        ),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     mode: Mapped[str] = mapped_column(String(8), default="live", index=True)
@@ -111,6 +115,8 @@ class QuantResearchRunORM(Base):
     completed_rounds: Mapped[int] = mapped_column(Integer, default=0)
     runtime_round_offset: Mapped[int] = mapped_column(Integer, default=0)
     formal_state: Mapped[str] = mapped_column(String(32), default="pending")
+    execution_owner_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    execution_fence: Mapped[int] = mapped_column(Integer, default=0)
     context_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     campaign_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
     stop_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)
@@ -565,6 +571,7 @@ class AutoQuantContinuationORM(Base):
     round_offset: Mapped[int] = mapped_column(Integer)
     generation: Mapped[int] = mapped_column(Integer)
     workspace_relative: Mapped[str] = mapped_column(String(512))
+    staging_relative: Mapped[str] = mapped_column(String(512))
     boundary_checksum: Mapped[str] = mapped_column(String(64))
     prepared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -581,6 +588,23 @@ class AutoQuantContinuationSessionORM(Base):
     session_id: Mapped[str] = mapped_column(String(128))
     session_checksum: Mapped[str] = mapped_column(String(64))
     bound_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AutoQuantWorkspacePublicationORM(Base):
+    __tablename__ = "autoquant_workspace_publications"
+    __table_args__ = (
+        UniqueConstraint(
+            "publication_checksum", name="uq_autoquant_workspace_publication_checksum"
+        ),
+    )
+    continuation_id: Mapped[str] = mapped_column(
+        ForeignKey("autoquant_continuations.id", ondelete="RESTRICT"), primary_key=True
+    )
+    canonical_relative: Mapped[str] = mapped_column(String(512))
+    staging_relative: Mapped[str] = mapped_column(String(512))
+    tree_checksum: Mapped[str] = mapped_column(String(64))
+    publication_checksum: Mapped[str] = mapped_column(String(64))
+    published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class FactorDevelopmentEvaluationORM(Base):
@@ -721,11 +745,13 @@ class FactorJudgeAttemptFailureORM(Base):
     __tablename__ = "factor_judge_attempt_failures"
     __table_args__ = (
         CheckConstraint(
-            "terminal_state = 'cancelled'",
+            "terminal_state IN ('cancelled', 'failed')",
             name="ck_factor_judge_failure_terminal_state",
         ),
         CheckConstraint(
-            "safe_error_code = 'run_cancelled'",
+            "safe_error_code IN ('run_cancelled', 'judge_panel_failed', "
+            "'judge_execution_failed', 'judge_artifact_failed', "
+            "'judge_serialization_failed')",
             name="ck_factor_judge_failure_safe_error",
         ),
         UniqueConstraint("failure_checksum", name="uq_factor_judge_failure_checksum"),

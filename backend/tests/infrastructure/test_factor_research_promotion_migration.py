@@ -491,8 +491,9 @@ def _seed_append_only_graph(connection: Connection) -> None:
         "INSERT INTO quant_research_runs "
         "(id,mode,question,max_rounds,include_trading_reports,state,current_node,completed_rounds,"
         "runtime_round_offset,formal_state,"
-        "context_id,campaign_id,stop_reason,error_json,report_json,created_at,updated_at) VALUES "
-        "('immutable-run','live','test',3,0,'running','formalizing',3,3,'formalizing',"
+        "execution_owner_id,execution_fence,context_id,campaign_id,stop_reason,error_json,"
+        "report_json,created_at,updated_at) VALUES "
+        "('immutable-run','live','test',3,0,'running','formalizing',3,3,'formalizing',NULL,0,"
         "'immutable-context',NULL,NULL,"
         "NULL,NULL,'2026-08-17','2026-08-17')"
     )
@@ -618,6 +619,7 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
     engine = _engine(path)
     runtime_tables = (
         "factor_judge_attempt_failures",
+        "autoquant_workspace_publications",
         "autoquant_continuation_sessions",
         "autoquant_continuations",
         "factor_candidate_lock_completions",
@@ -633,6 +635,7 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
             connection.exec_driver_sql(f'DROP TABLE "{table}"')
         operations = Operations(MigrationContext.configure(connection))
         with operations.batch_alter_table("quant_research_runs", recreate="always") as batch:
+            batch.drop_constraint("ck_quant_research_run_execution_fence", type_="check")
             batch.drop_constraint("ck_quant_research_run_formal_state", type_="check")
             batch.drop_constraint("ck_quant_research_run_runtime_offset", type_="check")
             batch.drop_constraint("ck_quant_research_run_state", type_="check")
@@ -641,6 +644,8 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
             batch.drop_column("formal_factor_version_ids_json")
             batch.drop_column("formal_state")
             batch.drop_column("runtime_round_offset")
+            batch.drop_column("execution_fence")
+            batch.drop_column("execution_owner_id")
             batch.create_check_constraint(
                 "ck_quant_research_run_state",
                 "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
@@ -682,6 +687,8 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
         "formal_strategy_version_id",
         "runtime_round_offset",
         "formal_state",
+        "execution_owner_id",
+        "execution_fence",
     } <= {item["name"] for item in inspector.get_columns("quant_research_runs")}
     assert "completed_at" in {item["name"] for item in inspector.get_columns("runs")}
     with engine.connect() as connection:
@@ -858,8 +865,9 @@ def test_0013_current_schema_shortcut_exact_audit_rejects_hidden_ddl_and_orphans
             connection.exec_driver_sql(
                 "INSERT INTO autoquant_continuations "
                 "(id,run_id,context_snapshot_id,round_offset,generation,workspace_relative,"
-                "boundary_checksum,prepared_at) VALUES "
+                "staging_relative,boundary_checksum,prepared_at) VALUES "
                 "('orphan-continuation','missing-run','missing-context',0,1,'workspace',"
+                "'.workspace.staging',"
                 "'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',"
                 "'2026-08-18')"
             )
@@ -2621,6 +2629,56 @@ def test_0013_runtime_authority_migration_and_runtime_bootstrap_are_in_exact_par
             assert migrated_schema == runtime_schema
     migrated.dispose()
     runtime.engine.dispose()
+
+
+@pytest.mark.parametrize("damage", ["missing_trigger", "extra_trigger", "foreign_key"])
+def test_production_startup_reuses_0013_exact_audit_and_fails_closed_unchanged(
+    tmp_path: Path,
+    damage: str,
+) -> None:
+    path = tmp_path / f"startup-audit-{damage}.sqlite3"
+    database = Database.from_path(path)
+    database.initialize()
+    with database.engine.connect() as connection:
+        if damage == "missing_trigger":
+            connection.exec_driver_sql("DROP TRIGGER trg_autoquant_continuations_update_immutable")
+        elif damage == "extra_trigger":
+            connection.exec_driver_sql(
+                "CREATE TRIGGER trg_autoquant_continuations_unapproved "
+                "BEFORE INSERT ON autoquant_continuations BEGIN SELECT 1; END"
+            )
+        else:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.exec_driver_sql(
+                "INSERT INTO autoquant_continuations "
+                "(id,run_id,context_snapshot_id,round_offset,generation,workspace_relative,"
+                "staging_relative,boundary_checksum,prepared_at) VALUES "
+                "('orphan','missing-run','missing-context',0,1,'workspace','staging',"
+                "'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',"
+                "'2026-08-18')"
+            )
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+        connection.commit()
+        before = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+    database.engine.dispose()
+
+    restarted = Database.from_path(path)
+    with pytest.raises(RuntimeError, match="current ORM parity|foreign key"):
+        restarted.initialize()
+    with restarted.engine.connect() as connection:
+        after = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+        assert after == before
+    restarted.engine.dispose()
 
 
 def test_precreated_schema_with_orphan_fails_before_seed_and_preserves_revision_and_user_data(
