@@ -104,6 +104,11 @@ class QuantResearchRunORM(Base):
     stop_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     report_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    formal_factor_version_ids_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    formal_evaluation_ids_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
+    formal_strategy_version_id: Mapped[str | None] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -479,6 +484,122 @@ class FactorEvaluationORM(Base):
     verdict: Mapped[str] = mapped_column(String(16), index=True)
     checksum: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class AgentTrialAttemptORM(Base):
+    __tablename__ = "agent_trial_attempts"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", name="uq_agent_trial_run_sequence"),
+        UniqueConstraint("context_snapshot_id", "sequence", name="uq_agent_trial_context_sequence"),
+        UniqueConstraint("reservation_checksum", name="uq_agent_trial_reservation_checksum"),
+        CheckConstraint("sequence >= 1", name="ck_agent_trial_sequence"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    reservation_checksum: Mapped[str] = mapped_column(String(64))
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AgentTrialProposalORM(Base):
+    __tablename__ = "agent_trial_proposals"
+    attempt_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"), primary_key=True
+    )
+    proposal_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    proposal_checksum: Mapped[str] = mapped_column(String(64))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AgentTrialAttemptCompletionORM(Base):
+    __tablename__ = "agent_trial_attempt_completions"
+    __table_args__ = (
+        UniqueConstraint("completion_checksum", name="uq_agent_trial_completion_checksum"),
+        CheckConstraint(
+            "verdict IN ('KEEP', 'REVERT', 'CRASH', 'INVALID', 'FAILED')",
+            name="ck_agent_trial_completion_verdict",
+        ),
+    )
+    attempt_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"), primary_key=True
+    )
+    verdict: Mapped[str] = mapped_column(String(16))
+    safe_error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    evaluation_checksum: Mapped[str] = mapped_column(String(64))
+    completion_checksum: Mapped[str] = mapped_column(String(64))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FactorDevelopmentEvaluationORM(Base):
+    __tablename__ = "factor_development_evaluations"
+    __table_args__ = (
+        UniqueConstraint(
+            "agent_attempt_id",
+            "factor_version_id",
+            name="uq_factor_development_attempt_factor",
+        ),
+        UniqueConstraint("checksum", name="uq_factor_development_checksum"),
+        CheckConstraint("protocol = 'development'", name="ck_factor_development_protocol"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    factor_version_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_versions.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), index=True
+    )
+    agent_attempt_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    protocol: Mapped[str] = mapped_column(String(16))
+    data_manifest_checksum: Mapped[str] = mapped_column(String(64))
+    metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class FactorCandidateLockORM(Base):
+    __tablename__ = "factor_candidate_locks"
+    __table_args__ = (
+        UniqueConstraint("run_id", name="uq_factor_candidate_lock_run"),
+        UniqueConstraint("lock_checksum", name="uq_factor_candidate_lock_checksum"),
+        CheckConstraint("generation >= 1", name="ck_factor_candidate_lock_generation"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    context_checksum: Mapped[str] = mapped_column(String(64))
+    generation: Mapped[int] = mapped_column(Integer)
+    proposal_checksum: Mapped[str] = mapped_column(String(64))
+    proposal_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    factor_version_ids_json: Mapped[list[str]] = mapped_column(JSON)
+    lock_checksum: Mapped[str] = mapped_column(String(64))
+    locked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FactorCandidateLockCompletionORM(Base):
+    __tablename__ = "factor_candidate_lock_completions"
+    __table_args__ = (
+        UniqueConstraint("completion_checksum", name="uq_factor_candidate_completion_checksum"),
+    )
+    lock_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_candidate_locks.id", ondelete="RESTRICT"), primary_key=True
+    )
+    evaluation_ids_json: Mapped[list[str]] = mapped_column(JSON)
+    completion_checksum: Mapped[str] = mapped_column(String(64))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class FactorJudgeAttemptORM(Base):

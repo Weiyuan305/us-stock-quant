@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,34 +13,72 @@ import httpx
 
 from us_stock_quant.application.strategy_compiler import decode_agent_proposal
 from us_stock_quant.domain.research_protocol import FactorSource, canonical_factor_id
+from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.research_artifacts import _reject_symlink_ancestors
 
 MAX_NORTHSTAR_CONTEXT_BYTES = 256 * 1024
-NORTHSTAR_CONTEXT_KEYS = (
-    "mode",
-    "snapshot_id",
-    "latest_session",
-    "strategy_id",
-    "strategy_status",
-    "strategy_evidence",
-    "factor_studies",
-    "portfolio",
-    "trading_reports",
-)
+_AGENT_CONTEXT_KEYS = {"schema_version", "mode", "strategy", "development", "trading_reports"}
+_STRATEGY_KEYS = {"id", "status"}
+_DEVELOPMENT_KEYS = {"sources", "coverage"}
+_COVERAGE_KEYS = {"median", "minimum_fold"}
+_TRADING_REPORT_KEYS = {"ticker", "analysis_date", "signal"}
+_AGENT_SOURCES = {"price_volume", "market", "sec", "news_ai"}
+_STRATEGY_STATES = {"blocked", "unvalidated", "research_only", "paper_ready"}
 
 
-def _without_holdout(value: object) -> object:
-    if isinstance(value, Mapping):
-        return {
-            key: sanitized
-            for key, item in value.items()
-            if type(key) is str
-            and "holdout" not in key.casefold()
-            and (sanitized := _without_holdout(item)) is not None
-        }
-    if isinstance(value, (tuple, list)):
-        return [sanitized for item in value if (sanitized := _without_holdout(item)) is not None]
-    if isinstance(value, str) and "holdout" in value.casefold():
-        return None
+def _bounded_ratio(value: object) -> bool:
+    return type(value) in {int, float} and not isinstance(value, bool) and 0 <= float(value) <= 1
+
+
+def validate_agent_context(value: object) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) != _AGENT_CONTEXT_KEYS:
+        raise ValueError("researcher_input_error")
+    strategy = value["strategy"]
+    development = value["development"]
+    reports = value["trading_reports"]
+    if (
+        value["schema_version"] != 1
+        or value["mode"] != "live"
+        or not isinstance(strategy, dict)
+        or set(strategy) != _STRATEGY_KEYS
+        or type(strategy["id"]) is not str
+        or not strategy["id"]
+        or len(strategy["id"]) > 64
+        or strategy["status"] not in _STRATEGY_STATES
+        or not isinstance(development, dict)
+        or set(development) != _DEVELOPMENT_KEYS
+    ):
+        raise ValueError("researcher_input_error")
+    sources = development["sources"]
+    coverage = development["coverage"]
+    if (
+        not isinstance(sources, list)
+        or not sources
+        or len(sources) > len(_AGENT_SOURCES)
+        or any(source not in _AGENT_SOURCES for source in sources)
+        or sources != sorted(set(sources))
+        or not isinstance(coverage, dict)
+        or set(coverage) != _COVERAGE_KEYS
+        or not _bounded_ratio(coverage["median"])
+        or not _bounded_ratio(coverage["minimum_fold"])
+        or not isinstance(reports, list)
+        or len(reports) > 20
+    ):
+        raise ValueError("researcher_input_error")
+    for report in reports:
+        if (
+            not isinstance(report, dict)
+            or set(report) != _TRADING_REPORT_KEYS
+            or type(report["ticker"]) is not str
+            or not report["ticker"]
+            or len(report["ticker"]) > 16
+            or type(report["analysis_date"]) is not str
+            or len(report["analysis_date"]) != 10
+            or type(report["signal"]) is not str
+            or not report["signal"].strip()
+            or len(report["signal"]) > 80
+        ):
+            raise ValueError("researcher_input_error")
     return value
 
 
@@ -98,32 +137,88 @@ def with_northstar_context(
 ) -> dict[str, Any]:
     if not isinstance(brief, dict) or "northstar_context" in brief:
         raise ValueError("researcher_input_error")
-    manifest_path = context_root.resolve() / "manifest.json"
     try:
-        if not manifest_path.is_file() or manifest_path.is_symlink():
-            raise ValueError("researcher_input_error")
-        raw = manifest_path.read_bytes()
-    except OSError:
+        _reject_symlink_ancestors(context_root)
+        root_metadata = os.lstat(context_root)
+        if stat.S_ISLNK(root_metadata.st_mode) or not stat.S_ISDIR(root_metadata.st_mode):
+            raise ValueError
+        manifest_path = Path(os.path.abspath(os.fspath(context_root))) / "agent-context.json"
+        _reject_symlink_ancestors(manifest_path)
+        metadata = os.lstat(manifest_path)
+        if (
+            stat.S_ISLNK(metadata.st_mode)
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_size > MAX_NORTHSTAR_CONTEXT_BYTES
+        ):
+            raise ValueError
+        descriptor = os.open(manifest_path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            raw = os.read(descriptor, MAX_NORTHSTAR_CONTEXT_BYTES + 1)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError):
         raise ValueError("researcher_input_error") from None
     if len(raw) > MAX_NORTHSTAR_CONTEXT_BYTES:
         raise ValueError("researcher_input_error")
     try:
-        manifest = json.loads(raw.decode("utf-8"))
+        context = validate_agent_context(json.loads(raw.decode("utf-8")))
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError("researcher_input_error") from None
-    if not isinstance(manifest, dict) or manifest.get("mode") != "live":
+    turn = brief.get("turn")
+    objective = brief.get("objective")
+    leader = brief.get("leader")
+    history = brief.get("campaignHistory")
+    budget = brief.get("budget")
+    if (
+        brief.get("schemaVersion") != 1
+        or type(turn) is not int
+        or turn < 1
+        or not isinstance(objective, dict)
+        or type(objective.get("metric")) is not str
+        or type(objective.get("direction")) is not str
+        or not isinstance(leader, dict)
+        or type(leader.get("value")) not in {int, float}
+        or isinstance(leader.get("value"), bool)
+        or not isinstance(history, list)
+        or not isinstance(budget, dict)
+        or type(budget.get("maxTurns")) is not int
+        or type(budget.get("remainingTurns")) is not int
+    ):
         raise ValueError("researcher_input_error")
-    context = {
-        key: _without_holdout(manifest[key])
-        for key in NORTHSTAR_CONTEXT_KEYS
-        if key in manifest and key != "trading_reports"
+    safe_history: list[dict[str, object]] = []
+    for item in history:
+        if (
+            not isinstance(item, dict)
+            or type(item.get("turn")) is not int
+            or type(item.get("hypothesis")) is not str
+            or type(item.get("expectedEffect")) is not str
+            or item.get("verdict") not in {"KEEP", "REVERT", "CRASH"}
+        ):
+            raise ValueError("researcher_input_error")
+        safe_history.append(
+            {
+                "turn": item["turn"],
+                "hypothesis": item["hypothesis"],
+                "expected_effect": item["expectedEffect"],
+                "verdict": item["verdict"],
+            }
+        )
+    return {
+        "schemaVersion": 1,
+        "turn": turn,
+        "objective": {
+            "metric": objective["metric"],
+            "direction": objective["direction"],
+        },
+        "leader": {"value": float(leader["value"])},
+        "campaign_history": safe_history,
+        "budget": {
+            "max_turns": budget["maxTurns"],
+            "remaining_turns": budget["remainingTurns"],
+        },
+        "northstar_context": context,
     }
-    context["trading_reports"] = (
-        _without_holdout(manifest.get("trading_reports", []))
-        if manifest.get("include_trading_reports") is True
-        else []
-    )
-    return {**brief, "northstar_context": context}
 
 
 def _model_payload(
@@ -226,10 +321,10 @@ def adapt_proposal_to_autoquant(
 
     try:
         proposal = decode_agent_proposal(value)
-        if len(proposal.factor_recipes) != 1:
-            raise ValueError
-        recipe = proposal.factor_recipes[0]
-        if recipe.source_dependencies != (FactorSource.PRICE_VOLUME,):
+        if any(
+            recipe.source_dependencies != (FactorSource.PRICE_VOLUME,)
+            for recipe in proposal.factor_recipes
+        ):
             raise ValueError
     except ValueError:
         raise ValueError("researcher_response_error") from None
@@ -239,25 +334,40 @@ def adapt_proposal_to_autoquant(
         raise ValueError("researcher_workspace_error")
     if candidate.parent.resolve() != root / "factors":
         raise ValueError("researcher_workspace_error")
-    serialized = json.dumps(
-        recipe.to_json()["expression"],
+    expressions = json.dumps(
+        [recipe.to_json()["expression"] for recipe in proposal.factor_recipes],
         allow_nan=False,
         ensure_ascii=True,
         separators=(",", ":"),
         sort_keys=True,
+    )
+    factor_ids = [canonical_factor_id(recipe) for recipe in proposal.factor_recipes]
+    weights = json.dumps(
+        [
+            proposal.factor_weights[factor_id] * recipe.expected_direction
+            for factor_id, recipe in zip(factor_ids, proposal.factor_recipes, strict=True)
+        ],
+        allow_nan=False,
+        ensure_ascii=True,
+        separators=(",", ":"),
     )
     source = (
         "from __future__ import annotations\n\n"
         "import json\n\n"
         "import pandas as pd\n\n"
         "from us_stock_quant.domain.factor_judge import evaluate_expression\n\n\n"
-        f"_EXPRESSION = json.loads({serialized!r})\n\n\n"
+        f"_EXPRESSIONS = json.loads({expressions!r})\n"
+        f"_WEIGHTS = json.loads({weights!r})\n\n\n"
         "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
         "    features = panel.rename(columns={'date': 'session', 'asset': 'ticker'}).copy()\n"
         "    features['session'] = pd.to_datetime(features['session']).dt.date\n"
         "    if 'adjusted_close' not in features:\n"
         "        features['adjusted_close'] = features['close']\n"
-        "    return evaluate_expression(_EXPRESSION, features)\n"
+        "    values = [\n"
+        "        evaluate_expression(expression, features).astype(float) * weight\n"
+        "        for expression, weight in zip(_EXPRESSIONS, _WEIGHTS, strict=True)\n"
+        "    ]\n"
+        "    return pd.concat(values, axis=1).sum(axis=1, min_count=len(values))\n"
     )
     temporary = candidate.with_name(f".{candidate.name}.tmp")
     if temporary.exists() or temporary.is_symlink():
@@ -268,11 +378,10 @@ def adapt_proposal_to_autoquant(
     finally:
         if temporary.exists():
             temporary.unlink()
-    factor_id = canonical_factor_id(recipe)
     return {
         "schema_version": 1,
         "action": "propose",
-        "strategy": factor_id,
+        "strategy": canonical_checksum(proposal.to_json()),
         "hypothesis": proposal.conclusion,
         "expected_effect": "Evaluate the validated AST on development-only evidence.",
     }

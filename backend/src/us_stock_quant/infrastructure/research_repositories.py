@@ -43,6 +43,9 @@ from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
 )
 from us_stock_quant.infrastructure.orm import (
     ActiveStrategyORM,
+    AgentTrialAttemptCompletionORM,
+    AgentTrialAttemptORM,
+    AgentTrialProposalORM,
     BacktestORM,
     BacktestRejectionORM,
     BacktestScenarioORM,
@@ -180,6 +183,14 @@ class _JudgeAttemptAuthority:
     snapshot_checksum: str
     initial_registry_checksum: str
     context_registry_checksum: str
+
+
+@dataclass(frozen=True, slots=True)
+class _AgentTrialEvidence:
+    id: str
+    sequence: int
+    evaluation_checksum: str
+    completion_checksum: str
 
 
 def _nonblank(value: str, field: str, maximum: int | None = None) -> str:
@@ -1451,15 +1462,124 @@ class FactorRepository:
         return RepositoryJudgeEvidenceProvider(self)
 
     @staticmethod
+    def _agent_trial_id(run_id: str, context_snapshot_id: str, sequence: int) -> str:
+        return canonical_checksum(
+            {
+                "authority": "northstar-agent-trial-v1",
+                "run_id": run_id,
+                "context_snapshot_id": context_snapshot_id,
+                "sequence": sequence,
+            }
+        )
+
+    @classmethod
+    def _agent_trials(
+        cls, session: Session, context_snapshot_id: str
+    ) -> tuple[_AgentTrialEvidence, ...]:
+        attempts = session.scalars(
+            select(AgentTrialAttemptORM)
+            .where(AgentTrialAttemptORM.context_snapshot_id == context_snapshot_id)
+            .order_by(AgentTrialAttemptORM.sequence)
+        ).all()
+        result: list[_AgentTrialEvidence] = []
+        for expected_sequence, attempt in enumerate(attempts, start=1):
+            proposal = session.get(AgentTrialProposalORM, attempt.id)
+            completion = session.get(AgentTrialAttemptCompletionORM, attempt.id)
+            reservation_payload = {
+                "authority": "northstar-agent-trial-v1",
+                "attempt_id": attempt.id,
+                "run_id": attempt.run_id,
+                "context_snapshot_id": attempt.context_snapshot_id,
+                "sequence": attempt.sequence,
+            }
+            if (
+                attempt.sequence != expected_sequence
+                or attempt.id
+                != cls._agent_trial_id(
+                    attempt.run_id, attempt.context_snapshot_id, attempt.sequence
+                )
+                or attempt.reservation_checksum != canonical_checksum(reservation_payload)
+                or completion is None
+            ):
+                raise ValueError("persisted Agent trial authority is incomplete")
+            proposal_checksum = None
+            if proposal is not None:
+                proposal_checksum = canonical_checksum(proposal.proposal_json)
+                if proposal.proposal_checksum != proposal_checksum:
+                    raise ValueError("persisted Agent trial proposal is invalid")
+            if (
+                completion.verdict not in {"KEEP", "REVERT", "CRASH", "FAILED", "INVALID"}
+                or (completion.verdict in {"KEEP", "REVERT", "CRASH"})
+                != (completion.safe_error_code is None)
+                or (completion.verdict in {"KEEP", "REVERT", "CRASH"} and proposal is None)
+            ):
+                raise ValueError("persisted Agent trial completion is invalid")
+            evaluation_checksum = canonical_checksum(
+                {
+                    "attempt_id": attempt.id,
+                    "proposal_checksum": proposal_checksum,
+                    "verdict": completion.verdict,
+                    "safe_error_code": completion.safe_error_code,
+                }
+            )
+            completion_checksum = canonical_checksum(
+                {
+                    "authority": "northstar-agent-trial-completion-v1",
+                    "attempt_id": attempt.id,
+                    "reservation_checksum": attempt.reservation_checksum,
+                    "sequence": attempt.sequence,
+                    "proposal_checksum": proposal_checksum,
+                    "verdict": completion.verdict,
+                    "safe_error_code": completion.safe_error_code,
+                    "evaluation_checksum": evaluation_checksum,
+                }
+            )
+            if (
+                completion.evaluation_checksum != evaluation_checksum
+                or completion.completion_checksum != completion_checksum
+            ):
+                raise ValueError("persisted Agent trial completion checksum is invalid")
+            result.append(
+                _AgentTrialEvidence(
+                    attempt.id,
+                    attempt.sequence,
+                    evaluation_checksum,
+                    completion_checksum,
+                )
+            )
+        return tuple(result)
+
+    @classmethod
+    def _initial_factor_attempt_parent(
+        cls,
+        session: Session,
+        context_snapshot_id: str,
+        context_checksum: str,
+    ) -> str:
+        agent_trials = cls._agent_trials(session, context_snapshot_id)
+        if not agent_trials:
+            return cls._initial_authority_lineage(context_snapshot_id, context_checksum)
+        return canonical_checksum(
+            {
+                "authority": "factor-judge-agent-trial-lineage-v1",
+                "context_snapshot_id": context_snapshot_id,
+                "context_checksum": context_checksum,
+                "agent_trial_completions": [item.completion_checksum for item in agent_trials],
+            }
+        )
+
+    @staticmethod
     def _walk_judge_attempt_lineage(
         attempts: Sequence[object],
         validate: Callable[[object | None, object], object],
+        *,
+        first_sequence: int = 1,
     ) -> dict[str, object]:
         """Validate an ordered lineage once, from its root to its target."""
 
         result: dict[str, object] = {}
         previous: object | None = None
-        for expected_sequence, attempt in enumerate(attempts, start=1):
+        for expected_sequence, attempt in enumerate(attempts, start=first_sequence):
             if getattr(attempt, "sequence", None) != expected_sequence:
                 raise ValueError("persisted Judge attempt lineage is not contiguous")
             attempt_id = getattr(attempt, "id", None)
@@ -1787,9 +1907,11 @@ class FactorRepository:
             }
         )
         parent_checksum = (
-            self._initial_authority_lineage(row.context_snapshot_id, context_row.checksum)
-            if row.sequence == 1
-            else (None if previous is None else previous.reservation_checksum)
+            self._initial_factor_attempt_parent(
+                session, row.context_snapshot_id, context_row.checksum
+            )
+            if previous is None
+            else previous.reservation_checksum
         )
         if (
             parent_checksum is None
@@ -1921,6 +2043,7 @@ class FactorRepository:
             TrialRegistryEvidence,
         )
 
+        agent_trials = self._agent_trials(session, row.context_snapshot_id)
         attempts = session.scalars(
             select(FactorJudgeAttemptORM)
             .where(
@@ -1939,6 +2062,7 @@ class FactorRepository:
                 current,  # type: ignore[arg-type]
                 materialize_snapshot=current is row,
             ),
+            first_sequence=len(agent_trials) + 1,
         )
         snapshot = snapshots[row.id]
         existing = snapshot.existing_factors  # type: ignore[attr-defined]
@@ -1968,14 +2092,25 @@ class FactorRepository:
                 )
             )
         expected_trials = TrialRegistryEvidence.create(
-            tuple(
-                TrialEvidence.create(
-                    trial_id=prior.id,
-                    sequence=prior.sequence,
-                    oos_sharpe=completion.observed_oos_sharpe,
-                    evaluation_checksum=record.checksum,
-                )
-                for prior, completion, record in completed
+            (
+                *(
+                    TrialEvidence.create(
+                        trial_id=trial.id,
+                        sequence=trial.sequence,
+                        oos_sharpe=None,
+                        evaluation_checksum=trial.evaluation_checksum,
+                    )
+                    for trial in agent_trials
+                ),
+                *(
+                    TrialEvidence.create(
+                        trial_id=prior.id,
+                        sequence=prior.sequence,
+                        oos_sharpe=completion.observed_oos_sharpe,
+                        evaluation_checksum=record.checksum,
+                    )
+                    for prior, completion, record in completed
+                ),
             )
         )
         expected_factors = []
@@ -2194,16 +2329,28 @@ class FactorRepository:
             purged_walk_forward,
         )
 
+        agent_trials = self._agent_trials(session, panel.context_snapshot_id)  # type: ignore[attr-defined]
         completed = self._completed_records(session, panel.context_snapshot_id)  # type: ignore[attr-defined]
         trials = TrialRegistryEvidence.create(
-            tuple(
-                TrialEvidence.create(
-                    trial_id=attempt.id,
-                    sequence=attempt.sequence,
-                    oos_sharpe=completion.observed_oos_sharpe,
-                    evaluation_checksum=record.checksum,
-                )
-                for attempt, completion, record in completed
+            (
+                *(
+                    TrialEvidence.create(
+                        trial_id=trial.id,
+                        sequence=trial.sequence,
+                        oos_sharpe=None,
+                        evaluation_checksum=trial.evaluation_checksum,
+                    )
+                    for trial in agent_trials
+                ),
+                *(
+                    TrialEvidence.create(
+                        trial_id=attempt.id,
+                        sequence=attempt.sequence,
+                        oos_sharpe=completion.observed_oos_sharpe,
+                        evaluation_checksum=record.checksum,
+                    )
+                    for attempt, completion, record in completed
+                ),
             )
         )
         split = purged_walk_forward(
@@ -2298,6 +2445,10 @@ class FactorRepository:
                 if existing_row is not None:
                     snapshot = self._validate_attempt_row(locked, existing_row)
                 else:
+                    agent_trials = self._agent_trials(
+                        locked,
+                        panel.context_snapshot_id,  # type: ignore[attr-defined]
+                    )
                     attempts = locked.scalars(
                         select(FactorJudgeAttemptORM)
                         .where(
@@ -2318,11 +2469,12 @@ class FactorRepository:
                             "an open Judge attempt must be deterministically recovered and "
                             "completed before reserving a different candidate"
                         )
-                    sequence = len(attempts) + 1
+                    sequence = len(agent_trials) + len(attempts) + 1
                     parent_checksum = (
-                        self._initial_authority_lineage(
-                            panel.context_snapshot_id,
-                            context_checksum,  # type: ignore[attr-defined]
+                        self._initial_factor_attempt_parent(
+                            locked,
+                            panel.context_snapshot_id,  # type: ignore[attr-defined]
+                            context_checksum,
                         )
                         if not attempts
                         else attempts[-1].reservation_checksum

@@ -86,6 +86,9 @@ const awaitingRun: QuantResearchRun = {
   },
   error: null,
   report: null,
+  formal_factor_version_ids: [],
+  formal_evaluation_ids: [],
+  formal_strategy_version_id: null,
   created_at: "2026-08-14T01:00:00Z",
   updated_at: "2026-08-14T01:01:00Z",
 };
@@ -138,8 +141,8 @@ describe("AgentResearchView", () => {
     expect(screen.getByText("price-baseline-v2")).toBeInTheDocument();
     expect(screen.getByText("15.69%")).toBeInTheDocument();
     expect(screen.getByText("0.93")).toBeInTheDocument();
-    expect(screen.getByText("尚无影子候选")).toBeInTheDocument();
-    expect(screen.getByText("不影响今日决策")).toBeInTheDocument();
+    expect(screen.getByText("尚无正式候选")).toBeInTheDocument();
+    expect(screen.getByText("真实证据已落盘，尚未激活")).toBeInTheDocument();
     expect(screen.queryByText("supply-chain-revision-v1")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "进入晋级评审" })).toBeDisabled();
   });

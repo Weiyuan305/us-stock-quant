@@ -7,6 +7,9 @@ from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Protocol
 
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
 from us_stock_quant.domain.research_protocol import (
     FactorRecipe,
     StrategyFactor,
@@ -16,8 +19,16 @@ from us_stock_quant.domain.research_protocol import (
     canonical_strategy_content_checksum,
     canonical_strategy_id,
 )
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+from us_stock_quant.infrastructure.orm import (
+    FactorCandidateLockCompletionORM,
+    FactorCandidateLockORM,
+    QuantResearchRunORM,
+    StrategyVersionFactorORM,
+    StrategyVersionORM,
+)
+from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
 from us_stock_quant.infrastructure.research_repositories import (
     ResearchUnitOfWork,
     StrategyVersionFactorRecord,
@@ -136,7 +147,13 @@ def decode_agent_proposal(value: object) -> AgentStrategyProposal:
 class StrategyCatalog(Protocol):
     def require_parent(self, version_id: str) -> None: ...
 
-    def require_qualified_factor(self, version_id: str): ...  # type: ignore[no-untyped-def]
+    def require_qualified_factor(
+        self,
+        version_id: str,
+        *,
+        run_id: str,
+        proposal_checksum: str,
+    ): ...  # type: ignore[no-untyped-def]
 
     def save(
         self,
@@ -146,19 +163,66 @@ class StrategyCatalog(Protocol):
 
 
 class _DatabaseStrategyCatalog:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, artifact_store: ResearchArtifactStore) -> None:
         self.database = database
+        self.artifact_store = artifact_store
 
     def require_parent(self, version_id: str) -> None:
         with ResearchUnitOfWork(self.database) as unit:
             if unit.strategies.get_detail(version_id) is None:
                 raise ValueError("parent strategy version is unavailable")
 
-    def require_qualified_factor(self, version_id: str):  # type: ignore[no-untyped-def]
+    def require_qualified_factor(  # type: ignore[no-untyped-def]
+        self,
+        version_id: str,
+        *,
+        run_id: str,
+        proposal_checksum: str,
+    ):
+        with self.database.session_factory() as session:
+            lock = session.scalar(
+                select(FactorCandidateLockORM).where(FactorCandidateLockORM.run_id == run_id)
+            )
+            if (
+                lock is None
+                or lock.proposal_checksum != proposal_checksum
+                or canonical_checksum(lock.proposal_json) != proposal_checksum
+                or version_id not in lock.factor_version_ids_json
+            ):
+                raise ValueError("strategy factors require this run's exact candidate lock")
+            completion = session.get(FactorCandidateLockCompletionORM, lock.id)
+            if completion is None or len(completion.evaluation_ids_json) != len(
+                lock.factor_version_ids_json
+            ):
+                raise ValueError("strategy factors require a completed candidate lock")
+            index = lock.factor_version_ids_json.index(version_id)
+            evaluation_id = completion.evaluation_ids_json[index]
         with ResearchUnitOfWork(self.database) as unit:
             detail = unit.factors.get_detail(version_id)
-        if detail is None or not any(item.verdict == "qualified" for item in detail.evaluations):
-            raise ValueError("strategy factors must be formally qualified")
+            evaluation = unit.factors.get_evaluation(evaluation_id)
+        if (
+            detail is None
+            or evaluation is None
+            or evaluation.factor_version_id != version_id
+            or evaluation.context_snapshot_id != lock.context_snapshot_id
+            or evaluation.verdict != "qualified"
+        ):
+            raise ValueError("strategy factors must be formally qualified by the locked evaluation")
+        self.artifact_store.read_evaluation(
+            evaluation.id,
+            expected_manifest=evaluation.artifacts_manifest_json,
+            expected_metadata={
+                "schema_version": 1,
+                "mode": "live",
+                "evaluation_id": evaluation.id,
+                "factor_version_id": evaluation.factor_version_id,
+                "context_snapshot_id": evaluation.context_snapshot_id,
+                "data_manifest_checksum": evaluation.data_manifest_checksum,
+                "judge_policy_version": evaluation.judge_policy_version,
+                "verdict": evaluation.verdict,
+                "created_at": evaluation.created_at.isoformat(),
+            },
+        )
         return detail.domain
 
     def save(
@@ -166,14 +230,6 @@ class _DatabaseStrategyCatalog:
         version: StrategyVersion,
         factors: Sequence[StrategyVersionFactorRecord],
     ) -> None:
-        with self.database.session_factory() as session:
-            run = (
-                None
-                if version.created_by_run_id is None
-                else session.get(QuantResearchRunORM, version.created_by_run_id)
-            )
-            if run is None or run.mode != "live":
-                raise ValueError("strategy creator must be a LIVE research run")
         record = StrategyVersionRecord(
             id=version.id,
             parent_version_id=version.parent_version_id,
@@ -184,9 +240,98 @@ class _DatabaseStrategyCatalog:
             content_checksum=version.content_checksum,
             created_at=version.created_at,
         )
-        with ResearchUnitOfWork(self.database) as unit:
-            unit.strategies.add_version(record, factors)
-            unit.commit()
+        ordered = tuple(sorted(factors, key=lambda item: item.factor_version_id))
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                run = (
+                    None
+                    if version.created_by_run_id is None
+                    else session.get(QuantResearchRunORM, version.created_by_run_id)
+                )
+                if run is None or run.mode != "live" or run.state != "running":
+                    raise ValueError("strategy creator must be an active LIVE research run")
+                existing = session.get(StrategyVersionORM, record.id)
+                if existing is None:
+                    session.add(
+                        StrategyVersionORM(
+                            id=record.id,
+                            parent_version_id=record.parent_version_id,
+                            target_size=record.target_size,
+                            rebalance_rule=record.rebalance_rule,
+                            hard_risk_policy_id=record.hard_risk_policy_id,
+                            created_by_run_id=record.created_by_run_id,
+                            content_checksum=record.content_checksum,
+                            created_at=record.created_at,
+                        )
+                    )
+                    session.flush()
+                    for item in ordered:
+                        if item.strategy_version_id != record.id:
+                            raise ValueError("strategy factor does not match its version")
+                        session.add(
+                            StrategyVersionFactorORM(
+                                strategy_version_id=item.strategy_version_id,
+                                factor_version_id=item.factor_version_id,
+                                weight=item.weight,
+                                direction=item.direction,
+                                transform_json=dict(item.transform_json),
+                                missing_policy_json=dict(item.missing_policy_json),
+                            )
+                        )
+                    session.flush()
+                else:
+                    stored_version = (
+                        existing.parent_version_id,
+                        existing.target_size,
+                        existing.rebalance_rule,
+                        existing.hard_risk_policy_id,
+                        existing.content_checksum,
+                    )
+                    incoming_version = (
+                        record.parent_version_id,
+                        record.target_size,
+                        record.rebalance_rule,
+                        record.hard_risk_policy_id,
+                        record.content_checksum,
+                    )
+                    stored_factors = tuple(
+                        (
+                            item.strategy_version_id,
+                            item.factor_version_id,
+                            item.weight,
+                            item.direction,
+                            item.transform_json,
+                            item.missing_policy_json,
+                        )
+                        for item in session.scalars(
+                            select(StrategyVersionFactorORM)
+                            .where(StrategyVersionFactorORM.strategy_version_id == record.id)
+                            .order_by(StrategyVersionFactorORM.factor_version_id)
+                        ).all()
+                    )
+                    incoming_factors = tuple(
+                        (
+                            item.strategy_version_id,
+                            item.factor_version_id,
+                            item.weight,
+                            item.direction,
+                            dict(item.transform_json),
+                            dict(item.missing_policy_json),
+                        )
+                        for item in ordered
+                    )
+                    if stored_version != incoming_version or stored_factors != incoming_factors:
+                        raise ValueError("immutable strategy version conflict")
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
 
 
 class StrategyCompiler:
@@ -194,11 +339,15 @@ class StrategyCompiler:
         self,
         catalog: StrategyCatalog | Database,
         *,
+        artifact_store: ResearchArtifactStore | None = None,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
     ) -> None:
-        self.catalog: StrategyCatalog = (
-            _DatabaseStrategyCatalog(catalog) if isinstance(catalog, Database) else catalog
-        )
+        if isinstance(catalog, Database):
+            if artifact_store is None:
+                raise ValueError("strategy compiler requires the verified artifact store")
+            self.catalog: StrategyCatalog = _DatabaseStrategyCatalog(catalog, artifact_store)
+        else:
+            self.catalog = catalog
         self.clock = clock
 
     def compile(
@@ -212,11 +361,16 @@ class StrategyCompiler:
         if type(run_id) is not str or not run_id.strip():
             raise ValueError("research run id is required")
         decoded = decode_agent_proposal(proposal)
+        proposal_checksum = canonical_checksum(decoded.to_json())
         self.catalog.require_parent(parent_version_id)
         factors: list[StrategyFactor] = []
         for proposed_recipe in decoded.factor_recipes:
             factor_id = canonical_factor_id(proposed_recipe)
-            qualified = self.catalog.require_qualified_factor(factor_id)
+            qualified = self.catalog.require_qualified_factor(
+                factor_id,
+                run_id=run_id,
+                proposal_checksum=proposal_checksum,
+            )
             if qualified.recipe != proposed_recipe:
                 raise ValueError("qualified factor recipe identity changed")
             factors.append(

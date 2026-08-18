@@ -135,7 +135,9 @@ export interface QuantResearchContext {
 
 export interface QuantResearchReport {
   conclusion: string;
-  shadow_strategy_id: string | null;
+  factor_version_ids: string[];
+  evaluation_ids: string[];
+  strategy_version_id: string | null;
 }
 
 export interface QuantResearchRun {
@@ -152,6 +154,9 @@ export interface QuantResearchRun {
   context: QuantResearchContext | null;
   error: ErrorBody | null;
   report: QuantResearchReport | null;
+  formal_factor_version_ids: string[];
+  formal_evaluation_ids: string[];
+  formal_strategy_version_id: string | null;
   created_at: string;
   updated_at: string;
 }

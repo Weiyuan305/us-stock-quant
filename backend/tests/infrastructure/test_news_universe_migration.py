@@ -11,7 +11,7 @@ from us_stock_quant.infrastructure.database import install_immutable_triggers
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 LEGACY_REVISION = "20260807_0003"
 COMPAT_REVISION = "20260810_0004"
-HEAD_REVISION = "20260818_0012"
+HEAD_REVISION = "20260818_0013"
 
 LEGACY_UNIVERSE_TABLE = """
 CREATE TABLE news_universe_snapshots (

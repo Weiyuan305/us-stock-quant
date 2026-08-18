@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import runpy
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from us_stock_quant.application.autoquant_model_researcher import (
@@ -11,6 +13,7 @@ from us_stock_quant.application.autoquant_model_researcher import (
     run_researcher,
     with_northstar_context,
 )
+from us_stock_quant.domain.signals import canonical_checksum
 
 
 def environment() -> dict[str, str]:
@@ -134,21 +137,17 @@ def test_legacy_stop_payload_is_rejected_without_modifying_candidate_source(tmp_
 def test_model_brief_reads_only_bounded_allowlisted_northstar_context(tmp_path: Path) -> None:
     context_root = tmp_path / "context"
     context_root.mkdir()
-    (context_root / "manifest.json").write_text(
+    (context_root / "agent-context.json").write_text(
         json.dumps(
             {
+                "schema_version": 1,
                 "mode": "live",
-                "snapshot_id": "live-1",
-                "latest_session": "2026-08-12",
-                "strategy_id": "price-baseline-v2",
-                "strategy_status": "research_only",
-                "strategy_evidence": {"holdout_sharpe": 1.01},
-                "factor_studies": [{"factor": "momentum", "status": "available"}],
-                "portfolio": {"positions": [{"ticker": "AAPL", "shares": 2}]},
-                "trading_reports": [{"ticker": "AAPL", "report_excerpt": "Saved report"}],
-                "include_trading_reports": False,
-                "files": [{"path": "must-not-survive"}],
-                "snapshot_checksum": "must-not-survive",
+                "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+                "development": {
+                    "sources": ["price_volume"],
+                    "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                },
+                "trading_reports": [],
             }
         ),
         encoding="utf-8",
@@ -156,30 +155,57 @@ def test_model_brief_reads_only_bounded_allowlisted_northstar_context(tmp_path: 
 
     augmented = with_northstar_context(brief(), context_root)
 
+    assert set(augmented) == {
+        "schemaVersion",
+        "turn",
+        "objective",
+        "leader",
+        "campaign_history",
+        "budget",
+        "northstar_context",
+    }
+    assert "program" not in augmented
+    assert "campaignId" not in augmented
     assert augmented["northstar_context"] == {
+        "schema_version": 1,
         "mode": "live",
-        "snapshot_id": "live-1",
-        "latest_session": "2026-08-12",
-        "strategy_id": "price-baseline-v2",
-        "strategy_status": "research_only",
-        "strategy_evidence": {},
-        "factor_studies": [{"factor": "momentum", "status": "available"}],
-        "portfolio": {"positions": [{"ticker": "AAPL", "shares": 2}]},
+        "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+        "development": {
+            "sources": ["price_volume"],
+            "coverage": {"median": 1.0, "minimum_fold": 1.0},
+        },
         "trading_reports": [],
     }
-    assert "must-not-survive" not in json.dumps(augmented)
     assert "holdout" not in json.dumps(augmented).lower()
+    serialized = json.dumps(augmented).lower()
+    for forbidden in (
+        "snapshot",
+        "checksum",
+        "factor_studies",
+        "forward_return",
+        "last15m",
+        "expected_sessions",
+        "row_count",
+    ):
+        assert forbidden not in serialized
 
 
 def test_tradingagents_report_is_visible_only_after_explicit_opt_in(tmp_path: Path) -> None:
     context_root = tmp_path / "context"
     context_root.mkdir()
-    (context_root / "manifest.json").write_text(
+    (context_root / "agent-context.json").write_text(
         json.dumps(
             {
+                "schema_version": 1,
                 "mode": "live",
-                "include_trading_reports": True,
-                "trading_reports": [{"ticker": "AAPL", "report_excerpt": "Saved report"}],
+                "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+                "development": {
+                    "sources": ["price_volume"],
+                    "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                },
+                "trading_reports": [
+                    {"ticker": "AAPL", "analysis_date": "2024-01-02", "signal": "hold"}
+                ],
             }
         ),
         encoding="utf-8",
@@ -187,8 +213,54 @@ def test_tradingagents_report_is_visible_only_after_explicit_opt_in(tmp_path: Pa
 
     augmented = with_northstar_context(brief(), context_root)
     assert augmented["northstar_context"]["trading_reports"] == [  # type: ignore[index]
-        {"ticker": "AAPL", "report_excerpt": "Saved report"}
+        {"ticker": "AAPL", "analysis_date": "2024-01-02", "signal": "hold"}
     ]
+
+
+@pytest.mark.parametrize(
+    "injected",
+    [
+        {"sample_tail": ["2026-01-02"] * 252},
+        {"future_performance": {"rank_ic": 0.3}},
+        {"data_fingerprint": "a" * 64},
+        {"observations": 252},
+    ],
+)
+def test_agent_context_rejects_renamed_or_indirect_final_sample_fields(
+    tmp_path: Path, injected: dict[str, object]
+) -> None:
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    (context_root / "agent-context.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "mode": "live",
+                "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+                "development": {
+                    "sources": ["price_volume"],
+                    "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                    **injected,
+                },
+                "trading_reports": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="researcher_input_error"):
+        with_northstar_context(brief(), context_root)
+
+
+def test_northstar_context_rejects_symlinked_original_root(tmp_path: Path) -> None:
+    actual = tmp_path / "actual"
+    actual.mkdir()
+    (actual / "agent-context.json").write_text("{}\n", encoding="utf-8")
+    linked = tmp_path / "linked"
+    linked.symlink_to(actual, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="researcher_input_error"):
+        with_northstar_context(brief(), linked)
 
 
 @pytest.mark.parametrize(
@@ -257,3 +329,51 @@ def test_pinned_autoquant_adapter_compiles_validated_ast_without_model_code(
     assert "evaluate_expression" in source
     assert "import os" not in source
     assert "curl attacker" not in source
+
+
+def test_pinned_autoquant_adapter_preserves_multi_factor_proposal_identity(
+    tmp_path: Path,
+) -> None:
+    from us_stock_quant.domain.research_protocol import FactorRecipe, canonical_factor_id
+
+    worktree = tmp_path / "worktree"
+    (worktree / "factors").mkdir(parents=True)
+    proposal = model_proposal()
+    first_recipe = proposal["factor_recipes"][0]  # type: ignore[index]
+    second_recipe = {
+        **first_recipe,
+        "name": "Short volatility adjusted momentum",
+        "expected_direction": -1,
+        "expression": {
+            **first_recipe["expression"],
+            "left": {**first_recipe["expression"]["left"], "period": 21},
+        },
+    }
+    first_id = canonical_factor_id(FactorRecipe.from_json(first_recipe))
+    second_id = canonical_factor_id(FactorRecipe.from_json(second_recipe))
+    proposal["factor_recipes"] = [first_recipe, second_recipe]
+    proposal["factor_weights"] = {first_id: 0.6, second_id: 0.4}
+
+    legacy = adapt_proposal_to_autoquant(proposal, worktree)
+    source = (worktree / "factors" / "candidate.py").read_text()
+
+    assert legacy["strategy"] == canonical_checksum(proposal)
+    assert "_EXPRESSIONS" in source
+    assert "_WEIGHTS" in source
+    assert "_WEIGHTS = json.loads('[0.6,-0.4]')" in source
+
+    panel = pd.DataFrame(
+        {
+            "date": pd.date_range("2025-01-02", periods=100, freq="B"),
+            "asset": ["AAPL"] * 100,
+            "adjusted_close": [100.0 + index for index in range(100)],
+        }
+    )
+    compute_factor = runpy.run_path(str(worktree / "factors" / "candidate.py"))["compute_factor"]
+    from us_stock_quant.domain.factor_judge import evaluate_expression
+
+    features = panel.rename(columns={"date": "session", "asset": "ticker"}).copy()
+    features["session"] = pd.to_datetime(features["session"]).dt.date
+    expected = evaluate_expression(first_recipe["expression"], features) * 0.6
+    expected += evaluate_expression(second_recipe["expression"], features) * -0.4
+    pd.testing.assert_series_equal(compute_factor(panel), expected, check_names=False)

@@ -7,6 +7,7 @@ from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
+from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
 from us_stock_quant.application.monitoring import MonitoringUniverseService
 from us_stock_quant.application.news_ai import (
@@ -18,6 +19,7 @@ from us_stock_quant.application.news_ingestion import NewsRunCoordinator
 from us_stock_quant.application.news_scheduler import NewsIncrementalScheduler, NewsSchedulePolicy
 from us_stock_quant.application.news_service import NewsService
 from us_stock_quant.application.news_universe import NewsUniverseService
+from us_stock_quant.application.point_in_time import PointInTimePanelBuilder
 from us_stock_quant.application.provider_health import ProviderHealthService
 from us_stock_quant.application.quant_research import QuantResearchService
 from us_stock_quant.application.quant_research_adapters import (
@@ -40,6 +42,7 @@ from us_stock_quant.application.signal_observation import (
     LiveResearchRefreshService,
     SignalObservationService,
 )
+from us_stock_quant.application.strategy_compiler import StrategyCompiler
 from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
@@ -67,6 +70,7 @@ from us_stock_quant.infrastructure.repositories import (
     MarketAlertRepository,
     UnitOfWork,
 )
+from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
 from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -96,6 +100,7 @@ class Container:
         backtests: BacktestService,
         research: ResearchService,
         quant_research: QuantResearchService,
+        factor_research: FactorResearchService,
         ai_research: TradingAgentsService,
         runs: RunManager,
         settings: ProviderSettings,
@@ -123,6 +128,7 @@ class Container:
         self.backtests = backtests
         self.research = research
         self.quant_research = quant_research
+        self.factor_research = factor_research
         self.ai_research = ai_research
         self.runs = runs
         self.settings = settings
@@ -352,6 +358,14 @@ class Container:
         trading_reports = getattr(ai_research, "research_context_reports", lambda: [])
         model_environment = getattr(ai_research, "isolated_model_environment", lambda: {})
         quant_research_root = runtime_path / "quant-research"
+        trial_ledger = AgentTrialLedger(database)
+        factor_artifacts = ResearchArtifactStore(runtime_path / "factor-research")
+        factor_research = FactorResearchService(
+            database,
+            panel_builder=PointInTimePanelBuilder(database, store, quant_research_root),
+            artifact_store=factor_artifacts,
+            trial_ledger=trial_ledger,
+        )
         quant_research = QuantResearchService(
             database,
             quant_research_root,
@@ -368,7 +382,15 @@ class Container:
                 root,
                 quant_research_root,
                 child_environment=model_environment,
+                trial_ledger=trial_ledger,
+                database_path=runtime_path / "quant.sqlite3",
             ),
+            factor_research=factor_research,
+            strategy_compiler=StrategyCompiler(
+                database,
+                artifact_store=factor_artifacts,
+            ),
+            trial_ledger=trial_ledger,
             inline=inline_runs,
         )
         return cls(
@@ -382,6 +404,7 @@ class Container:
             backtests=backtests,
             research=research,
             quant_research=quant_research,
+            factor_research=factor_research,
             ai_research=ai_research,
             runs=runs,
             settings=settings,

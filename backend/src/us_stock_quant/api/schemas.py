@@ -171,6 +171,13 @@ class QuantResearchContextRead(StrictApiModel):
     latest_session: str | None
 
 
+class QuantResearchReportRead(StrictApiModel):
+    conclusion: str
+    factor_version_ids: list[str]
+    evaluation_ids: list[str]
+    strategy_version_id: str | None
+
+
 class QuantResearchRunRead(StrictApiModel):
     id: str
     mode: Literal["live"]
@@ -194,7 +201,10 @@ class QuantResearchRunRead(StrictApiModel):
     stop_reason: str | None
     context: QuantResearchContextRead | None
     error: ErrorBody | None
-    report: dict[str, Any] | None
+    report: QuantResearchReportRead | None
+    formal_factor_version_ids: list[str]
+    formal_evaluation_ids: list[str]
+    formal_strategy_version_id: str | None
     created_at: datetime
     updated_at: datetime
 

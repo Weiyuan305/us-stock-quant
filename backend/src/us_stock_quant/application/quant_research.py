@@ -19,6 +19,16 @@ from langgraph.types import Command, interrupt
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
+from us_stock_quant.application.autoquant_model_researcher import validate_agent_context
+from us_stock_quant.application.factor_research import (
+    AgentTrialLedger,
+    FactorResearchService,
+)
+from us_stock_quant.application.strategy_compiler import (
+    StrategyCompiler,
+    decode_agent_proposal,
+)
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     QuantResearchRunORM,
@@ -35,6 +45,8 @@ class ResearchContextArtifact:
     checksum: str
     relative_path: str
     manifest: dict[str, Any]
+    agent_relative_path: str | None = None
+    agent_manifest: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +90,8 @@ class QuantResearchState(TypedDict, total=False):
     context_checksum: str
     context_relative_path: str
     context_manifest: dict[str, Any]
+    agent_context_relative_path: str
+    agent_context_manifest: dict[str, Any]
     diagnostics: list[dict[str, Any]]
     approved: bool
 
@@ -92,6 +106,9 @@ class QuantResearchService:
         *,
         exporter: ContextExporter,
         harness: ResearchHarness,
+        factor_research: FactorResearchService | None = None,
+        strategy_compiler: StrategyCompiler | None = None,
+        trial_ledger: AgentTrialLedger | None = None,
         inline: bool = False,
     ) -> None:
         self.database = database
@@ -99,6 +116,14 @@ class QuantResearchService:
         self.runtime_root.mkdir(parents=True, exist_ok=True)
         self.exporter = exporter
         self.harness = harness
+        formal_dependencies = (factor_research, strategy_compiler, trial_ledger)
+        if any(item is not None for item in formal_dependencies) and not all(
+            item is not None for item in formal_dependencies
+        ):
+            raise ValueError("formal factor research dependencies must be configured together")
+        self.factor_research = factor_research
+        self.strategy_compiler = strategy_compiler
+        self.trial_ledger = trial_ledger
         checkpoint_path = self.runtime_root / "agent-checkpoints.sqlite3"
         self._checkpoint_connection = sqlite3.connect(
             checkpoint_path,
@@ -277,6 +302,7 @@ class QuantResearchService:
         )
 
     def recover_interrupted(self) -> int:
+        run_ids: list[str] = []
         with self.database.session_factory.begin() as session:
             rows = session.scalars(
                 select(QuantResearchRunORM).where(
@@ -285,11 +311,15 @@ class QuantResearchService:
             ).all()
             now = datetime.now(UTC)
             for row in rows:
+                run_ids.append(row.id)
                 row.state = "paused"
                 row.current_node = "resume"
                 row.stop_reason = "Application restarted; resume is required."
                 row.updated_at = now
-            return len(rows)
+        if self.trial_ledger is not None:
+            for run_id in run_ids:
+                self.trial_ledger.close_open_for_run(run_id)
+        return len(run_ids)
 
     def _freeze_context(self, state: QuantResearchState) -> QuantResearchState:
         run_id = state["run_id"]
@@ -300,7 +330,8 @@ class QuantResearchService:
             question=state["question"],
             include_trading_reports=state["include_trading_reports"],
         )
-        self._require_agent_safe_context(context.manifest)
+        agent_manifest = context.agent_manifest or context.manifest
+        self._require_agent_safe_context(agent_manifest)
         now = datetime.now(UTC)
         try:
             with self.database.session_factory.begin() as session:
@@ -337,18 +368,16 @@ class QuantResearchService:
             "context_checksum": context.checksum,
             "context_relative_path": context.relative_path,
             "context_manifest": context.manifest,
+            "agent_context_relative_path": context.agent_relative_path or context.relative_path,
+            "agent_context_manifest": agent_manifest,
         }
 
     @classmethod
     def _require_agent_safe_context(cls, value: object) -> None:
-        if isinstance(value, Mapping):
-            for key, item in value.items():
-                if type(key) is not str or "holdout" in key.casefold():
-                    raise ValueError("research context contains final-sample evidence")
-                cls._require_agent_safe_context(item)
-        elif isinstance(value, (tuple, list)):
-            for item in value:
-                cls._require_agent_safe_context(item)
+        try:
+            validate_agent_context(value)
+        except ValueError:
+            raise ValueError("research context is not an explicit Agent-safe DTO") from None
 
     def _diagnose(self, state: QuantResearchState) -> QuantResearchState:
         run_id = state["run_id"]
@@ -418,6 +447,8 @@ class QuantResearchService:
             checksum=state["context_checksum"],
             relative_path=state["context_relative_path"],
             manifest=state["context_manifest"],
+            agent_relative_path=state["agent_context_relative_path"],
+            agent_manifest=state["agent_context_manifest"],
         )
         self._append_timeline(
             run_id,
@@ -450,19 +481,33 @@ class QuantResearchService:
                 evidence["hypothesis"],
                 evidence,
             )
-        terminal_state = (
-            "stopped_early"
-            if result.status == "stopped" and result.rounds_completed < state["max_rounds"]
-            else "succeeded"
-        )
+        formal = self._complete_formal_research(run_id, context, result)
+        if formal is None:
+            terminal_state = (
+                "stopped_early"
+                if result.status == "stopped" and result.rounds_completed < state["max_rounds"]
+                else "succeeded"
+            )
+            report = self._safe_report(result.report)
+            formal_factor_ids: list[str] | None = None
+            formal_evaluation_ids: list[str] | None = None
+            formal_strategy_id = None
+        else:
+            terminal_state, report, formal_factor_ids, formal_evaluation_ids, formal_strategy_id = (
+                formal
+            )
         self._update(
             run_id,
+            only_if_active=True,
             state=terminal_state,
             current_node="complete",
             completed_rounds=result.rounds_completed,
             campaign_id=result.campaign_id,
             stop_reason=self._safe_text(result.reason, 1000),
-            report_json=self._safe_report(result.report),
+            report_json=report,
+            formal_factor_version_ids_json=formal_factor_ids,
+            formal_evaluation_ids_json=formal_evaluation_ids,
+            formal_strategy_version_id=formal_strategy_id,
         )
         self._append_timeline(
             run_id,
@@ -479,6 +524,114 @@ class QuantResearchService:
         )
         return {}
 
+    def _complete_formal_research(
+        self,
+        run_id: str,
+        context: ResearchContextArtifact,
+        result: HarnessResult,
+    ) -> tuple[str, dict[str, Any], list[str], list[str], str | None] | None:
+        if self.factor_research is None:
+            return None
+        self._ensure_active(run_id)
+        assert self.strategy_compiler is not None
+        assert self.trial_ledger is not None
+        completions = self.trial_ledger.completed_trials(context.id)
+        if len(completions) != result.rounds_completed:
+            raise ValueError("harness trial ledger count does not match completed rounds")
+        by_attempt = {item.attempt_id: item for item in completions}
+        keep_trials: list[tuple[int, str, dict[str, Any]]] = []
+        proposal_trials = 0
+        for trial in result.trials:
+            if "attempt_id" not in trial or "proposal" not in trial:
+                continue
+            proposal_trials += 1
+            sequence = trial.get("round")
+            attempt_id = trial.get("attempt_id")
+            if type(sequence) is not int or type(attempt_id) is not str:
+                raise ValueError("invalid formal harness trial identity")
+            reservation = self.trial_ledger.reservation_for(
+                run_id,
+                context.id,
+                sequence,
+            )
+            completion = by_attempt.get(attempt_id)
+            recorded = self.trial_ledger.proposal(attempt_id)
+            decoded = decode_agent_proposal(trial["proposal"])
+            exact_proposal = decoded.to_json()
+            if (
+                reservation.id != attempt_id
+                or completion is None
+                or completion.verdict != trial.get("verdict")
+                or recorded.proposal_checksum != canonical_checksum(exact_proposal)
+                or recorded.proposal.to_json() != exact_proposal
+            ):
+                raise ValueError("formal harness trial does not match its durable authority")
+            self._ensure_active(run_id)
+            self.factor_research.process_trial(reservation.run_id, attempt_id)
+            self._ensure_active(run_id)
+            if completion.verdict == "KEEP":
+                keep_trials.append((sequence, attempt_id, exact_proposal))
+        if proposal_trials != sum(item.verdict != "FAILED" for item in completions):
+            raise ValueError("harness omitted a durable Agent proposal")
+        if result.status == "failed":
+            raise RuntimeError("AutoQuant campaign failed before the formal boundary")
+        if not keep_trials:
+            conclusion = self._safe_text(result.report.get("conclusion"), 4000)
+            return (
+                "stopped_early",
+                {
+                    "conclusion": conclusion,
+                    "factor_version_ids": [],
+                    "evaluation_ids": [],
+                    "strategy_version_id": None,
+                },
+                [],
+                [],
+                None,
+            )
+        _sequence, attempt_id, proposal = max(keep_trials, key=lambda item: item[0])
+        run_id = self.trial_ledger.reservation_for(
+            run_id,
+            context.id,
+            _sequence,
+        ).run_id
+        self._ensure_active(run_id)
+        locked = self.factor_research.lock_candidate(run_id, proposal, attempt_id=attempt_id)
+        self._ensure_active(run_id)
+        factor_ids = list(locked.factor_version_ids)
+        evaluation_ids = [item.id for item in locked.evaluations]
+        if any(item.verdict != "qualified" for item in locked.evaluations):
+            return (
+                "rejected",
+                {
+                    "conclusion": proposal["conclusion"],
+                    "factor_version_ids": factor_ids,
+                    "evaluation_ids": evaluation_ids,
+                    "strategy_version_id": None,
+                },
+                factor_ids,
+                evaluation_ids,
+                None,
+            )
+        parent_strategy_id = context.manifest.get("strategy_id")
+        if type(parent_strategy_id) is not str or not parent_strategy_id:
+            raise ValueError("formal context lacks a parent strategy version")
+        self._ensure_active(run_id)
+        strategy = self.strategy_compiler.compile(parent_strategy_id, proposal, run_id)
+        self._ensure_active(run_id)
+        return (
+            "succeeded",
+            {
+                "conclusion": proposal["conclusion"],
+                "factor_version_ids": factor_ids,
+                "evaluation_ids": evaluation_ids,
+                "strategy_version_id": strategy.id,
+            },
+            factor_ids,
+            evaluation_ids,
+            strategy.id,
+        )
+
     @staticmethod
     def _safe_text(value: object, maximum: int) -> str:
         if type(value) is not str or not value.strip() or len(value.strip()) > maximum:
@@ -487,7 +640,9 @@ class QuantResearchService:
 
     @classmethod
     def _safe_trial(cls, value: Mapping[str, Any], *, expected_round: int) -> dict[str, Any]:
-        if set(value) != {"round", "hypothesis", "verdict", "experiment_id"}:
+        legacy_keys = {"round", "hypothesis", "verdict", "experiment_id"}
+        formal_keys = {"round", "verdict", "experiment_id", "attempt_id", "proposal"}
+        if frozenset(value) not in {frozenset(legacy_keys), frozenset(formal_keys)}:
             raise ValueError("invalid harness trial")
         if value["round"] != expected_round:
             raise ValueError("invalid harness trial sequence")
@@ -495,9 +650,14 @@ class QuantResearchService:
         if verdict not in {"KEEP", "REVERT", "CRASH"}:
             raise ValueError("invalid harness verdict")
         experiment_id = cls._safe_text(value["experiment_id"], 128)
+        hypothesis = (
+            cls._safe_text(value["hypothesis"], 1000)
+            if "hypothesis" in value
+            else decode_agent_proposal(value["proposal"]).conclusion
+        )
         return {
             "round": expected_round,
-            "hypothesis": cls._safe_text(value["hypothesis"], 1000),
+            "hypothesis": hypothesis,
             "verdict": verdict,
             "experiment_id": experiment_id,
         }
@@ -536,6 +696,11 @@ class QuantResearchService:
         run = self.get(run_id)
         if run is None or run["state"] in TERMINAL_STATES:
             return
+        if self.trial_ledger is not None:
+            try:
+                self.trial_ledger.close_open_for_run(run_id)
+            except (KeyError, ValueError):
+                pass
         self._update(
             run_id,
             state="failed",
@@ -557,11 +722,19 @@ class QuantResearchService:
             {},
         )
 
-    def _update(self, run_id: str, **values: object) -> None:
+    def _update(
+        self,
+        run_id: str,
+        *,
+        only_if_active: bool = False,
+        **values: object,
+    ) -> None:
         with self.database.session_factory.begin() as session:
             row = session.get(QuantResearchRunORM, run_id)
             if row is None:
                 raise KeyError(run_id)
+            if only_if_active and row.state in TERMINAL_STATES:
+                raise RuntimeError("quantitative research run is not active")
             for key, value in values.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now(UTC)
@@ -709,8 +882,9 @@ class QuantResearchService:
             raise KeyError(run_id)
         return run["report"]
 
-    @staticmethod
+    @classmethod
     def _serialize(
+        cls,
         row: QuantResearchRunORM,
         context: ResearchContextSnapshotORM | None,
         *,
@@ -740,9 +914,53 @@ class QuantResearchService:
             "stop_reason": row.stop_reason,
             "context": context_summary,
             "error": row.error_json,
-            "report": row.report_json if include_report else None,
+            "report": cls._read_report(row.report_json) if include_report else None,
+            "formal_factor_version_ids": list(row.formal_factor_version_ids_json or []),
+            "formal_evaluation_ids": list(row.formal_evaluation_ids_json or []),
+            "formal_strategy_version_id": row.formal_strategy_version_id,
             "created_at": row.created_at,
             "updated_at": row.updated_at,
+        }
+
+    @classmethod
+    def _read_report(cls, value: object) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            raise ValueError("invalid persisted quantitative research report")
+        if set(value) == {"conclusion", "shadow_strategy_id"}:
+            shadow_id = value["shadow_strategy_id"]
+            if shadow_id is not None and type(shadow_id) is not str:
+                raise ValueError("invalid persisted quantitative research report")
+            return {
+                "conclusion": cls._safe_text(value["conclusion"], 4000),
+                "factor_version_ids": [],
+                "evaluation_ids": [],
+                "strategy_version_id": None,
+            }
+        if set(value) != {
+            "conclusion",
+            "factor_version_ids",
+            "evaluation_ids",
+            "strategy_version_id",
+        }:
+            raise ValueError("invalid persisted quantitative research report")
+        factor_ids = value["factor_version_ids"]
+        evaluation_ids = value["evaluation_ids"]
+        strategy_id = value["strategy_version_id"]
+        if (
+            not isinstance(factor_ids, list)
+            or not isinstance(evaluation_ids, list)
+            or any(type(item) is not str or not item for item in factor_ids)
+            or any(type(item) is not str or not item for item in evaluation_ids)
+            or (strategy_id is not None and (type(strategy_id) is not str or not strategy_id))
+        ):
+            raise ValueError("invalid persisted quantitative research report")
+        return {
+            "conclusion": cls._safe_text(value["conclusion"], 4000),
+            "factor_version_ids": list(factor_ids),
+            "evaluation_ids": list(evaluation_ids),
+            "strategy_version_id": strategy_id,
         }
 
     @staticmethod

@@ -6,9 +6,17 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.holding_overlay import HoldingSyncState
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
-from us_stock_quant.infrastructure.orm import PortfolioORM, PositionORM
+from us_stock_quant.infrastructure.orm import (
+    FactorEvaluationORM,
+    FactorVersionORM,
+    PortfolioORM,
+    PositionORM,
+    StrategyVersionORM,
+)
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
 
@@ -65,5 +73,113 @@ def test_container_wires_massive_holding_provider_and_recovers_interrupted_sync(
         assert item.state is HoldingSyncState.FAILED
         assert item.safe_error is not None
         assert item.safe_error.code == "sync_interrupted"
+    finally:
+        container.close()
+
+
+def test_container_quant_research_run_reaches_formal_factor_and_strategy_rows(
+    tmp_path: Path,
+) -> None:
+    from tests.application.test_factor_research import (
+        development_panel,
+        judge_panel,
+        judge_recipe,
+        proposal,
+    )
+
+    container = Container.for_demo(
+        tmp_path / "runtime",
+        project_root=Path(__file__).parents[3],
+        inline_runs=True,
+    )
+    candidate = judge_recipe()
+    exact = proposal(candidate)
+    code_checksum = canonical_checksum(
+        {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
+    )
+    ledger = container.quant_research.trial_ledger
+    assert ledger is not None
+
+    class Exporter:
+        def freeze(self, run_id: str, **_kwargs: object) -> ResearchContextArtifact:
+            return ResearchContextArtifact(
+                id="golden-context",
+                checksum="b" * 64,
+                relative_path="authorities/container/context/manifest.json",
+                manifest={
+                    "mode": "live",
+                    "strategy_id": "strategy-price-baseline-v2",
+                },
+                agent_manifest={
+                    "schema_version": 1,
+                    "mode": "live",
+                    "strategy": {
+                        "id": "strategy-price-baseline-v2",
+                        "status": "research_only",
+                    },
+                    "development": {
+                        "sources": ["price_volume"],
+                        "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                    },
+                    "trading_reports": [],
+                },
+            )
+
+    class Harness:
+        def run(
+            self,
+            context: ResearchContextArtifact,
+            *,
+            question: str,
+            max_rounds: int,
+            run_id: str,
+        ) -> HarnessResult:
+            attempt = ledger.reserve(run_id, context.id, 1)
+            ledger.record_proposal(attempt.id, exact)
+            ledger.complete(attempt.id, verdict="KEEP")
+            return HarnessResult(
+                campaign_id="campaign-container",
+                status="stopped",
+                reason="Formal candidate ready",
+                rounds_completed=1,
+                verdicts={"KEEP": 1, "REVERT": 0, "CRASH": 0},
+                report={"conclusion": exact["conclusion"]},
+                trials=(
+                    {
+                        "round": 1,
+                        "verdict": "KEEP",
+                        "experiment_id": "experiment-container",
+                        "attempt_id": attempt.id,
+                        "proposal": exact,
+                    },
+                ),
+            )
+
+    class Builder:
+        def build(self, *_args: object, agent_visible: bool):  # type: ignore[no-untyped-def]
+            return (
+                development_panel(candidate, code_checksum)
+                if agent_visible
+                else judge_panel(candidate, code_checksum)
+            )
+
+    container.quant_research.exporter = Exporter()
+    container.quant_research.harness = Harness()
+    container.factor_research.panel_builder = Builder()
+    try:
+        run_id = container.quant_research.create(
+            question="Promote the exact Container factor candidate.",
+            max_rounds=3,
+        )
+        container.quant_research.approve(run_id)
+        run = container.quant_research.get(run_id)
+        assert run is not None and run["state"] == "succeeded"
+        assert run["formal_strategy_version_id"] == run["report"]["strategy_version_id"]
+        with container.database.session_factory() as session:
+            assert session.query(FactorVersionORM).filter_by(created_by_run_id=run_id).count() == 1
+            assert session.query(FactorEvaluationORM).count() == 1
+            assert (
+                session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count() == 1
+            )
     finally:
         container.close()

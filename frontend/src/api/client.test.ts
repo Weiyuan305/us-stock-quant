@@ -200,6 +200,9 @@ describe("ApiClient", () => {
       },
       error: null,
       report: null,
+      formal_factor_version_ids: [],
+      formal_evaluation_ids: [],
+      formal_strategy_version_id: null,
       created_at: "2026-08-14T01:00:00Z",
       updated_at: "2026-08-14T01:01:00Z",
       secret: "must-not-survive",
@@ -265,7 +268,9 @@ describe("ApiClient", () => {
       .mockResolvedValueOnce(jsonResponse({ run_id: "quant-run-1", state: "cancelled" }, 202))
       .mockResolvedValueOnce(jsonResponse({
         conclusion: "The candidate improved the fixed Judge score.",
-        shadow_strategy_id: "shadow-1",
+        factor_version_ids: ["factor-1"],
+        evaluation_ids: ["evaluation-1"],
+        strategy_version_id: "strategy-1",
         raw_payload: "must-not-survive",
       }));
     const client = new ApiClient("", fetcher);
@@ -284,7 +289,9 @@ describe("ApiClient", () => {
     });
     await expect(client.quantResearchReport("quant/run")).resolves.toEqual({
       conclusion: "The candidate improved the fixed Judge score.",
-      shadow_strategy_id: "shadow-1",
+      factor_version_ids: ["factor-1"],
+      evaluation_ids: ["evaluation-1"],
+      strategy_version_id: "strategy-1",
     });
     expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
       "/api/v1/quant-research/runs/quant%2Frun/approve",

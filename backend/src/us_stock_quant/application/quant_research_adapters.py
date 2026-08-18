@@ -10,12 +10,14 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import UTC, date, datetime
 from pathlib import Path
+from statistics import median
 from typing import Any
 
 import exchange_calendars as xcals
 import pandas as pd
 from sqlalchemy import and_, or_, select
 
+from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
@@ -35,27 +37,6 @@ from us_stock_quant.infrastructure.orm import (
 MIN_COMMON_SESSIONS = 240
 MAX_ASSETS = 80
 MAX_CLI_BYTES = 4 * 1024 * 1024
-
-
-def _development_only_summary(value: object) -> object:
-    if isinstance(value, dict):
-        if any(type(item) is str and "holdout" in item.casefold() for item in value.values()):
-            return None
-        return {
-            key: sanitized
-            for key, item in value.items()
-            if "holdout" not in str(key).casefold()
-            and (sanitized := _development_only_summary(item)) is not None
-        }
-    if isinstance(value, (tuple, list)):
-        return [
-            sanitized
-            for item in value
-            if (sanitized := _development_only_summary(item)) is not None
-        ]
-    if isinstance(value, str) and "holdout" in value.casefold():
-        return None
-    return value
 
 
 def _canonical_json(value: object) -> str:
@@ -327,7 +308,7 @@ class NorthstarResearchContextExporter:
         research: object,
         screenings: object,
         portfolios: object,
-        trading_reports: Callable[[], list[dict[str, object]]] | None = None,
+        trading_reports: Callable[..., list[dict[str, object]]] | None = None,
         database: Database | None = None,
     ) -> None:
         self.runtime_root = runtime_root.resolve()
@@ -370,16 +351,8 @@ class NorthstarResearchContextExporter:
                 for item in self.research.factor_studies(DataMode.LIVE)  # type: ignore[attr-defined]
                 if item.get("snapshot_id") == snapshot.id
             ]
-            strategy = _development_only_summary(strategy)
-            factors = _development_only_summary(factors)
-            if not isinstance(strategy, dict) or not isinstance(factors, list):
-                raise ValueError("research summaries failed the development-only boundary")
             portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
-            trading_reports = (
-                self.trading_reports()
-                if include_trading_reports and self.trading_reports is not None
-                else []
-            )
+            trading_reports: list[dict[str, object]] = []
             exact_frame = getattr(self.data, "read_frame_for_snapshot", None)
             if callable(exact_frame):
                 frame = exact_frame("bars", snapshot.id, DataMode.LIVE).copy()
@@ -434,7 +407,38 @@ class NorthstarResearchContextExporter:
         frame = frame.loc[frame["session"].isin(expected_sessions)].copy()
         spy = spy.loc[spy["session"].isin(expected_sessions)].copy()
 
-        context_root = self.runtime_root / "runs" / run_id / "context"
+        if include_trading_reports and self.trading_reports is not None:
+            try:
+                candidates = self.trading_reports(cutoff=expected_sessions[-1])
+            except TypeError:
+                candidates = []
+            if not isinstance(candidates, list):
+                raise ValueError("TradingAgents development summary is invalid")
+            cutoff = expected_sessions[-1].isoformat()
+            for item in candidates[:20]:
+                if not isinstance(item, dict):
+                    continue
+                ticker = item.get("ticker")
+                analysis_date = item.get("analysis_date")
+                signal = item.get("signal")
+                if (
+                    type(ticker) is str
+                    and 0 < len(ticker.strip()) <= 16
+                    and type(analysis_date) is str
+                    and len(analysis_date) == 10
+                    and analysis_date <= cutoff
+                    and type(signal) is str
+                    and 0 < len(signal.strip()) <= 80
+                ):
+                    trading_reports.append(
+                        {
+                            "ticker": ticker.strip().upper(),
+                            "analysis_date": analysis_date,
+                            "signal": signal.strip(),
+                        }
+                    )
+
+        context_root = self.runtime_root / "authorities" / run_id / "context"
         context_root.mkdir(parents=True, exist_ok=False)
         ohlcv_root = context_root / "ohlcv"
         ohlcv_root.mkdir()
@@ -587,6 +591,14 @@ class NorthstarResearchContextExporter:
             }
         )
 
+        raw_strategy_id = strategy.get("strategy")
+        if type(raw_strategy_id) is not str or not raw_strategy_id:
+            raise ValueError("LIVE research strategy identity is invalid")
+        strategy_id = (
+            raw_strategy_id
+            if raw_strategy_id.startswith("strategy-")
+            else f"strategy-{raw_strategy_id}"
+        )
         context_without_checksum = {
             "schema_version": 1,
             "mode": "live",
@@ -596,7 +608,7 @@ class NorthstarResearchContextExporter:
             "snapshot_checksum": str(manifest.get("checksum", "")),
             "latest_session": expected_sessions[-1].isoformat(),
             "screening_id": screening["id"],
-            "strategy_id": strategy["strategy"],
+            "strategy_id": strategy_id,
             "strategy_status": strategy["status"],
             "strategy_evidence": strategy,
             "factor_studies": factors,
@@ -624,11 +636,34 @@ class NorthstarResearchContextExporter:
         )
         manifest_path = context_root / "manifest.json"
         _write_json(manifest_path, context_manifest)
+        coverage_by_symbol = [
+            float(frame.loc[frame["ticker"] == symbol, "session"].nunique())
+            / float(len(expected_sessions))
+            for symbol in symbols
+        ]
+        agent_manifest = {
+            "schema_version": 1,
+            "mode": "live",
+            "strategy": {"id": strategy_id, "status": strategy["status"]},
+            "development": {
+                "sources": ["price_volume"],
+                "coverage": {
+                    "median": float(median(coverage_by_symbol)),
+                    "minimum_fold": min(coverage_by_symbol),
+                },
+            },
+            "trading_reports": trading_reports,
+        }
+        agent_root = self.runtime_root / "runs" / run_id / "context"
+        agent_root.mkdir(parents=True, exist_ok=False)
+        _write_json(agent_root / "agent-context.json", agent_manifest)
         return ResearchContextArtifact(
             id=f"context-{context_checksum[:24]}",
             checksum=context_checksum,
-            relative_path=f"runs/{run_id}/context/manifest.json",
+            relative_path=f"authorities/{run_id}/context/manifest.json",
             manifest=context_manifest,
+            agent_relative_path=f"runs/{run_id}/context/agent-context.json",
+            agent_manifest=agent_manifest,
         )
 
     @staticmethod
@@ -688,6 +723,8 @@ class AutoQuantHarness:
         python_executable: Path | None = None,
         runner: Runner = subprocess.run,
         child_environment: Callable[[], dict[str, str]] | None = None,
+        trial_ledger: AgentTrialLedger | None = None,
+        database_path: Path | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.runtime_root = runtime_root.resolve()
@@ -697,6 +734,10 @@ class AutoQuantHarness:
         self.python_executable = (python_executable or Path(sys.executable)).absolute()
         self.runner = runner
         self.child_environment = child_environment or (lambda: {})
+        self.trial_ledger = trial_ledger
+        self.database_path = None if database_path is None else database_path.absolute()
+        if (trial_ledger is None) != (database_path is None):
+            raise ValueError("AutoQuant durable trial dependencies must be configured together")
         self.researcher_script = (
             self.project_root / "backend" / "scripts" / "autoquant_model_researcher.py"
         )
@@ -711,12 +752,14 @@ class AutoQuantHarness:
     ) -> HarnessResult:
         if not (self.vendor_root / "autoquant").is_dir():
             raise RuntimeError("AutoQuant pinned source is unavailable")
-        context_root = (self.runtime_root / context.relative_path).parent
-        request_path = context_root / "research-request.json"
-        dataset_path = context_root / "dataset-package.json"
+        authority_root = (self.runtime_root / context.relative_path).parent
+        agent_relative_path = getattr(context, "agent_relative_path", None) or context.relative_path
+        agent_root = (self.runtime_root / agent_relative_path).parent
+        request_path = authority_root / "research-request.json"
+        dataset_path = authority_root / "dataset-package.json"
         if not request_path.is_file() or not dataset_path.is_file():
             raise RuntimeError("AutoQuant context package is incomplete")
-        workspace = context_root.parent / "autoquant-workspace"
+        workspace = authority_root.parent / "autoquant-workspace"
         self._run_cli("workspace", "init", str(workspace))
         self._run_cli(
             "project",
@@ -749,8 +792,20 @@ class AutoQuantHarness:
                 str(self.python_executable),
                 str(self.researcher_script),
                 "--context-root",
-                str(context_root),
+                str(agent_root),
             ]
+            + (
+                [
+                    "--database-path",
+                    str(self.database_path),
+                    "--run-id",
+                    run_id,
+                    "--context-id",
+                    context.id,
+                ]
+                if self.database_path is not None
+                else []
+            )
         )
         campaign_payload = self._run_cli(
             "research",
@@ -773,11 +828,23 @@ class AutoQuantHarness:
         data = campaign_payload.get("data")
         result = data.get("result") if isinstance(data, dict) else None
         parsed = self._parse_campaign_result(result, max_rounds=max_rounds)
+        if self.trial_ledger is not None:
+            self._complete_durable_trials(
+                workspace,
+                run_id=run_id,
+                context_id=context.id,
+                session_id=session_id,
+                campaign_id=parsed["id"],
+                turns_completed=parsed["turnsCompleted"],
+            )
         trials = self._read_trials(
             workspace,
             session_id=session_id,
             campaign_id=parsed["id"],
             experiment_ids=parsed["experiments"],
+            run_id=run_id,
+            context_id=context.id,
+            trial_ledger=self.trial_ledger,
         )
         keeps = parsed["verdicts"]["KEEP"]
         conclusion = (
@@ -859,7 +926,7 @@ class AutoQuantHarness:
         valid = (
             type(campaign_id) is str
             and campaign_id.startswith("campaign-")
-            and status in {"stopped", "budget_exhausted"}
+            and status in {"stopped", "budget_exhausted", "failed"}
             and type(reason) is str
             and 0 < len(reason) <= 1000
             and type(turns) is int
@@ -889,6 +956,9 @@ class AutoQuantHarness:
         session_id: str,
         campaign_id: str,
         experiment_ids: list[str],
+        run_id: str,
+        context_id: str,
+        trial_ledger: AgentTrialLedger | None,
     ) -> list[dict[str, Any]]:
         campaign_root = (
             workspace
@@ -917,12 +987,80 @@ class AutoQuantHarness:
                 or result.get("verdict") not in {"KEEP", "REVERT", "CRASH"}
             ):
                 raise RuntimeError("AutoQuant trial evidence failed validation")
-            trials.append(
-                {
-                    "round": index,
-                    "hypothesis": response["hypothesis"],
-                    "verdict": result["verdict"],
-                    "experiment_id": experiment_id,
+            if trial_ledger is None:
+                trials.append(
+                    {
+                        "round": index,
+                        "hypothesis": response["hypothesis"],
+                        "verdict": result["verdict"],
+                        "experiment_id": experiment_id,
+                    }
+                )
+            else:
+                reservation = trial_ledger.reservation_for(run_id, context_id, index)
+                proposal = trial_ledger.proposal(reservation.id)
+                expected_response = {
+                    "schema_version": 1,
+                    "action": "propose",
+                    "strategy": proposal.proposal_checksum,
+                    "hypothesis": proposal.proposal.conclusion,
+                    "expected_effect": ("Evaluate the validated AST on development-only evidence."),
                 }
-            )
+                if response != expected_response:
+                    raise RuntimeError(
+                        "AutoQuant trial response changed its durable proposal authority"
+                    )
+                completion = trial_ledger.completion(reservation.id)
+                if completion.verdict != result["verdict"]:
+                    raise RuntimeError("AutoQuant trial ledger verdict changed")
+                trials.append(
+                    {
+                        "round": index,
+                        "verdict": completion.verdict,
+                        "experiment_id": experiment_id,
+                        "attempt_id": reservation.id,
+                        "proposal": proposal.proposal.to_json(),
+                    }
+                )
         return trials
+
+    def _complete_durable_trials(
+        self,
+        workspace: Path,
+        *,
+        run_id: str,
+        context_id: str,
+        session_id: str,
+        campaign_id: str,
+        turns_completed: int,
+    ) -> None:
+        assert self.trial_ledger is not None
+        turns_root = (
+            workspace
+            / "projects"
+            / "northstar"
+            / "sessions"
+            / session_id
+            / "campaigns"
+            / campaign_id
+            / "turns"
+        )
+        for sequence in range(1, turns_completed + 1):
+            reservation = self.trial_ledger.reservation_for(run_id, context_id, sequence)
+            try:
+                self.trial_ledger.completion(reservation.id)
+                continue
+            except KeyError:
+                pass
+            try:
+                result = json.loads(
+                    (turns_root / f"turn-{sequence:04d}" / "result.json").read_text()
+                )
+            except (OSError, json.JSONDecodeError):
+                self.trial_ledger.fail(reservation.id, code="agent_runtime_failed")
+                continue
+            verdict = result.get("verdict") if isinstance(result, dict) else None
+            if verdict in {"KEEP", "REVERT", "CRASH"}:
+                self.trial_ledger.complete(reservation.id, verdict=verdict)
+            else:
+                self.trial_ledger.fail(reservation.id, code="agent_runtime_failed")

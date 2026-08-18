@@ -37,6 +37,12 @@ IMMUTABLE_TABLES = (
     "quant_research_timeline",
     "factor_judge_attempts",
     "factor_judge_attempt_completions",
+    "agent_trial_attempts",
+    "agent_trial_proposals",
+    "agent_trial_attempt_completions",
+    "factor_development_evaluations",
+    "factor_candidate_locks",
+    "factor_candidate_lock_completions",
 )
 
 _NEWS_UNIVERSE_TABLE = "news_universe_snapshots"

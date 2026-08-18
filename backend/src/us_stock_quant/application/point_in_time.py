@@ -54,9 +54,39 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def _agent_policy() -> dict[str, Any]:
-    return {
-        key: value for key, value in asdict(FACTOR_PROMOTION_V1).items() if "holdout" not in key
-    }
+    allowed = (
+        "version",
+        "minimum_price_market_sessions",
+        "minimum_sec_quarters",
+        "minimum_news_sessions",
+        "minimum_news_clusters",
+        "minimum_median_coverage",
+        "minimum_fold_coverage",
+        "purge_sessions",
+        "embargo_sessions",
+        "minimum_rank_ic_20d",
+        "minimum_icir",
+        "minimum_direction_hit_rate",
+        "minimum_aligned_horizons",
+        "maximum_reverse_rank_ic",
+        "minimum_quintile_fold_ratio",
+        "minimum_neutralized_rank_ic",
+        "maximum_rank_correlation",
+        "minimum_ablation_sharpe_gain",
+        "minimum_deflated_sharpe_probability",
+        "dsr_annualized_sharpe_dispersion_floor",
+        "dsr_annualized_sharpe_penalty_floor",
+        "maximum_drawdown_degradation",
+        "minimum_better_fold_ratio",
+        "base_cost_bps",
+        "positive_ir_cost_bps",
+        "minimum_positive_ir",
+        "stress_cost_bps",
+        "minimum_delayed_excess_return",
+        "minimum_breakeven_cost_multiple",
+        "maximum_adv_participation",
+    )
+    return {key: getattr(FACTOR_PROMOTION_V1, key) for key in allowed}
 
 
 def _frozen_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:

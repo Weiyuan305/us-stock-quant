@@ -749,9 +749,23 @@ function decodeQuantResearchReport(value: unknown): QuantResearchReport | null {
   requiredObject(value, "quantitative research run.report");
   return {
     conclusion: requiredString(value.conclusion, "quantitative research run.report.conclusion"),
-    shadow_strategy_id: nullableString(
-      value.shadow_strategy_id,
-      "quantitative research run.report.shadow_strategy_id",
+    factor_version_ids: requiredArray(
+      value.factor_version_ids,
+      "quantitative research run.report.factor_version_ids",
+    ).map((item, index) => requiredString(
+      item,
+      `quantitative research run.report.factor_version_ids[${index}]`,
+    )),
+    evaluation_ids: requiredArray(
+      value.evaluation_ids,
+      "quantitative research run.report.evaluation_ids",
+    ).map((item, index) => requiredString(
+      item,
+      `quantitative research run.report.evaluation_ids[${index}]`,
+    )),
+    strategy_version_id: nullableString(
+      value.strategy_version_id,
+      "quantitative research run.report.strategy_version_id",
     ),
   };
 }
@@ -824,6 +838,24 @@ function decodeQuantResearchRun(value: unknown): QuantResearchRun {
     context,
     error: decodeQuantResearchError(value.error),
     report: decodeQuantResearchReport(value.report),
+    formal_factor_version_ids: requiredArray(
+      value.formal_factor_version_ids,
+      "quantitative research run.formal_factor_version_ids",
+    ).map((item, index) => requiredString(
+      item,
+      `quantitative research run.formal_factor_version_ids[${index}]`,
+    )),
+    formal_evaluation_ids: requiredArray(
+      value.formal_evaluation_ids,
+      "quantitative research run.formal_evaluation_ids",
+    ).map((item, index) => requiredString(
+      item,
+      `quantitative research run.formal_evaluation_ids[${index}]`,
+    )),
+    formal_strategy_version_id: nullableString(
+      value.formal_strategy_version_id,
+      "quantitative research run.formal_strategy_version_id",
+    ),
     created_at: requiredString(value.created_at, "quantitative research run.created_at"),
     updated_at: requiredString(value.updated_at, "quantitative research run.updated_at"),
   };

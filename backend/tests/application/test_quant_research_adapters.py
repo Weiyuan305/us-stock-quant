@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
+import pytest
 
+from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research_adapters import (
     AutoQuantHarness,
     NorthstarResearchContextExporter,
@@ -29,6 +31,8 @@ from us_stock_quant.infrastructure.orm import (
     NewsSourceItemORM,
     NewsUniverseSnapshotORM,
     NewsUniverseSymbolORM,
+    QuantResearchRunORM,
+    ResearchContextSnapshotORM,
 )
 
 
@@ -133,11 +137,11 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         research=Research(),  # type: ignore[arg-type]
         screenings=Screenings(),  # type: ignore[arg-type]
         portfolios=Portfolios(),  # type: ignore[arg-type]
-        trading_reports=lambda: [
+        trading_reports=lambda *, cutoff: [
             {
                 "result_id": "ai-" + "1" * 32,
                 "ticker": "AAPL",
-                "analysis_date": "2026-08-01",
+                "analysis_date": "2023-12-01",
                 "signal": "Underweight",
                 "final_decision": "Keep position size constrained.",
                 "report_excerpt": "Saved TradingAgents evidence.",
@@ -152,18 +156,50 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         include_trading_reports=True,
     )
 
-    root = tmp_path / "runs" / "quant-run-1" / "context"
+    root = tmp_path / "authorities" / "quant-run-1" / "context"
+    agent_root = tmp_path / "runs" / "quant-run-1" / "context"
     manifest = json.loads((root / "manifest.json").read_text())
+    agent_context = json.loads((agent_root / "agent-context.json").read_text())
     package = json.loads((root / "dataset-package.json").read_text())
     request = json.loads((root / "research-request.json").read_text())
     assert artifact.manifest == manifest
     assert artifact.checksum == manifest["context_checksum"]
     assert manifest["mode"] == "live"
     assert manifest["snapshot_id"] == "live-snapshot-1"
-    assert manifest["strategy_id"] == "price-baseline-v2"
+    assert manifest["strategy_id"] == "strategy-price-baseline-v2"
     assert manifest["include_trading_reports"] is True
-    assert manifest["trading_reports"][0]["result_id"] == "ai-" + "1" * 32
-    assert manifest["trading_reports"][0]["report_excerpt"] == ("Saved TradingAgents evidence.")
+    assert manifest["trading_reports"] == [
+        {"ticker": "AAPL", "analysis_date": "2023-12-01", "signal": "Underweight"}
+    ]
+    assert artifact.agent_manifest == agent_context
+    assert artifact.agent_relative_path == "runs/quant-run-1/context/agent-context.json"
+    assert sorted(path.name for path in agent_root.iterdir()) == ["agent-context.json"]
+    assert agent_context == {
+        "schema_version": 1,
+        "mode": "live",
+        "strategy": {"id": "strategy-price-baseline-v2", "status": "research_only"},
+        "development": {
+            "sources": ["price_volume"],
+            "coverage": {"median": 1.0, "minimum_fold": 1.0},
+        },
+        "trading_reports": [
+            {"ticker": "AAPL", "analysis_date": "2023-12-01", "signal": "Underweight"}
+        ],
+    }
+    agent_text = json.dumps(agent_context, sort_keys=True).lower()
+    for forbidden in (
+        "snapshot",
+        "checksum",
+        "manifest",
+        "expected_sessions",
+        "latest_session",
+        "factor_studies",
+        "forward_return",
+        "row_count",
+        "report_excerpt",
+        "result_id",
+    ):
+        assert forbidden not in agent_text
     all_sessions = xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")
     development = all_sessions[:-252]
     assert manifest["market_data"]["common_sessions"] == len(development)
@@ -200,8 +236,8 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert all_sessions[-1].date().isoformat() not in set(
         pd.read_csv(root / "ohlcv" / "AAPL.csv")["date"]
     )
-    assert "holdout" not in json.dumps(manifest).lower()
-    assert "demo" not in json.dumps(manifest).lower()
+    assert "holdout" not in agent_text
+    assert "demo" not in agent_text
 
 
 def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
@@ -232,7 +268,7 @@ def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
         include_trading_reports=False,
     )
 
-    root = tmp_path / "runs" / "quant-run-sparse" / "context"
+    root = tmp_path / "authorities" / "quant-run-sparse" / "context"
     expected = artifact.manifest["market_data"]["expected_sessions"]
     aapl = pd.read_csv(root / "ohlcv" / "AAPL.csv")
     benchmark = pd.read_csv(root / "benchmarks" / "SPY.csv")
@@ -410,7 +446,7 @@ def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Pa
         include_trading_reports=False,
     )
 
-    context_root = tmp_path / "quant-research" / "runs" / "quant-run-news" / "context"
+    context_root = tmp_path / "quant-research" / "authorities" / "quant-run-news" / "context"
     evidence = json.loads((context_root / "news-evidence.json").read_text())
     record = next(
         item for item in artifact.manifest["files"] if item["path"] == "news-evidence.json"
@@ -632,6 +668,211 @@ def test_autoquant_harness_uses_same_interpreter_and_parses_fixed_judge_evidence
     assert all(call["command"][0] == "/same/python3.12" for call in calls)  # type: ignore[index]
     assert all(call["shell"] is False for call in calls)
     assert all("not-logged" not in str(call["command"]) for call in calls)
+
+
+def test_autoquant_harness_roundtrips_exact_durable_proposal_from_legacy_envelope(
+    tmp_path: Path,
+) -> None:
+    from tests.application.test_autoquant_model_researcher import model_proposal
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    agent_root = runtime_root / "runs" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    agent_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (authority_root / name).write_text("{}\n")
+    (agent_root / "agent-context.json").write_text("{}\n")
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Persist exact proposal.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    exact = model_proposal()
+    from us_stock_quant.domain.signals import canonical_checksum
+
+    calls: list[list[str]] = []
+
+    def runner(command, **kwargs):  # type: ignore[no-untyped-def]
+        calls.append(command)
+        if "session" in command and "start" in command:
+            return Completed(json.dumps({"data": {"session": {"id": "session-1"}}}))
+        if "research" in command and "run" in command:
+            attempt = ledger.reserve("quant-run-1", "context-1", 1)
+            ledger.record_proposal(attempt.id, exact)
+            turn_root = (
+                authority_root.parent
+                / "autoquant-workspace"
+                / "projects"
+                / "northstar"
+                / "sessions"
+                / "session-1"
+                / "campaigns"
+                / "campaign-1"
+                / "turns"
+                / "turn-0001"
+            )
+            turn_root.mkdir(parents=True)
+            (turn_root / "response.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "action": "propose",
+                        "strategy": canonical_checksum(exact),
+                        "hypothesis": exact["conclusion"],
+                        "expected_effect": (
+                            "Evaluate the validated AST on development-only evidence."
+                        ),
+                    }
+                )
+            )
+            (turn_root / "result.json").write_text(
+                json.dumps({"experimentId": "exp-0001", "verdict": "KEEP"})
+            )
+            return Completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "result": {
+                                "id": "campaign-1",
+                                "status": "stopped",
+                                "reason": "Exact durable candidate ready",
+                                "turnsCompleted": 1,
+                                "experiments": ["exp-0001"],
+                                "verdicts": {"KEEP": 1, "REVERT": 0, "CRASH": 0},
+                            }
+                        }
+                    }
+                )
+            )
+        return Completed(json.dumps({"data": {"id": "ok"}}))
+
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        python_executable=Path("/same/python3.12"),
+        runner=runner,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    try:
+        result = harness.run(
+            SimpleNamespace(
+                id="context-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest={"mode": "live"},
+                agent_relative_path="runs/quant-run-1/context/agent-context.json",
+            ),
+            question="Persist exact proposal.",
+            max_rounds=3,
+            run_id="quant-run-1",
+        )
+        assert result.trials[0]["proposal"] == exact
+        research_call = next(call for call in calls if "research" in call and "run" in call)
+        agent_command = research_call[research_call.index("--agent-command") + 1]
+        assert f"--database-path {database_path}" in agent_command
+        assert "--run-id quant-run-1" in agent_command
+        assert "--context-id context-1" in agent_command
+        assert str(agent_root) in agent_command
+        assert str(authority_root) not in agent_command
+    finally:
+        database.engine.dispose()
+
+
+def test_autoquant_trial_response_must_bind_exact_durable_proposal_identity(
+    tmp_path: Path,
+) -> None:
+    from tests.application.test_autoquant_model_researcher import model_proposal
+    from us_stock_quant.application.strategy_compiler import decode_agent_proposal
+    from us_stock_quant.domain.signals import canonical_checksum
+
+    exact = model_proposal()
+    decoded = decode_agent_proposal(exact)
+    workspace = tmp_path / "workspace"
+    turn_root = (
+        workspace
+        / "projects"
+        / "northstar"
+        / "sessions"
+        / "session-1"
+        / "campaigns"
+        / "campaign-1"
+        / "turns"
+        / "turn-0001"
+    )
+    turn_root.mkdir(parents=True)
+    (turn_root / "response.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "action": "propose",
+                "strategy": "different-proposal",
+                "hypothesis": exact["conclusion"],
+                "expected_effect": "Evaluate the validated AST on development-only evidence.",
+            }
+        )
+    )
+    (turn_root / "result.json").write_text(json.dumps({"experimentId": "exp-1", "verdict": "KEEP"}))
+
+    class Ledger:
+        @staticmethod
+        def reservation_for(*_args: object) -> SimpleNamespace:
+            return SimpleNamespace(id="attempt-1")
+
+        @staticmethod
+        def proposal(_attempt_id: str) -> SimpleNamespace:
+            return SimpleNamespace(
+                proposal=decoded,
+                proposal_checksum=canonical_checksum(exact),
+            )
+
+        @staticmethod
+        def completion(_attempt_id: str) -> SimpleNamespace:
+            return SimpleNamespace(verdict="KEEP")
+
+    with pytest.raises(RuntimeError, match="durable proposal authority"):
+        AutoQuantHarness._read_trials(
+            workspace,
+            session_id="session-1",
+            campaign_id="campaign-1",
+            experiment_ids=["exp-1"],
+            run_id="quant-run-1",
+            context_id="context-1",
+            trial_ledger=Ledger(),  # type: ignore[arg-type]
+        )
 
 
 def test_pinned_autoquant_runs_one_offline_fixed_judge_round(tmp_path: Path) -> None:

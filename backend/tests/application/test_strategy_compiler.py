@@ -39,7 +39,7 @@ class Catalog:
     def require_parent(self, version_id: str) -> None:
         assert version_id == "strategy-price-baseline-v2"
 
-    def require_qualified_factor(self, version_id: str):  # type: ignore[no-untyped-def]
+    def require_qualified_factor(self, version_id: str, **_binding: object):  # type: ignore[no-untyped-def]
         if version_id not in self.qualified:
             raise ValueError("strategy factors must be formally qualified")
         return SimpleNamespace(recipe=recipe())

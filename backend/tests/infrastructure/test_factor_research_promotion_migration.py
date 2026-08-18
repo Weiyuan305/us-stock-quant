@@ -23,7 +23,7 @@ from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260814_0010"
-HEAD_REVISION = "20260818_0012"
+HEAD_REVISION = "20260818_0013"
 
 NEW_TABLES = {
     "factor_versions",
@@ -605,6 +605,85 @@ def test_upgrade_builds_every_table_constraint_and_nullable_legacy_link(tmp_path
         assert connection.exec_driver_sql(
             "SELECT version_num FROM alembic_version"
         ).scalar_one() == (HEAD_REVISION)
+    engine.dispose()
+
+
+def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "runtime-authority.sqlite3"
+    command.upgrade(_config(path), "20260818_0012")
+    engine = _engine(path)
+    runtime_tables = (
+        "factor_candidate_lock_completions",
+        "factor_candidate_locks",
+        "factor_development_evaluations",
+        "agent_trial_attempt_completions",
+        "agent_trial_proposals",
+        "agent_trial_attempts",
+    )
+    with engine.begin() as connection:
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        for table in runtime_tables:
+            connection.exec_driver_sql(f'DROP TABLE "{table}"')
+        operations = Operations(MigrationContext.configure(connection))
+        with operations.batch_alter_table("quant_research_runs", recreate="always") as batch:
+            batch.drop_column("formal_strategy_version_id")
+            batch.drop_column("formal_evaluation_ids_json")
+            batch.drop_column("formal_factor_version_ids_json")
+        connection.execute(
+            text(
+                "INSERT INTO quant_research_runs "
+                "(id,mode,question,max_rounds,include_trading_reports,state,current_node,"
+                "completed_rounds,context_id,campaign_id,stop_reason,error_json,report_json,"
+                "created_at,updated_at) VALUES "
+                "(:id,'live','Legacy report',3,0,'stopped_early','complete',1,NULL,NULL,"
+                "'legacy stop',NULL,:report,:created_at,:updated_at)"
+            ),
+            {
+                "id": "legacy-quant-report",
+                "report": json.dumps(
+                    {
+                        "conclusion": "Legacy bounded conclusion.",
+                        "shadow_strategy_id": "shadow-legacy",
+                    }
+                ),
+                "created_at": "2026-08-17 00:00:00.000000",
+                "updated_at": "2026-08-17 00:00:00.000000",
+            },
+        )
+    engine.dispose()
+
+    command.upgrade(_config(path), HEAD_REVISION)
+    engine = _engine(path)
+    inspector = inspect(engine)
+    assert set(runtime_tables) <= set(inspector.get_table_names())
+    assert {
+        "formal_factor_version_ids_json",
+        "formal_evaluation_ids_json",
+        "formal_strategy_version_id",
+    } <= {item["name"] for item in inspector.get_columns("quant_research_runs")}
+    with engine.connect() as connection:
+        triggers = {
+            row[0]
+            for row in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            )
+        }
+        migrated_report = json.loads(
+            connection.exec_driver_sql(
+                "SELECT report_json FROM quant_research_runs WHERE id='legacy-quant-report'"
+            ).scalar_one()
+        )
+        assert migrated_report == {
+            "conclusion": "Legacy bounded conclusion.",
+            "factor_version_ids": [],
+            "evaluation_ids": [],
+            "strategy_version_id": None,
+        }
+    for table in runtime_tables:
+        assert f"trg_{table}_update_immutable" in triggers
+        assert f"trg_{table}_delete_immutable" in triggers
     engine.dispose()
 
 

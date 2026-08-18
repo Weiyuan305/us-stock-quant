@@ -303,17 +303,18 @@ export function AgentResearchView({
         <article className="agent-strategy-column agent-shadow-strategy">
           <header className="agent-strategy-header">
             <div>
-              <span className="agent-strategy-kicker">影子候选</span>
-              <h2>{activeRun?.report?.shadow_strategy_id ?? "尚无影子候选"}</h2>
-              <p><span className="agent-status-dot status-unavailable" aria-hidden="true" />不影响今日决策</p>
+              <span className="agent-strategy-kicker">正式编译候选</span>
+              <h2>{activeRun?.formal_strategy_version_id ?? "尚无正式候选"}</h2>
+              <p><span className="agent-status-dot status-unavailable" aria-hidden="true" />真实证据已落盘，尚未激活</p>
             </div>
           </header>
           <div className="agent-shadow-empty">
-            <strong>{activeRun?.report ? "固定 Judge 已保存研究结论" : "没有可用于比较的真实 Agent 结果"}</strong>
-            <p>{activeRun?.report?.conclusion ?? "系统尚未保存经过固定 Judge 验证的影子策略，因此不会展示候选收益、回撤、因子构成或持仓差异。"}</p>
+            <strong>{activeRun?.report ? "固定 Judge 已保存正式研究结论" : "没有可用于比较的真实 Agent 结果"}</strong>
+            <p>{activeRun?.report?.conclusion ?? "系统尚未保存经过固定 Judge 验证的正式候选，因此不会展示虚构的收益、回撤、因子构成或持仓差异。"}</p>
             <dl>
               <div><dt>Agent Run</dt><dd>{activeRun?.id ?? "未创建"}</dd></div>
-              <div><dt>最终留出集</dt><dd>未打开</dd></div>
+              <div><dt>正式因子</dt><dd>{(activeRun?.formal_factor_version_ids ?? []).length}</dd></div>
+              <div><dt>最终评估</dt><dd>{(activeRun?.formal_evaluation_ids ?? []).length}</dd></div>
               <div><dt>正式策略影响</dt><dd>无</dd></div>
             </dl>
           </div>

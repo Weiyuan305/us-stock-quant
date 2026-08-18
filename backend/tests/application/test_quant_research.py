@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,6 +45,17 @@ class ContextExporter:
                 "snapshot_id": "live-snapshot-1",
                 "strategy_id": "price-baseline-v2",
                 "question": question,
+            },
+            agent_relative_path=f"runs/{run_id}/agent/context/agent-context.json",
+            agent_manifest={
+                "schema_version": 1,
+                "mode": "live",
+                "strategy": {"id": "strategy-price-baseline-v2", "status": "research_only"},
+                "development": {
+                    "sources": ["price_volume"],
+                    "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                },
+                "trading_reports": [],
             },
         )
 
@@ -176,7 +188,9 @@ def test_approval_resumes_same_checkpoint_and_persists_real_harness_evidence(ser
     ]
     assert research.report(run_id) == {
         "conclusion": "One bounded factor improvement survived the fixed Judge.",
-        "shadow_strategy_id": None,
+        "factor_version_ids": [],
+        "evaluation_ids": [],
+        "strategy_version_id": None,
     }
 
 
@@ -246,6 +260,11 @@ def test_final_sample_evidence_never_reaches_agent_or_harness(tmp_path: Path) ->
                 checksum=artifact.checksum,
                 relative_path=artifact.relative_path,
                 manifest={**artifact.manifest, "final_holdout": {"rank_ic": 0.12}},
+                agent_relative_path=artifact.agent_relative_path,
+                agent_manifest={
+                    **(artifact.agent_manifest or {}),
+                    "renamed_final_sample": {"rank_ic": 0.12},
+                },
             )
 
     database = Database.from_path(tmp_path / "leak.sqlite3")
@@ -342,6 +361,125 @@ def test_cancelled_run_never_publishes_a_late_harness_result(tmp_path: Path) -> 
         database.engine.dispose()
 
 
+def test_cancelled_run_stops_before_candidate_lock_and_strategy_publication(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from tests.application.test_factor_research import judge_recipe, proposal
+    from us_stock_quant.application.factor_research import AgentTrialLedger
+    from us_stock_quant.infrastructure.orm import FactorCandidateLockORM, StrategyVersionORM
+
+    processing = Event()
+    release = Event()
+    exact_proposal = proposal(judge_recipe())
+    database = Database.from_path(tmp_path / "cancel-formal-race.sqlite3")
+    database.initialize()
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+
+    class FormalHarness(Harness):
+        def run(
+            self,
+            context: ResearchContextArtifact,
+            *,
+            question: str,
+            max_rounds: int,
+            run_id: str,
+        ) -> HarnessResult:
+            attempt = ledger.reserve(run_id, context.id, 1)
+            ledger.record_proposal(attempt.id, exact_proposal)
+            ledger.complete(attempt.id, verdict="KEEP")
+            return HarnessResult(
+                campaign_id="campaign-cancel-formal",
+                status="stopped",
+                reason="One candidate reached the formal boundary",
+                rounds_completed=1,
+                verdicts={"KEEP": 1, "REVERT": 0, "CRASH": 0},
+                report={"conclusion": exact_proposal["conclusion"]},
+                trials=(
+                    {
+                        "round": 1,
+                        "verdict": "KEEP",
+                        "experiment_id": "experiment-cancel-formal",
+                        "attempt_id": attempt.id,
+                        "proposal": exact_proposal,
+                    },
+                ),
+            )
+
+    class BlockingFactorResearch:
+        lock_calls = 0
+
+        def process_trial(self, _run_id: str, _attempt_id: str) -> tuple[()]:
+            processing.set()
+            assert release.wait(timeout=5)
+            return ()
+
+        def lock_candidate(
+            self, _run_id: str, _proposal: object, *, attempt_id: str
+        ) -> SimpleNamespace:
+            self.lock_calls += 1
+            return SimpleNamespace(
+                factor_version_ids=("factor-after-cancel",),
+                evaluations=(SimpleNamespace(id="evaluation-after-cancel", verdict="qualified"),),
+            )
+
+    class RecordingCompiler:
+        calls = 0
+
+        def compile(
+            self, _parent_version_id: str, _proposal: object, _run_id: str
+        ) -> SimpleNamespace:
+            self.calls += 1
+            return SimpleNamespace(id="strategy-after-cancel")
+
+    factor_research = BlockingFactorResearch()
+    compiler = RecordingCompiler()
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=ContextExporter(tmp_path / "quant-research"),
+        harness=FormalHarness(),
+        factor_research=factor_research,  # type: ignore[arg-type]
+        strategy_compiler=compiler,  # type: ignore[arg-type]
+        trial_ledger=ledger,
+        inline=False,
+    )
+    try:
+        run_id = research.create(
+            question="Cancel after Agent trials but before formal publication.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        deadline = monotonic() + 5
+        while research.get(run_id)["state"] != "awaiting_approval":  # type: ignore[index]
+            assert monotonic() < deadline
+            sleep(0.01)
+        research.approve(run_id)
+        assert processing.wait(timeout=5)
+        research.cancel(run_id)
+        release.set()
+        assert research._executor is not None
+        research._executor.shutdown(wait=True)
+
+        run = research.get(run_id)
+        assert run is not None
+        assert run["state"] == "cancelled"
+        assert run["report"] is None
+        assert factor_research.lock_calls == 0
+        assert compiler.calls == 0
+        assert all(item["node"] != "complete" for item in research.timeline(run_id))
+        with database.session_factory() as session:
+            assert session.query(FactorCandidateLockORM).count() == 0
+            assert (
+                session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count() == 0
+            )
+    finally:
+        release.set()
+        research.close()
+        database.engine.dispose()
+
+
 def test_history_is_newest_first_and_cursor_stable(service) -> None:  # type: ignore[no-untyped-def]
     research, _exporter, _harness = service
     ids = [
@@ -360,3 +498,177 @@ def test_history_is_newest_first_and_cursor_stable(service) -> None:  # type: ig
     assert [item["id"] for item in second] == [ids[0]]
     assert cursor is not None
     assert next_cursor is None
+
+
+@pytest.mark.parametrize(
+    ("harness_status", "expected_state"),
+    [("stopped", "succeeded"), ("failed", "failed")],
+)
+def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_ids(
+    tmp_path: Path,
+    harness_status: str,
+    expected_state: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    from tests.application.test_factor_research import (
+        development_panel,
+        judge_panel,
+        judge_recipe,
+        proposal,
+    )
+    from us_stock_quant.application.factor_research import (
+        AgentTrialLedger,
+        FactorResearchService,
+    )
+    from us_stock_quant.application.strategy_compiler import StrategyCompiler
+    from us_stock_quant.domain.signals import canonical_checksum
+    from us_stock_quant.infrastructure.orm import (
+        FactorCandidateLockORM,
+        FactorEvaluationORM,
+        FactorVersionORM,
+        StrategyVersionORM,
+    )
+    from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
+
+    class FormalExporter(ContextExporter):
+        def freeze(self, run_id: str, **kwargs: object) -> ResearchContextArtifact:
+            artifact = super().freeze(run_id, **kwargs)  # type: ignore[arg-type]
+            return ResearchContextArtifact(
+                id="golden-context",
+                checksum="b" * 64,
+                relative_path=artifact.relative_path,
+                manifest={**artifact.manifest, "strategy_id": "strategy-price-baseline-v2"},
+                agent_relative_path=artifact.agent_relative_path,
+                agent_manifest=artifact.agent_manifest,
+            )
+
+    database = Database.from_path(tmp_path / "formal.sqlite3")
+    database.initialize()
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    candidate = judge_recipe()
+    exact_proposal = proposal(candidate)
+
+    class FormalHarness(Harness):
+        def run(
+            self,
+            context: ResearchContextArtifact,
+            *,
+            question: str,
+            max_rounds: int,
+            run_id: str,
+        ) -> HarnessResult:
+            attempt = ledger.reserve(run_id, context.id, 1)
+            ledger.record_proposal(attempt.id, exact_proposal)
+            ledger.complete(attempt.id, verdict="KEEP")
+            return HarnessResult(
+                campaign_id="campaign-formal",
+                status=harness_status,
+                reason="One candidate is ready for the formal boundary",
+                rounds_completed=1,
+                verdicts={"KEEP": 1, "REVERT": 0, "CRASH": 0},
+                report={"conclusion": exact_proposal["conclusion"]},
+                trials=(
+                    {
+                        "round": 1,
+                        "verdict": "KEEP",
+                        "experiment_id": "experiment-formal-1",
+                        "attempt_id": attempt.id,
+                        "proposal": exact_proposal,
+                    },
+                ),
+            )
+
+    code_checksum = canonical_checksum(
+        {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
+    )
+
+    class Builder:
+        def build(
+            self,
+            factor_version_id: str,
+            context_snapshot_id: str,
+            *,
+            agent_visible: bool,
+        ):  # type: ignore[no-untyped-def]
+            assert context_snapshot_id == "golden-context"
+            return (
+                development_panel(candidate, code_checksum)
+                if agent_visible
+                else judge_panel(candidate, code_checksum)
+            )
+
+    artifact_store = ResearchArtifactStore(tmp_path / "runtime")
+    factor_research = FactorResearchService(
+        database,
+        panel_builder=Builder(),
+        artifact_store=artifact_store,
+        trial_ledger=ledger,
+        clock=lambda: datetime(2026, 8, 18, tzinfo=UTC),
+    )
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=FormalExporter(tmp_path / "quant-research"),
+        harness=FormalHarness(),
+        factor_research=factor_research,
+        strategy_compiler=StrategyCompiler(
+            database,
+            artifact_store=artifact_store,
+            clock=lambda: datetime(2026, 8, 18, 1, tzinfo=UTC),
+        ),
+        trial_ledger=ledger,
+        inline=True,
+    )
+    try:
+        run_id = research.create(
+            question="Promote one exact bounded factor proposal.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        research.approve(run_id)
+
+        run = research.get(run_id)
+        assert run is not None
+        assert run["state"] == expected_state
+        if expected_state == "failed":
+            assert run["formal_factor_version_ids"] == []
+            assert run["formal_evaluation_ids"] == []
+            assert run["formal_strategy_version_id"] is None
+            assert run["report"] is None
+            assert run["error"] == {
+                "code": "quant_research_failed",
+                "message": "The quantitative research run failed.",
+                "details": {},
+                "retryable": False,
+            }
+            with database.session_factory() as session:
+                assert (
+                    session.query(FactorVersionORM).filter_by(created_by_run_id=run_id).count() == 1
+                )
+                assert session.query(FactorEvaluationORM).count() == 0
+                assert session.query(FactorCandidateLockORM).count() == 0
+                assert (
+                    session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count()
+                    == 0
+                )
+            return
+        assert len(run["formal_factor_version_ids"]) == 1
+        assert len(run["formal_evaluation_ids"]) == 1
+        assert len(run["formal_strategy_version_id"]) == 64
+        assert run["report"] == {
+            "conclusion": exact_proposal["conclusion"],
+            "factor_version_ids": run["formal_factor_version_ids"],
+            "evaluation_ids": run["formal_evaluation_ids"],
+            "strategy_version_id": run["formal_strategy_version_id"],
+        }
+        with database.session_factory() as session:
+            assert session.query(FactorVersionORM).filter_by(created_by_run_id=run_id).count() == 1
+            assert session.query(FactorEvaluationORM).count() == 1
+            assert session.query(FactorCandidateLockORM).filter_by(run_id=run_id).count() == 1
+            assert (
+                session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count() == 1
+            )
+    finally:
+        research.close()
+        database.engine.dispose()
