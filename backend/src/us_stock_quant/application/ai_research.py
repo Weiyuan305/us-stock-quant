@@ -5,14 +5,17 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
-from datetime import date
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from dotenv import dotenv_values
+from sqlalchemy import select
 
 from us_stock_quant.domain.errors import DomainError
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import RunORM
 
 UPSTREAM_VERSION = "0.3.1"
 UPSTREAM_COMMIT = "a33fd4c0f134485a43553a2c23a63cb14adbd88f"
@@ -170,6 +173,7 @@ class TradingAgentsService:
         python_executable: Path | None = None,
         runner: Runner = subprocess.run,
         timeout_seconds: int = 1800,
+        database: Database | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.vendor_root = self.project_root / "third_party" / "tradingagents"
@@ -195,6 +199,7 @@ class TradingAgentsService:
         )
         self.runner = runner
         self.timeout_seconds = timeout_seconds
+        self.database = database
 
     def _child_environment(self) -> dict[str, str]:
         environment = {
@@ -526,27 +531,33 @@ class TradingAgentsService:
             raise AiResearchResultError("AI 投研结果格式无效。")
         return payload
 
-    def research_context_reports(self) -> list[dict[str, object]]:
+    def research_context_reports(self, *, cutoff: date) -> list[dict[str, object]]:
         """Return a bounded allowlist of saved final reports for one approved model context."""
-        runs_root = self.runtime_root / "runs"
-        try:
-            candidates = [
-                path
-                for path in runs_root.glob("ai-*/result.json")
-                if path.is_file()
-                and not path.is_symlink()
-                and RESULT_ID_PATTERN.fullmatch(path.parent.name) is not None
-            ]
-            candidates.sort(
-                key=lambda path: (path.stat().st_mtime_ns, path.parent.name),
-                reverse=True,
-            )
-        except OSError:
+        if not isinstance(cutoff, date) or isinstance(cutoff, datetime):
+            raise ValueError("TradingAgents development cutoff is invalid")
+        if self.database is None:
             return []
+        cutoff_at = datetime.combine(cutoff, time.max, tzinfo=UTC)
+        with self.database.session_factory() as session:
+            candidates = session.scalars(
+                select(RunORM)
+                .where(
+                    RunORM.kind == "ai_single_stock",
+                    RunORM.state == "succeeded",
+                    RunORM.result_id.is_not(None),
+                    RunORM.completed_at.is_not(None),
+                    RunORM.completed_at <= cutoff_at,
+                )
+                .order_by(RunORM.completed_at.desc(), RunORM.id.desc())
+                .limit(100)
+            ).all()
         reports: list[dict[str, object]] = []
-        for path in candidates:
+        for run in candidates:
+            result_id = run.result_id
+            if type(result_id) is not str or RESULT_ID_PATTERN.fullmatch(result_id) is None:
+                continue
             try:
-                payload = self.result(path.parent.name)
+                payload = self.result(result_id)
             except (AiResearchResultError, OSError, TypeError, ValueError):
                 continue
             ticker = payload.get("ticker")
@@ -564,6 +575,7 @@ class TradingAgentsService:
                 type(ticker) is not str
                 or SAFE_REPORT_TICKER.fullmatch(ticker) is None
                 or parsed_date is None
+                or parsed_date > cutoff
                 or type(signal) is not str
                 or not signal.strip()
                 or len(signal) > 80
@@ -575,13 +587,10 @@ class TradingAgentsService:
                 continue
             reports.append(
                 {
-                    "result_id": path.parent.name,
+                    "result_id": result_id,
                     "ticker": ticker,
                     "analysis_date": parsed_date.isoformat(),
                     "signal": signal.strip(),
-                    "final_decision": final_decision[:MAX_CONTEXT_DECISION_CHARS],
-                    "report_excerpt": complete_report[:MAX_CONTEXT_REPORT_CHARS],
-                    "report_truncated": len(complete_report) > MAX_CONTEXT_REPORT_CHARS,
                 }
             )
             if len(reports) == MAX_CONTEXT_REPORTS:

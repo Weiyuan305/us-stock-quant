@@ -21,6 +21,7 @@ from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     NewsAiAnalysisORM,
@@ -408,10 +409,7 @@ class NorthstarResearchContextExporter:
         spy = spy.loc[spy["session"].isin(expected_sessions)].copy()
 
         if include_trading_reports and self.trading_reports is not None:
-            try:
-                candidates = self.trading_reports(cutoff=expected_sessions[-1])
-            except TypeError:
-                candidates = []
+            candidates = self.trading_reports(cutoff=expected_sessions[-1])
             if not isinstance(candidates, list):
                 raise ValueError("TradingAgents development summary is invalid")
             cutoff = expected_sessions[-1].isoformat()
@@ -759,7 +757,33 @@ class AutoQuantHarness:
         dataset_path = authority_root / "dataset-package.json"
         if not request_path.is_file() or not dataset_path.is_file():
             raise RuntimeError("AutoQuant context package is incomplete")
-        workspace = authority_root.parent / "autoquant-workspace"
+        round_offset = 0
+        if self.trial_ledger is not None:
+            self._recover_continuation_results(
+                authority_root,
+                run_id=run_id,
+                context_id=context.id,
+            )
+            states = self.trial_ledger.trial_states(run_id, context.id)
+            round_offset = sum(item.completion is not None for item in states)
+        else:
+            states = ()
+        if round_offset > max_rounds:
+            raise RuntimeError("durable Agent round cursor exceeds the fixed budget")
+        if round_offset == max_rounds:
+            return self._replayed_result(states, max_rounds=max_rounds)
+        workspace_root = authority_root.parent / "autoquant-workspace"
+        segment = self._next_continuation_segment(authority_root, round_offset=round_offset)
+        workspace = (
+            workspace_root
+            if round_offset == 0 and segment == 1
+            else (
+                workspace_root
+                / "continuations"
+                / f"round-{round_offset + 1:04d}"
+                / ("" if segment == 1 else f"segment-{segment:04d}")
+            )
+        )
         self._run_cli("workspace", "init", str(workspace))
         self._run_cli(
             "project",
@@ -802,10 +826,20 @@ class AutoQuantHarness:
                     run_id,
                     "--context-id",
                     context.id,
+                    "--round-offset",
+                    str(round_offset),
                 ]
                 if self.database_path is not None
                 else []
             )
+        )
+        self._write_continuation_boundary(
+            authority_root,
+            workspace=workspace,
+            run_id=run_id,
+            context_id=context.id,
+            session_id=session_id,
+            round_offset=round_offset,
         )
         campaign_payload = self._run_cli(
             "research",
@@ -818,7 +852,7 @@ class AutoQuantHarness:
             "--agent-command",
             agent_command,
             "--max-turns",
-            str(max_rounds),
+            str(max_rounds - round_offset),
             "--max-wall-seconds",
             "1800",
             "--turn-timeout-seconds",
@@ -827,7 +861,7 @@ class AutoQuantHarness:
         )
         data = campaign_payload.get("data")
         result = data.get("result") if isinstance(data, dict) else None
-        parsed = self._parse_campaign_result(result, max_rounds=max_rounds)
+        parsed = self._parse_campaign_result(result, max_rounds=max_rounds - round_offset)
         if self.trial_ledger is not None:
             self._complete_durable_trials(
                 workspace,
@@ -836,6 +870,7 @@ class AutoQuantHarness:
                 session_id=session_id,
                 campaign_id=parsed["id"],
                 turns_completed=parsed["turnsCompleted"],
+                round_offset=round_offset,
             )
         trials = self._read_trials(
             workspace,
@@ -845,20 +880,28 @@ class AutoQuantHarness:
             run_id=run_id,
             context_id=context.id,
             trial_ledger=self.trial_ledger,
+            round_offset=round_offset,
         )
-        keeps = parsed["verdicts"]["KEEP"]
+        prior_trials = self._durable_trials(states)
+        trials = [*prior_trials, *trials]
+        verdicts = {
+            verdict: sum(item.get("verdict") == verdict for item in trials)
+            for verdict in ("KEEP", "REVERT", "CRASH")
+        }
+        completed_rounds = round_offset + parsed["turnsCompleted"]
+        keeps = verdicts["KEEP"]
         conclusion = (
-            f"AutoQuant completed {parsed['turnsCompleted']} bounded rounds. "
+            f"AutoQuant completed {completed_rounds} bounded rounds. "
             f"The fixed Judge kept {keeps} candidate(s), reverted "
-            f"{parsed['verdicts']['REVERT']}, and recorded "
-            f"{parsed['verdicts']['CRASH']} crash(es). Stop reason: {parsed['reason']}"
+            f"{verdicts['REVERT']}, and recorded "
+            f"{verdicts['CRASH']} crash(es). Stop reason: {parsed['reason']}"
         )
         return HarnessResult(
             campaign_id=parsed["id"],
             status=parsed["status"],
             reason=parsed["reason"],
-            rounds_completed=parsed["turnsCompleted"],
-            verdicts=parsed["verdicts"],
+            rounds_completed=completed_rounds,
+            verdicts=verdicts,
             report={"conclusion": conclusion, "shadow_strategy_id": None},
             trials=tuple(trials),
         )
@@ -959,6 +1002,7 @@ class AutoQuantHarness:
         run_id: str,
         context_id: str,
         trial_ledger: AgentTrialLedger | None,
+        round_offset: int = 0,
     ) -> list[dict[str, Any]]:
         campaign_root = (
             workspace
@@ -972,6 +1016,7 @@ class AutoQuantHarness:
         )
         trials: list[dict[str, Any]] = []
         for index, experiment_id in enumerate(experiment_ids, start=1):
+            absolute_round = round_offset + index
             turn_root = campaign_root / f"turn-{index:04d}"
             try:
                 response = json.loads((turn_root / "response.json").read_text())
@@ -990,14 +1035,14 @@ class AutoQuantHarness:
             if trial_ledger is None:
                 trials.append(
                     {
-                        "round": index,
+                        "round": absolute_round,
                         "hypothesis": response["hypothesis"],
                         "verdict": result["verdict"],
                         "experiment_id": experiment_id,
                     }
                 )
             else:
-                reservation = trial_ledger.reservation_for(run_id, context_id, index)
+                reservation = trial_ledger.reservation_for(run_id, context_id, absolute_round)
                 proposal = trial_ledger.proposal(reservation.id)
                 expected_response = {
                     "schema_version": 1,
@@ -1015,7 +1060,7 @@ class AutoQuantHarness:
                     raise RuntimeError("AutoQuant trial ledger verdict changed")
                 trials.append(
                     {
-                        "round": index,
+                        "round": absolute_round,
                         "verdict": completion.verdict,
                         "experiment_id": experiment_id,
                         "attempt_id": reservation.id,
@@ -1033,6 +1078,7 @@ class AutoQuantHarness:
         session_id: str,
         campaign_id: str,
         turns_completed: int,
+        round_offset: int = 0,
     ) -> None:
         assert self.trial_ledger is not None
         turns_root = (
@@ -1045,7 +1091,8 @@ class AutoQuantHarness:
             / campaign_id
             / "turns"
         )
-        for sequence in range(1, turns_completed + 1):
+        for relative_sequence in range(1, turns_completed + 1):
+            sequence = round_offset + relative_sequence
             reservation = self.trial_ledger.reservation_for(run_id, context_id, sequence)
             try:
                 self.trial_ledger.completion(reservation.id)
@@ -1054,7 +1101,7 @@ class AutoQuantHarness:
                 pass
             try:
                 result = json.loads(
-                    (turns_root / f"turn-{sequence:04d}" / "result.json").read_text()
+                    (turns_root / f"turn-{relative_sequence:04d}" / "result.json").read_text()
                 )
             except (OSError, json.JSONDecodeError):
                 self.trial_ledger.fail(reservation.id, code="agent_runtime_failed")
@@ -1064,3 +1111,176 @@ class AutoQuantHarness:
                 self.trial_ledger.complete(reservation.id, verdict=verdict)
             else:
                 self.trial_ledger.fail(reservation.id, code="agent_runtime_failed")
+
+    @staticmethod
+    def _durable_trials(states: tuple[object, ...]) -> list[dict[str, Any]]:
+        trials: list[dict[str, Any]] = []
+        for state in states:
+            reservation = state.reservation  # type: ignore[attr-defined]
+            proposal = state.proposal  # type: ignore[attr-defined]
+            completion = state.completion  # type: ignore[attr-defined]
+            if proposal is None or completion is None:
+                continue
+            if completion.verdict not in {"KEEP", "REVERT", "CRASH"}:
+                continue
+            trials.append(
+                {
+                    "round": reservation.sequence,
+                    "verdict": completion.verdict,
+                    "experiment_id": f"persisted-{reservation.id[:32]}",
+                    "attempt_id": reservation.id,
+                    "proposal": proposal.proposal.to_json(),
+                }
+            )
+        return trials
+
+    @classmethod
+    def _replayed_result(cls, states: tuple[object, ...], *, max_rounds: int) -> HarnessResult:
+        trials = cls._durable_trials(states)
+        verdicts = {
+            verdict: sum(item["verdict"] == verdict for item in trials)
+            for verdict in ("KEEP", "REVERT", "CRASH")
+        }
+        return HarnessResult(
+            campaign_id="campaign-persisted-replay",
+            status="budget_exhausted",
+            reason="All bounded rounds were recovered from durable formal evidence",
+            rounds_completed=max_rounds,
+            verdicts=verdicts,
+            report={
+                "conclusion": "Recovered the exact completed bounded research result.",
+                "shadow_strategy_id": None,
+            },
+            trials=tuple(trials),
+        )
+
+    def _write_continuation_boundary(
+        self,
+        authority_root: Path,
+        *,
+        workspace: Path,
+        run_id: str,
+        context_id: str,
+        session_id: str,
+        round_offset: int,
+    ) -> None:
+        boundary_root = authority_root.parent / "runtime-continuations"
+        boundary_root.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "context_id": context_id,
+            "round_offset": round_offset,
+            "workspace": str(workspace.relative_to(authority_root.parent)),
+            "session_id": session_id,
+        }
+        payload["checksum"] = canonical_checksum(payload)
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=True,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        identity = canonical_checksum(payload)[:16]
+        path = boundary_root / f"round-{round_offset + 1:04d}-{identity}.json"
+        if path.exists():
+            if path.read_text() != encoded:
+                raise RuntimeError("immutable AutoQuant continuation boundary conflict")
+            return
+        path.write_text(encoded)
+
+    @staticmethod
+    def _next_continuation_segment(authority_root: Path, *, round_offset: int) -> int:
+        boundary_root = authority_root.parent / "runtime-continuations"
+        if not boundary_root.is_dir():
+            return 1
+        prefix = f"round-{round_offset + 1:04d}-"
+        return sum(path.name.startswith(prefix) for path in boundary_root.glob("*.json")) + 1
+
+    def _recover_continuation_results(
+        self,
+        authority_root: Path,
+        *,
+        run_id: str,
+        context_id: str,
+    ) -> None:
+        assert self.trial_ledger is not None
+        boundary_root = authority_root.parent / "runtime-continuations"
+        if not boundary_root.is_dir():
+            return
+        for boundary_path in sorted(boundary_root.glob("round-*.json")):
+            try:
+                payload = json.loads(boundary_path.read_text())
+                checksum = payload.pop("checksum")
+                if (
+                    canonical_checksum(payload) != checksum
+                    or payload.get("schema_version") != 1
+                    or payload.get("run_id") != run_id
+                    or payload.get("context_id") != context_id
+                    or type(payload.get("round_offset")) is not int
+                    or payload["round_offset"] < 0
+                    or type(payload.get("workspace")) is not str
+                    or type(payload.get("session_id")) is not str
+                ):
+                    raise ValueError
+                workspace_relative = Path(payload["workspace"])
+                workspace_base = authority_root.parent.resolve()
+                workspace = (workspace_base / workspace_relative).resolve()
+                if workspace_relative.is_absolute() or not workspace.is_relative_to(workspace_base):
+                    raise ValueError
+                campaigns = (
+                    workspace
+                    / "projects"
+                    / "northstar"
+                    / "sessions"
+                    / payload["session_id"]
+                    / "campaigns"
+                )
+                if not campaigns.is_dir():
+                    continue
+                roots = [
+                    item
+                    for item in campaigns.iterdir()
+                    if item.is_dir()
+                    and (
+                        item.name.startswith("campaign-")
+                        or (item.name.startswith(".campaign-") and item.name.endswith(".creating"))
+                    )
+                ]
+                for campaign in sorted(roots, key=lambda item: item.name):
+                    turns = campaign / "turns"
+                    if not turns.is_dir():
+                        continue
+                    for turn in sorted(turns.glob("turn-*"), key=lambda item: item.name):
+                        relative = int(turn.name.removeprefix("turn-"))
+                        result_path = turn / "result.json"
+                        if not result_path.is_file():
+                            continue
+                        result = json.loads(result_path.read_text())
+                        verdict = result.get("verdict") if isinstance(result, dict) else None
+                        if verdict not in {"KEEP", "REVERT", "CRASH"}:
+                            continue
+                        absolute = payload["round_offset"] + relative
+                        reservation = self.trial_ledger.reservation_for(
+                            run_id, context_id, absolute
+                        )
+                        proposal = self.trial_ledger.proposal(reservation.id)
+                        response = json.loads((turn / "response.json").read_text())
+                        expected = {
+                            "schema_version": 1,
+                            "action": "propose",
+                            "strategy": proposal.proposal_checksum,
+                            "hypothesis": proposal.proposal.conclusion,
+                            "expected_effect": (
+                                "Evaluate the validated AST on development-only evidence."
+                            ),
+                        }
+                        if response != expected:
+                            raise ValueError
+                        try:
+                            self.trial_ledger.completion(reservation.id)
+                        except KeyError:
+                            self.trial_ledger.complete(reservation.id, verdict=verdict)
+            except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+                raise RuntimeError("AutoQuant continuation evidence is invalid") from None

@@ -164,3 +164,28 @@ def test_proposal_integrity_race_never_accepts_different_persisted_content(
             ledger.record_proposal(attempt.id, proposal_payload(21))
     finally:
         database.engine.dispose()
+
+
+def test_all_trial_write_entries_reject_a_cancelled_run_without_new_rows(tmp_path: Path) -> None:
+    database = database_with_context(tmp_path / "cancelled-writes.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        attempt = ledger.reserve("quant-run-1", "context-1", 1)
+        with database.session_factory.begin() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            run.state = "cancelled"
+
+        with pytest.raises(RuntimeError, match="not active"):
+            ledger.record_proposal(attempt.id, proposal_payload())
+        with pytest.raises(RuntimeError, match="not active"):
+            ledger.fail(attempt.id)
+        with pytest.raises(RuntimeError, match="not active"):
+            ledger.reserve("quant-run-1", "context-1", 2)
+
+        with database.session_factory() as session:
+            assert session.query(AgentTrialAttemptORM).count() == 1
+            assert session.query(AgentTrialProposalORM).count() == 0
+            assert session.query(AgentTrialAttemptCompletionORM).count() == 0
+    finally:
+        database.engine.dispose()

@@ -9,7 +9,6 @@ from typing import Protocol
 
 import pandas as pd
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from us_stock_quant.application.strategy_compiler import (
@@ -51,6 +50,7 @@ _SAFE_TRIAL_ERRORS = frozenset(
         "agent_runtime_failed",
         "agent_artifact_failed",
         "agent_trial_failed",
+        "agent_cancelled",
     }
 )
 
@@ -92,6 +92,13 @@ class AgentTrialCompletion:
     evaluation_checksum: str
     completion_checksum: str
     completed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AgentTrialState:
+    reservation: AgentTrialReservation
+    proposal: AgentTrialProposal | None
+    completion: AgentTrialCompletion | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,10 +196,13 @@ class AgentTrialLedger:
                 if (
                     run is None
                     or run.mode != "live"
+                    or run.state != "running"
                     or run.context_id != context_id
                     or context is None
                     or context.run_id != run_id
                 ):
+                    if run is not None and run.state != "running":
+                        raise RuntimeError("quantitative research run is not active")
                     raise ValueError("Agent trial requires the run's frozen LIVE context")
                 if (
                     session.scalar(
@@ -262,6 +272,9 @@ class AgentTrialLedger:
                 attempt = session.get(AgentTrialAttemptORM, attempt_id)
                 if attempt is None:
                     raise KeyError(attempt_id)
+                run = session.get(QuantResearchRunORM, attempt.run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
                 existing = session.get(AgentTrialProposalORM, attempt_id)
                 if existing is None:
                     if session.get(AgentTrialAttemptCompletionORM, attempt_id) is not None:
@@ -327,57 +340,117 @@ class AgentTrialLedger:
         verdict: str,
         safe_error_code: str | None,
     ) -> AgentTrialCompletion:
-        now = self.clock()
-        with self.database.session_factory.begin() as session:
-            attempt = session.get(AgentTrialAttemptORM, attempt_id)
-            if attempt is None:
-                raise KeyError(attempt_id)
-            proposal = session.get(AgentTrialProposalORM, attempt_id)
-            if verdict in _RUNTIME_VERDICTS and proposal is None:
-                raise ValueError("runtime Agent trial completion requires its exact proposal")
-            proposal_checksum = None if proposal is None else proposal.proposal_checksum
-            evaluation_checksum = canonical_checksum(
-                {
-                    "attempt_id": attempt_id,
-                    "proposal_checksum": proposal_checksum,
-                    "verdict": verdict,
-                    "safe_error_code": safe_error_code,
-                }
-            )
-            payload = self._completion_payload(
-                attempt,
-                proposal_checksum,
-                verdict,
-                safe_error_code,
-                evaluation_checksum,
-            )
-            checksum = canonical_checksum(payload)
-            existing = session.get(AgentTrialAttemptCompletionORM, attempt_id)
-            if existing is not None:
-                result = self._completion(session, attempt, existing)
-                if (
-                    result.verdict != verdict
-                    or result.safe_error_code != safe_error_code
-                    or result.evaluation_checksum != evaluation_checksum
-                    or result.completion_checksum != checksum
-                ):
-                    raise ValueError("immutable Agent trial completion conflict")
-                return result
-            session.add(
-                AgentTrialAttemptCompletionORM(
-                    attempt_id=attempt_id,
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                attempt = session.get(AgentTrialAttemptORM, attempt_id)
+                if attempt is None:
+                    raise KeyError(attempt_id)
+                run = session.get(QuantResearchRunORM, attempt.run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                result = self._complete_in_session(
+                    session,
+                    attempt,
                     verdict=verdict,
                     safe_error_code=safe_error_code,
-                    evaluation_checksum=evaluation_checksum,
-                    completion_checksum=checksum,
-                    completed_at=now,
                 )
-            )
-        with self.database.session_factory() as session:
-            attempt = session.get(AgentTrialAttemptORM, attempt_id)
-            completion = session.get(AgentTrialAttemptCompletionORM, attempt_id)
-            assert attempt is not None and completion is not None
-            return self._completion(session, attempt, completion)
+                self._advance_runtime_offset(session, run)
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
+                return result
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def _complete_in_session(
+        self,
+        session: Session,
+        attempt: AgentTrialAttemptORM,
+        *,
+        verdict: str,
+        safe_error_code: str | None,
+    ) -> AgentTrialCompletion:
+        proposal = session.get(AgentTrialProposalORM, attempt.id)
+        if verdict in _RUNTIME_VERDICTS and proposal is None:
+            raise ValueError("runtime Agent trial completion requires its exact proposal")
+        proposal_checksum = None if proposal is None else proposal.proposal_checksum
+        evaluation_checksum = canonical_checksum(
+            {
+                "attempt_id": attempt.id,
+                "proposal_checksum": proposal_checksum,
+                "verdict": verdict,
+                "safe_error_code": safe_error_code,
+            }
+        )
+        payload = self._completion_payload(
+            attempt,
+            proposal_checksum,
+            verdict,
+            safe_error_code,
+            evaluation_checksum,
+        )
+        checksum = canonical_checksum(payload)
+        existing = session.get(AgentTrialAttemptCompletionORM, attempt.id)
+        if existing is not None:
+            result = self._completion(session, attempt, existing)
+            if (
+                result.verdict != verdict
+                or result.safe_error_code != safe_error_code
+                or result.evaluation_checksum != evaluation_checksum
+                or result.completion_checksum != checksum
+            ):
+                raise ValueError("immutable Agent trial completion conflict")
+            return result
+        row = AgentTrialAttemptCompletionORM(
+            attempt_id=attempt.id,
+            verdict=verdict,
+            safe_error_code=safe_error_code,
+            evaluation_checksum=evaluation_checksum,
+            completion_checksum=checksum,
+            completed_at=self.clock(),
+        )
+        session.add(row)
+        session.flush()
+        return self._completion(session, attempt, row)
+
+    @staticmethod
+    def _advance_runtime_offset(session: Session, run: QuantResearchRunORM) -> int:
+        attempts = session.scalars(
+            select(AgentTrialAttemptORM)
+            .where(AgentTrialAttemptORM.run_id == run.id)
+            .order_by(AgentTrialAttemptORM.sequence)
+        ).all()
+        offset = 0
+        for attempt in attempts:
+            if attempt.sequence != offset + 1:
+                raise ValueError("persisted Agent trial sequence is not contiguous")
+            if session.get(AgentTrialAttemptCompletionORM, attempt.id) is None:
+                break
+            offset += 1
+        run.runtime_round_offset = offset
+        return offset
+
+    def cancel_open_in_session(self, session: Session, run: QuantResearchRunORM) -> int:
+        attempts = session.scalars(
+            select(AgentTrialAttemptORM)
+            .where(AgentTrialAttemptORM.run_id == run.id)
+            .order_by(AgentTrialAttemptORM.sequence)
+        ).all()
+        for attempt in attempts:
+            if session.get(AgentTrialAttemptCompletionORM, attempt.id) is None:
+                self._complete_in_session(
+                    session,
+                    attempt,
+                    verdict="FAILED",
+                    safe_error_code="agent_cancelled",
+                )
+        return self._advance_runtime_offset(session, run)
 
     def complete(self, attempt_id: str, *, verdict: str) -> AgentTrialCompletion:
         if verdict not in _RUNTIME_VERDICTS:
@@ -472,6 +545,53 @@ class AgentTrialLedger:
                 raise KeyError(attempt_id)
             return self._completion(session, attempt, completion)
 
+    def trial_states(self, run_id: str, context_id: str) -> tuple[AgentTrialState, ...]:
+        with self.database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            if run is None or run.context_id != context_id:
+                raise ValueError("Agent trial state lacks run/context authority")
+            attempts = session.scalars(
+                select(AgentTrialAttemptORM)
+                .where(
+                    AgentTrialAttemptORM.run_id == run_id,
+                    AgentTrialAttemptORM.context_snapshot_id == context_id,
+                )
+                .order_by(AgentTrialAttemptORM.sequence)
+            ).all()
+            states: list[AgentTrialState] = []
+            completed_prefix = 0
+            open_seen = False
+            for expected, attempt in enumerate(attempts, start=1):
+                if attempt.sequence != expected or open_seen:
+                    raise ValueError("persisted Agent trial sequence is not resumable")
+                reservation = self._reservation(attempt)
+                proposal_row = session.get(AgentTrialProposalORM, attempt.id)
+                proposal = None
+                if proposal_row is not None:
+                    decoded = decode_agent_proposal(proposal_row.proposal_json)
+                    if canonical_checksum(decoded.to_json()) != proposal_row.proposal_checksum:
+                        raise ValueError("persisted Agent trial proposal is invalid")
+                    proposal = AgentTrialProposal(
+                        attempt.id,
+                        decoded,
+                        proposal_row.proposal_checksum,
+                        _from_db_time(proposal_row.recorded_at),
+                    )
+                completion_row = session.get(AgentTrialAttemptCompletionORM, attempt.id)
+                completion = (
+                    None
+                    if completion_row is None
+                    else self._completion(session, attempt, completion_row)
+                )
+                if completion is None:
+                    open_seen = True
+                else:
+                    completed_prefix += 1
+                states.append(AgentTrialState(reservation, proposal, completion))
+            if run.runtime_round_offset != completed_prefix:
+                raise ValueError("persisted runtime round cursor is invalid")
+            return tuple(states)
+
     def close_open_for_run(
         self, run_id: str, *, code: str = "agent_runtime_failed"
     ) -> tuple[AgentTrialCompletion, ...]:
@@ -539,6 +659,8 @@ class FactorResearchService:
                 run = session.get(QuantResearchRunORM, run_id)
                 if run is None:
                     raise KeyError(run_id)
+                if run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
                 if run.mode != "live":
                     raise ValueError("factor creator must be a LIVE research run")
                 locked = session.scalar(
@@ -678,16 +800,27 @@ class FactorResearchService:
             checksum=checksum,
             created_at=created_at,
         )
-        try:
-            with self.database.session_factory.begin() as session:
-                session.add(row)
-        except IntegrityError:
-            with self.database.session_factory() as session:
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                run = session.get(QuantResearchRunORM, run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
                 stored = session.get(FactorDevelopmentEvaluationORM, identity)
                 if stored is None:
-                    raise
+                    session.add(row)
+                    session.flush()
+                    stored = row
+                connection.exec_driver_sql("COMMIT")
                 return self._development_from_row(stored)
-        return self._development_from_row(row)
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
 
     def process_trial(
         self,
@@ -864,33 +997,47 @@ class FactorResearchService:
         self, lock_id: str, evaluations: tuple[FactorEvaluation, ...]
     ) -> None:
         evaluation_ids = [item.id for item in evaluations]
-        with self.database.session_factory() as session:
-            lock = session.get(FactorCandidateLockORM, lock_id)
-            if lock is None:
-                raise ValueError("candidate lock authority is unavailable")
-            payload = {
-                "lock_id": lock_id,
-                "lock_checksum": lock.lock_checksum,
-                "evaluation_ids": evaluation_ids,
-            }
-            completion_checksum = canonical_checksum(payload)
-            existing = session.get(FactorCandidateLockCompletionORM, lock_id)
-            if existing is not None:
-                if (
-                    existing.evaluation_ids_json != evaluation_ids
-                    or existing.completion_checksum != completion_checksum
-                ):
-                    raise ValueError("immutable candidate lock completion conflict")
-                return
-        with self.database.session_factory.begin() as session:
-            session.add(
-                FactorCandidateLockCompletionORM(
-                    lock_id=lock_id,
-                    evaluation_ids_json=evaluation_ids,
-                    completion_checksum=completion_checksum,
-                    completed_at=self.clock(),
-                )
-            )
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                lock = session.get(FactorCandidateLockORM, lock_id)
+                if lock is None:
+                    raise ValueError("candidate lock authority is unavailable")
+                run = session.get(QuantResearchRunORM, lock.run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                payload = {
+                    "lock_id": lock_id,
+                    "lock_checksum": lock.lock_checksum,
+                    "evaluation_ids": evaluation_ids,
+                }
+                completion_checksum = canonical_checksum(payload)
+                existing = session.get(FactorCandidateLockCompletionORM, lock_id)
+                if existing is not None:
+                    if (
+                        existing.evaluation_ids_json != evaluation_ids
+                        or existing.completion_checksum != completion_checksum
+                    ):
+                        raise ValueError("immutable candidate lock completion conflict")
+                else:
+                    session.add(
+                        FactorCandidateLockCompletionORM(
+                            lock_id=lock_id,
+                            evaluation_ids_json=evaluation_ids,
+                            completion_checksum=completion_checksum,
+                            completed_at=self.clock(),
+                        )
+                    )
+                    session.flush()
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
 
     def _evaluate_final_locked(self, version_id: str, context_id: str) -> FactorEvaluation:
         assert self.panel_builder is not None
@@ -1113,6 +1260,7 @@ __all__ = [
     "AgentTrialLedger",
     "AgentTrialProposal",
     "AgentTrialReservation",
+    "AgentTrialState",
     "CandidateLockResult",
     "DevelopmentFactorEvaluation",
     "FactorResearchService",

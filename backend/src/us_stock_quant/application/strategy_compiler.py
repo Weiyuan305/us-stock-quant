@@ -22,9 +22,15 @@ from us_stock_quant.domain.research_protocol import (
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    AgentTrialAttemptCompletionORM,
+    AgentTrialAttemptORM,
+    AgentTrialProposalORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
+    FactorDevelopmentEvaluationORM,
+    FactorVersionORM,
     QuantResearchRunORM,
+    ResearchContextSnapshotORM,
     StrategyVersionFactorORM,
     StrategyVersionORM,
 )
@@ -153,6 +159,7 @@ class StrategyCatalog(Protocol):
         *,
         run_id: str,
         proposal_checksum: str,
+        parent_version_id: str,
     ): ...  # type: ignore[no-untyped-def]
 
     def save(
@@ -162,10 +169,242 @@ class StrategyCatalog(Protocol):
     ) -> None: ...
 
 
+class CandidateLockAuthorityValidator:
+    def __init__(self, database: Database, artifact_store: ResearchArtifactStore) -> None:
+        self.database = database
+        self.artifact_store = artifact_store
+
+    @staticmethod
+    def _db_time(value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+    def validate(
+        self,
+        *,
+        run_id: str,
+        parent_version_id: str,
+        proposal: AgentStrategyProposal,
+        proposal_checksum: str,
+    ) -> dict[str, object]:
+        exact_proposal = proposal.to_json()
+        factor_ids = tuple(canonical_factor_id(item) for item in proposal.factor_recipes)
+        try:
+            with self.database.session_factory() as session:
+                run = session.get(QuantResearchRunORM, run_id)
+                if run is None or run.mode != "live" or run.state != "running":
+                    raise ValueError
+                context = (
+                    None
+                    if run.context_id is None
+                    else session.get(ResearchContextSnapshotORM, run.context_id)
+                )
+                if (
+                    context is None
+                    or context.run_id != run_id
+                    or context.manifest_json.get("mode") != "live"
+                    or context.manifest_json.get("strategy_id") != parent_version_id
+                ):
+                    raise ValueError
+                lock = session.scalar(
+                    select(FactorCandidateLockORM).where(FactorCandidateLockORM.run_id == run_id)
+                )
+                if lock is None:
+                    raise ValueError
+                lock_payload = {
+                    "authority": "northstar-factor-candidate-lock-v1",
+                    "run_id": run_id,
+                    "context_snapshot_id": context.id,
+                    "context_checksum": context.checksum,
+                    "generation": lock.generation,
+                    "proposal_checksum": proposal_checksum,
+                    "proposal": exact_proposal,
+                    "factor_version_ids": list(factor_ids),
+                }
+                expected_lock_checksum = canonical_checksum(lock_payload)
+                expected_lock_id = canonical_checksum({"candidate_lock": expected_lock_checksum})
+                if (
+                    type(lock.generation) is not int
+                    or lock.generation < 1
+                    or lock.id != expected_lock_id
+                    or lock.context_snapshot_id != context.id
+                    or lock.context_checksum != context.checksum
+                    or lock.proposal_checksum != proposal_checksum
+                    or lock.proposal_json != exact_proposal
+                    or tuple(lock.factor_version_ids_json) != factor_ids
+                    or lock.lock_checksum != expected_lock_checksum
+                ):
+                    raise ValueError
+                attempt = session.scalar(
+                    select(AgentTrialAttemptORM).where(
+                        AgentTrialAttemptORM.run_id == run_id,
+                        AgentTrialAttemptORM.context_snapshot_id == context.id,
+                        AgentTrialAttemptORM.sequence == lock.generation,
+                    )
+                )
+                if attempt is None:
+                    raise ValueError
+                reservation_payload = {
+                    "authority": "northstar-agent-trial-v1",
+                    "attempt_id": attempt.id,
+                    "run_id": run_id,
+                    "context_snapshot_id": context.id,
+                    "sequence": lock.generation,
+                }
+                expected_attempt_id = canonical_checksum(
+                    {
+                        "authority": "northstar-agent-trial-v1",
+                        "run_id": run_id,
+                        "context_snapshot_id": context.id,
+                        "sequence": lock.generation,
+                    }
+                )
+                if (
+                    attempt.id != expected_attempt_id
+                    or attempt.reservation_checksum != canonical_checksum(reservation_payload)
+                ):
+                    raise ValueError
+                stored_proposal = session.get(AgentTrialProposalORM, attempt.id)
+                trial_completion = session.get(AgentTrialAttemptCompletionORM, attempt.id)
+                if (
+                    stored_proposal is None
+                    or stored_proposal.proposal_json != exact_proposal
+                    or stored_proposal.proposal_checksum != proposal_checksum
+                    or trial_completion is None
+                    or trial_completion.verdict != "KEEP"
+                    or trial_completion.safe_error_code is not None
+                ):
+                    raise ValueError
+                trial_evaluation_checksum = canonical_checksum(
+                    {
+                        "attempt_id": attempt.id,
+                        "proposal_checksum": proposal_checksum,
+                        "verdict": "KEEP",
+                        "safe_error_code": None,
+                    }
+                )
+                trial_completion_checksum = canonical_checksum(
+                    {
+                        "authority": "northstar-agent-trial-completion-v1",
+                        "attempt_id": attempt.id,
+                        "reservation_checksum": attempt.reservation_checksum,
+                        "sequence": attempt.sequence,
+                        "proposal_checksum": proposal_checksum,
+                        "verdict": "KEEP",
+                        "safe_error_code": None,
+                        "evaluation_checksum": trial_evaluation_checksum,
+                    }
+                )
+                if (
+                    trial_completion.evaluation_checksum != trial_evaluation_checksum
+                    or trial_completion.completion_checksum != trial_completion_checksum
+                ):
+                    raise ValueError
+                for factor_id, recipe in zip(factor_ids, proposal.factor_recipes, strict=True):
+                    factor = session.get(FactorVersionORM, factor_id)
+                    if factor is None:
+                        raise ValueError
+                    code_checksum = canonical_checksum(
+                        {"compiler": "bounded-factor-expression-v1", "recipe": recipe.to_json()}
+                    )
+                    if (
+                        factor.id != canonical_factor_id(recipe)
+                        or factor.code_checksum != code_checksum
+                    ):
+                        raise ValueError
+                    development = session.scalar(
+                        select(FactorDevelopmentEvaluationORM).where(
+                            FactorDevelopmentEvaluationORM.factor_version_id == factor_id,
+                            FactorDevelopmentEvaluationORM.context_snapshot_id == context.id,
+                            FactorDevelopmentEvaluationORM.run_id == run_id,
+                            FactorDevelopmentEvaluationORM.agent_attempt_id == attempt.id,
+                        )
+                    )
+                    if development is None:
+                        raise ValueError
+                    development_payload = {
+                        "id": development.id,
+                        "factor_version_id": factor_id,
+                        "context_snapshot_id": context.id,
+                        "run_id": run_id,
+                        "agent_attempt_id": attempt.id,
+                        "protocol": "development",
+                        "data_manifest_checksum": development.data_manifest_checksum,
+                        "metrics": development.metrics_json,
+                        "created_at": self._db_time(development.created_at),
+                    }
+                    expected_development_id = canonical_checksum(
+                        {
+                            "protocol": "development",
+                            "factor_version_id": factor_id,
+                            "context_snapshot_id": context.id,
+                            "agent_attempt_id": attempt.id,
+                        }
+                    )
+                    if (
+                        development.id != expected_development_id
+                        or development.protocol != "development"
+                        or development.checksum != canonical_checksum(development_payload)
+                    ):
+                        raise ValueError
+                lock_completion = session.get(FactorCandidateLockCompletionORM, lock.id)
+                if lock_completion is None:
+                    raise ValueError
+                evaluation_ids = tuple(lock_completion.evaluation_ids_json)
+                completion_checksum = canonical_checksum(
+                    {
+                        "lock_id": lock.id,
+                        "lock_checksum": lock.lock_checksum,
+                        "evaluation_ids": list(evaluation_ids),
+                    }
+                )
+                if (
+                    len(evaluation_ids) != len(factor_ids)
+                    or lock_completion.completion_checksum != completion_checksum
+                ):
+                    raise ValueError
+            evaluations: dict[str, object] = {}
+            with ResearchUnitOfWork(self.database) as unit:
+                for factor_id, evaluation_id in zip(factor_ids, evaluation_ids, strict=True):
+                    version = unit.factors.get_version(factor_id)
+                    evaluation = unit.factors.get_evaluation(evaluation_id)
+                    if (
+                        version is None
+                        or version.to_domain().recipe
+                        != proposal.factor_recipes[factor_ids.index(factor_id)]
+                        or evaluation is None
+                        or evaluation.factor_version_id != factor_id
+                        or evaluation.context_snapshot_id != context.id
+                        or evaluation.verdict != "qualified"
+                    ):
+                        raise ValueError
+                    evaluations[factor_id] = evaluation
+            for factor_id in factor_ids:
+                evaluation = evaluations[factor_id]
+                self.artifact_store.read_evaluation(
+                    evaluation.id,  # type: ignore[attr-defined]
+                    expected_manifest=evaluation.artifacts_manifest_json,  # type: ignore[attr-defined]
+                    expected_metadata={
+                        "schema_version": 1,
+                        "mode": "live",
+                        "evaluation_id": evaluation.id,  # type: ignore[attr-defined]
+                        "factor_version_id": evaluation.factor_version_id,  # type: ignore[attr-defined]
+                        "context_snapshot_id": evaluation.context_snapshot_id,  # type: ignore[attr-defined]
+                        "data_manifest_checksum": evaluation.data_manifest_checksum,  # type: ignore[attr-defined]
+                        "judge_policy_version": evaluation.judge_policy_version,  # type: ignore[attr-defined]
+                        "verdict": evaluation.verdict,  # type: ignore[attr-defined]
+                        "created_at": evaluation.created_at.isoformat(),  # type: ignore[attr-defined]
+                    },
+                )
+            return {"factor_ids": factor_ids, "evaluations": evaluations}
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("candidate lock authority is invalid") from None
+
+
 class _DatabaseStrategyCatalog:
     def __init__(self, database: Database, artifact_store: ResearchArtifactStore) -> None:
         self.database = database
         self.artifact_store = artifact_store
+        self.validator = CandidateLockAuthorityValidator(database, artifact_store)
 
     def require_parent(self, version_id: str) -> None:
         with ResearchUnitOfWork(self.database) as unit:
@@ -178,52 +417,31 @@ class _DatabaseStrategyCatalog:
         *,
         run_id: str,
         proposal_checksum: str,
+        parent_version_id: str,
     ):
+        decoded = decode_agent_proposal(self._proposal_for(run_id, proposal_checksum))
+        authority = self.validator.validate(
+            run_id=run_id,
+            parent_version_id=parent_version_id,
+            proposal=decoded,
+            proposal_checksum=proposal_checksum,
+        )
+        if version_id not in authority["factor_ids"]:
+            raise ValueError("candidate lock authority is invalid")
+        with ResearchUnitOfWork(self.database) as unit:
+            detail = unit.factors.get_detail(version_id)
+        if detail is None:
+            raise ValueError("candidate lock authority is invalid")
+        return detail.domain
+
+    def _proposal_for(self, run_id: str, proposal_checksum: str) -> object:
         with self.database.session_factory() as session:
             lock = session.scalar(
                 select(FactorCandidateLockORM).where(FactorCandidateLockORM.run_id == run_id)
             )
-            if (
-                lock is None
-                or lock.proposal_checksum != proposal_checksum
-                or canonical_checksum(lock.proposal_json) != proposal_checksum
-                or version_id not in lock.factor_version_ids_json
-            ):
-                raise ValueError("strategy factors require this run's exact candidate lock")
-            completion = session.get(FactorCandidateLockCompletionORM, lock.id)
-            if completion is None or len(completion.evaluation_ids_json) != len(
-                lock.factor_version_ids_json
-            ):
-                raise ValueError("strategy factors require a completed candidate lock")
-            index = lock.factor_version_ids_json.index(version_id)
-            evaluation_id = completion.evaluation_ids_json[index]
-        with ResearchUnitOfWork(self.database) as unit:
-            detail = unit.factors.get_detail(version_id)
-            evaluation = unit.factors.get_evaluation(evaluation_id)
-        if (
-            detail is None
-            or evaluation is None
-            or evaluation.factor_version_id != version_id
-            or evaluation.context_snapshot_id != lock.context_snapshot_id
-            or evaluation.verdict != "qualified"
-        ):
-            raise ValueError("strategy factors must be formally qualified by the locked evaluation")
-        self.artifact_store.read_evaluation(
-            evaluation.id,
-            expected_manifest=evaluation.artifacts_manifest_json,
-            expected_metadata={
-                "schema_version": 1,
-                "mode": "live",
-                "evaluation_id": evaluation.id,
-                "factor_version_id": evaluation.factor_version_id,
-                "context_snapshot_id": evaluation.context_snapshot_id,
-                "data_manifest_checksum": evaluation.data_manifest_checksum,
-                "judge_policy_version": evaluation.judge_policy_version,
-                "verdict": evaluation.verdict,
-                "created_at": evaluation.created_at.isoformat(),
-            },
-        )
-        return detail.domain
+            if lock is None or lock.proposal_checksum != proposal_checksum:
+                raise ValueError("candidate lock authority is invalid")
+            return lock.proposal_json
 
     def save(
         self,
@@ -370,6 +588,7 @@ class StrategyCompiler:
                 factor_id,
                 run_id=run_id,
                 proposal_checksum=proposal_checksum,
+                parent_version_id=parent_version_id,
             )
             if qualified.recipe != proposed_recipe:
                 raise ValueError("qualified factor recipe identity changed")

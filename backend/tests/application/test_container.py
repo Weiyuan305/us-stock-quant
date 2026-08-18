@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import json
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from pydantic import SecretStr
@@ -15,6 +16,7 @@ from us_stock_quant.infrastructure.orm import (
     FactorVersionORM,
     PortfolioORM,
     PositionORM,
+    RunORM,
     StrategyVersionORM,
 )
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -181,5 +183,68 @@ def test_container_quant_research_run_reaches_formal_factor_and_strategy_rows(
             assert (
                 session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count() == 1
             )
+    finally:
+        container.close()
+
+
+def test_container_binds_real_tradingagents_cutoff_query_for_opt_in_context(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runtime"
+    container = Container.for_demo(
+        runtime,
+        project_root=Path(__file__).parents[3],
+        inline_runs=True,
+    )
+    try:
+        eligible = "ai-" + "6" * 32
+        future = "ai-" + "7" * 32
+        for result_id, ticker in ((eligible, "AAPL"), (future, "NVDA")):
+            result_file = runtime / "tradingagents" / "runs" / result_id / "result.json"
+            result_file.parent.mkdir(parents=True)
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "result_id": result_id,
+                        "ticker": ticker,
+                        "analysis_date": "2024-01-02",
+                        "signal": "Hold",
+                        "final_decision": "Development-safe decision",
+                        "sections": {},
+                        "complete_report": "Development-safe report",
+                    }
+                )
+            )
+        with container.database.session_factory.begin() as session:
+            for run_id, result_id, completed_at in (
+                ("run-eligible", eligible, datetime(2024, 1, 3, 12, tzinfo=UTC)),
+                ("run-future", future, datetime(2024, 1, 5, 12, tzinfo=UTC)),
+            ):
+                session.add(
+                    RunORM(
+                        id=run_id,
+                        kind="ai_single_stock",
+                        state="succeeded",
+                        progress=1.0,
+                        result_id=result_id,
+                        error_json=None,
+                        completed_at=completed_at,
+                        created_at=completed_at,
+                        updated_at=completed_at,
+                    )
+                )
+
+        reports = container.quant_research.exporter.trading_reports(  # type: ignore[attr-defined]
+            cutoff=date(2024, 1, 4)
+        )
+
+        assert reports == [
+            {
+                "result_id": eligible,
+                "ticker": "AAPL",
+                "analysis_date": "2024-01-02",
+                "signal": "Hold",
+            }
+        ]
     finally:
         container.close()

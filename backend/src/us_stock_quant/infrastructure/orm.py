@@ -63,6 +63,7 @@ class RunORM(Base):
     progress: Mapped[float] = mapped_column(Float, default=0)
     result_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     error_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
@@ -79,7 +80,7 @@ class QuantResearchRunORM(Base):
         CheckConstraint("mode = 'live'", name="ck_quant_research_run_live_mode"),
         CheckConstraint(
             "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
-            "'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
+            "'cancel_requested', 'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
             name="ck_quant_research_run_state",
         ),
         CheckConstraint(
@@ -90,6 +91,15 @@ class QuantResearchRunORM(Base):
             "completed_rounds >= 0 AND completed_rounds <= max_rounds",
             name="ck_quant_research_run_completed_rounds",
         ),
+        CheckConstraint(
+            "runtime_round_offset >= 0 AND runtime_round_offset <= max_rounds",
+            name="ck_quant_research_run_runtime_offset",
+        ),
+        CheckConstraint(
+            "formal_state IN ('pending', 'agent_running', 'agent_completed', "
+            "'formalizing', 'candidate_completed', 'strategy_compiled', 'completed')",
+            name="ck_quant_research_run_formal_state",
+        ),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     mode: Mapped[str] = mapped_column(String(8), default="live", index=True)
@@ -99,6 +109,8 @@ class QuantResearchRunORM(Base):
     state: Mapped[str] = mapped_column(String(24), index=True)
     current_node: Mapped[str] = mapped_column(String(64))
     completed_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    runtime_round_offset: Mapped[int] = mapped_column(Integer, default=0)
+    formal_state: Mapped[str] = mapped_column(String(32), default="pending")
     context_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     campaign_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
     stop_reason: Mapped[str | None] = mapped_column(String(1000), nullable=True)

@@ -18,6 +18,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from us_stock_quant.application.autoquant_model_researcher import validate_agent_context
 from us_stock_quant.application.factor_research import (
@@ -37,6 +38,15 @@ from us_stock_quant.infrastructure.orm import (
 )
 
 TERMINAL_STATES = frozenset({"stopped_early", "succeeded", "rejected", "cancelled", "failed"})
+_FORMAL_STATES = (
+    "pending",
+    "agent_running",
+    "agent_completed",
+    "formalizing",
+    "candidate_completed",
+    "strategy_compiled",
+    "completed",
+)
 
 
 @dataclass(frozen=True)
@@ -194,6 +204,8 @@ class QuantResearchService:
                     state="queued",
                     current_node="queued",
                     completed_rounds=0,
+                    runtime_round_offset=0,
+                    formal_state="pending",
                     context_id=None,
                     campaign_id=None,
                     stop_reason=None,
@@ -280,17 +292,38 @@ class QuantResearchService:
             self._fail(run_id)
 
     def cancel(self, run_id: str) -> None:
-        run = self.get(run_id)
-        if run is None:
-            raise KeyError(run_id)
-        if run["state"] in TERMINAL_STATES:
+        transitioned = False
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                row = session.get(QuantResearchRunORM, run_id)
+                if row is None:
+                    raise KeyError(run_id)
+                if row.state in TERMINAL_STATES:
+                    connection.exec_driver_sql("COMMIT")
+                    return
+                row.state = "cancel_requested"
+                row.current_node = "cancel_requested"
+                ledger = self.trial_ledger or AgentTrialLedger(self.database)
+                offset = ledger.cancel_open_in_session(session, row)
+                row.completed_rounds = offset
+                row.state = "cancelled"
+                row.current_node = "cancelled"
+                row.stop_reason = "Cancelled by user"
+                row.updated_at = datetime.now(UTC)
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
+                transitioned = True
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+        if not transitioned:
             return
-        self._update(
-            run_id,
-            state="cancelled",
-            current_node="cancelled",
-            stop_reason="Cancelled by user",
-        )
         self._append_timeline(
             run_id,
             self._next_sequence(run_id),
@@ -316,9 +349,6 @@ class QuantResearchService:
                 row.current_node = "resume"
                 row.stop_reason = "Application restarted; resume is required."
                 row.updated_at = now
-        if self.trial_ledger is not None:
-            for run_id in run_ids:
-                self.trial_ledger.close_open_for_run(run_id)
         return len(run_ids)
 
     def _freeze_context(self, state: QuantResearchState) -> QuantResearchState:
@@ -442,6 +472,13 @@ class QuantResearchService:
     def _run_harness(self, state: QuantResearchState) -> QuantResearchState:
         run_id = state["run_id"]
         self._ensure_active(run_id)
+        self._update(
+            run_id,
+            only_if_active=True,
+            state="running",
+            current_node="autoquant_session",
+        )
+        self._advance_formal_state(run_id, "agent_running")
         context = ResearchContextArtifact(
             id=state["context_id"],
             checksum=state["context_checksum"],
@@ -470,6 +507,7 @@ class QuantResearchService:
         self._ensure_active(run_id)
         if not 0 <= result.rounds_completed <= state["max_rounds"]:
             raise ValueError("harness returned an invalid round count")
+        self._advance_formal_state(run_id, "agent_completed")
         for index, trial in enumerate(result.trials, start=1):
             evidence = self._safe_trial(trial, expected_round=index)
             self._append_timeline(
@@ -508,6 +546,7 @@ class QuantResearchService:
             formal_factor_version_ids_json=formal_factor_ids,
             formal_evaluation_ids_json=formal_evaluation_ids,
             formal_strategy_version_id=formal_strategy_id,
+            formal_state="completed",
         )
         self._append_timeline(
             run_id,
@@ -535,6 +574,7 @@ class QuantResearchService:
         self._ensure_active(run_id)
         assert self.strategy_compiler is not None
         assert self.trial_ledger is not None
+        self._advance_formal_state(run_id, "formalizing")
         completions = self.trial_ledger.completed_trials(context.id)
         if len(completions) != result.rounds_completed:
             raise ValueError("harness trial ledger count does not match completed rounds")
@@ -597,6 +637,7 @@ class QuantResearchService:
         ).run_id
         self._ensure_active(run_id)
         locked = self.factor_research.lock_candidate(run_id, proposal, attempt_id=attempt_id)
+        self._advance_formal_state(run_id, "candidate_completed")
         self._ensure_active(run_id)
         factor_ids = list(locked.factor_version_ids)
         evaluation_ids = [item.id for item in locked.evaluations]
@@ -618,6 +659,7 @@ class QuantResearchService:
             raise ValueError("formal context lacks a parent strategy version")
         self._ensure_active(run_id)
         strategy = self.strategy_compiler.compile(parent_strategy_id, proposal, run_id)
+        self._advance_formal_state(run_id, "strategy_compiled")
         self._ensure_active(run_id)
         return (
             "succeeded",
@@ -689,7 +731,7 @@ class QuantResearchService:
     def _ensure_active(self, run_id: str) -> None:
         with self.database.session_factory() as session:
             row = session.get(QuantResearchRunORM, run_id)
-            if row is None or row.state == "cancelled":
+            if row is None or row.state in {*TERMINAL_STATES, "cancel_requested"}:
                 raise RuntimeError("quantitative research run is not active")
 
     def _fail(self, run_id: str) -> None:
@@ -733,11 +775,30 @@ class QuantResearchService:
             row = session.get(QuantResearchRunORM, run_id)
             if row is None:
                 raise KeyError(run_id)
-            if only_if_active and row.state in TERMINAL_STATES:
+            if only_if_active and row.state in {*TERMINAL_STATES, "cancel_requested"}:
                 raise RuntimeError("quantitative research run is not active")
             for key, value in values.items():
                 setattr(row, key, value)
             row.updated_at = datetime.now(UTC)
+
+    def _advance_formal_state(self, run_id: str, target: str) -> None:
+        try:
+            target_index = _FORMAL_STATES.index(target)
+        except ValueError:
+            raise ValueError("invalid formal research state") from None
+        with self.database.session_factory.begin() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            if row is None:
+                raise KeyError(run_id)
+            if row.state in {*TERMINAL_STATES, "cancel_requested"}:
+                raise RuntimeError("quantitative research run is not active")
+            try:
+                current_index = _FORMAL_STATES.index(row.formal_state)
+            except ValueError:
+                raise ValueError("persisted formal research state is invalid") from None
+            if current_index < target_index:
+                row.formal_state = target
+                row.updated_at = datetime.now(UTC)
 
     def _append_timeline(
         self,

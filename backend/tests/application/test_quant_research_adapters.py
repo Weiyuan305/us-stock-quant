@@ -240,6 +240,26 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert "demo" not in agent_text
 
 
+def test_trading_report_signature_mismatch_fails_instead_of_silent_omission(
+    tmp_path: Path,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+        trading_reports=lambda: [],
+    )
+
+    with pytest.raises(TypeError):
+        exporter.freeze(
+            "quant-run-bad-trading-binding",
+            question="Fail a mismatched TradingAgents binding safely.",
+            include_trading_reports=True,
+        )
+
+
 def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
     tmp_path: Path,
 ) -> None:
@@ -808,6 +828,246 @@ def test_autoquant_harness_roundtrips_exact_durable_proposal_from_legacy_envelop
         assert "--context-id context-1" in agent_command
         assert str(agent_root) in agent_command
         assert str(authority_root) not in agent_command
+    finally:
+        database.engine.dispose()
+
+
+def test_autoquant_restart_uses_absolute_round_offset_and_replays_completed_prefix(
+    tmp_path: Path,
+) -> None:
+    from tests.application.test_autoquant_model_researcher import model_proposal
+    from us_stock_quant.domain.signals import canonical_checksum
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    agent_root = runtime_root / "runs" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    agent_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (authority_root / name).write_text("{}\n")
+    (agent_root / "agent-context.json").write_text("{}\n")
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Resume from absolute round two.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    exact = model_proposal()
+    first = ledger.reserve("quant-run-1", "context-1", 1)
+    ledger.record_proposal(first.id, exact)
+    ledger.complete(first.id, verdict="REVERT")
+    calls: list[list[str]] = []
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        calls.append(command)
+        if "session" in command and "start" in command:
+            return Completed(json.dumps({"data": {"session": {"id": "session-2"}}}))
+        if "research" in command and "run" in command:
+            assert command[command.index("--max-turns") + 1] == "2"
+            agent_command = command[command.index("--agent-command") + 1]
+            assert "--round-offset 1" in agent_command
+            second = ledger.reserve("quant-run-1", "context-1", 2)
+            ledger.record_proposal(second.id, exact)
+            turn_root = (
+                authority_root.parent
+                / "autoquant-workspace"
+                / "continuations"
+                / "round-0002"
+                / "projects"
+                / "northstar"
+                / "sessions"
+                / "session-2"
+                / "campaigns"
+                / "campaign-2"
+                / "turns"
+                / "turn-0001"
+            )
+            turn_root.mkdir(parents=True)
+            (turn_root / "response.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "action": "propose",
+                        "strategy": canonical_checksum(exact),
+                        "hypothesis": exact["conclusion"],
+                        "expected_effect": (
+                            "Evaluate the validated AST on development-only evidence."
+                        ),
+                    }
+                )
+            )
+            (turn_root / "result.json").write_text(
+                json.dumps({"experimentId": "exp-0002", "verdict": "KEEP"})
+            )
+            return Completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "result": {
+                                "id": "campaign-2",
+                                "status": "stopped",
+                                "reason": "Exact continuation completed",
+                                "turnsCompleted": 1,
+                                "experiments": ["exp-0002"],
+                                "verdicts": {"KEEP": 1, "REVERT": 0, "CRASH": 0},
+                            }
+                        }
+                    }
+                )
+            )
+        return Completed(json.dumps({"data": {"id": "ok"}}))
+
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        python_executable=Path("/same/python3.12"),
+        runner=runner,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    try:
+        result = harness.run(
+            SimpleNamespace(
+                id="context-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest={"mode": "live"},
+                agent_relative_path="runs/quant-run-1/context/agent-context.json",
+            ),
+            question="Resume from absolute round two.",
+            max_rounds=3,
+            run_id="quant-run-1",
+        )
+        assert result.rounds_completed == 2
+        assert [item["round"] for item in result.trials] == [1, 2]
+        assert [item["verdict"] for item in result.trials] == ["REVERT", "KEEP"]
+        assert result.verdicts == {"KEEP": 1, "REVERT": 1, "CRASH": 0}
+        assert len([call for call in calls if "research" in call and "run" in call]) == 1
+    finally:
+        database.engine.dispose()
+
+
+def test_autoquant_continuation_boundary_allows_retry_of_same_open_absolute_round(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "project"
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Resume the same open round.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    first_workspace = authority_root.parent / "autoquant-workspace"
+    first_turn = (
+        first_workspace
+        / "projects"
+        / "northstar"
+        / "sessions"
+        / "session-1"
+        / "campaigns"
+        / "campaign-1"
+        / "turns"
+        / "turn-0001"
+    )
+    first_turn.mkdir(parents=True)
+    harness._write_continuation_boundary(
+        authority_root,
+        workspace=first_workspace,
+        run_id="quant-run-1",
+        context_id="context-1",
+        session_id="session-1",
+        round_offset=0,
+    )
+
+    try:
+        # A crash before result.json is an incomplete segment, not corrupt evidence.
+        harness._recover_continuation_results(
+            authority_root,
+            run_id="quant-run-1",
+            context_id="context-1",
+        )
+        harness._write_continuation_boundary(
+            authority_root,
+            workspace=authority_root.parent
+            / "autoquant-workspace"
+            / "continuations"
+            / "round-0001"
+            / "segment-0002",
+            run_id="quant-run-1",
+            context_id="context-1",
+            session_id="session-2",
+            round_offset=0,
+        )
+        assert len(list((authority_root.parent / "runtime-continuations").glob("*.json"))) == 2
     finally:
         database.engine.dispose()
 

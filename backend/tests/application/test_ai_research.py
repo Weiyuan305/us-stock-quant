@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,8 @@ from us_stock_quant.application.ai_research import (
     AiResearchResultError,
     TradingAgentsService,
 )
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import RunORM
 
 
 def make_project(tmp_path: Path) -> tuple[Path, Path]:
@@ -262,7 +265,9 @@ def test_result_rejects_invalid_json_and_unknown_ids(tmp_path: Path) -> None:
 def test_saved_reports_are_bounded_sanitized_and_newest_first(tmp_path: Path) -> None:
     project_root, _ = make_project(tmp_path)
     runtime_root = project_root / "runtime" / "tradingagents"
-    service = TradingAgentsService(project_root, runtime_root=runtime_root)
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    service = TradingAgentsService(project_root, runtime_root=runtime_root, database=database)
     older_id = "ai-" + "1" * 32
     newer_id = "ai-" + "2" * 32
     for index, result_id in enumerate((older_id, newer_id), start=1):
@@ -285,6 +290,21 @@ def test_saved_reports_are_bounded_sanitized_and_newest_first(tmp_path: Path) ->
         )
         timestamp = 1_700_000_000 + index
         os.utime(result_file, (timestamp, timestamp))
+        completed_at = datetime(2026, 8, index + 1, 12, tzinfo=UTC)
+        with database.session_factory.begin() as session:
+            session.add(
+                RunORM(
+                    id=f"run-{index}",
+                    kind="ai_single_stock",
+                    state="succeeded",
+                    progress=1.0,
+                    result_id=result_id,
+                    error_json=None,
+                    completed_at=completed_at,
+                    created_at=completed_at,
+                    updated_at=completed_at,
+                )
+            )
 
     malformed_id = "ai-" + "3" * 32
     malformed = runtime_root / "runs" / malformed_id / "result.json"
@@ -292,7 +312,7 @@ def test_saved_reports_are_bounded_sanitized_and_newest_first(tmp_path: Path) ->
     malformed.write_text("not-json", encoding="utf-8")
     os.utime(malformed, (1_700_000_003, 1_700_000_003))
 
-    reports = service.research_context_reports()
+    reports = service.research_context_reports(cutoff=date(2026, 8, 3))
 
     assert [item["result_id"] for item in reports] == [newer_id, older_id]
     assert reports[0] == {
@@ -300,12 +320,64 @@ def test_saved_reports_are_bounded_sanitized_and_newest_first(tmp_path: Path) ->
         "ticker": "NVDA",
         "analysis_date": "2026-08-02",
         "signal": "Overweight",
-        "final_decision": "Decision 2",
-        "report_excerpt": "B" * 24_000,
-        "report_truncated": True,
     }
     assert "raw_response" not in json.dumps(reports)
     assert "must-not-be-copied-as-raw-sections" not in json.dumps(reports)
+    database.engine.dispose()
+
+
+def test_saved_reports_exclude_database_completions_after_required_cutoff(tmp_path: Path) -> None:
+    project_root, _ = make_project(tmp_path)
+    runtime_root = project_root / "runtime" / "tradingagents"
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    service = TradingAgentsService(project_root, runtime_root=runtime_root, database=database)
+    result_ids = ("ai-" + "4" * 32, "ai-" + "5" * 32)
+    try:
+        for index, result_id in enumerate(result_ids):
+            result_file = runtime_root / "runs" / result_id / "result.json"
+            result_file.parent.mkdir(parents=True)
+            result_file.write_text(
+                json.dumps(
+                    {
+                        "result_id": result_id,
+                        "ticker": "AAPL" if index == 0 else "MSFT",
+                        "analysis_date": "2026-08-01",
+                        "signal": "Hold",
+                        "final_decision": "Bounded decision",
+                        "sections": {},
+                        "complete_report": "Safe report",
+                    }
+                )
+            )
+            completed_at = datetime(2026, 8, 4 + index * 4, 12, tzinfo=UTC)
+            with database.session_factory.begin() as session:
+                session.add(
+                    RunORM(
+                        id=f"run-cutoff-{index}",
+                        kind="ai_single_stock",
+                        state="succeeded",
+                        progress=1.0,
+                        result_id=result_id,
+                        error_json=None,
+                        completed_at=completed_at,
+                        created_at=completed_at,
+                        updated_at=completed_at,
+                    )
+                )
+
+        reports = service.research_context_reports(cutoff=date(2026, 8, 5))
+
+        assert reports == [
+            {
+                "result_id": result_ids[0],
+                "ticker": "AAPL",
+                "analysis_date": "2026-08-01",
+                "signal": "Hold",
+            }
+        ]
+    finally:
+        database.engine.dispose()
 
 
 def test_analyze_records_process_failure_without_exposing_stderr(tmp_path: Path) -> None:

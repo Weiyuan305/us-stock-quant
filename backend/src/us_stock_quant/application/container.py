@@ -354,8 +354,12 @@ class Container:
             stream_provider=alpaca_news,
         )
         research = ResearchService(database, data, screenings, backtests)
-        ai_research = ai_research_service or TradingAgentsService(root)
-        trading_reports = getattr(ai_research, "research_context_reports", lambda: [])
+        ai_research = ai_research_service or TradingAgentsService(
+            root,
+            runtime_root=runtime_path / "tradingagents",
+            database=database,
+        )
+        trading_reports = getattr(ai_research, "research_context_reports", None)
         model_environment = getattr(ai_research, "isolated_model_environment", lambda: {})
         quant_research_root = runtime_path / "quant-research"
         trial_ledger = AgentTrialLedger(database)

@@ -194,6 +194,48 @@ def test_approval_resumes_same_checkpoint_and_persists_real_harness_evidence(ser
     }
 
 
+def test_restart_never_moves_persisted_formal_cursor_back_to_agent_running(tmp_path: Path) -> None:
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    database = Database.from_path(tmp_path / "formal-cursor.sqlite3")
+    database.initialize()
+
+    class CursorHarness(Harness):
+        observed: str | None = None
+
+        def run(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+            run_id = kwargs["run_id"]
+            with database.session_factory() as session:
+                run = session.get(QuantResearchRunORM, run_id)
+                assert run is not None
+                self.observed = run.formal_state
+            return super().run(*args, **kwargs)
+
+    harness = CursorHarness()
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=ContextExporter(tmp_path / "quant-research"),
+        harness=harness,
+        inline=True,
+    )
+    try:
+        run_id = research.create(
+            question="Resume after a durable formal strategy boundary.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        with database.session_factory.begin() as session:
+            run = session.get(QuantResearchRunORM, run_id)
+            assert run is not None
+            run.formal_state = "strategy_compiled"
+        research.approve(run_id)
+        assert harness.observed == "strategy_compiled"
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
 def test_reject_and_cancel_are_explicit_terminal_decisions(service) -> None:  # type: ignore[no-untyped-def]
     research, _exporter, harness = service
     rejected = research.create(
@@ -480,6 +522,132 @@ def test_cancelled_run_stops_before_candidate_lock_and_strategy_publication(
         database.engine.dispose()
 
 
+def test_restart_preserves_open_formal_attempt_for_same_absolute_round(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from us_stock_quant.application.factor_research import AgentTrialLedger
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    database = Database.from_path(tmp_path / "resume-open.sqlite3")
+    database.initialize()
+    exporter = ContextExporter(tmp_path / "quant-research")
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=exporter,
+        harness=Harness(),
+        inline=True,
+    )
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    research.trial_ledger = ledger
+    try:
+        run_id = research.create(
+            question="Resume the exact open bounded round after restart.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        context_id = f"context-{run_id}"
+        with database.session_factory.begin() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            row.state = "running"
+            row.current_node = "autoquant_session"
+        attempt = ledger.reserve(run_id, context_id, 1)
+
+        assert research.recover_interrupted() == 1
+        assert research.get(run_id)["state"] == "paused"  # type: ignore[index]
+        with pytest.raises(KeyError):
+            ledger.completion(attempt.id)
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
+def test_cancel_is_transactional_cas_and_never_overwrites_terminal_winner(
+    service, monkeypatch: pytest.MonkeyPatch
+) -> None:  # type: ignore[no-untyped-def]
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    research, _exporter, _harness = service
+    run_id = research.create(
+        question="Do not overwrite a concurrently completed run.",
+        max_rounds=3,
+        include_trading_reports=False,
+    )
+    stale = research.get(run_id)
+    assert stale is not None
+    stale["state"] = "running"
+    with research.database.session_factory.begin() as session:
+        row = session.get(QuantResearchRunORM, run_id)
+        assert row is not None
+        row.state = "succeeded"
+        row.current_node = "complete"
+    monkeypatch.setattr(research, "get", lambda _run_id: stale)
+
+    research.cancel(run_id)
+
+    with research.database.session_factory() as session:
+        row = session.get(QuantResearchRunORM, run_id)
+        assert row is not None
+        assert row.state == "succeeded"
+
+
+def test_cancel_closes_open_attempt_and_rejects_late_trial_callbacks(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from tests.application.test_factor_trial_ledger import proposal_payload
+    from us_stock_quant.application.factor_research import AgentTrialLedger
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    database = Database.from_path(tmp_path / "cancel-open-attempt.sqlite3")
+    database.initialize()
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=ContextExporter(tmp_path / "quant-research"),
+        harness=Harness(),
+        inline=True,
+    )
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        run_id = research.create(
+            question="Cancel one open formal Agent attempt safely.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        context_id = f"context-{run_id}"
+        with database.session_factory.begin() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            row.state = "running"
+            row.current_node = "autoquant_session"
+        attempt = ledger.reserve(run_id, context_id, 1)
+        ledger.record_proposal(attempt.id, proposal_payload())
+
+        research.cancel(run_id)
+
+        run = research.get(run_id)
+        assert run is not None
+        assert run["state"] == "cancelled"
+        assert run["completed_rounds"] == 1
+        with database.session_factory() as session:
+            stored = session.get(QuantResearchRunORM, run_id)
+            assert stored is not None
+            assert stored.runtime_round_offset == 1
+        completion = ledger.completion(attempt.id)
+        assert completion.verdict == "FAILED"
+        assert completion.safe_error_code == "agent_cancelled"
+        with pytest.raises(RuntimeError, match="not active"):
+            ledger.complete(attempt.id, verdict="KEEP")
+        with pytest.raises(RuntimeError, match="not active"):
+            ledger.reserve(run_id, context_id, 2)
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
 def test_history_is_newest_first_and_cursor_stable(service) -> None:  # type: ignore[no-untyped-def]
     research, _exporter, _harness = service
     ids = [
@@ -527,6 +695,7 @@ def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_i
         FactorCandidateLockORM,
         FactorEvaluationORM,
         FactorVersionORM,
+        QuantResearchRunORM,
         StrategyVersionORM,
     )
     from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
@@ -656,6 +825,11 @@ def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_i
         assert len(run["formal_factor_version_ids"]) == 1
         assert len(run["formal_evaluation_ids"]) == 1
         assert len(run["formal_strategy_version_id"]) == 64
+        with database.session_factory() as session:
+            stored = session.get(QuantResearchRunORM, run_id)
+            assert stored is not None
+            assert stored.runtime_round_offset == 1
+            assert stored.formal_state == "completed"
         assert run["report"] == {
             "conclusion": exact_proposal["conclusion"],
             "factor_version_ids": run["formal_factor_version_ids"],

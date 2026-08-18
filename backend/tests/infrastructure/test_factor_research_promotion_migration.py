@@ -490,8 +490,10 @@ def _seed_append_only_graph(connection: Connection) -> None:
     connection.exec_driver_sql(
         "INSERT INTO quant_research_runs "
         "(id,mode,question,max_rounds,include_trading_reports,state,current_node,completed_rounds,"
+        "runtime_round_offset,formal_state,"
         "context_id,campaign_id,stop_reason,error_json,report_json,created_at,updated_at) VALUES "
-        "('immutable-run','live','test',3,0,'succeeded','done',3,'immutable-context',NULL,NULL,"
+        "('immutable-run','live','test',3,0,'succeeded','done',3,3,'completed',"
+        "'immutable-context',NULL,NULL,"
         "NULL,NULL,'2026-08-17','2026-08-17')"
     )
     connection.exec_driver_sql(
@@ -628,9 +630,27 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
             connection.exec_driver_sql(f'DROP TABLE "{table}"')
         operations = Operations(MigrationContext.configure(connection))
         with operations.batch_alter_table("quant_research_runs", recreate="always") as batch:
+            batch.drop_constraint("ck_quant_research_run_formal_state", type_="check")
+            batch.drop_constraint("ck_quant_research_run_runtime_offset", type_="check")
+            batch.drop_constraint("ck_quant_research_run_state", type_="check")
             batch.drop_column("formal_strategy_version_id")
             batch.drop_column("formal_evaluation_ids_json")
             batch.drop_column("formal_factor_version_ids_json")
+            batch.drop_column("formal_state")
+            batch.drop_column("runtime_round_offset")
+            batch.create_check_constraint(
+                "ck_quant_research_run_state",
+                "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
+                "'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
+            )
+        with operations.batch_alter_table("runs", recreate="always") as batch:
+            batch.drop_column("completed_at")
+        legacy_report = json.dumps(
+            {
+                "conclusion": "Legacy bounded conclusion.",
+                "shadow_strategy_id": "shadow-legacy",
+            }
+        )
         connection.execute(
             text(
                 "INSERT INTO quant_research_runs "
@@ -642,12 +662,7 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
             ),
             {
                 "id": "legacy-quant-report",
-                "report": json.dumps(
-                    {
-                        "conclusion": "Legacy bounded conclusion.",
-                        "shadow_strategy_id": "shadow-legacy",
-                    }
-                ),
+                "report": legacy_report,
                 "created_at": "2026-08-17 00:00:00.000000",
                 "updated_at": "2026-08-17 00:00:00.000000",
             },
@@ -662,7 +677,10 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
         "formal_factor_version_ids_json",
         "formal_evaluation_ids_json",
         "formal_strategy_version_id",
+        "runtime_round_offset",
+        "formal_state",
     } <= {item["name"] for item in inspector.get_columns("quant_research_runs")}
+    assert "completed_at" in {item["name"] for item in inspector.get_columns("runs")}
     with engine.connect() as connection:
         triggers = {
             row[0]
@@ -670,20 +688,78 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
                 "SELECT name FROM sqlite_master WHERE type='trigger'"
             )
         }
-        migrated_report = json.loads(
+        persisted_report = connection.exec_driver_sql(
+            "SELECT report_json FROM quant_research_runs WHERE id='legacy-quant-report'"
+        ).scalar_one()
+        assert persisted_report == legacy_report
+        assert json.loads(
             connection.exec_driver_sql(
                 "SELECT report_json FROM quant_research_runs WHERE id='legacy-quant-report'"
             ).scalar_one()
-        )
-        assert migrated_report == {
+        ) == {
             "conclusion": "Legacy bounded conclusion.",
-            "factor_version_ids": [],
-            "evaluation_ids": [],
-            "strategy_version_id": None,
+            "shadow_strategy_id": "shadow-legacy",
         }
     for table in runtime_tables:
         assert f"trg_{table}_update_immutable" in triggers
         assert f"trg_{table}_delete_immutable" in triggers
+    engine.dispose()
+
+    command.downgrade(_config(path), "20260818_0012")
+    engine = _engine(path)
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT report_json FROM quant_research_runs WHERE id='legacy-quant-report'"
+            ).scalar_one()
+            == legacy_report
+        )
+    engine.dispose()
+    command.upgrade(_config(path), HEAD_REVISION)
+    engine = _engine(path)
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql(
+                "SELECT report_json FROM quant_research_runs WHERE id='legacy-quant-report'"
+            ).scalar_one()
+            == legacy_report
+        )
+    engine.dispose()
+
+
+def test_0013_current_schema_shortcut_rejects_malformed_same_named_authority_unchanged(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "malformed-current.sqlite3"
+    command.upgrade(_config(path), HEAD_REVISION)
+    engine = _engine(path)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("DROP INDEX ix_agent_trial_attempts_run_id")
+        connection.exec_driver_sql("UPDATE alembic_version SET version_num='20260818_0012'")
+        before_tables = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+    engine.dispose()
+
+    with pytest.raises(RuntimeError, match="current ORM parity"):
+        command.upgrade(_config(path), HEAD_REVISION)
+
+    engine = _engine(path)
+    with engine.connect() as connection:
+        after_tables = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+        assert after_tables == before_tables
+        assert (
+            connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+            == "20260818_0012"
+        )
     engine.dispose()
 
 
@@ -2377,6 +2453,31 @@ def test_judge_attempt_authority_migration_and_runtime_bootstrap_are_in_parity(
     for table in expected:
         assert f"trg_{table}_update_immutable" in runtime_triggers
         assert f"trg_{table}_delete_immutable" in runtime_triggers
+
+
+def test_0013_runtime_authority_migration_and_runtime_bootstrap_are_in_exact_parity(
+    tmp_path: Path,
+) -> None:
+    migrated = _upgrade(tmp_path / "migrated-runtime-authority.sqlite3")
+    runtime = Database.from_path(tmp_path / "runtime-bootstrap-authority.sqlite3")
+    runtime.initialize()
+    audited = (
+        "runs",
+        "quant_research_runs",
+        "agent_trial_attempts",
+        "agent_trial_proposals",
+        "agent_trial_attempt_completions",
+        "factor_development_evaluations",
+        "factor_candidate_locks",
+        "factor_candidate_lock_completions",
+    )
+    with migrated.connect() as migrated_connection, runtime.engine.connect() as runtime_connection:
+        for table in audited:
+            migrated_schema, _ = _schema_and_rows(migrated_connection, table)
+            runtime_schema, _ = _schema_and_rows(runtime_connection, table)
+            assert migrated_schema == runtime_schema
+    migrated.dispose()
+    runtime.engine.dispose()
 
 
 def test_precreated_schema_with_orphan_fails_before_seed_and_preserves_revision_and_user_data(

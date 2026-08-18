@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
+import subprocess
+import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -14,6 +18,8 @@ from us_stock_quant.application.autoquant_model_researcher import (
     with_northstar_context,
 )
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import QuantResearchRunORM, ResearchContextSnapshotORM
 
 
 def environment() -> dict[str, str]:
@@ -377,3 +383,93 @@ def test_pinned_autoquant_adapter_preserves_multi_factor_proposal_identity(
     expected = evaluate_expression(first_recipe["expression"], features) * 0.6
     expected += evaluate_expression(second_recipe["expression"], features) * -0.4
     pd.testing.assert_series_equal(compute_factor(panel), expected, check_names=False)
+
+
+def test_restarted_researcher_replays_persisted_open_proposal_without_model_call(
+    tmp_path: Path,
+) -> None:
+    from us_stock_quant.application.factor_research import AgentTrialLedger
+
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-replay",
+                mode="live",
+                question="Replay one persisted proposal.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-replay",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-replay",
+                run_id="quant-run-replay",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-replay/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    attempt = ledger.reserve("quant-run-replay", "context-replay", 1)
+    ledger.record_proposal(attempt.id, model_proposal())
+    context_root = tmp_path / "context"
+    context_root.mkdir()
+    (context_root / "agent-context.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "mode": "live",
+                "strategy": {"id": "strategy-price-baseline-v2", "status": "research_only"},
+                "development": {
+                    "sources": ["price_volume"],
+                    "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                },
+                "trading_reports": [],
+            }
+        )
+    )
+    worktree = tmp_path / "worktree"
+    (worktree / "factors").mkdir(parents=True)
+    process = subprocess.run(
+        [
+            sys.executable,
+            str(Path(__file__).resolve().parents[2] / "scripts" / "autoquant_model_researcher.py"),
+            "--context-root",
+            str(context_root),
+            "--database-path",
+            str(database_path),
+            "--run-id",
+            "quant-run-replay",
+            "--context-id",
+            "context-replay",
+            "--round-offset",
+            "0",
+        ],
+        input=json.dumps({**brief(), "turn": 1, "campaignHistory": []}),
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "AUTOQUANT_WORKTREE": str(worktree)},
+    )
+    try:
+        assert process.returncode == 0, process.stderr
+        assert json.loads(process.stdout)["strategy"] == canonical_checksum(model_proposal())
+        with pytest.raises(KeyError):
+            ledger.completion(attempt.id)
+    finally:
+        database.engine.dispose()

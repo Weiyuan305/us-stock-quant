@@ -36,6 +36,7 @@ from us_stock_quant.infrastructure.orm import (
     FactorVersionORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
+    StrategyVersionORM,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
 
@@ -113,6 +114,49 @@ def test_register_rejects_unknown_or_non_live_creator(tmp_path: Path) -> None:
             assert error.args == ("missing-run",)
         else:
             raise AssertionError("unknown run accepted")
+    finally:
+        database.engine.dispose()
+
+
+def test_cancelled_run_rejects_late_candidate_completion_without_new_row(tmp_path: Path) -> None:
+    database = database_with_run(tmp_path / "cancelled-completion.sqlite3")
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    service = FactorResearchService(database, panel_builder=None, artifact_store=None)
+    try:
+        with database.session_factory.begin() as session:
+            session.add(
+                ResearchContextSnapshotORM(
+                    id="context-1",
+                    run_id="quant-run-1",
+                    checksum="a" * 64,
+                    relative_path="authorities/quant-run-1/context/manifest.json",
+                    manifest_json={"mode": "live"},
+                    created_at=now,
+                )
+            )
+        with database.session_factory.begin() as session:
+            session.add(
+                FactorCandidateLockORM(
+                    id="lock-1",
+                    run_id="quant-run-1",
+                    context_snapshot_id="context-1",
+                    context_checksum="a" * 64,
+                    generation=1,
+                    proposal_checksum="b" * 64,
+                    proposal_json={},
+                    factor_version_ids_json=[],
+                    lock_checksum="c" * 64,
+                    locked_at=now,
+                )
+            )
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            run.state = "cancelled"
+
+        with pytest.raises(RuntimeError, match="not active"):
+            service._complete_candidate_lock("lock-1", ())
+        with database.session_factory() as session:
+            assert session.query(FactorCandidateLockCompletionORM).count() == 0
     finally:
         database.engine.dispose()
 
@@ -307,7 +351,7 @@ def test_public_evaluate_is_development_only_and_never_reserves_final_judge(
                 run_id="quant-run-1",
                 checksum="b" * 64,
                 relative_path="runs/quant-run-1/authority/manifest.json",
-                manifest_json={},
+                manifest_json={"mode": "live", "strategy_id": "strategy-price-baseline-v2"},
                 created_at=datetime(2026, 8, 18, tzinfo=UTC),
             )
         )
@@ -396,7 +440,7 @@ def test_lock_uses_durable_repository_attempt_and_final_sample_exactly_once(tmp_
                 run_id="quant-run-1",
                 checksum="b" * 64,
                 relative_path="runs/quant-run-1/context/manifest.json",
-                manifest_json={},
+                manifest_json={"mode": "live", "strategy_id": "strategy-price-baseline-v2"},
                 created_at=datetime(2026, 8, 18, tzinfo=UTC),
             )
         )
@@ -489,6 +533,117 @@ def test_lock_uses_durable_repository_attempt_and_final_sample_exactly_once(tmp_
             "quant-run-1",
         )
         assert strategy.recipe.factors[0].factor_version_id == canonical_factor_id(candidate)
+    finally:
+        database.engine.dispose()
+
+
+def _locked_compiler_authority(
+    tmp_path: Path,
+) -> tuple[Database, FactorResearchService, FactorRecipe, dict[str, object]]:
+    database = database_with_run(tmp_path / "compiler-authority.sqlite3")
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.context_id = "golden-context"
+        session.add(
+            ResearchContextSnapshotORM(
+                id="golden-context",
+                run_id="quant-run-1",
+                checksum="b" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={"mode": "live", "strategy_id": "strategy-price-baseline-v2"},
+                created_at=datetime(2026, 8, 18, tzinfo=UTC),
+            )
+        )
+    candidate = judge_recipe()
+    exact = proposal(candidate)
+    code_checksum = canonical_checksum(
+        {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
+    )
+
+    class Builder:
+        def build(self, *_args: object, agent_visible: bool) -> ResearchPanel:
+            return (
+                development_panel(candidate, code_checksum)
+                if agent_visible
+                else judge_panel(candidate, code_checksum)
+            )
+
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    service = FactorResearchService(
+        database,
+        panel_builder=Builder(),
+        artifact_store=ResearchArtifactStore(tmp_path / "compiler-artifacts"),
+        trial_ledger=ledger,
+        clock=lambda: datetime(2026, 8, 18, tzinfo=UTC),
+    )
+    attempt = ledger.reserve("quant-run-1", "golden-context", 1)
+    ledger.record_proposal(attempt.id, exact)
+    ledger.complete(attempt.id, verdict="KEEP")
+    service.process_trial("quant-run-1", attempt.id)
+    service.lock_candidate("quant-run-1", exact, attempt_id=attempt.id)
+    return database, service, candidate, exact
+
+
+@pytest.mark.parametrize(
+    ("table", "trigger", "column"),
+    [
+        (
+            "factor_candidate_locks",
+            "trg_factor_candidate_locks_update_immutable",
+            "lock_checksum",
+        ),
+        (
+            "factor_candidate_lock_completions",
+            "trg_factor_candidate_lock_completions_update_immutable",
+            "completion_checksum",
+        ),
+    ],
+)
+def test_strategy_compiler_recomputes_exact_lock_and_completion_authority(
+    tmp_path: Path,
+    table: str,
+    trigger: str,
+    column: str,
+) -> None:
+    database, service, _candidate, exact = _locked_compiler_authority(tmp_path)
+    try:
+        with database.engine.begin() as connection:
+            connection.exec_driver_sql(f'DROP TRIGGER "{trigger}"')
+            connection.exec_driver_sql(
+                f'UPDATE "{table}" SET "{column}"=?',
+                ("f" * 64,),
+            )
+
+        with pytest.raises(ValueError, match="candidate lock authority"):
+            StrategyCompiler(
+                database,
+                artifact_store=service.artifact_store,
+            ).compile("strategy-price-baseline-v2", exact, "quant-run-1")
+        with database.session_factory() as session:
+            assert (
+                session.query(StrategyVersionORM).filter_by(created_by_run_id="quant-run-1").count()
+                == 0
+            )
+    finally:
+        database.engine.dispose()
+
+
+def test_strategy_compiler_exact_retry_is_idempotent_after_full_authority_validation(
+    tmp_path: Path,
+) -> None:
+    database, service, _candidate, exact = _locked_compiler_authority(tmp_path)
+    compiler = StrategyCompiler(database, artifact_store=service.artifact_store)
+    try:
+        first = compiler.compile("strategy-price-baseline-v2", exact, "quant-run-1")
+        retry = compiler.compile("strategy-price-baseline-v2", exact, "quant-run-1")
+
+        assert retry.id == first.id
+        with database.session_factory() as session:
+            assert (
+                session.query(StrategyVersionORM).filter_by(created_by_run_id="quant-run-1").count()
+                == 1
+            )
     finally:
         database.engine.dispose()
 

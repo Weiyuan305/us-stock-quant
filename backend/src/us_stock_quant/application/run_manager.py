@@ -51,6 +51,7 @@ class RunManager:
                     progress=0.0,
                     result_id=None,
                     error_json=None,
+                    completed_at=None,
                     created_at=now,
                     updated_at=now,
                 )
@@ -96,13 +97,16 @@ class RunManager:
             self._update(run_id, state="succeeded", progress=1.0, result_id=result_id)
 
     def _update(self, run_id: str, **values: object) -> None:
+        now = datetime.now(UTC)
         with self.database.session_factory.begin() as session:
             run = session.get(RunORM, run_id)
             if run is None:
                 return
             for key, value in values.items():
                 setattr(run, key, value)
-            run.updated_at = datetime.now(UTC)
+            if values.get("state") in {"succeeded", "failed", "cancelled"}:
+                run.completed_at = now
+            run.updated_at = now
 
     def get(self, run_id: str) -> dict[str, object] | None:
         with self.database.session_factory() as session:
