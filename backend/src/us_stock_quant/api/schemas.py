@@ -47,6 +47,70 @@ class BacktestCreateRequest(BaseModel):
     target_size: int = Field(default=20, ge=5, le=50)
 
 
+class VersionedBacktestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    strategy_version_id: str = Field(min_length=1, max_length=64)
+    context_snapshot_id: str = Field(min_length=1, max_length=64)
+    protocol: Literal["exploration", "promotion"]
+
+
+class VersionedScenarioOutcomeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    code: str
+    status: Literal["completed", "unavailable"]
+    reason_code: str | None
+    full_checksum: str
+    fold_checksums: tuple[str, ...]
+    holdout_checksum: str | None
+    formal_full_checksum: str
+    formal_fold_checksums: tuple[str, ...]
+    formal_holdout_checksum: str | None
+
+
+class VersionedStrategyGateResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    code: str
+    state: Literal["passed", "failed"]
+    actual: float | int | None
+    threshold: float | int
+    reason: str
+
+
+class VersionedPromotionMetricsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    holdout_sharpe: float | None
+    holdout_sharpe_gain: float | None
+    holdout_net_return_gain: float | None
+    drawdown_degradation: float | None
+    better_fold_ratio: float | None
+    cost_30bps_ir: float | None
+    stress_holdout_return: float | None
+    delayed_excess_return: float | None
+    breakeven_cost_multiple: float | None
+    maximum_adv_participation: float | None
+    portfolio_valid: int | None
+    deflated_sharpe_probability: float | None
+
+
+class VersionedBacktestResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", from_attributes=True)
+
+    id: str
+    strategy_version_id: str
+    context_snapshot_id: str
+    protocol: Literal["exploration", "promotion"]
+    status: Literal["completed", "failed"]
+    scenarios: tuple[VersionedScenarioOutcomeResponse, ...]
+    metrics: VersionedPromotionMetricsResponse | None
+    gates: tuple[VersionedStrategyGateResponse, ...]
+    persisted: bool
+    checksum: str
+
+
 class FactorStudyCreateRequest(BaseModel):
     factor: str = Field(default="momentum", min_length=1, max_length=80)
     mode: DataMode = DataMode.LIVE

@@ -2,7 +2,12 @@ from fastapi import APIRouter, Depends
 
 from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
-from us_stock_quant.api.schemas import BacktestCreateRequest, RunAccepted
+from us_stock_quant.api.schemas import (
+    BacktestCreateRequest,
+    RunAccepted,
+    VersionedBacktestRequest,
+    VersionedBacktestResponse,
+)
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode
 
@@ -22,6 +27,19 @@ def create(
         ),
     )
     return RunAccepted(run_id=run_id)
+
+
+@router.post("/versioned", response_model=VersionedBacktestResponse)
+def create_versioned(
+    request: VersionedBacktestRequest,
+    container: Container = Depends(get_container),
+) -> VersionedBacktestResponse:
+    result = container.backtests.create_versioned(
+        request.strategy_version_id,
+        request.context_snapshot_id,
+        protocol=request.protocol,
+    )
+    return VersionedBacktestResponse.model_validate(result)
 
 
 @router.get("")

@@ -898,6 +898,101 @@ class BacktestRejectionORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class BacktestScenarioPartitionORM(Base):
+    __tablename__ = "backtest_scenario_partitions"
+    __table_args__ = (
+        UniqueConstraint("scenario_id", "partition", name="uq_backtest_partition_identity"),
+        UniqueConstraint("checksum", name="uq_backtest_partition_checksum"),
+        CheckConstraint(
+            "partition = 'full' OR partition = 'final_holdout' OR partition LIKE 'walk_forward_%'",
+            name="ck_backtest_partition_name",
+        ),
+        CheckConstraint("start_session <= end_session", name="ck_backtest_partition_sessions"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    scenario_id: Mapped[str] = mapped_column(
+        ForeignKey("backtest_scenarios.id", ondelete="RESTRICT"), index=True
+    )
+    partition: Mapped[str] = mapped_column(String(32))
+    start_session: Mapped[date] = mapped_column(Date)
+    end_session: Mapped[date] = mapped_column(Date)
+    axis_json: Mapped[list[str]] = mapped_column(JSON)
+    axis_checksum: Mapped[str] = mapped_column(String(64))
+    candidate_result_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    candidate_result_checksum: Mapped[str] = mapped_column(String(64))
+    formal_result_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    formal_result_checksum: Mapped[str] = mapped_column(String(64))
+    comparison_metrics_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    authority_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    artifact_manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class StrategyBacktestTrialORM(Base):
+    __tablename__ = "strategy_backtest_trials"
+    __table_args__ = (
+        UniqueConstraint("id", name="uq_strategy_backtest_trial_id"),
+        UniqueConstraint("semantic_checksum", name="uq_strategy_backtest_trial_semantic"),
+        CheckConstraint("sequence >= 1", name="ck_strategy_backtest_trial_sequence"),
+        CheckConstraint("protocol = 'promotion'", name="ck_strategy_backtest_trial_protocol"),
+    )
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[str] = mapped_column(String(64), nullable=False)
+    run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    formal_strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    protocol: Mapped[str] = mapped_column(String(16))
+    semantic_checksum: Mapped[str] = mapped_column(String(64))
+    strategy_content_checksum: Mapped[str] = mapped_column(String(64))
+    formal_strategy_content_checksum: Mapped[str] = mapped_column(String(64))
+    context_checksum: Mapped[str] = mapped_column(String(64))
+    input_checksum: Mapped[str] = mapped_column(String(64))
+    evidence_checksum: Mapped[str] = mapped_column(String(64))
+    formal_evidence_checksum: Mapped[str] = mapped_column(String(64))
+    reservation_checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class StrategyBacktestTrialCompletionORM(Base):
+    __tablename__ = "strategy_backtest_trial_completions"
+    __table_args__ = (
+        UniqueConstraint("completion_checksum", name="uq_strategy_backtest_trial_completion"),
+        CheckConstraint(
+            "status IN ('completed', 'failed', 'unavailable', 'abandoned')",
+            name="ck_strategy_backtest_trial_completion_status",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code IN "
+            "('mandatory_scenario_unavailable', 'mandatory_metric_unavailable', "
+            "'final_authority_changed', 'execution_failed', 'abandoned')",
+            name="ck_strategy_backtest_trial_completion_reason",
+        ),
+    )
+    trial_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_backtest_trials.id", ondelete="RESTRICT"), primary_key=True
+    )
+    status: Mapped[str] = mapped_column(String(16))
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scenario_results_checksum: Mapped[str] = mapped_column(String(64))
+    gates_checksum: Mapped[str] = mapped_column(String(64))
+    strategy_content_checksum: Mapped[str] = mapped_column(String(64))
+    context_checksum: Mapped[str] = mapped_column(String(64))
+    evidence_checksum: Mapped[str] = mapped_column(String(64))
+    dsr_evidence_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    completion_checksum: Mapped[str] = mapped_column(String(64))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class StrategyVersionEventORM(Base):
     __tablename__ = "strategy_version_events"
     __table_args__ = (

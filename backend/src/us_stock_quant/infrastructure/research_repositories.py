@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from types import MappingProxyType, TracebackType
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -58,6 +58,8 @@ from us_stock_quant.infrastructure.orm import (
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
     StrategyActivationORM,
+    StrategyBacktestTrialCompletionORM,
+    StrategyBacktestTrialORM,
     StrategyVersionEventORM,
     StrategyVersionFactorORM,
     StrategyVersionORM,
@@ -995,6 +997,98 @@ class BacktestRejectionRecord:
 class BacktestScenarioDetail:
     scenario: BacktestScenarioRecord
     rejections: tuple[BacktestRejectionRecord, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyBacktestTrialRecord:
+    sequence: int
+    id: str
+    run_id: str | None
+    strategy_version_id: str
+    formal_strategy_version_id: str
+    context_snapshot_id: str
+    protocol: str
+    semantic_checksum: str
+    strategy_content_checksum: str
+    formal_strategy_content_checksum: str
+    context_checksum: str
+    input_checksum: str
+    evidence_checksum: str
+    formal_evidence_checksum: str
+    reservation_checksum: str
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        _integer(self.sequence, "strategy trial sequence", minimum=1)
+        for field in (
+            "id",
+            "strategy_version_id",
+            "formal_strategy_version_id",
+            "context_snapshot_id",
+        ):
+            _nonblank(getattr(self, field), field.replace("_", " "), 64)
+        if self.run_id is not None:
+            _nonblank(self.run_id, "strategy trial run id", 64)
+        if self.protocol != "promotion":
+            raise ValueError("strategy trial protocol must be promotion")
+        for field in (
+            "semantic_checksum",
+            "strategy_content_checksum",
+            "formal_strategy_content_checksum",
+            "context_checksum",
+            "input_checksum",
+            "evidence_checksum",
+            "formal_evidence_checksum",
+            "reservation_checksum",
+        ):
+            _checksum(getattr(self, field), field.replace("_", " "))
+        object.__setattr__(self, "created_at", _aware(self.created_at, "created_at"))
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyBacktestTrialCompletionRecord:
+    trial_id: str
+    status: str
+    reason_code: str | None
+    scenario_results_checksum: str
+    gates_checksum: str
+    strategy_content_checksum: str
+    context_checksum: str
+    evidence_checksum: str
+    dsr_evidence_json: Mapping[str, object]
+    completion_checksum: str
+    completed_at: datetime
+
+    def __post_init__(self) -> None:
+        _nonblank(self.trial_id, "strategy trial id", 64)
+        if self.status not in {"completed", "failed", "unavailable", "abandoned"}:
+            raise ValueError("strategy trial completion status is invalid")
+        if self.reason_code not in {
+            None,
+            "mandatory_scenario_unavailable",
+            "mandatory_metric_unavailable",
+            "final_authority_changed",
+            "execution_failed",
+            "abandoned",
+        }:
+            raise ValueError("strategy trial completion reason is invalid")
+        if (self.status == "completed") != (self.reason_code is None):
+            raise ValueError("strategy trial completion reason disagrees with status")
+        for field in (
+            "scenario_results_checksum",
+            "gates_checksum",
+            "strategy_content_checksum",
+            "context_checksum",
+            "evidence_checksum",
+            "completion_checksum",
+        ):
+            _checksum(getattr(self, field), field.replace("_", " "))
+        object.__setattr__(
+            self,
+            "dsr_evidence_json",
+            _freeze_mapping(self.dsr_evidence_json, "strategy DSR evidence"),
+        )
+        object.__setattr__(self, "completed_at", _aware(self.completed_at, "completed_at"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -3064,10 +3158,184 @@ def _rejection_from_row(row: BacktestRejectionORM) -> BacktestRejectionRecord:
     )
 
 
+def _strategy_trial_from_row(row: StrategyBacktestTrialORM) -> StrategyBacktestTrialRecord:
+    return StrategyBacktestTrialRecord(
+        sequence=row.sequence,
+        id=row.id,
+        run_id=row.run_id,
+        strategy_version_id=row.strategy_version_id,
+        formal_strategy_version_id=row.formal_strategy_version_id,
+        context_snapshot_id=row.context_snapshot_id,
+        protocol=row.protocol,
+        semantic_checksum=row.semantic_checksum,
+        strategy_content_checksum=row.strategy_content_checksum,
+        formal_strategy_content_checksum=row.formal_strategy_content_checksum,
+        context_checksum=row.context_checksum,
+        input_checksum=row.input_checksum,
+        evidence_checksum=row.evidence_checksum,
+        formal_evidence_checksum=row.formal_evidence_checksum,
+        reservation_checksum=row.reservation_checksum,
+        created_at=_from_db_time(row.created_at),
+    )
+
+
+def _strategy_trial_completion_from_row(
+    row: StrategyBacktestTrialCompletionORM,
+) -> StrategyBacktestTrialCompletionRecord:
+    return StrategyBacktestTrialCompletionRecord(
+        trial_id=row.trial_id,
+        status=row.status,
+        reason_code=row.reason_code,
+        scenario_results_checksum=row.scenario_results_checksum,
+        gates_checksum=row.gates_checksum,
+        strategy_content_checksum=row.strategy_content_checksum,
+        context_checksum=row.context_checksum,
+        evidence_checksum=row.evidence_checksum,
+        dsr_evidence_json=row.dsr_evidence_json,
+        completion_checksum=row.completion_checksum,
+        completed_at=_from_db_time(row.completed_at),
+    )
+
+
 class BacktestRepository:
     def __init__(self, session: Session, token: _UnitOfWorkToken) -> None:
         self.session = session
         self.token = token
+
+    def reserve_strategy_trial(
+        self,
+        *,
+        run_id: str | None,
+        strategy_version_id: str,
+        formal_strategy_version_id: str,
+        context_snapshot_id: str,
+        strategy_content_checksum: str,
+        formal_strategy_content_checksum: str,
+        context_checksum: str,
+        input_checksum: str,
+        evidence_checksum: str,
+        formal_evidence_checksum: str,
+        created_at: datetime,
+    ) -> StrategyBacktestTrialRecord:
+        self.token.assert_active()
+        semantic_payload = {
+            "authority": "northstar-strategy-backtest-trial-v1",
+            "run_id": run_id,
+            "strategy_version_id": strategy_version_id,
+            "formal_strategy_version_id": formal_strategy_version_id,
+            "context_snapshot_id": context_snapshot_id,
+            "protocol": "promotion",
+            "strategy_content_checksum": strategy_content_checksum,
+            "formal_strategy_content_checksum": formal_strategy_content_checksum,
+            "context_checksum": context_checksum,
+            "input_checksum": input_checksum,
+            "evidence_checksum": evidence_checksum,
+            "formal_evidence_checksum": formal_evidence_checksum,
+        }
+        semantic_checksum = canonical_checksum(semantic_payload)
+        existing = self.session.scalar(
+            select(StrategyBacktestTrialORM).where(
+                StrategyBacktestTrialORM.semantic_checksum == semantic_checksum
+            )
+        )
+        if existing is not None:
+            return _strategy_trial_from_row(existing)
+        sequence = int(
+            (self.session.scalar(select(func.max(StrategyBacktestTrialORM.sequence))) or 0) + 1
+        )
+        trial_id = canonical_checksum({"strategy_backtest_trial": semantic_checksum})
+        reservation_checksum = canonical_checksum(
+            {
+                **semantic_payload,
+                "id": trial_id,
+                "sequence": sequence,
+                "semantic_checksum": semantic_checksum,
+            }
+        )
+        row = StrategyBacktestTrialORM(
+            sequence=sequence,
+            id=trial_id,
+            run_id=run_id,
+            strategy_version_id=strategy_version_id,
+            formal_strategy_version_id=formal_strategy_version_id,
+            context_snapshot_id=context_snapshot_id,
+            protocol="promotion",
+            semantic_checksum=semantic_checksum,
+            strategy_content_checksum=strategy_content_checksum,
+            formal_strategy_content_checksum=formal_strategy_content_checksum,
+            context_checksum=context_checksum,
+            input_checksum=input_checksum,
+            evidence_checksum=evidence_checksum,
+            formal_evidence_checksum=formal_evidence_checksum,
+            reservation_checksum=reservation_checksum,
+            created_at=_aware(created_at, "strategy trial created_at"),
+        )
+        self.session.add(row)
+        self.session.flush()
+        return _strategy_trial_from_row(row)
+
+    def get_strategy_trial(self, trial_id: str) -> StrategyBacktestTrialRecord | None:
+        self.token.assert_active()
+        row = self.session.scalar(
+            select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == trial_id)
+        )
+        return None if row is None else _strategy_trial_from_row(row)
+
+    def complete_strategy_trial(
+        self, record: StrategyBacktestTrialCompletionRecord
+    ) -> StrategyBacktestTrialCompletionRecord:
+        self.token.assert_active()
+        trial = self.session.scalar(
+            select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == record.trial_id)
+        )
+        if trial is None:
+            raise ValueError("strategy trial completion requires a durable reservation")
+        if (
+            record.strategy_content_checksum != trial.strategy_content_checksum
+            or record.context_checksum != trial.context_checksum
+            or record.evidence_checksum != trial.evidence_checksum
+        ):
+            raise ValueError("strategy trial completion authority changed")
+        expected_completion_checksum = canonical_checksum(
+            {
+                "authority": "northstar-strategy-backtest-trial-completion-v1",
+                "trial_id": trial.id,
+                "reservation_checksum": trial.reservation_checksum,
+                "status": record.status,
+                "reason_code": record.reason_code,
+                "scenario_results_checksum": record.scenario_results_checksum,
+                "gates_checksum": record.gates_checksum,
+                "strategy_content_checksum": record.strategy_content_checksum,
+                "context_checksum": record.context_checksum,
+                "evidence_checksum": record.evidence_checksum,
+                "dsr_evidence": _thaw_json(record.dsr_evidence_json),
+            }
+        )
+        if record.completion_checksum != expected_completion_checksum:
+            raise ValueError("strategy trial completion checksum is invalid")
+        existing = self.session.get(StrategyBacktestTrialCompletionORM, record.trial_id)
+        if existing is not None:
+            stored = _strategy_trial_completion_from_row(existing)
+            if stored.completion_checksum != record.completion_checksum:
+                raise _conflict("strategy trial completion", record.trial_id)
+            return stored
+        self.session.add(
+            StrategyBacktestTrialCompletionORM(
+                trial_id=record.trial_id,
+                status=record.status,
+                reason_code=record.reason_code,
+                scenario_results_checksum=record.scenario_results_checksum,
+                gates_checksum=record.gates_checksum,
+                strategy_content_checksum=record.strategy_content_checksum,
+                context_checksum=record.context_checksum,
+                evidence_checksum=record.evidence_checksum,
+                dsr_evidence_json=_thaw_json(record.dsr_evidence_json),
+                completion_checksum=record.completion_checksum,
+                completed_at=record.completed_at,
+            )
+        )
+        self.session.flush()
+        return record
 
     def add_scenario(
         self,
@@ -3607,6 +3875,8 @@ __all__ = [
     "ResearchUnitOfWork",
     "ResearchUnitOfWorkLifecycleError",
     "StrategyActivationRecord",
+    "StrategyBacktestTrialCompletionRecord",
+    "StrategyBacktestTrialRecord",
     "StrategyRepository",
     "StrategyVersionDetail",
     "StrategyVersionEventRecord",

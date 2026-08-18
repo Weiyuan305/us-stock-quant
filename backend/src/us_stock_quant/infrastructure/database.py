@@ -103,6 +103,9 @@ IMMUTABLE_TABLES = (
     "factor_development_evaluations",
     "factor_candidate_locks",
     "factor_candidate_lock_completions",
+    "strategy_backtest_trials",
+    "strategy_backtest_trial_completions",
+    "backtest_scenario_partitions",
 )
 
 _ACTIVE_RUN_INSERT_TRIGGERS = {

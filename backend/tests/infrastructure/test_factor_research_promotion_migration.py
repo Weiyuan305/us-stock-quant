@@ -24,7 +24,7 @@ from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260814_0010"
-HEAD_REVISION = "20260818_0013"
+HEAD_REVISION = "20260819_0014"
 
 NEW_TABLES = {
     "factor_versions",

@@ -1361,6 +1361,10 @@ class StrategyRejection:
     code: str
     requested_shares: float
     details: tuple[tuple[str, object], ...] = ()
+    requested_notional: float | None = None
+    adv_shares: float | None = None
+    adv_notional: float | None = None
+    participation: float | None = None
 
     def __post_init__(self) -> None:
         if self.code not in _REJECTION_CODES:
@@ -1382,7 +1386,51 @@ class StrategyRejection:
         }.get(self.code, set())
         if {key for key, _ in details} != expected:
             raise ValueError("strategy rejection details do not match their fixed schema")
+        requested_shares = _finite_number(
+            abs(self.requested_shares), field="rejection requested shares"
+        )
+        requested_notional = _optional_number(
+            self.requested_notional,
+            field="rejection requested notional",
+            nonnegative=True,
+        )
+        adv_shares = _optional_number(
+            self.adv_shares,
+            field="rejection ADV shares",
+            positive=True,
+        )
+        adv_notional = _optional_number(
+            self.adv_notional,
+            field="rejection ADV notional",
+            positive=True,
+        )
+        participation = _optional_number(
+            self.participation,
+            field="rejection participation",
+            nonnegative=True,
+        )
+        if participation is not None and participation > 1_000_000:
+            raise ValueError("rejection participation is out of bounds")
+        if (adv_shares is None) != (participation is None):
+            raise ValueError("rejection participation requires ADV share evidence")
+        if requested_notional is None and adv_notional is not None:
+            raise ValueError("rejection ADV notional requires requested notional evidence")
+        if (
+            requested_notional is not None
+            and adv_notional is not None
+            and participation is not None
+        ):
+            notional_participation = requested_notional / adv_notional
+            if not math.isclose(notional_participation, participation, rel_tol=1e-9, abs_tol=1e-12):
+                raise ValueError("rejection notional and share participation disagree")
+        object.__setattr__(
+            self, "requested_shares", math.copysign(requested_shares, self.requested_shares)
+        )
         object.__setattr__(self, "details", details)
+        object.__setattr__(self, "requested_notional", requested_notional)
+        object.__setattr__(self, "adv_shares", adv_shares)
+        object.__setattr__(self, "adv_notional", adv_notional)
+        object.__setattr__(self, "participation", participation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1957,6 +2005,16 @@ def validate_orders(
     holdings = account.quantities()
     for order in orders:
         raw_price = _valid_price(lookup.get((order.session, order.ticker)), price_column)
+        adv = _twenty_day_adv(
+            bars,
+            order.ticker,
+            order.session,
+            calendar=exchange,
+            corporate_actions=corporate_actions,
+        )
+        requested_notional = None if raw_price is None else abs(order.shares * raw_price)
+        participation = None if adv is None else abs(order.shares) / adv
+        adv_notional = None if raw_price is None or adv is None else adv * raw_price
         if raw_price is None:
             rejected.append(
                 StrategyRejection(
@@ -1966,6 +2024,10 @@ def validate_orders(
                     "missing_execution_price",
                     order.shares,
                     (("price_field", price_column),),
+                    requested_notional=requested_notional,
+                    adv_shares=adv,
+                    adv_notional=adv_notional,
+                    participation=participation,
                 )
             )
             continue
@@ -1978,16 +2040,13 @@ def validate_orders(
                     "unknown_symbol",
                     order.shares,
                     (("requested_shares", abs(order.shares)),),
+                    requested_notional=requested_notional,
+                    adv_shares=adv,
+                    adv_notional=adv_notional,
+                    participation=participation,
                 )
             )
             continue
-        adv = _twenty_day_adv(
-            bars,
-            order.ticker,
-            order.session,
-            calendar=exchange,
-            corporate_actions=corporate_actions,
-        )
         if adv is None:
             rejected.append(
                 StrategyRejection(
@@ -1997,10 +2056,12 @@ def validate_orders(
                     "insufficient_adv_history",
                     order.shares,
                     (("requested_shares", abs(order.shares)),),
+                    requested_notional=requested_notional,
                 )
             )
             continue
-        participation = abs(order.shares) / adv
+        assert participation is not None
+        assert adv_notional is not None
         if participation > scenario.maximum_adv_participation + 1e-15:
             rejected.append(
                 StrategyRejection(
@@ -2016,6 +2077,10 @@ def validate_orders(
                         ),
                         ("requested_adv_participation", participation),
                     ),
+                    requested_notional=requested_notional,
+                    adv_shares=adv,
+                    adv_notional=adv_notional,
+                    participation=participation,
                 )
             )
             continue
@@ -2053,6 +2118,11 @@ def validate_orders(
             order.gross_notional - order.total_cost for order in sells
         )
         required_cash = sum(order.gross_notional + order.total_cost for order in buys)
+        requested_notional = sum(order.gross_notional for order in accepted)
+        maximum_participation = max(
+            (abs(order.intent.shares) / order.adv_shares for order in accepted),
+            default=None,
+        )
         return (), (
             StrategyRejection(
                 first.signal_session,
@@ -2064,6 +2134,18 @@ def validate_orders(
                     ("available_cash", available_cash),
                     ("required_cash", required_cash),
                 ),
+                requested_notional=requested_notional,
+                adv_shares=(
+                    None
+                    if maximum_participation is None or maximum_participation == 0
+                    else sum(max(0.0, order.shares) for order in orders) / maximum_participation
+                ),
+                adv_notional=(
+                    None
+                    if maximum_participation is None or maximum_participation == 0
+                    else requested_notional / maximum_participation
+                ),
+                participation=maximum_participation,
             ),
         )
     return tuple((*sells, *buys)), ()
