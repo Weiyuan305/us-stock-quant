@@ -37,13 +37,64 @@ IMMUTABLE_TABLES = (
     "quant_research_timeline",
     "factor_judge_attempts",
     "factor_judge_attempt_completions",
+    "factor_judge_attempt_failures",
     "agent_trial_attempts",
     "agent_trial_proposals",
     "agent_trial_attempt_completions",
+    "autoquant_continuations",
+    "autoquant_continuation_sessions",
     "factor_development_evaluations",
     "factor_candidate_locks",
     "factor_candidate_lock_completions",
 )
+
+_ACTIVE_RUN_INSERT_TRIGGERS = {
+    "trg_factor_judge_attempts_require_running": (
+        "factor_judge_attempts",
+        "NOT EXISTS (SELECT 1 FROM research_context_snapshots c "
+        "JOIN quant_research_runs r ON r.id = c.run_id "
+        "WHERE c.id = NEW.context_snapshot_id AND r.state = 'running')",
+    ),
+    "trg_factor_evaluations_require_running": (
+        "factor_evaluations",
+        "NOT EXISTS (SELECT 1 FROM research_context_snapshots c "
+        "JOIN quant_research_runs r ON r.id = c.run_id "
+        "WHERE c.id = NEW.context_snapshot_id AND r.state = 'running') "
+        "OR EXISTS (SELECT 1 FROM factor_judge_attempt_failures f "
+        "WHERE f.attempt_id = NEW.id)",
+    ),
+    "trg_factor_judge_completions_require_running": (
+        "factor_judge_attempt_completions",
+        "NOT EXISTS (SELECT 1 FROM factor_judge_attempts a "
+        "JOIN research_context_snapshots c ON c.id = a.context_snapshot_id "
+        "JOIN quant_research_runs r ON r.id = c.run_id "
+        "WHERE a.id = NEW.attempt_id AND r.state = 'running') "
+        "OR EXISTS (SELECT 1 FROM factor_judge_attempt_failures f "
+        "WHERE f.attempt_id = NEW.attempt_id)",
+    ),
+    "trg_factor_judge_failures_require_open": (
+        "factor_judge_attempt_failures",
+        "EXISTS (SELECT 1 FROM factor_judge_attempt_completions c "
+        "WHERE c.attempt_id = NEW.attempt_id)",
+    ),
+    "trg_factor_candidate_locks_require_running": (
+        "factor_candidate_locks",
+        "NOT EXISTS (SELECT 1 FROM quant_research_runs r "
+        "WHERE r.id = NEW.run_id AND r.state = 'running')",
+    ),
+    "trg_factor_candidate_completions_require_running": (
+        "factor_candidate_lock_completions",
+        "NOT EXISTS (SELECT 1 FROM factor_candidate_locks l "
+        "JOIN quant_research_runs r ON r.id = l.run_id "
+        "WHERE l.id = NEW.lock_id AND r.state = 'running')",
+    ),
+    "trg_strategy_versions_require_running_creator": (
+        "strategy_versions",
+        "NEW.created_by_run_id IS NOT NULL AND NOT EXISTS "
+        "(SELECT 1 FROM quant_research_runs r "
+        "WHERE r.id = NEW.created_by_run_id AND r.state = 'running')",
+    ),
+}
 
 _NEWS_UNIVERSE_TABLE = "news_universe_snapshots"
 _NEWS_UNIVERSE_COMPAT_TABLE = "_news_universe_snapshots_compat"
@@ -122,6 +173,25 @@ def _create_immutable_triggers(connection: Connection) -> None:
     for table in IMMUTABLE_TABLES:
         if table in existing_tables:
             _create_table_immutable_triggers(connection, table)
+
+
+def _create_active_run_insert_triggers(connection: Connection) -> None:
+    existing_tables = set(inspect(connection).get_table_names())
+    for name, (table, predicate) in _ACTIVE_RUN_INSERT_TRIGGERS.items():
+        if table not in existing_tables:
+            continue
+        connection.execute(
+            text(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS {name}
+                BEFORE INSERT ON {table}
+                WHEN {predicate}
+                BEGIN
+                    SELECT RAISE(ABORT, 'research run is not active');
+                END
+                """
+            )
+        )
 
 
 def _unsupported_news_universe_schema(reason: str) -> RuntimeError:
@@ -320,6 +390,14 @@ def install_immutable_triggers(bind: Engine | Connection) -> None:
         _create_immutable_triggers(bind)
 
 
+def install_active_run_insert_triggers(bind: Engine | Connection) -> None:
+    if isinstance(bind, Engine):
+        with bind.begin() as connection:
+            _create_active_run_insert_triggers(connection)
+    else:
+        _create_active_run_insert_triggers(bind)
+
+
 def install_market_alert_triggers(bind: Engine | Connection) -> None:
     def install(connection: Connection) -> None:
         connection.execute(
@@ -473,5 +551,6 @@ class Database:
                 allow_unseeded=factor_schema_state == "absent",
             )
         install_immutable_triggers(self.engine)
+        install_active_run_insert_triggers(self.engine)
         install_market_alert_triggers(self.engine)
         install_news_triggers(self.engine)

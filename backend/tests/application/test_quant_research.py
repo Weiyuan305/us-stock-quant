@@ -50,7 +50,7 @@ class ContextExporter:
             agent_manifest={
                 "schema_version": 1,
                 "mode": "live",
-                "strategy": {"id": "strategy-price-baseline-v2", "status": "research_only"},
+                "strategy": {"id": "strategy-price-baseline-v2"},
                 "development": {
                     "sources": ["price_volume"],
                     "coverage": {"median": 1.0, "minimum_fold": 1.0},
@@ -452,6 +452,9 @@ def test_cancelled_run_stops_before_candidate_lock_and_strategy_publication(
     class BlockingFactorResearch:
         lock_calls = 0
 
+        def cancel_open_judge_attempts_in_session(self, _session: object, _run: object) -> int:
+            return 0
+
         def process_trial(self, _run_id: str, _attempt_id: str) -> tuple[()]:
             processing.set()
             assert release.wait(timeout=5)
@@ -646,6 +649,72 @@ def test_cancel_closes_open_attempt_and_rejects_late_trial_callbacks(
     finally:
         research.close()
         database.engine.dispose()
+
+
+def test_failed_run_retains_absolute_completed_attempt_count(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from us_stock_quant.application.factor_research import AgentTrialLedger
+    from us_stock_quant.infrastructure.orm import QuantResearchRunORM
+
+    database = Database.from_path(tmp_path / "failed-attempt-count.sqlite3")
+    database.initialize()
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-research",
+        exporter=ContextExporter(tmp_path / "quant-research"),
+        harness=Harness(),
+        inline=True,
+    )
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    research.trial_ledger = ledger
+    try:
+        run_id = research.create(
+            question="Retain the failed run's exact completed attempt count.",
+            max_rounds=3,
+            include_trading_reports=False,
+        )
+        context_id = f"context-{run_id}"
+        with database.session_factory.begin() as session:
+            row = session.get(QuantResearchRunORM, run_id)
+            assert row is not None
+            row.state = "running"
+            row.current_node = "autoquant_session"
+        attempt = ledger.reserve(run_id, context_id, 1)
+        ledger.fail(attempt.id, code="agent_response_invalid")
+
+        research._fail(run_id)
+
+        run = research.get(run_id)
+        assert run is not None
+        assert run["state"] == "failed"
+        assert run["completed_rounds"] == 1
+    finally:
+        research.close()
+        database.engine.dispose()
+
+
+def test_failed_terminal_attempt_has_fixed_safe_timeline_evidence() -> None:
+    attempt_id = "a" * 64
+
+    evidence = QuantResearchService._safe_trial(
+        {
+            "round": 1,
+            "verdict": "FAILED",
+            "experiment_id": f"persisted-{attempt_id[:32]}",
+            "attempt_id": attempt_id,
+            "safe_error_code": "agent_response_invalid",
+        },
+        expected_round=1,
+    )
+
+    assert evidence == {
+        "round": 1,
+        "hypothesis": "Agent trial ended at a safe terminal boundary.",
+        "verdict": "FAILED",
+        "experiment_id": f"persisted-{attempt_id[:32]}",
+        "safe_error_code": "agent_response_invalid",
+    }
 
 
 def test_history_is_newest_first_and_cursor_stable(service) -> None:  # type: ignore[no-untyped-def]

@@ -547,6 +547,42 @@ class AgentTrialAttemptCompletionORM(Base):
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class AutoQuantContinuationORM(Base):
+    __tablename__ = "autoquant_continuations"
+    __table_args__ = (
+        UniqueConstraint("run_id", "round_offset", name="uq_autoquant_continuation_round"),
+        UniqueConstraint("boundary_checksum", name="uq_autoquant_continuation_checksum"),
+        CheckConstraint("round_offset >= 0", name="ck_autoquant_continuation_offset"),
+        CheckConstraint("generation >= 1", name="ck_autoquant_continuation_generation"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("quant_research_runs.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    round_offset: Mapped[int] = mapped_column(Integer)
+    generation: Mapped[int] = mapped_column(Integer)
+    workspace_relative: Mapped[str] = mapped_column(String(512))
+    boundary_checksum: Mapped[str] = mapped_column(String(64))
+    prepared_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AutoQuantContinuationSessionORM(Base):
+    __tablename__ = "autoquant_continuation_sessions"
+    __table_args__ = (
+        UniqueConstraint("session_id", name="uq_autoquant_continuation_session_id"),
+        UniqueConstraint("session_checksum", name="uq_autoquant_continuation_session_checksum"),
+    )
+    continuation_id: Mapped[str] = mapped_column(
+        ForeignKey("autoquant_continuations.id", ondelete="RESTRICT"), primary_key=True
+    )
+    session_id: Mapped[str] = mapped_column(String(128))
+    session_checksum: Mapped[str] = mapped_column(String(64))
+    bound_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class FactorDevelopmentEvaluationORM(Base):
     __tablename__ = "factor_development_evaluations"
     __table_args__ = (
@@ -678,6 +714,28 @@ class FactorJudgeAttemptCompletionORM(Base):
     factor_values_json: Mapped[list[list[Any]]] = mapped_column(JSON)
     factor_values_checksum: Mapped[str] = mapped_column(String(64))
     completion_checksum: Mapped[str] = mapped_column(String(64))
+    completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FactorJudgeAttemptFailureORM(Base):
+    __tablename__ = "factor_judge_attempt_failures"
+    __table_args__ = (
+        CheckConstraint(
+            "terminal_state = 'cancelled'",
+            name="ck_factor_judge_failure_terminal_state",
+        ),
+        CheckConstraint(
+            "safe_error_code = 'run_cancelled'",
+            name="ck_factor_judge_failure_safe_error",
+        ),
+        UniqueConstraint("failure_checksum", name="uq_factor_judge_failure_checksum"),
+    )
+    attempt_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_judge_attempts.id", ondelete="RESTRICT"), primary_key=True
+    )
+    terminal_state: Mapped[str] = mapped_column(String(16))
+    safe_error_code: Mapped[str] = mapped_column(String(64))
+    failure_checksum: Mapped[str] = mapped_column(String(64))
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

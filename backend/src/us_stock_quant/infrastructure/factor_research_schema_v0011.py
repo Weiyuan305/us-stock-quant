@@ -1109,6 +1109,37 @@ def _expected_trigger_sql() -> dict[str, set[str]]:
     }
 
 
+def _expected_runtime_augmented_trigger_sql() -> dict[str, set[str]]:
+    result = _expected_trigger_sql()
+    additions = {
+        "factor_evaluations": """
+            CREATE TRIGGER trg_factor_evaluations_require_running
+            BEFORE INSERT ON factor_evaluations
+            WHEN NOT EXISTS (SELECT 1 FROM research_context_snapshots c
+                JOIN quant_research_runs r ON r.id = c.run_id
+                WHERE c.id = NEW.context_snapshot_id AND r.state = 'running')
+                OR EXISTS (SELECT 1 FROM factor_judge_attempt_failures f
+                WHERE f.attempt_id = NEW.id)
+            BEGIN
+                SELECT RAISE(ABORT, 'research run is not active');
+            END
+        """,
+        "strategy_versions": """
+            CREATE TRIGGER trg_strategy_versions_require_running_creator
+            BEFORE INSERT ON strategy_versions
+            WHEN NEW.created_by_run_id IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM quant_research_runs r
+                WHERE r.id = NEW.created_by_run_id AND r.state = 'running')
+            BEGIN
+                SELECT RAISE(ABORT, 'research run is not active');
+            END
+        """,
+    }
+    for table, statement in additions.items():
+        result[table] = {*result[table], _normalize_sql(statement)}
+    return result
+
+
 def _new_tables_are_empty(bind: sa.Connection) -> bool:
     return all(
         bind.exec_driver_sql(f'SELECT 1 FROM "{table}" LIMIT 1').first() is None
@@ -1328,7 +1359,10 @@ def factor_research_schema_state(bind: sa.Connection) -> str:
     expected_triggers = _expected_trigger_sql()
     if all(not triggers for triggers in actual_triggers.values()) and _new_tables_are_empty(bind):
         return "unseeded"
-    if actual_triggers == expected_triggers and _baseline_is_canonical(bind):
+    if actual_triggers in (
+        expected_triggers,
+        _expected_runtime_augmented_trigger_sql(),
+    ) and _baseline_is_canonical(bind):
         return "canonical"
     raise _raise_unsupported("canonical seed or triggers do not match")
 

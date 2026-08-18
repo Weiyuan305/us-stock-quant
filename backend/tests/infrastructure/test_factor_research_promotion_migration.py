@@ -492,7 +492,7 @@ def _seed_append_only_graph(connection: Connection) -> None:
         "(id,mode,question,max_rounds,include_trading_reports,state,current_node,completed_rounds,"
         "runtime_round_offset,formal_state,"
         "context_id,campaign_id,stop_reason,error_json,report_json,created_at,updated_at) VALUES "
-        "('immutable-run','live','test',3,0,'succeeded','done',3,3,'completed',"
+        "('immutable-run','live','test',3,0,'running','formalizing',3,3,'formalizing',"
         "'immutable-context',NULL,NULL,"
         "NULL,NULL,'2026-08-17','2026-08-17')"
     )
@@ -617,6 +617,9 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
     command.upgrade(_config(path), "20260818_0012")
     engine = _engine(path)
     runtime_tables = (
+        "factor_judge_attempt_failures",
+        "autoquant_continuation_sessions",
+        "autoquant_continuations",
         "factor_candidate_lock_completions",
         "factor_candidate_locks",
         "factor_development_evaluations",
@@ -756,6 +759,143 @@ def test_0013_current_schema_shortcut_rejects_malformed_same_named_authority_unc
             ).all()
         )
         assert after_tables == before_tables
+        assert (
+            connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+            == "20260818_0012"
+        )
+    engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "default",
+        "computed",
+        "collation",
+        "run_collation",
+        "judge_collation",
+        "foreign_key",
+        "extra_trigger",
+        "partial_index",
+        "orphan",
+    ],
+)
+def test_0013_current_schema_shortcut_exact_audit_rejects_hidden_ddl_and_orphans_unchanged(
+    tmp_path: Path,
+    mutation: str,
+) -> None:
+    path = tmp_path / f"malformed-current-{mutation}.sqlite3"
+    command.upgrade(_config(path), HEAD_REVISION)
+    engine = _engine(path)
+    with engine.connect() as connection:
+        if mutation in {
+            "default",
+            "computed",
+            "collation",
+            "run_collation",
+            "judge_collation",
+            "foreign_key",
+        }:
+            table = {
+                "run_collation": "quant_research_runs",
+                "judge_collation": "factor_judge_attempts",
+            }.get(mutation, "autoquant_continuations")
+            ddl = connection.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                (table,),
+            ).scalar_one()
+            replacements = {
+                "default": (
+                    "workspace_relative VARCHAR(512) NOT NULL",
+                    "workspace_relative VARCHAR(512) NOT NULL DEFAULT 'unsafe'",
+                ),
+                "computed": (
+                    "prepared_at DATETIME NOT NULL",
+                    "prepared_at DATETIME NOT NULL, injected INTEGER AS (generation + 1)",
+                ),
+                "collation": (
+                    "workspace_relative VARCHAR(512) NOT NULL",
+                    "workspace_relative VARCHAR(512) COLLATE NOCASE NOT NULL",
+                ),
+                "run_collation": (
+                    "question VARCHAR(2000) NOT NULL",
+                    "question VARCHAR(2000) COLLATE NOCASE NOT NULL",
+                ),
+                "judge_collation": (
+                    "idempotency_key VARCHAR(64) NOT NULL",
+                    "idempotency_key VARCHAR(64) COLLATE NOCASE NOT NULL",
+                ),
+                "foreign_key": (
+                    "FOREIGN KEY(run_id) REFERENCES quant_research_runs (id) ON DELETE RESTRICT",
+                    "FOREIGN KEY(run_id) REFERENCES quant_research_runs (id) "
+                    "ON UPDATE CASCADE ON DELETE RESTRICT",
+                ),
+            }
+            source, target = replacements[mutation]
+            assert source in ddl
+            connection.exec_driver_sql("PRAGMA writable_schema=ON")
+            connection.exec_driver_sql(
+                "UPDATE sqlite_master SET sql=? WHERE type='table' AND name=?",
+                (ddl.replace(source, target), table),
+            )
+            connection.exec_driver_sql("PRAGMA writable_schema=OFF")
+            connection.commit()
+        elif mutation == "extra_trigger":
+            connection.exec_driver_sql(
+                "CREATE TRIGGER trg_autoquant_continuations_extra_immutable "
+                "BEFORE INSERT ON autoquant_continuations BEGIN SELECT 1; END"
+            )
+            connection.commit()
+        elif mutation == "partial_index":
+            connection.exec_driver_sql("DROP INDEX ix_autoquant_continuations_run_id")
+            connection.exec_driver_sql(
+                "CREATE INDEX ix_autoquant_continuations_run_id "
+                "ON autoquant_continuations (run_id) WHERE round_offset > 0"
+            )
+            connection.commit()
+        else:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            connection.exec_driver_sql(
+                "INSERT INTO autoquant_continuations "
+                "(id,run_id,context_snapshot_id,round_offset,generation,workspace_relative,"
+                "boundary_checksum,prepared_at) VALUES "
+                "('orphan-continuation','missing-run','missing-context',0,1,'workspace',"
+                "'ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff',"
+                "'2026-08-18')"
+            )
+            connection.commit()
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+        connection.exec_driver_sql("UPDATE alembic_version SET version_num='20260818_0012'")
+        connection.commit()
+        before_schema = tuple(
+            connection.exec_driver_sql(
+                "SELECT type,name,sql FROM sqlite_master "
+                "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+            ).all()
+        )
+        before_rows = connection.exec_driver_sql(
+            "SELECT COUNT(*) FROM autoquant_continuations"
+        ).scalar_one()
+    engine.dispose()
+
+    with pytest.raises(RuntimeError, match="current ORM parity"):
+        command.upgrade(_config(path), HEAD_REVISION)
+
+    engine = _engine(path)
+    with engine.connect() as connection:
+        assert (
+            tuple(
+                connection.exec_driver_sql(
+                    "SELECT type,name,sql FROM sqlite_master "
+                    "WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
+                ).all()
+            )
+            == before_schema
+        )
+        assert (
+            connection.exec_driver_sql("SELECT COUNT(*) FROM autoquant_continuations").scalar_one()
+            == before_rows
+        )
         assert (
             connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
             == "20260818_0012"
@@ -2464,9 +2604,12 @@ def test_0013_runtime_authority_migration_and_runtime_bootstrap_are_in_exact_par
     audited = (
         "runs",
         "quant_research_runs",
+        "factor_judge_attempt_failures",
         "agent_trial_attempts",
         "agent_trial_proposals",
         "agent_trial_attempt_completions",
+        "autoquant_continuations",
+        "autoquant_continuation_sessions",
         "factor_development_evaluations",
         "factor_candidate_locks",
         "factor_candidate_lock_completions",

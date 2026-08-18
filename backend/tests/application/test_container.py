@@ -117,7 +117,6 @@ def test_container_quant_research_run_reaches_formal_factor_and_strategy_rows(
                     "mode": "live",
                     "strategy": {
                         "id": "strategy-price-baseline-v2",
-                        "status": "research_only",
                     },
                     "development": {
                         "sources": ["price_volume"],

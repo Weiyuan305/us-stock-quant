@@ -28,9 +28,15 @@ from us_stock_quant.infrastructure.orm import (
     AgentTrialAttemptCompletionORM,
     AgentTrialAttemptORM,
     AgentTrialProposalORM,
+    AutoQuantContinuationORM,
+    AutoQuantContinuationSessionORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
     FactorDevelopmentEvaluationORM,
+    FactorEvaluationORM,
+    FactorJudgeAttemptCompletionORM,
+    FactorJudgeAttemptFailureORM,
+    FactorJudgeAttemptORM,
     FactorVersionORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
@@ -99,6 +105,26 @@ class AgentTrialState:
     reservation: AgentTrialReservation
     proposal: AgentTrialProposal | None
     completion: AgentTrialCompletion | None
+
+
+@dataclass(frozen=True, slots=True)
+class AutoQuantContinuationBoundary:
+    id: str
+    run_id: str
+    context_snapshot_id: str
+    round_offset: int
+    generation: int
+    workspace_relative: str
+    boundary_checksum: str
+    prepared_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class AutoQuantContinuationSession:
+    continuation_id: str
+    session_id: str
+    session_checksum: str
+    bound_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -491,6 +517,10 @@ class AgentTrialLedger:
         if (
             row.verdict not in {*_RUNTIME_VERDICTS, "FAILED", "INVALID"}
             or (row.verdict in _RUNTIME_VERDICTS) != (row.safe_error_code is None)
+            or (
+                row.verdict in {"FAILED", "INVALID"}
+                and row.safe_error_code not in _SAFE_TRIAL_ERRORS
+            )
             or row.evaluation_checksum != expected_evaluation
             or row.completion_checksum != expected_completion
         ):
@@ -607,6 +637,219 @@ class AgentTrialLedger:
                 if session.get(AgentTrialAttemptCompletionORM, item.id) is None
             ]
         return tuple(self.fail(attempt_id, code=code) for attempt_id in open_ids)
+
+    @staticmethod
+    def _continuation_payload(row: AutoQuantContinuationORM) -> dict[str, object]:
+        return {
+            "authority": "northstar-autoquant-continuation-v1",
+            "continuation_id": row.id,
+            "run_id": row.run_id,
+            "context_snapshot_id": row.context_snapshot_id,
+            "round_offset": row.round_offset,
+            "generation": row.generation,
+            "workspace_relative": row.workspace_relative,
+        }
+
+    @classmethod
+    def _continuation(cls, row: AutoQuantContinuationORM) -> AutoQuantContinuationBoundary:
+        expected_id = canonical_checksum(
+            {
+                "authority": "northstar-autoquant-continuation-id-v1",
+                "run_id": row.run_id,
+                "context_snapshot_id": row.context_snapshot_id,
+                "round_offset": row.round_offset,
+                "generation": row.generation,
+                "workspace_relative": row.workspace_relative,
+            }
+        )
+        if row.id != expected_id or row.boundary_checksum != canonical_checksum(
+            cls._continuation_payload(row)
+        ):
+            raise ValueError("persisted AutoQuant continuation boundary is invalid")
+        return AutoQuantContinuationBoundary(
+            row.id,
+            row.run_id,
+            row.context_snapshot_id,
+            row.round_offset,
+            row.generation,
+            row.workspace_relative,
+            row.boundary_checksum,
+            _from_db_time(row.prepared_at),
+        )
+
+    def prepare_continuation(
+        self,
+        run_id: str,
+        context_id: str,
+        round_offset: int,
+        workspace_relative: str,
+    ) -> AutoQuantContinuationBoundary:
+        if type(round_offset) is not int or round_offset < 0:
+            raise ValueError("AutoQuant continuation offset is invalid")
+        if (
+            type(workspace_relative) is not str
+            or not workspace_relative
+            or len(workspace_relative) > 512
+            or workspace_relative.startswith("/")
+            or ".." in workspace_relative.split("/")
+        ):
+            raise ValueError("AutoQuant continuation workspace is invalid")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                run = session.get(QuantResearchRunORM, run_id)
+                context = session.get(ResearchContextSnapshotORM, context_id)
+                if (
+                    run is None
+                    or run.state != "running"
+                    or run.context_id != context_id
+                    or context is None
+                    or context.run_id != run_id
+                ):
+                    raise RuntimeError("quantitative research run is not active")
+                row = session.scalar(
+                    select(AutoQuantContinuationORM).where(
+                        AutoQuantContinuationORM.run_id == run_id,
+                        AutoQuantContinuationORM.round_offset == round_offset,
+                    )
+                )
+                if row is None:
+                    generation = 1
+                    identity = canonical_checksum(
+                        {
+                            "authority": "northstar-autoquant-continuation-id-v1",
+                            "run_id": run_id,
+                            "context_snapshot_id": context_id,
+                            "round_offset": round_offset,
+                            "generation": generation,
+                            "workspace_relative": workspace_relative,
+                        }
+                    )
+                    row = AutoQuantContinuationORM(
+                        id=identity,
+                        run_id=run_id,
+                        context_snapshot_id=context_id,
+                        round_offset=round_offset,
+                        generation=generation,
+                        workspace_relative=workspace_relative,
+                        boundary_checksum="",
+                        prepared_at=self.clock(),
+                    )
+                    row.boundary_checksum = canonical_checksum(self._continuation_payload(row))
+                    session.add(row)
+                    session.flush()
+                result = self._continuation(row)
+                if (
+                    result.context_snapshot_id != context_id
+                    or result.workspace_relative != workspace_relative
+                ):
+                    raise ValueError("immutable AutoQuant continuation boundary conflict")
+                connection.exec_driver_sql("COMMIT")
+                return result
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    @staticmethod
+    def _continuation_session_payload(
+        boundary: AutoQuantContinuationORM, session_id: str
+    ) -> dict[str, object]:
+        return {
+            "authority": "northstar-autoquant-continuation-session-v1",
+            "continuation_id": boundary.id,
+            "boundary_checksum": boundary.boundary_checksum,
+            "session_id": session_id,
+        }
+
+    def bind_continuation_session(
+        self, continuation_id: str, session_id: str
+    ) -> AutoQuantContinuationSession:
+        if (
+            type(session_id) is not str
+            or not session_id.startswith("session-")
+            or len(session_id) > 128
+        ):
+            raise ValueError("AutoQuant continuation session is invalid")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                boundary = session.get(AutoQuantContinuationORM, continuation_id)
+                if boundary is None:
+                    raise KeyError(continuation_id)
+                run = session.get(QuantResearchRunORM, boundary.run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                checksum = canonical_checksum(
+                    self._continuation_session_payload(boundary, session_id)
+                )
+                row = session.get(AutoQuantContinuationSessionORM, continuation_id)
+                if row is None:
+                    row = AutoQuantContinuationSessionORM(
+                        continuation_id=continuation_id,
+                        session_id=session_id,
+                        session_checksum=checksum,
+                        bound_at=self.clock(),
+                    )
+                    session.add(row)
+                    session.flush()
+                elif row.session_id != session_id or row.session_checksum != checksum:
+                    raise ValueError("immutable AutoQuant continuation session conflict")
+                result = AutoQuantContinuationSession(
+                    row.continuation_id,
+                    row.session_id,
+                    row.session_checksum,
+                    _from_db_time(row.bound_at),
+                )
+                connection.exec_driver_sql("COMMIT")
+                return result
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def continuation_session(self, continuation_id: str) -> AutoQuantContinuationSession | None:
+        with self.database.session_factory() as session:
+            boundary = session.get(AutoQuantContinuationORM, continuation_id)
+            if boundary is None:
+                raise KeyError(continuation_id)
+            self._continuation(boundary)
+            row = session.get(AutoQuantContinuationSessionORM, continuation_id)
+            if row is None:
+                return None
+            expected = canonical_checksum(
+                self._continuation_session_payload(boundary, row.session_id)
+            )
+            if row.session_checksum != expected:
+                raise ValueError("persisted AutoQuant continuation session is invalid")
+            return AutoQuantContinuationSession(
+                row.continuation_id,
+                row.session_id,
+                row.session_checksum,
+                _from_db_time(row.bound_at),
+            )
+
+    def continuations(
+        self, run_id: str, context_id: str
+    ) -> tuple[AutoQuantContinuationBoundary, ...]:
+        with self.database.session_factory() as session:
+            rows = session.scalars(
+                select(AutoQuantContinuationORM)
+                .where(
+                    AutoQuantContinuationORM.run_id == run_id,
+                    AutoQuantContinuationORM.context_snapshot_id == context_id,
+                )
+                .order_by(AutoQuantContinuationORM.round_offset)
+            ).all()
+            return tuple(self._continuation(row) for row in rows)
 
 
 class FactorResearchService:
@@ -839,6 +1082,62 @@ class FactorResearchService:
             evaluations.append(self.evaluate(version.id, context_id, attempt_id=attempt_id))
         return tuple(evaluations)
 
+    def cancel_open_judge_attempts_in_session(
+        self,
+        session: Session,
+        run: QuantResearchRunORM,
+    ) -> int:
+        """Seal every issued final-Judge authority while the run cancellation is locked."""
+        context_ids = tuple(
+            session.scalars(
+                select(ResearchContextSnapshotORM.id).where(
+                    ResearchContextSnapshotORM.run_id == run.id
+                )
+            ).all()
+        )
+        if not context_ids:
+            return 0
+        attempts = session.scalars(
+            select(FactorJudgeAttemptORM)
+            .where(FactorJudgeAttemptORM.context_snapshot_id.in_(context_ids))
+            .order_by(FactorJudgeAttemptORM.sequence, FactorJudgeAttemptORM.id)
+        ).all()
+        sealed = 0
+        for attempt in attempts:
+            completion = session.get(FactorJudgeAttemptCompletionORM, attempt.id)
+            failure = session.get(FactorJudgeAttemptFailureORM, attempt.id)
+            if completion is not None:
+                if failure is not None:
+                    raise ValueError("Judge attempt has conflicting terminal evidence")
+                continue
+            payload = {
+                "attempt_id": attempt.id,
+                "reservation_checksum": attempt.reservation_checksum,
+                "terminal_state": "cancelled",
+                "safe_error_code": "run_cancelled",
+            }
+            checksum = canonical_checksum(payload)
+            if failure is not None:
+                if (
+                    failure.terminal_state != "cancelled"
+                    or failure.safe_error_code != "run_cancelled"
+                    or failure.failure_checksum != checksum
+                ):
+                    raise ValueError("immutable Judge failure conflict")
+                continue
+            session.add(
+                FactorJudgeAttemptFailureORM(
+                    attempt_id=attempt.id,
+                    terminal_state="cancelled",
+                    safe_error_code="run_cancelled",
+                    failure_checksum=checksum,
+                    completed_at=self.clock(),
+                )
+            )
+            sealed += 1
+        session.flush()
+        return sealed
+
     def lock_candidate(
         self,
         run_id: str,
@@ -1042,6 +1341,7 @@ class FactorResearchService:
     def _evaluate_final_locked(self, version_id: str, context_id: str) -> FactorEvaluation:
         assert self.panel_builder is not None
         assert self.artifact_store is not None
+        self._require_active_context(context_id)
         with ResearchUnitOfWork(self.database) as unit:
             detail = unit.factors.get_detail(version_id)
         if detail is None:
@@ -1061,30 +1361,52 @@ class FactorResearchService:
                 expected_metadata=self._artifact_metadata(existing),
             )
             return existing
+        self._require_active_context(context_id)
         panel = self.panel_builder.build(version_id, context_id, agent_visible=False)
-        with ResearchUnitOfWork(self.database) as unit:
-            judged = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
-                detail.domain.recipe, panel
-            )
-            artifacts = self.artifact_store.write_evaluation(
-                judged.id, self._artifact_frames(judged)
-            )
-            evaluation = FactorEvaluation.create(
-                recipe=judged.recipe,
-                id=judged.id,
-                factor_version_id=judged.factor_version_id,
-                context_snapshot_id=judged.context_snapshot_id,
-                data_manifest_checksum=judged.data_manifest_checksum,
-                judge_policy_version=judged.judge_policy_version,
-                metrics=judged.metrics,
-                gates=judged.gates,
-                artifacts=artifacts,
-                verdict=judged.verdict,
-                created_at=judged.created_at,
-            )
-            unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
-            unit.commit()
-        return evaluation
+        self._require_active_context(context_id)
+        published_id: str | None = None
+        try:
+            with ResearchUnitOfWork(self.database) as unit:
+                judged = FactorJudge(unit.factors.judge_evidence_provider()).evaluate(
+                    detail.domain.recipe, panel
+                )
+                self._require_active_context(context_id)
+                published_id = judged.id
+                artifacts = self.artifact_store.write_evaluation(
+                    judged.id, self._artifact_frames(judged)
+                )
+                self._require_active_context(context_id)
+                evaluation = FactorEvaluation.create(
+                    recipe=judged.recipe,
+                    id=judged.id,
+                    factor_version_id=judged.factor_version_id,
+                    context_snapshot_id=judged.context_snapshot_id,
+                    data_manifest_checksum=judged.data_manifest_checksum,
+                    judge_policy_version=judged.judge_policy_version,
+                    metrics=judged.metrics,
+                    gates=judged.gates,
+                    artifacts=artifacts,
+                    verdict=judged.verdict,
+                    created_at=judged.created_at,
+                )
+                unit.factors.add_evaluation(FactorEvaluationRecord.from_domain(evaluation))
+                unit.commit()
+            return evaluation
+        except BaseException:
+            if published_id is not None:
+                with self.database.session_factory() as session:
+                    referenced = session.get(FactorEvaluationORM, published_id) is not None
+                if not referenced:
+                    self.artifact_store.discard_evaluation(published_id)
+            raise
+
+    def _require_active_context(self, context_id: str) -> str:
+        with self.database.session_factory() as session:
+            context = session.get(ResearchContextSnapshotORM, context_id)
+            run = None if context is None else session.get(QuantResearchRunORM, context.run_id)
+            if run is None or run.state != "running":
+                raise RuntimeError("quantitative research run is not active")
+            return run.id
 
     def _recipe(self, version_id: str) -> FactorRecipe:
         with ResearchUnitOfWork(self.database) as unit:
@@ -1261,6 +1583,8 @@ __all__ = [
     "AgentTrialProposal",
     "AgentTrialReservation",
     "AgentTrialState",
+    "AutoQuantContinuationBoundary",
+    "AutoQuantContinuationSession",
     "CandidateLockResult",
     "DevelopmentFactorEvaluation",
     "FactorResearchService",

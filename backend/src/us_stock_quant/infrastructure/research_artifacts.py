@@ -578,5 +578,15 @@ class ResearchArtifactStore:
                 raise ValueError("artifact metadata authority does not match evaluation")
         return restored
 
+    def discard_evaluation(self, evaluation_id: str) -> None:
+        """Remove an unreferenced publication abandoned at a cancelled DB boundary."""
+        identity = self._identity(evaluation_id)
+        _reject_symlink_ancestors(self.evaluations_root)
+        _require_directory(self.evaluations_root)
+        destination = self.evaluations_root / identity
+        if destination.exists() or destination.is_symlink():
+            _secure_cleanup(destination)
+            _fsync_directory(self.evaluations_root)
+
 
 __all__ = ["ResearchArtifactStore", "_reject_symlink_ancestors"]

@@ -148,7 +148,7 @@ def test_model_brief_reads_only_bounded_allowlisted_northstar_context(tmp_path: 
             {
                 "schema_version": 1,
                 "mode": "live",
-                "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+                "strategy": {"id": "price-baseline-v2"},
                 "development": {
                     "sources": ["price_volume"],
                     "coverage": {"median": 1.0, "minimum_fold": 1.0},
@@ -175,7 +175,7 @@ def test_model_brief_reads_only_bounded_allowlisted_northstar_context(tmp_path: 
     assert augmented["northstar_context"] == {
         "schema_version": 1,
         "mode": "live",
-        "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+        "strategy": {"id": "price-baseline-v2"},
         "development": {
             "sources": ["price_volume"],
             "coverage": {"median": 1.0, "minimum_fold": 1.0},
@@ -204,7 +204,7 @@ def test_tradingagents_report_is_visible_only_after_explicit_opt_in(tmp_path: Pa
             {
                 "schema_version": 1,
                 "mode": "live",
-                "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+                "strategy": {"id": "price-baseline-v2"},
                 "development": {
                     "sources": ["price_volume"],
                     "coverage": {"median": 1.0, "minimum_fold": 1.0},
@@ -242,7 +242,7 @@ def test_agent_context_rejects_renamed_or_indirect_final_sample_fields(
             {
                 "schema_version": 1,
                 "mode": "live",
-                "strategy": {"id": "price-baseline-v2", "status": "research_only"},
+                "strategy": {"id": "price-baseline-v2"},
                 "development": {
                     "sources": ["price_volume"],
                     "coverage": {"median": 1.0, "minimum_fold": 1.0},
@@ -434,7 +434,7 @@ def test_restarted_researcher_replays_persisted_open_proposal_without_model_call
             {
                 "schema_version": 1,
                 "mode": "live",
-                "strategy": {"id": "strategy-price-baseline-v2", "status": "research_only"},
+                "strategy": {"id": "strategy-price-baseline-v2"},
                 "development": {
                     "sources": ["price_volume"],
                     "coverage": {"median": 1.0, "minimum_fold": 1.0},

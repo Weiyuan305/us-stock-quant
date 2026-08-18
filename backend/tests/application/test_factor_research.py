@@ -32,6 +32,7 @@ from us_stock_quant.infrastructure.orm import (
     FactorCandidateLockORM,
     FactorDevelopmentEvaluationORM,
     FactorJudgeAttemptCompletionORM,
+    FactorJudgeAttemptFailureORM,
     FactorJudgeAttemptORM,
     FactorVersionORM,
     QuantResearchRunORM,
@@ -733,6 +734,173 @@ def test_candidate_lock_recovers_after_crash_and_parallel_retry_is_exact_once(
             assert session.query(FactorCandidateLockCompletionORM).count() == 1
             assert session.query(FactorJudgeAttemptORM).count() == 1
             assert session.query(FactorJudgeAttemptCompletionORM).count() == 1
+    finally:
+        database.engine.dispose()
+
+
+def test_cancel_during_final_judge_seals_attempt_and_rejects_all_late_publication(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from us_stock_quant.application.quant_research import QuantResearchService
+    from us_stock_quant.domain import factor_judge
+
+    database = database_with_run(tmp_path / "cancel-final-judge.sqlite3")
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.context_id = "golden-context"
+        session.add(
+            ResearchContextSnapshotORM(
+                id="golden-context",
+                run_id="quant-run-1",
+                checksum="b" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    candidate = judge_recipe()
+    code_checksum = canonical_checksum(
+        {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
+    )
+
+    class Builder:
+        def build(self, *_args: object, agent_visible: bool) -> ResearchPanel:
+            return (
+                development_panel(candidate, code_checksum)
+                if agent_visible
+                else judge_panel(candidate, code_checksum)
+            )
+
+    artifact_store = ResearchArtifactStore(tmp_path / "runtime")
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    factor_service = FactorResearchService(
+        database,
+        panel_builder=Builder(),
+        artifact_store=artifact_store,
+        trial_ledger=ledger,
+        clock=lambda: now,
+    )
+    factor_service.register(candidate, "quant-run-1")
+    attempt = ledger.reserve("quant-run-1", "golden-context", 1)
+    ledger.record_proposal(attempt.id, decode_agent_proposal(proposal(candidate)))
+    ledger.complete(attempt.id, verdict="KEEP")
+    factor_service.process_trial("quant-run-1", attempt.id)
+
+    judge_issued = Event()
+    release_judge = Event()
+    original_evaluate = factor_judge._evaluate_with_snapshot
+
+    def blocking_evaluate(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        judge_issued.set()
+        assert release_judge.wait(timeout=5)
+        return original_evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(factor_judge, "_evaluate_with_snapshot", blocking_evaluate)
+    research = QuantResearchService(
+        database,
+        tmp_path / "quant-runtime",
+        exporter=object(),  # type: ignore[arg-type]
+        harness=object(),  # type: ignore[arg-type]
+        factor_research=factor_service,
+        strategy_compiler=object(),  # type: ignore[arg-type]
+        trial_ledger=ledger,
+        inline=True,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                factor_service.lock_candidate,
+                "quant-run-1",
+                proposal(candidate),
+                attempt_id=attempt.id,
+            )
+            assert judge_issued.wait(timeout=5)
+            research.cancel("quant-run-1")
+            release_judge.set()
+            with pytest.raises(RuntimeError, match="not active"):
+                future.result(timeout=5)
+
+        with database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None and run.state == "cancelled"
+            assert session.query(FactorJudgeAttemptORM).count() == 1
+            failure = session.query(FactorJudgeAttemptFailureORM).one()
+            assert failure.safe_error_code == "run_cancelled"
+            assert session.query(FactorJudgeAttemptCompletionORM).count() == 0
+            assert session.query(FactorCandidateLockCompletionORM).count() == 0
+            assert (
+                session.query(StrategyVersionORM).filter_by(created_by_run_id="quant-run-1").count()
+                == 0
+            )
+        assert list((tmp_path / "runtime/research/factor-evaluations").glob("[!.]*")) == []
+    finally:
+        release_judge.set()
+        research.close()
+        database.engine.dispose()
+
+
+def test_failed_artifact_publication_discards_unreferenced_final_judge_directory(
+    tmp_path: Path,
+) -> None:
+    database = database_with_run(tmp_path / "failed-artifact-publication.sqlite3")
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.context_id = "golden-context"
+        session.add(
+            ResearchContextSnapshotORM(
+                id="golden-context",
+                run_id="quant-run-1",
+                checksum="b" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    candidate = judge_recipe()
+    code_checksum = canonical_checksum(
+        {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
+    )
+
+    class Builder:
+        def build(self, *_args: object, agent_visible: bool) -> ResearchPanel:
+            return (
+                development_panel(candidate, code_checksum)
+                if agent_visible
+                else judge_panel(candidate, code_checksum)
+            )
+
+    class PublishThenFail(ResearchArtifactStore):
+        def write_evaluation(self, evaluation_id: str, frames):  # type: ignore[no-untyped-def]
+            super().write_evaluation(evaluation_id, frames)
+            raise RuntimeError("injected failure after artifact publication")
+
+    artifact_store = PublishThenFail(tmp_path / "runtime")
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    service = FactorResearchService(
+        database,
+        panel_builder=Builder(),
+        artifact_store=artifact_store,
+        trial_ledger=ledger,
+        clock=lambda: now,
+    )
+    service.register(candidate, "quant-run-1")
+    attempt = ledger.reserve("quant-run-1", "golden-context", 1)
+    ledger.record_proposal(attempt.id, decode_agent_proposal(proposal(candidate)))
+    ledger.complete(attempt.id, verdict="KEEP")
+    service.process_trial("quant-run-1", attempt.id)
+    try:
+        with pytest.raises(RuntimeError, match="after artifact publication"):
+            service.lock_candidate(
+                "quant-run-1",
+                proposal(candidate),
+                attempt_id=attempt.id,
+            )
+        assert list((tmp_path / "runtime/research/factor-evaluations").glob("[!.]*")) == []
     finally:
         database.engine.dispose()
 

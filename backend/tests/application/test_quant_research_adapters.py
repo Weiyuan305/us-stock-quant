@@ -13,6 +13,7 @@ import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 import pytest
+from sqlalchemy import text
 
 from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research_adapters import (
@@ -177,7 +178,7 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert agent_context == {
         "schema_version": 1,
         "mode": "live",
-        "strategy": {"id": "strategy-price-baseline-v2", "status": "research_only"},
+        "strategy": {"id": "strategy-price-baseline-v2"},
         "development": {
             "sources": ["price_volume"],
             "coverage": {"median": 1.0, "minimum_fold": 1.0},
@@ -238,6 +239,48 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     )
     assert "holdout" not in agent_text
     assert "demo" not in agent_text
+
+
+def test_agent_context_bytes_do_not_change_when_holdout_derived_strategy_status_changes(
+    tmp_path: Path,
+) -> None:
+    class StatusResearch(Research):
+        def __init__(self, status: str, outcome: float) -> None:
+            self.status = status
+            self.outcome = outcome
+
+        def strategy_evidence(self, mode: DataMode) -> dict[str, object]:
+            return {
+                **super().strategy_evidence(mode),
+                "status": self.status,
+                "final_252": {"qualified": self.outcome > 0, "sharpe": self.outcome},
+                "mature_signal_outcomes": [
+                    {"signal_id": "late-signal", "realized_return": self.outcome}
+                ],
+            }
+
+    encoded: list[bytes] = []
+    for run_id, status, outcome in (
+        ("quant-run-final252-failed", "blocked", -0.5),
+        ("quant-run-final252-passed", "paper_ready", 1.5),
+    ):
+        root = tmp_path / run_id
+        exporter = NorthstarResearchContextExporter(
+            root,
+            data=Data(),  # type: ignore[arg-type]
+            research=StatusResearch(status, outcome),  # type: ignore[arg-type]
+            screenings=Screenings(),  # type: ignore[arg-type]
+            portfolios=Portfolios(),  # type: ignore[arg-type]
+        )
+
+        exporter.freeze(
+            run_id,
+            question="Prove the Agent DTO is independent of final outcomes.",
+            include_trading_reports=False,
+        )
+        encoded.append((root / "runs" / run_id / "context" / "agent-context.json").read_bytes())
+
+    assert encoded[0] == encoded[1]
 
 
 def test_trading_report_signature_mismatch_fails_instead_of_silent_omission(
@@ -1068,6 +1111,351 @@ def test_autoquant_continuation_boundary_allows_retry_of_same_open_absolute_roun
             round_offset=0,
         )
         assert len(list((authority_root.parent / "runtime-continuations").glob("*.json"))) == 2
+    finally:
+        database.engine.dispose()
+
+
+def test_autoquant_persists_db_continuation_before_any_workspace_side_effect(
+    tmp_path: Path,
+) -> None:
+    class InjectedCrash(RuntimeError):
+        pass
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    agent_root = runtime_root / "runs" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    agent_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (authority_root / name).write_text("{}\n")
+    (agent_root / "agent-context.json").write_text("{}\n")
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Crash before workspace initialization.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        assert command[3:5] == ["workspace", "init"]
+        with database.engine.connect() as connection:
+            boundary = connection.execute(
+                text(
+                    "SELECT run_id,context_snapshot_id,round_offset,generation,workspace_relative "
+                    "FROM autoquant_continuations"
+                )
+            ).one()
+        assert tuple(boundary) == (
+            "quant-run-1",
+            "context-1",
+            0,
+            1,
+            "autoquant-workspace",
+        )
+        raise InjectedCrash
+
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        runner=runner,
+        trial_ledger=AgentTrialLedger(database, clock=lambda: now),
+        database_path=database_path,
+    )
+    try:
+        with pytest.raises(InjectedCrash):
+            harness.run(
+                SimpleNamespace(
+                    id="context-1",
+                    checksum="a" * 64,
+                    relative_path="authorities/quant-run-1/context/manifest.json",
+                    manifest={"mode": "live"},
+                    agent_relative_path="runs/quant-run-1/context/agent-context.json",
+                ),
+                question="Crash before workspace initialization.",
+                max_rounds=3,
+                run_id="quant-run-1",
+            )
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("crash_after", ["workspace", "intake", "session"])
+def test_autoquant_restart_resumes_exact_db_boundary_without_reinitializing_nonempty_workspace(
+    tmp_path: Path,
+    crash_after: str,
+) -> None:
+    class InjectedCrash(RuntimeError):
+        pass
+
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    agent_root = runtime_root / "runs" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    agent_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (authority_root / name).write_text("{}\n")
+    (agent_root / "agent-context.json").write_text("{}\n")
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Resume exact AutoQuant initialization boundary.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    workspace = authority_root.parent / "autoquant-workspace"
+    crashed = False
+    retry_calls: list[str] = []
+
+    def runner(command, **_kwargs):  # type: ignore[no-untyped-def]
+        nonlocal crashed
+        operation = command[3]
+        action = command[4]
+        stage = operation if operation != "project" else action
+        if crashed:
+            retry_calls.append(stage)
+        if operation == "workspace":
+            workspace.mkdir(parents=True, exist_ok=True)
+            (workspace / "projects").mkdir(exist_ok=True)
+            (workspace / "autoquant-workspace.json").write_text(
+                json.dumps({"schemaVersion": 1, "projectsDirectory": "projects"})
+            )
+        elif operation == "project":
+            project = workspace / "projects" / "northstar"
+            (project / "sessions").mkdir(parents=True, exist_ok=True)
+            (project / "autoquant.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "northstar"})
+            )
+            (project / "intake.json").write_text(
+                json.dumps({"schemaVersion": 1, "projectId": "northstar"})
+            )
+        elif operation == "session":
+            session_root = workspace / "projects" / "northstar" / "sessions" / "session-1"
+            session_root.mkdir(parents=True, exist_ok=True)
+            (session_root / "session.json").write_text(
+                json.dumps({"schemaVersion": 1, "id": "session-1"})
+            )
+        if not crashed and stage == crash_after:
+            crashed = True
+            raise InjectedCrash
+        if operation == "session":
+            return Completed(json.dumps({"data": {"session": {"id": "session-1"}}}))
+        if operation == "research":
+            return Completed(
+                json.dumps(
+                    {
+                        "data": {
+                            "result": {
+                                "id": "campaign-recovered",
+                                "status": "stopped",
+                                "reason": "Recovered exact session",
+                                "turnsCompleted": 0,
+                                "experiments": [],
+                                "verdicts": {"KEEP": 0, "REVERT": 0, "CRASH": 0},
+                            }
+                        }
+                    }
+                )
+            )
+        return Completed(json.dumps({"data": {"id": "ok"}}))
+
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    context = SimpleNamespace(
+        id="context-1",
+        checksum="a" * 64,
+        relative_path="authorities/quant-run-1/context/manifest.json",
+        manifest={"mode": "live"},
+        agent_relative_path="runs/quant-run-1/context/agent-context.json",
+    )
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        runner=runner,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    try:
+        with pytest.raises(InjectedCrash):
+            harness.run(
+                context,
+                question="Resume exact AutoQuant initialization boundary.",
+                max_rounds=3,
+                run_id="quant-run-1",
+            )
+        with database.engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT COUNT(*) FROM autoquant_continuations")
+                ).scalar_one()
+                == 1
+            )
+        cache_files = list((authority_root.parent / "runtime-continuations").glob("*.json"))
+        assert len(cache_files) == 1
+        cache_files[0].write_bytes(b"{")
+
+        result = harness.run(
+            context,
+            question="Resume exact AutoQuant initialization boundary.",
+            max_rounds=3,
+            run_id="quant-run-1",
+        )
+
+        assert result.rounds_completed == 0
+        assert "workspace" not in retry_calls
+        if crash_after in {"intake", "session"}:
+            assert "intake" not in retry_calls
+        if crash_after == "session":
+            assert "session" not in retry_calls
+        assert retry_calls[-1] == "research"
+        rebuilt_cache = json.loads(cache_files[0].read_text())
+        assert rebuilt_cache["schema_version"] == 2
+        assert rebuilt_cache["session_id"] == "session-1"
+    finally:
+        database.engine.dispose()
+
+
+def test_autoquant_replay_counts_failed_terminal_round_without_calling_model(
+    tmp_path: Path,
+) -> None:
+    project_root = tmp_path / "project"
+    (project_root / "third_party" / "autoquant-v2" / "autoquant").mkdir(parents=True)
+    runtime_root = tmp_path / "quant"
+    authority_root = runtime_root / "authorities" / "quant-run-1" / "context"
+    agent_root = runtime_root / "runs" / "quant-run-1" / "context"
+    authority_root.mkdir(parents=True)
+    agent_root.mkdir(parents=True)
+    for name in ("research-request.json", "dataset-package.json"):
+        (authority_root / name).write_text("{}\n")
+    (agent_root / "agent-context.json").write_text("{}\n")
+    database_path = tmp_path / "quant.sqlite3"
+    database = Database.from_path(database_path)
+    database.initialize()
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        session.add(
+            QuantResearchRunORM(
+                id="quant-run-1",
+                mode="live",
+                question="Replay one failed terminal round.",
+                max_rounds=3,
+                include_trading_reports=False,
+                state="running",
+                current_node="autoquant_session",
+                completed_rounds=0,
+                context_id="context-1",
+                campaign_id=None,
+                stop_reason=None,
+                error_json=None,
+                report_json=None,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        session.add(
+            ResearchContextSnapshotORM(
+                id="context-1",
+                run_id="quant-run-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+    ledger = AgentTrialLedger(database, clock=lambda: now)
+    attempt = ledger.reserve("quant-run-1", "context-1", 1)
+    ledger.fail(attempt.id, code="agent_response_invalid")
+
+    def forbidden_runner(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise AssertionError("a terminal failed round must not call AutoQuant or the model again")
+
+    harness = AutoQuantHarness(
+        project_root,
+        runtime_root,
+        runner=forbidden_runner,
+        trial_ledger=ledger,
+        database_path=database_path,
+    )
+    try:
+        result = harness.run(
+            SimpleNamespace(
+                id="context-1",
+                checksum="a" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest={"mode": "live"},
+                agent_relative_path="runs/quant-run-1/context/agent-context.json",
+            ),
+            question="Replay one failed terminal round.",
+            max_rounds=1,
+            run_id="quant-run-1",
+        )
+
+        assert result.rounds_completed == 1
+        assert len(result.trials) == 1
+        assert result.trials[0] == {
+            "round": 1,
+            "verdict": "FAILED",
+            "experiment_id": f"persisted-{attempt.id[:32]}",
+            "attempt_id": attempt.id,
+            "safe_error_code": "agent_response_invalid",
+        }
     finally:
         database.engine.dispose()
 

@@ -3,7 +3,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import shlex
+import stat
 import subprocess
 import sys
 from collections.abc import Callable
@@ -12,6 +14,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from statistics import median
 from typing import Any
+from uuid import uuid4
 
 import exchange_calendars as xcals
 import pandas as pd
@@ -642,7 +645,7 @@ class NorthstarResearchContextExporter:
         agent_manifest = {
             "schema_version": 1,
             "mode": "live",
-            "strategy": {"id": strategy_id, "status": strategy["status"]},
+            "strategy": {"id": strategy_id},
             "development": {
                 "sources": ["price_volume"],
                 "coverage": {
@@ -772,45 +775,29 @@ class AutoQuantHarness:
             raise RuntimeError("durable Agent round cursor exceeds the fixed budget")
         if round_offset == max_rounds:
             return self._replayed_result(states, max_rounds=max_rounds)
-        workspace_root = authority_root.parent / "autoquant-workspace"
-        segment = self._next_continuation_segment(authority_root, round_offset=round_offset)
-        workspace = (
-            workspace_root
-            if round_offset == 0 and segment == 1
-            else (
-                workspace_root
-                / "continuations"
-                / f"round-{round_offset + 1:04d}"
-                / ("" if segment == 1 else f"segment-{segment:04d}")
+        workspace_relative = (
+            "autoquant-workspace"
+            if round_offset == 0
+            else f"autoquant-workspace/continuations/round-{round_offset + 1:04d}"
+        )
+        if self.trial_ledger is None:
+            boundary = None
+            workspace = authority_root.parent / workspace_relative
+        else:
+            boundary = self.trial_ledger.prepare_continuation(
+                run_id,
+                context.id,
+                round_offset,
+                workspace_relative,
             )
+            workspace = authority_root.parent / boundary.workspace_relative
+            self._write_continuation_cache(authority_root, boundary, session=None)
+        self._ensure_workspace(
+            workspace,
+            request_path=request_path,
+            dataset_path=dataset_path,
         )
-        self._run_cli("workspace", "init", str(workspace))
-        self._run_cli(
-            "project",
-            "intake",
-            str(workspace),
-            "northstar",
-            "--request",
-            str(request_path),
-            "--dataset",
-            str(dataset_path),
-            "--template",
-            "ohlcv-research-desk",
-        )
-        session_payload = self._run_cli(
-            "session",
-            "start",
-            str(workspace),
-            "--project",
-            "northstar",
-            "--study",
-            "ohlcv-factor-quality",
-        )
-        session_data = session_payload.get("data")
-        session = session_data.get("session") if isinstance(session_data, dict) else None
-        session_id = session.get("id") if isinstance(session, dict) else None
-        if type(session_id) is not str or not session_id.startswith("session-"):
-            raise RuntimeError("AutoQuant did not return a valid session")
+        session_id = self._resume_or_start_session(workspace, boundary=boundary)
         agent_command = shlex.join(
             [
                 str(self.python_executable),
@@ -833,14 +820,23 @@ class AutoQuantHarness:
                 else []
             )
         )
-        self._write_continuation_boundary(
-            authority_root,
-            workspace=workspace,
-            run_id=run_id,
-            context_id=context.id,
-            session_id=session_id,
-            round_offset=round_offset,
-        )
+        if boundary is not None:
+            assert self.trial_ledger is not None
+            session_boundary = self.trial_ledger.bind_continuation_session(boundary.id, session_id)
+            self._write_continuation_cache(
+                authority_root,
+                boundary,
+                session=session_boundary,
+            )
+        else:
+            self._write_continuation_boundary(
+                authority_root,
+                workspace=workspace,
+                run_id=run_id,
+                context_id=context.id,
+                session_id=session_id,
+                round_offset=round_offset,
+            )
         campaign_payload = self._run_cli(
             "research",
             "run",
@@ -905,6 +901,100 @@ class AutoQuantHarness:
             report={"conclusion": conclusion, "shadow_strategy_id": None},
             trials=tuple(trials),
         )
+
+    @staticmethod
+    def _validated_json_file(path: Path) -> dict[str, Any]:
+        try:
+            metadata = os.lstat(path)
+            if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+                raise ValueError
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            raise RuntimeError("AutoQuant workspace cache is incomplete") from None
+        if not isinstance(value, dict):
+            raise RuntimeError("AutoQuant workspace cache is incomplete")
+        return value
+
+    def _ensure_workspace(
+        self,
+        workspace: Path,
+        *,
+        request_path: Path,
+        dataset_path: Path,
+    ) -> None:
+        manifest_path = workspace / "autoquant-workspace.json"
+        if not workspace.exists() or (workspace.is_dir() and not any(workspace.iterdir())):
+            self._run_cli("workspace", "init", str(workspace))
+        else:
+            if workspace.is_symlink() or not workspace.is_dir():
+                raise RuntimeError("AutoQuant workspace cache is invalid")
+            manifest = self._validated_json_file(manifest_path)
+            if manifest.get("schemaVersion") != 1 or not (workspace / "projects").is_dir():
+                raise RuntimeError("AutoQuant workspace cache is invalid")
+        project = workspace / "projects" / "northstar"
+        if not project.exists():
+            self._run_cli(
+                "project",
+                "intake",
+                str(workspace),
+                "northstar",
+                "--request",
+                str(request_path),
+                "--dataset",
+                str(dataset_path),
+                "--template",
+                "ohlcv-research-desk",
+            )
+            return
+        if project.is_symlink() or not project.is_dir():
+            raise RuntimeError("AutoQuant project cache is invalid")
+        project_manifest = self._validated_json_file(project / "autoquant.json")
+        self._validated_json_file(project / "intake.json")
+        if project_manifest.get("schemaVersion") != 1 or project_manifest.get("id") != "northstar":
+            raise RuntimeError("AutoQuant project cache is invalid")
+
+    def _resume_or_start_session(self, workspace: Path, *, boundary: object | None) -> str:
+        project = workspace / "projects" / "northstar"
+        if boundary is not None:
+            assert self.trial_ledger is not None
+            stored = self.trial_ledger.continuation_session(boundary.id)  # type: ignore[attr-defined]
+            if stored is not None:
+                self._require_session(project, stored.session_id)
+                return stored.session_id
+        sessions_root = project / "sessions"
+        completed_sessions = []
+        if sessions_root.is_dir():
+            completed_sessions = sorted(
+                item.name
+                for item in sessions_root.iterdir()
+                if item.is_dir() and not item.is_symlink() and item.name.startswith("session-")
+            )
+        if len(completed_sessions) > 1:
+            raise RuntimeError("AutoQuant continuation has ambiguous sessions")
+        if completed_sessions:
+            session_id = completed_sessions[0]
+            self._require_session(project, session_id)
+            return session_id
+        session_payload = self._run_cli(
+            "session",
+            "start",
+            str(workspace),
+            "--project",
+            "northstar",
+            "--study",
+            "ohlcv-factor-quality",
+        )
+        session_data = session_payload.get("data")
+        session = session_data.get("session") if isinstance(session_data, dict) else None
+        session_id = session.get("id") if isinstance(session, dict) else None
+        if type(session_id) is not str or not session_id.startswith("session-"):
+            raise RuntimeError("AutoQuant did not return a valid session")
+        return session_id
+
+    def _require_session(self, project: Path, session_id: str) -> None:
+        value = self._validated_json_file(project / "sessions" / session_id / "session.json")
+        if value.get("schemaVersion") != 1 or value.get("id") != session_id:
+            raise RuntimeError("AutoQuant session cache is invalid")
 
     def _run_cli(self, *arguments: str, timeout: int = 300) -> dict[str, Any]:
         command = [
@@ -1119,10 +1209,21 @@ class AutoQuantHarness:
             reservation = state.reservation  # type: ignore[attr-defined]
             proposal = state.proposal  # type: ignore[attr-defined]
             completion = state.completion  # type: ignore[attr-defined]
-            if proposal is None or completion is None:
+            if completion is None:
                 continue
-            if completion.verdict not in {"KEEP", "REVERT", "CRASH"}:
+            if completion.verdict in {"FAILED", "INVALID"}:
+                trials.append(
+                    {
+                        "round": reservation.sequence,
+                        "verdict": completion.verdict,
+                        "experiment_id": f"persisted-{reservation.id[:32]}",
+                        "attempt_id": reservation.id,
+                        "safe_error_code": completion.safe_error_code,
+                    }
+                )
                 continue
+            if proposal is None or completion.verdict not in {"KEEP", "REVERT", "CRASH"}:
+                raise ValueError("persisted Agent trial terminal state is invalid")
             trials.append(
                 {
                     "round": reservation.sequence,
@@ -1181,14 +1282,98 @@ class AutoQuantHarness:
             allow_nan=False,
             separators=(",", ":"),
             sort_keys=True,
-        )
+        ).encode()
         identity = canonical_checksum(payload)[:16]
         path = boundary_root / f"round-{round_offset + 1:04d}-{identity}.json"
         if path.exists():
-            if path.read_text() != encoded:
+            if path.read_bytes() != encoded:
                 raise RuntimeError("immutable AutoQuant continuation boundary conflict")
             return
-        path.write_text(encoded)
+        temporary = boundary_root / f".{path.name}.tmp-{uuid4().hex}"
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            written = 0
+            while written < len(encoded):
+                written += os.write(descriptor, encoded[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.replace(temporary, path)
+            parent = os.open(boundary_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            if temporary.exists() and not temporary.is_symlink():
+                temporary.unlink()
+
+    @staticmethod
+    def _write_continuation_cache(
+        authority_root: Path,
+        boundary: object,
+        *,
+        session: object | None,
+    ) -> None:
+        boundary_root = authority_root.parent / "runtime-continuations"
+        boundary_root.mkdir(parents=True, exist_ok=True)
+        if boundary_root.is_symlink() or not boundary_root.is_dir():
+            raise RuntimeError("AutoQuant continuation cache root is invalid")
+        payload = {
+            "schema_version": 2,
+            "continuation_id": boundary.id,  # type: ignore[attr-defined]
+            "run_id": boundary.run_id,  # type: ignore[attr-defined]
+            "context_id": boundary.context_snapshot_id,  # type: ignore[attr-defined]
+            "round_offset": boundary.round_offset,  # type: ignore[attr-defined]
+            "generation": boundary.generation,  # type: ignore[attr-defined]
+            "workspace": boundary.workspace_relative,  # type: ignore[attr-defined]
+            "boundary_checksum": boundary.boundary_checksum,  # type: ignore[attr-defined]
+            "session_id": None if session is None else session.session_id,  # type: ignore[attr-defined]
+            "session_checksum": (
+                None if session is None else session.session_checksum  # type: ignore[attr-defined]
+            ),
+        }
+        encoded = (
+            json.dumps(
+                payload,
+                ensure_ascii=True,
+                allow_nan=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode()
+        path = boundary_root / (
+            f"round-{boundary.round_offset + 1:04d}-{boundary.id[:16]}.json"  # type: ignore[attr-defined]
+        )
+        temporary = boundary_root / f".{path.name}.tmp-{uuid4().hex}"
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+        )
+        try:
+            written = 0
+            while written < len(encoded):
+                written += os.write(descriptor, encoded[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        try:
+            os.replace(temporary, path)
+            parent = os.open(boundary_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        finally:
+            if temporary.exists() and not temporary.is_symlink():
+                temporary.unlink()
 
     @staticmethod
     def _next_continuation_segment(authority_root: Path, *, round_offset: int) -> int:
@@ -1206,26 +1391,13 @@ class AutoQuantHarness:
         context_id: str,
     ) -> None:
         assert self.trial_ledger is not None
-        boundary_root = authority_root.parent / "runtime-continuations"
-        if not boundary_root.is_dir():
-            return
-        for boundary_path in sorted(boundary_root.glob("round-*.json")):
+        workspace_base = authority_root.parent.resolve()
+        for boundary in self.trial_ledger.continuations(run_id, context_id):
+            session_boundary = self.trial_ledger.continuation_session(boundary.id)
+            if session_boundary is None:
+                continue
             try:
-                payload = json.loads(boundary_path.read_text())
-                checksum = payload.pop("checksum")
-                if (
-                    canonical_checksum(payload) != checksum
-                    or payload.get("schema_version") != 1
-                    or payload.get("run_id") != run_id
-                    or payload.get("context_id") != context_id
-                    or type(payload.get("round_offset")) is not int
-                    or payload["round_offset"] < 0
-                    or type(payload.get("workspace")) is not str
-                    or type(payload.get("session_id")) is not str
-                ):
-                    raise ValueError
-                workspace_relative = Path(payload["workspace"])
-                workspace_base = authority_root.parent.resolve()
+                workspace_relative = Path(boundary.workspace_relative)
                 workspace = (workspace_base / workspace_relative).resolve()
                 if workspace_relative.is_absolute() or not workspace.is_relative_to(workspace_base):
                     raise ValueError
@@ -1234,7 +1406,7 @@ class AutoQuantHarness:
                     / "projects"
                     / "northstar"
                     / "sessions"
-                    / payload["session_id"]
+                    / session_boundary.session_id
                     / "campaigns"
                 )
                 if not campaigns.is_dir():
@@ -1257,30 +1429,37 @@ class AutoQuantHarness:
                         result_path = turn / "result.json"
                         if not result_path.is_file():
                             continue
-                        result = json.loads(result_path.read_text())
-                        verdict = result.get("verdict") if isinstance(result, dict) else None
-                        if verdict not in {"KEEP", "REVERT", "CRASH"}:
-                            continue
-                        absolute = payload["round_offset"] + relative
+                        absolute = boundary.round_offset + relative
                         reservation = self.trial_ledger.reservation_for(
                             run_id, context_id, absolute
                         )
-                        proposal = self.trial_ledger.proposal(reservation.id)
-                        response = json.loads((turn / "response.json").read_text())
-                        expected = {
-                            "schema_version": 1,
-                            "action": "propose",
-                            "strategy": proposal.proposal_checksum,
-                            "hypothesis": proposal.proposal.conclusion,
-                            "expected_effect": (
-                                "Evaluate the validated AST on development-only evidence."
-                            ),
-                        }
-                        if response != expected:
-                            raise ValueError
                         try:
                             self.trial_ledger.completion(reservation.id)
+                            continue
                         except KeyError:
-                            self.trial_ledger.complete(reservation.id, verdict=verdict)
+                            pass
+                        try:
+                            result = json.loads(result_path.read_text())
+                            verdict = result.get("verdict") if isinstance(result, dict) else None
+                            proposal = self.trial_ledger.proposal(reservation.id)
+                            response = json.loads((turn / "response.json").read_text())
+                            expected = {
+                                "schema_version": 1,
+                                "action": "propose",
+                                "strategy": proposal.proposal_checksum,
+                                "hypothesis": proposal.proposal.conclusion,
+                                "expected_effect": (
+                                    "Evaluate the validated AST on development-only evidence."
+                                ),
+                            }
+                            if verdict not in {"KEEP", "REVERT", "CRASH"} or response != expected:
+                                raise ValueError
+                        except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                            self.trial_ledger.fail(
+                                reservation.id,
+                                code="agent_runtime_failed",
+                            )
+                            continue
+                        self.trial_ledger.complete(reservation.id, verdict=verdict)
             except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
                 raise RuntimeError("AutoQuant continuation evidence is invalid") from None

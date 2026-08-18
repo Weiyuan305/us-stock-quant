@@ -308,6 +308,8 @@ class QuantResearchService:
                 row.current_node = "cancel_requested"
                 ledger = self.trial_ledger or AgentTrialLedger(self.database)
                 offset = ledger.cancel_open_in_session(session, row)
+                if self.factor_research is not None:
+                    self.factor_research.cancel_open_judge_attempts_in_session(session, row)
                 row.completed_rounds = offset
                 row.state = "cancelled"
                 row.current_node = "cancelled"
@@ -611,7 +613,9 @@ class QuantResearchService:
             self._ensure_active(run_id)
             if completion.verdict == "KEEP":
                 keep_trials.append((sequence, attempt_id, exact_proposal))
-        if proposal_trials != sum(item.verdict != "FAILED" for item in completions):
+        if proposal_trials != sum(
+            item.verdict in {"KEEP", "REVERT", "CRASH"} for item in completions
+        ):
             raise ValueError("harness omitted a durable Agent proposal")
         if result.status == "failed":
             raise RuntimeError("AutoQuant campaign failed before the formal boundary")
@@ -684,11 +688,48 @@ class QuantResearchService:
     def _safe_trial(cls, value: Mapping[str, Any], *, expected_round: int) -> dict[str, Any]:
         legacy_keys = {"round", "hypothesis", "verdict", "experiment_id"}
         formal_keys = {"round", "verdict", "experiment_id", "attempt_id", "proposal"}
-        if frozenset(value) not in {frozenset(legacy_keys), frozenset(formal_keys)}:
+        terminal_keys = {
+            "round",
+            "verdict",
+            "experiment_id",
+            "attempt_id",
+            "safe_error_code",
+        }
+        keys = frozenset(value)
+        if keys not in {
+            frozenset(legacy_keys),
+            frozenset(formal_keys),
+            frozenset(terminal_keys),
+        }:
             raise ValueError("invalid harness trial")
         if value["round"] != expected_round:
             raise ValueError("invalid harness trial sequence")
         verdict = value["verdict"]
+        if keys == frozenset(terminal_keys):
+            safe_error = value["safe_error_code"]
+            if (
+                verdict not in {"FAILED", "INVALID"}
+                or safe_error
+                not in {
+                    "agent_response_invalid",
+                    "agent_provider_failed",
+                    "agent_runtime_failed",
+                    "agent_artifact_failed",
+                    "agent_trial_failed",
+                    "agent_cancelled",
+                }
+                or type(value["attempt_id"]) is not str
+                or len(value["attempt_id"]) != 64
+                or any(character not in "0123456789abcdef" for character in value["attempt_id"])
+            ):
+                raise ValueError("invalid harness terminal trial")
+            return {
+                "round": expected_round,
+                "hypothesis": "Agent trial ended at a safe terminal boundary.",
+                "verdict": verdict,
+                "experiment_id": cls._safe_text(value["experiment_id"], 128),
+                "safe_error_code": safe_error,
+            }
         if verdict not in {"KEEP", "REVERT", "CRASH"}:
             raise ValueError("invalid harness verdict")
         experiment_id = cls._safe_text(value["experiment_id"], 128)
@@ -738,22 +779,35 @@ class QuantResearchService:
         run = self.get(run_id)
         if run is None or run["state"] in TERMINAL_STATES:
             return
+        completed_rounds = int(run["completed_rounds"])
         if self.trial_ledger is not None:
             try:
                 self.trial_ledger.close_open_for_run(run_id)
             except (KeyError, ValueError):
                 pass
-        self._update(
-            run_id,
-            state="failed",
-            current_node="failed",
-            error_json={
-                "code": "quant_research_failed",
-                "message": "The quantitative research run failed.",
-                "details": {},
-                "retryable": False,
-            },
-        )
+            with self.database.session_factory() as session:
+                stored = session.get(QuantResearchRunORM, run_id)
+                if stored is not None:
+                    completed_rounds = max(completed_rounds, stored.runtime_round_offset)
+        try:
+            self._update(
+                run_id,
+                only_if_active=True,
+                state="failed",
+                current_node="failed",
+                completed_rounds=completed_rounds,
+                error_json={
+                    "code": "quant_research_failed",
+                    "message": "The quantitative research run failed.",
+                    "details": {},
+                    "retryable": False,
+                },
+            )
+        except RuntimeError:
+            current = self.get(run_id)
+            if current is not None and current["state"] in TERMINAL_STATES:
+                return
+            raise
         self._append_timeline(
             run_id,
             self._next_sequence(run_id),

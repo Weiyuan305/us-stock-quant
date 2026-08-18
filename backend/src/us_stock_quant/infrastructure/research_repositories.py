@@ -51,8 +51,10 @@ from us_stock_quant.infrastructure.orm import (
     BacktestScenarioORM,
     FactorEvaluationORM,
     FactorJudgeAttemptCompletionORM,
+    FactorJudgeAttemptFailureORM,
     FactorJudgeAttemptORM,
     FactorVersionORM,
+    QuantResearchRunORM,
     ResearchContextSnapshotORM,
     StrategyActivationORM,
     StrategyVersionEventORM,
@@ -2437,12 +2439,25 @@ class FactorRepository:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
             locked = Session(bind=connection, expire_on_commit=False)
             try:
+                locked_context = locked.get(
+                    ResearchContextSnapshotORM,
+                    panel.context_snapshot_id,  # type: ignore[attr-defined]
+                )
+                locked_run = (
+                    None
+                    if locked_context is None
+                    else locked.get(QuantResearchRunORM, locked_context.run_id)
+                )
+                if locked_run is None or locked_run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
                 existing_row = locked.scalar(
                     select(FactorJudgeAttemptORM).where(
                         FactorJudgeAttemptORM.idempotency_key == idempotency_key
                     )
                 )
                 if existing_row is not None:
+                    if locked.get(FactorJudgeAttemptFailureORM, existing_row.id) is not None:
+                        raise RuntimeError("cancelled Judge attempt cannot be resumed")
                     snapshot = self._validate_attempt_row(locked, existing_row)
                 else:
                     agent_trials = self._agent_trials(
@@ -2461,6 +2476,7 @@ class FactorRepository:
                             attempt
                             for attempt in attempts
                             if locked.get(FactorJudgeAttemptCompletionORM, attempt.id) is None
+                            and locked.get(FactorJudgeAttemptFailureORM, attempt.id) is None
                         ),
                         None,
                     )
@@ -2575,6 +2591,8 @@ class FactorRepository:
         row = self.session.get(FactorJudgeAttemptORM, record.id)
         if row is None:
             raise ValueError("factor evaluation requires a repository-issued Judge authority")
+        if self.session.get(FactorJudgeAttemptFailureORM, row.id) is not None:
+            raise RuntimeError("cancelled Judge attempt cannot publish an evaluation")
         snapshot = self._validate_attempt_row(self.session, row)
         panel = self._panel_from_evidence(row.panel_evidence_json, row.panel_evidence_checksum)
         expected = _evaluate_with_snapshot(record.recipe, panel, snapshot)  # type: ignore[arg-type]
@@ -2612,6 +2630,10 @@ class FactorRepository:
 
     def add_evaluation(self, record: FactorEvaluationRecord) -> None:
         self.token.assert_active()
+        context = self.session.get(ResearchContextSnapshotORM, record.context_snapshot_id)
+        run = None if context is None else self.session.get(QuantResearchRunORM, context.run_id)
+        if run is None or run.state != "running":
+            raise RuntimeError("quantitative research run is not active")
         parent_row = self.session.get(FactorVersionORM, record.factor_version_id)
         if parent_row is None:
             raise ValueError("factor evaluation requires its persisted factor recipe")

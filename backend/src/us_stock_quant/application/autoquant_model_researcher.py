@@ -18,12 +18,11 @@ from us_stock_quant.infrastructure.research_artifacts import _reject_symlink_anc
 
 MAX_NORTHSTAR_CONTEXT_BYTES = 256 * 1024
 _AGENT_CONTEXT_KEYS = {"schema_version", "mode", "strategy", "development", "trading_reports"}
-_STRATEGY_KEYS = {"id", "status"}
+_STRATEGY_KEYS = {"id"}
 _DEVELOPMENT_KEYS = {"sources", "coverage"}
 _COVERAGE_KEYS = {"median", "minimum_fold"}
 _TRADING_REPORT_KEYS = {"ticker", "analysis_date", "signal"}
 _AGENT_SOURCES = {"price_volume", "market", "sec", "news_ai"}
-_STRATEGY_STATES = {"blocked", "unvalidated", "research_only", "paper_ready"}
 
 
 def _bounded_ratio(value: object) -> bool:
@@ -44,7 +43,6 @@ def validate_agent_context(value: object) -> dict[str, Any]:
         or type(strategy["id"]) is not str
         or not strategy["id"]
         or len(strategy["id"]) > 64
-        or strategy["status"] not in _STRATEGY_STATES
         or not isinstance(development, dict)
         or set(development) != _DEVELOPMENT_KEYS
     ):
