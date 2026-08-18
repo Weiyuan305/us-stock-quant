@@ -72,6 +72,7 @@ def _bars(sessions: tuple[date, ...], ticker: str, offset: float) -> pd.DataFram
             "high": close * 1.005,
             "low": close * 0.995,
             "close": close,
+            "adjusted_close": close,
             "volume": 1_000_000 + np.arange(len(sessions)),
         }
     )
@@ -193,6 +194,13 @@ def _write_context(
         "market_data": {
             "calendar": "XNYS",
             "expected_sessions": [session.isoformat() for session in sessions],
+            "price_basis": "raw_tradeable",
+            "volume_basis": "raw_shares",
+            "adjusted_close_basis": "split_and_dividend_adjusted",
+            "corporate_action_evidence": {
+                "status": "unavailable",
+                "reason": "source_does_not_publish_point_in_time_actions",
+            },
         },
         "files": files,
     }

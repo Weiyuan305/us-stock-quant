@@ -280,6 +280,15 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         item.date().isoformat() for item in development
     ]
     assert manifest["market_data"]["benchmark_source"] == "snapshot.market.SPY.adjusted_close"
+    assert manifest["market_data"]["price_basis"] == "raw_tradeable"
+    assert manifest["market_data"]["volume_basis"] == "raw_shares"
+    assert manifest["market_data"]["adjusted_close_basis"] == "split_and_dividend_adjusted"
+    assert manifest["market_data"]["corporate_action_evidence"] == {
+        "status": "unavailable",
+        "reason": "source_does_not_publish_point_in_time_actions",
+    }
+    assert package["priceAdjustment"] == "raw"
+    assert "corporateActions" not in package
     assert [item["symbol"] for item in package["assets"]] == [
         "AAPL",
         "AMD",
@@ -303,6 +312,7 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "high",
         "low",
         "close",
+        "adjusted_close",
         "volume",
     ]
     assert len(pd.read_csv(root / "ohlcv" / "AAPL.csv")) == len(development)
@@ -315,6 +325,36 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     (agent_root / "agent-context.json").write_text(json.dumps(agent_context, indent=2) + "\n")
     with pytest.raises(RuntimeError, match="publication binding"):
         exporter.verify_publication(artifact)
+
+
+def test_context_exporter_preserves_raw_ohlcv_and_available_adjusted_close() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "session": date(2026, 7, 2),
+                "open": 400.0,
+                "high": 404.0,
+                "low": 396.0,
+                "close": 400.0,
+                "adjusted_close": 99.0,
+                "volume": 100_000.0,
+            }
+        ]
+    )
+
+    output = NorthstarResearchContextExporter._tradeable_asset_frame(frame)
+
+    assert output.to_dict(orient="records") == [
+        {
+            "date": "2026-07-02",
+            "open": 400.0,
+            "high": 404.0,
+            "low": 396.0,
+            "close": 400.0,
+            "adjusted_close": 99.0,
+            "volume": 100_000.0,
+        }
+    ]
 
 
 def test_context_discard_never_removes_exact_database_bound_recovered_publication(

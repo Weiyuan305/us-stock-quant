@@ -14,6 +14,10 @@ class TradingCalendar:
     def _calendar(self):  # type: ignore[no-untyped-def]
         return xcals.get_calendar("XNYS")
 
+    @property
+    def evidence_version(self) -> str:
+        return f"exchange_calendars-{xcals.__version__}"
+
     @staticmethod
     def _timestamp(value: date) -> pd.Timestamp:
         return pd.Timestamp(value.isoformat())

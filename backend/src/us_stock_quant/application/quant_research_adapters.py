@@ -929,7 +929,7 @@ class NorthstarResearchContextExporter:
                 }
             )
         for symbol in symbols:
-            output = self._adjusted_asset_frame(frame.loc[frame["ticker"] == symbol])
+            output = self._tradeable_asset_frame(frame.loc[frame["ticker"] == symbol])
             path = ohlcv_root / f"{symbol}.csv"
             output.to_csv(path, index=False, lineterminator="\n")
             assets.append(
@@ -975,7 +975,7 @@ class NorthstarResearchContextExporter:
                 "calendar": "XNYS",
                 "timezone": "America/New_York",
             },
-            "priceAdjustment": "split-and-dividend-adjusted",
+            "priceAdjustment": "raw",
             "provider": {
                 "name": str(manifest.get("metadata", {}).get("provider", "northstar-live")),
                 "retrievedAt": None,
@@ -1108,7 +1108,13 @@ class NorthstarResearchContextExporter:
                 "expected_sessions": [session.isoformat() for session in expected_sessions],
                 "first_session": str(expected_sessions[0]),
                 "last_session": str(expected_sessions[-1]),
-                "price_adjustment": "split-and-dividend-adjusted",
+                "price_basis": "raw_tradeable",
+                "volume_basis": "raw_shares",
+                "adjusted_close_basis": "split_and_dividend_adjusted",
+                "corporate_action_evidence": {
+                    "status": "unavailable",
+                    "reason": "source_does_not_publish_point_in_time_actions",
+                },
                 "benchmark_source": "snapshot.market.SPY.adjusted_close",
                 "membership_manifest": "development-membership.json",
             },
@@ -1726,31 +1732,31 @@ class NorthstarResearchContextExporter:
         self._execute_discard_journal(journal)
 
     @staticmethod
-    def _adjusted_asset_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    def _tradeable_asset_frame(frame: pd.DataFrame) -> pd.DataFrame:
         required = {"session", "open", "high", "low", "close", "adjusted_close", "volume"}
         if not required <= set(frame.columns):
-            raise ValueError("LIVE bars are missing required adjusted OHLCV fields")
+            raise ValueError("LIVE bars are missing required source OHLCV fields")
         ordered = frame.sort_values("session", kind="stable").copy()
-        factor = ordered["adjusted_close"] / ordered["close"]
         output = pd.DataFrame(
             {
                 "date": ordered["session"].astype(str),
-                "open": ordered["open"] * factor,
-                "high": ordered["high"] * factor,
-                "low": ordered["low"] * factor,
-                "close": ordered["adjusted_close"],
+                "open": ordered["open"],
+                "high": ordered["high"],
+                "low": ordered["low"],
+                "close": ordered["close"],
+                "adjusted_close": ordered["adjusted_close"],
                 "volume": ordered["volume"],
             }
         )
-        numeric = output[["open", "high", "low", "close", "volume"]]
+        numeric = output[["open", "high", "low", "close", "adjusted_close", "volume"]]
         if (
             not numeric.map(lambda value: math.isfinite(float(value))).all().all()
-            or (numeric[["open", "high", "low", "close"]] <= 0).any().any()
+            or (numeric[["open", "high", "low", "close", "adjusted_close"]] <= 0).any().any()
             or (numeric["volume"] < 0).any()
         ):
-            raise ValueError("LIVE adjusted OHLCV contains invalid values")
+            raise ValueError("LIVE tradeable OHLCV contains invalid values")
         if output["date"].duplicated().any():
-            raise ValueError("LIVE adjusted OHLCV contains duplicate sessions")
+            raise ValueError("LIVE tradeable OHLCV contains duplicate sessions")
         return output
 
     @staticmethod

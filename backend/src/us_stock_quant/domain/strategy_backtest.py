@@ -9,11 +9,12 @@ already-fixed batch.  Nothing in this module connects to a broker.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Literal
+from typing import Any, Literal
 
+import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
@@ -24,6 +25,9 @@ from us_stock_quant.domain.signals import canonical_checksum
 ExecutionKind = Literal["next_open", "next_vwap", "delayed_open"]
 ResultStatus = Literal["completed", "unavailable"]
 PointStatus = Literal["valued", "unavailable"]
+BenchmarkStatus = Literal["valued", "unavailable"]
+CorporateActionKind = Literal["split", "cash_dividend"]
+CorporateActionEvidenceStatus = Literal["complete", "unavailable"]
 _EXECUTIONS = frozenset(("next_open", "next_vwap", "delayed_open"))
 _REBALANCE_RULES = frozenset(("weekly", "biweekly", "monthly"))
 _REJECTION_CODES = frozenset(
@@ -41,12 +45,32 @@ _REJECTION_CODES = frozenset(
     )
 )
 _REQUIRED_BENCHMARKS = frozenset(("SPY", "QQQ", "formal_strategy"))
+_BENCHMARK_REASONS = frozenset(
+    (
+        "benchmark_path_unavailable",
+        "corporate_action_evidence_unavailable",
+        "missing_benchmark_level",
+        "missing_constituent_close",
+        "missing_membership",
+    )
+)
+_RESULT_REASONS = frozenset(
+    (
+        "corporate_action_evidence_unavailable",
+        "fractional_split_entitlement_unavailable",
+        "provider_vwap_unavailable",
+    )
+)
+_TRUSTED_VWAP_PROVIDERS = frozenset(("massive-aggregate-vwap", "polygon-sip-vwap"))
+_BAR_COLUMNS = frozenset(
+    ("session", "ticker", "open", "high", "low", "close", "adjusted_close", "volume")
+)
+_VWAP_COLUMNS = frozenset(("vwap", "vwap_provider", "vwap_available_at"))
+_CORPORATE_ACTION_POLICY = (
+    "split_before_ex_session_open_then_cash_dividend_to_prior_close_holders_using_post_split_shares"
+)
+_CORPORATE_ACTION_UNAVAILABLE_REASON = "source_does_not_publish_point_in_time_actions"
 _BIWEEKLY_POLICY_EPOCH = date(1970, 1, 5)
-_CALENDAR_POLICY = {
-    "calendar": "XNYS",
-    "decision_timestamp": "official_session_close_utc",
-    "biweekly_epoch": _BIWEEKLY_POLICY_EPOCH,
-}
 
 
 def _finite_number(value: object, *, field: str, minimum: float = 0.0) -> float:
@@ -97,6 +121,48 @@ def _ticker(value: object, *, field: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
         raise ValueError(f"{field} is invalid")
     return value
+
+
+def _strict_string(value: object, *, field: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ValueError(f"{field} must be a nonblank string")
+    return value
+
+
+def _checksum(value: object, *, field: str) -> str:
+    result = _strict_string(value, field=field)
+    if len(result) != 64 or any(character not in "0123456789abcdef" for character in result):
+        raise ValueError(f"{field} must be a lowercase sha256 checksum")
+    return result
+
+
+def _aware_utc(value: object, *, field: str) -> datetime:
+    if isinstance(value, pd.Timestamp):
+        value = value.to_pydatetime()
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field} must be a timezone-aware datetime")
+    return value.astimezone(UTC)
+
+
+def _verify_authority(
+    verifier: Callable[[Mapping[str, Any]], bool], manifest: Mapping[str, Any], *, field: str
+) -> None:
+    if not callable(verifier):
+        raise ValueError(f"{field} requires an authoritative verifier")
+    try:
+        accepted = verifier(manifest)
+    except Exception as error:
+        raise ValueError(f"{field} authority verification failed") from error
+    if accepted is not True:
+        raise ValueError(f"{field} authority verification failed")
+
+
+def _strict_frame_columns(frame: pd.DataFrame, *, field: str) -> frozenset[str]:
+    if not isinstance(frame, pd.DataFrame):
+        raise ValueError(f"{field} must be a DataFrame")
+    if any(type(column) is not str for column in frame.columns):
+        raise ValueError(f"{field} column names must be strings")
+    return frozenset(frame.columns)
 
 
 def _session_close_utc(calendar: TradingCalendar, session: date) -> datetime:
@@ -180,6 +246,824 @@ class SimulationBounds:
 
     def to_json(self) -> dict[str, date]:
         return {"start_session": self.start_session, "end_session": self.end_session}
+
+
+_EVIDENCE_SEAL = object()
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarSessionEvidence:
+    session: date
+    open_at: datetime
+    close_at: datetime
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "session": self.session,
+            "open_at": self.open_at,
+            "close_at": self.close_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CalendarEvidence:
+    name: str
+    version: str
+    sessions: tuple[CalendarSessionEvidence, ...]
+    checksum: str
+
+    @classmethod
+    def from_calendar(cls, calendar: TradingCalendar, bounds: SimulationBounds) -> CalendarEvidence:
+        if not isinstance(calendar, TradingCalendar):
+            raise ValueError("calendar evidence requires TradingCalendar authority")
+        sessions = _sessions_in_bounds(bounds, calendar)
+        exchange = calendar._calendar  # noqa: SLF001 - materialize the calendar authority.
+        records = tuple(
+            CalendarSessionEvidence(
+                session,
+                _aware_utc(
+                    exchange.session_open(pd.Timestamp(session)),
+                    field="XNYS session open",
+                ),
+                _aware_utc(
+                    exchange.session_close(pd.Timestamp(session)),
+                    field="XNYS session close",
+                ),
+            )
+            for session in sessions
+        )
+        name = str(getattr(exchange, "name", ""))
+        if name != "XNYS":
+            raise ValueError("calendar evidence must use XNYS")
+        version = _strict_string(
+            getattr(
+                calendar,
+                "evidence_version",
+                f"exchange_calendars-{getattr(xcals, '__version__', 'unknown')}",
+            ),
+            field="calendar version",
+        )
+        payload = {
+            "name": name,
+            "version": version,
+            "decision_timestamp": "official_session_close_utc",
+            "biweekly_epoch": _BIWEEKLY_POLICY_EPOCH,
+            "sessions": [record.to_json() for record in records],
+        }
+        return cls(name, version, records, canonical_checksum(payload))
+
+    def close_at(self, session: date) -> datetime:
+        for record in self.sessions:
+            if record.session == session:
+                return record.close_at
+        raise ValueError("session is outside materialized calendar evidence")
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "version": self.version,
+            "decision_timestamp": "official_session_close_utc",
+            "biweekly_epoch": _BIWEEKLY_POLICY_EPOCH,
+            "sessions": [record.to_json() for record in self.sessions],
+            "checksum": self.checksum,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateAction:
+    kind: CorporateActionKind
+    ticker: str
+    ex_session: date
+    record_session: date
+    available_at: datetime
+    ratio: float | None = None
+    cash_per_share: float | None = None
+
+    def __post_init__(self) -> None:
+        _ticker(self.ticker, field="corporate action ticker")
+        _strict_date(self.ex_session, field="corporate action ex session")
+        _strict_date(self.record_session, field="corporate action record session")
+        object.__setattr__(
+            self,
+            "available_at",
+            _aware_utc(self.available_at, field="corporate action available_at"),
+        )
+        if self.kind == "split":
+            ratio = _optional_number(self.ratio, field="split ratio", positive=True)
+            if ratio is None or math.isclose(ratio, 1.0):
+                raise ValueError("split ratio must be positive and different from one")
+            if self.cash_per_share is not None:
+                raise ValueError("split cannot carry cash dividend value")
+            object.__setattr__(self, "ratio", ratio)
+        elif self.kind == "cash_dividend":
+            cash = _optional_number(
+                self.cash_per_share, field="cash dividend per share", positive=True
+            )
+            if cash is None or self.ratio is not None:
+                raise ValueError("cash dividend requires only cash_per_share")
+            object.__setattr__(self, "cash_per_share", cash)
+        else:
+            raise ValueError("corporate action kind is invalid")
+
+    @classmethod
+    def split(
+        cls,
+        *,
+        ticker: str,
+        ex_session: date,
+        record_session: date,
+        available_at: datetime,
+        ratio: float,
+    ) -> CorporateAction:
+        return cls("split", ticker, ex_session, record_session, available_at, ratio, None)
+
+    @classmethod
+    def cash_dividend(
+        cls,
+        *,
+        ticker: str,
+        ex_session: date,
+        record_session: date,
+        available_at: datetime,
+        cash_per_share: float,
+    ) -> CorporateAction:
+        return cls(
+            "cash_dividend",
+            ticker,
+            ex_session,
+            record_session,
+            available_at,
+            None,
+            cash_per_share,
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "ticker": self.ticker,
+            "ex_session": self.ex_session,
+            "record_session": self.record_session,
+            "available_at": self.available_at,
+            "ratio": self.ratio,
+            "cash_per_share": self.cash_per_share,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionEvidence:
+    status: CorporateActionEvidenceStatus
+    source: str
+    source_checksum: str
+    symbols: tuple[str, ...]
+    start_session: date
+    end_session: date
+    policy: str
+    actions: tuple[CorporateAction, ...]
+    reason: str | None
+    checksum: str
+    _seal: object
+
+    def __post_init__(self) -> None:
+        if self._seal is not _EVIDENCE_SEAL:
+            raise ValueError("corporate action evidence is not authority verified")
+        payload = self._identity_payload(
+            status=self.status,
+            source=self.source,
+            source_checksum=self.source_checksum,
+            symbols=self.symbols,
+            start_session=self.start_session,
+            end_session=self.end_session,
+            policy=self.policy,
+            actions=self.actions,
+            reason=self.reason,
+        )
+        if canonical_checksum(payload) != self.checksum:
+            raise ValueError("corporate action evidence checksum mismatch")
+
+    @staticmethod
+    def _identity_payload(
+        *,
+        status: CorporateActionEvidenceStatus,
+        source: str,
+        source_checksum: str,
+        symbols: tuple[str, ...],
+        start_session: date,
+        end_session: date,
+        policy: str,
+        actions: tuple[CorporateAction, ...],
+        reason: str | None,
+    ) -> dict[str, object]:
+        return {
+            "status": status,
+            "source": source,
+            "source_checksum": source_checksum,
+            "symbols": symbols,
+            "start_session": start_session,
+            "end_session": end_session,
+            "policy": policy,
+            "actions": [action.to_json() for action in actions],
+            "reason": reason,
+        }
+
+    @classmethod
+    def _create(
+        cls,
+        *,
+        status: CorporateActionEvidenceStatus,
+        source: str,
+        source_checksum: str,
+        symbols: tuple[str, ...],
+        start_session: date,
+        end_session: date,
+        actions: tuple[CorporateAction, ...],
+        reason: str | None,
+        verify: Callable[[Mapping[str, Any]], bool],
+    ) -> CorporateActionEvidence:
+        source = _strict_string(source, field="corporate action source")
+        source_checksum = _checksum(source_checksum, field="corporate action source checksum")
+        start = _strict_date(start_session, field="corporate action coverage start")
+        end = _strict_date(end_session, field="corporate action coverage end")
+        if start > end:
+            raise ValueError("corporate action coverage is invalid")
+        normalized_symbols = tuple(
+            sorted(_ticker(item, field="corporate action symbol") for item in symbols)
+        )
+        if not normalized_symbols or len(normalized_symbols) != len(set(normalized_symbols)):
+            raise ValueError("corporate action symbols must be unique and nonempty")
+        ordered_actions = tuple(
+            sorted(
+                actions,
+                key=lambda item: (
+                    item.ex_session,
+                    item.ticker,
+                    0 if item.kind == "split" else 1,
+                ),
+            )
+        )
+        identities = [(item.ex_session, item.ticker, item.kind) for item in ordered_actions]
+        if len(identities) != len(set(identities)):
+            raise ValueError("corporate action evidence is ambiguous")
+        calendar = TradingCalendar()
+        for action in ordered_actions:
+            if action.ticker not in normalized_symbols or not start <= action.ex_session <= end:
+                raise ValueError("corporate action falls outside declared coverage")
+            if not calendar.is_session(action.ex_session) or not calendar.is_session(
+                action.record_session
+            ):
+                raise ValueError("corporate action sessions must be exact XNYS sessions")
+            decision_session = calendar.previous_session(action.ex_session)
+            if action.available_at > _session_close_utc(calendar, decision_session):
+                raise ValueError("corporate action was not available by the prior decision close")
+        if status == "complete":
+            if reason is not None:
+                raise ValueError("complete corporate action evidence cannot have a reason")
+        elif status == "unavailable":
+            if ordered_actions or reason != _CORPORATE_ACTION_UNAVAILABLE_REASON:
+                raise ValueError("unavailable corporate action evidence is invalid")
+        else:
+            raise ValueError("corporate action evidence status is invalid")
+        payload = cls._identity_payload(
+            status=status,
+            source=source,
+            source_checksum=source_checksum,
+            symbols=normalized_symbols,
+            start_session=start,
+            end_session=end,
+            policy=_CORPORATE_ACTION_POLICY,
+            actions=ordered_actions,
+            reason=reason,
+        )
+        _verify_authority(verify, payload, field="corporate action evidence")
+        return cls(
+            status,
+            source,
+            source_checksum,
+            normalized_symbols,
+            start,
+            end,
+            _CORPORATE_ACTION_POLICY,
+            ordered_actions,
+            reason,
+            canonical_checksum(payload),
+            _EVIDENCE_SEAL,
+        )
+
+    @classmethod
+    def complete(
+        cls,
+        *,
+        source: str,
+        source_checksum: str,
+        symbols: tuple[str, ...],
+        start_session: date,
+        end_session: date,
+        actions: tuple[CorporateAction, ...],
+        verify: Callable[[Mapping[str, Any]], bool],
+    ) -> CorporateActionEvidence:
+        return cls._create(
+            status="complete",
+            source=source,
+            source_checksum=source_checksum,
+            symbols=symbols,
+            start_session=start_session,
+            end_session=end_session,
+            actions=actions,
+            reason=None,
+            verify=verify,
+        )
+
+    @classmethod
+    def unavailable(
+        cls,
+        *,
+        source: str,
+        source_checksum: str,
+        symbols: tuple[str, ...],
+        start_session: date,
+        end_session: date,
+        reason: str,
+        verify: Callable[[Mapping[str, Any]], bool],
+    ) -> CorporateActionEvidence:
+        return cls._create(
+            status="unavailable",
+            source=source,
+            source_checksum=source_checksum,
+            symbols=symbols,
+            start_session=start_session,
+            end_session=end_session,
+            actions=(),
+            reason=reason,
+            verify=verify,
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            **self._identity_payload(
+                status=self.status,
+                source=self.source,
+                source_checksum=self.source_checksum,
+                symbols=self.symbols,
+                start_session=self.start_session,
+                end_session=self.end_session,
+                policy=self.policy,
+                actions=self.actions,
+                reason=self.reason,
+            ),
+            "checksum": self.checksum,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BarRecord:
+    session: date
+    ticker: str
+    open: float
+    high: float
+    low: float
+    close: float
+    adjusted_close: float
+    volume: float
+    vwap: float | None = None
+    vwap_provider: str | None = None
+    vwap_available_at: datetime | None = None
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "session": self.session,
+            "ticker": self.ticker,
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "adjusted_close": self.adjusted_close,
+            "volume": self.volume,
+            "vwap": self.vwap,
+            "vwap_provider": self.vwap_provider,
+            "vwap_available_at": self.vwap_available_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BarEvidence:
+    provider: str
+    snapshot_id: str
+    snapshot_checksum: str
+    price_basis: str
+    volume_basis: str
+    currency: str
+    records: tuple[BarRecord, ...]
+    frame_checksum: str
+    corporate_actions: CorporateActionEvidence
+    checksum: str
+    _seal: object
+
+    def __post_init__(self) -> None:
+        if self._seal is not _EVIDENCE_SEAL:
+            raise ValueError("bar evidence is not authority verified")
+        if self.price_basis != "raw_tradeable" or self.volume_basis != "raw_shares":
+            raise ValueError("bar evidence basis must be raw_tradeable/raw_shares")
+        if self.currency != "USD":
+            raise ValueError("bar evidence currency must be USD")
+        if canonical_checksum([record.to_json() for record in self.records]) != self.frame_checksum:
+            raise ValueError("bar evidence frame checksum mismatch")
+        if canonical_checksum(self._identity_payload()) != self.checksum:
+            raise ValueError("bar evidence checksum mismatch")
+
+    def _identity_payload(self) -> dict[str, object]:
+        return {
+            "authority_kind": "snapshot_repository",
+            "provider": self.provider,
+            "snapshot_id": self.snapshot_id,
+            "snapshot_checksum": self.snapshot_checksum,
+            "price_basis": self.price_basis,
+            "volume_basis": self.volume_basis,
+            "currency": self.currency,
+            "frame_checksum": self.frame_checksum,
+            "corporate_actions": self.corporate_actions.to_json(),
+        }
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        frame: pd.DataFrame,
+        *,
+        provider: str,
+        snapshot_id: str,
+        snapshot_checksum: str,
+        corporate_actions: CorporateActionEvidence,
+        verify: Callable[[Mapping[str, Any]], bool],
+    ) -> BarEvidence:
+        columns = _strict_frame_columns(frame, field="bar evidence")
+        if columns not in (_BAR_COLUMNS, _BAR_COLUMNS | _VWAP_COLUMNS):
+            if "vwap" in columns:
+                raise ValueError(
+                    "VWAP evidence requires vwap, vwap_provider, and vwap_available_at exactly"
+                )
+            extras = sorted(columns - _BAR_COLUMNS)
+            missing = sorted(_BAR_COLUMNS - columns)
+            raise ValueError(f"bar evidence columns are invalid; missing={missing}, extra={extras}")
+        if frame.empty:
+            raise ValueError("bar evidence cannot be empty")
+        provider = _strict_string(provider, field="bar provider")
+        snapshot_id = _strict_string(snapshot_id, field="bar snapshot id")
+        snapshot_checksum = _checksum(snapshot_checksum, field="bar snapshot checksum")
+        if not isinstance(corporate_actions, CorporateActionEvidence):
+            raise ValueError("bar evidence requires CorporateActionEvidence")
+        calendar = TradingCalendar()
+        records: list[BarRecord] = []
+        for raw in frame.to_dict(orient="records"):
+            session = _strict_date(raw["session"], field="bar session")
+            if not calendar.is_session(session):
+                raise ValueError("bar sessions must be exact XNYS sessions")
+            ticker = _ticker(raw["ticker"], field="bar ticker")
+            open_price = _optional_number(raw["open"], field="open", positive=True)
+            high = _optional_number(raw["high"], field="high", positive=True)
+            low = _optional_number(raw["low"], field="low", positive=True)
+            close = _optional_number(raw["close"], field="close", positive=True)
+            adjusted_close = _optional_number(
+                raw["adjusted_close"], field="adjusted_close", positive=True
+            )
+            volume = _optional_number(raw["volume"], field="volume", nonnegative=True)
+            if None in (open_price, high, low, close, adjusted_close, volume):
+                raise ValueError("authoritative bar evidence cannot contain null OHLCV")
+            if low > min(open_price, close) or high < max(open_price, close) or low > high:
+                raise ValueError("bar OHLC relationships are invalid")
+            vwap: float | None = None
+            vwap_provider: str | None = None
+            vwap_available_at: datetime | None = None
+            if columns == _BAR_COLUMNS | _VWAP_COLUMNS:
+                vwap = _optional_number(raw["vwap"], field="vwap", positive=True)
+                if vwap is None:
+                    raise ValueError("VWAP evidence cannot contain null values")
+                vwap_provider = _strict_string(raw["vwap_provider"], field="VWAP provider")
+                if vwap_provider not in _TRUSTED_VWAP_PROVIDERS:
+                    raise ValueError("VWAP evidence provider is not trusted")
+                vwap_available_at = _aware_utc(raw["vwap_available_at"], field="VWAP available_at")
+                close_at = _session_close_utc(calendar, session)
+                next_open = _aware_utc(
+                    calendar._calendar.session_open(  # noqa: SLF001
+                        pd.Timestamp(calendar.next_session(session))
+                    ),
+                    field="next XNYS session open",
+                )
+                if not close_at <= vwap_available_at < next_open:
+                    raise ValueError("VWAP evidence availability is outside the exact session")
+            records.append(
+                BarRecord(
+                    session,
+                    ticker,
+                    float(open_price),
+                    float(high),
+                    float(low),
+                    float(close),
+                    float(adjusted_close),
+                    float(volume),
+                    vwap,
+                    vwap_provider,
+                    vwap_available_at,
+                )
+            )
+        ordered = tuple(sorted(records, key=lambda item: (item.session, item.ticker)))
+        keys = [(record.session, record.ticker) for record in ordered]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate bar evidence rows are invalid")
+        symbols = tuple(sorted({record.ticker for record in ordered}))
+        if corporate_actions.symbols != symbols:
+            raise ValueError("corporate action symbols do not match bar evidence")
+        if corporate_actions.start_session != min(
+            record.session for record in ordered
+        ) or corporate_actions.end_session != max(record.session for record in ordered):
+            raise ValueError("corporate action coverage does not match bar evidence")
+        frame_checksum = canonical_checksum([record.to_json() for record in ordered])
+        payload = {
+            "authority_kind": "snapshot_repository",
+            "provider": provider,
+            "snapshot_id": snapshot_id,
+            "snapshot_checksum": snapshot_checksum,
+            "price_basis": "raw_tradeable",
+            "volume_basis": "raw_shares",
+            "currency": "USD",
+            "frame_checksum": frame_checksum,
+            "corporate_actions": corporate_actions.to_json(),
+        }
+        _verify_authority(verify, payload, field="bar evidence")
+        return cls(
+            provider,
+            snapshot_id,
+            snapshot_checksum,
+            "raw_tradeable",
+            "raw_shares",
+            "USD",
+            ordered,
+            frame_checksum,
+            corporate_actions,
+            canonical_checksum(payload),
+            _EVIDENCE_SEAL,
+        )
+
+    @property
+    def has_vwap(self) -> bool:
+        return bool(self.records) and self.records[0].vwap is not None
+
+    def to_frame(self) -> pd.DataFrame:
+        include_vwap = self.has_vwap
+        rows = []
+        for record in self.records:
+            row = record.to_json()
+            if not include_vwap:
+                for column in _VWAP_COLUMNS:
+                    row.pop(column)
+            rows.append(row)
+        return pd.DataFrame(rows)
+
+    def to_json(self) -> dict[str, object]:
+        return {**self._identity_payload(), "checksum": self.checksum}
+
+
+@dataclass(frozen=True, slots=True)
+class MembershipRecord:
+    session: date
+    members: tuple[str, ...]
+    available_at: datetime
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "session": self.session,
+            "members": self.members,
+            "available_at": self.available_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class MembershipEvidence:
+    source: str
+    source_checksum: str
+    basis: str
+    records: tuple[MembershipRecord, ...]
+    content_checksum: str
+    checksum: str
+    _seal: object
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        membership: Mapping[date, set[str]],
+        *,
+        available_at: Mapping[date, datetime],
+        source: str,
+        source_checksum: str,
+        verify: Callable[[Mapping[str, Any]], bool],
+    ) -> MembershipEvidence:
+        if not isinstance(membership, Mapping) or not membership:
+            raise ValueError("membership evidence is invalid")
+        if set(membership) != set(available_at):
+            raise ValueError("membership availability must cover exact membership sessions")
+        source = _strict_string(source, field="membership source")
+        source_checksum = _checksum(source_checksum, field="membership source checksum")
+        calendar = TradingCalendar()
+        records: list[MembershipRecord] = []
+        for session, members in membership.items():
+            session = _strict_date(session, field="membership session")
+            if not calendar.is_session(session) or not isinstance(members, set) or not members:
+                raise ValueError("membership evidence must use nonempty exact XNYS membership")
+            normalized = tuple(
+                sorted(_ticker(member, field="membership ticker") for member in members)
+            )
+            if len(normalized) != len(set(normalized)):
+                raise ValueError("membership tickers must be unique")
+            observed = _aware_utc(available_at[session], field="membership available_at")
+            if observed > _session_close_utc(calendar, session):
+                raise ValueError("membership was not available by its formation close")
+            records.append(MembershipRecord(session, normalized, observed))
+        ordered = tuple(sorted(records, key=lambda item: item.session))
+        content_checksum = canonical_checksum([record.to_json() for record in ordered])
+        payload = {
+            "authority_kind": "snapshot_repository",
+            "source": source,
+            "source_checksum": source_checksum,
+            "basis": "historical_constituents_effective_session",
+            "content_checksum": content_checksum,
+        }
+        _verify_authority(verify, payload, field="membership evidence")
+        return cls(
+            source,
+            source_checksum,
+            "historical_constituents_effective_session",
+            ordered,
+            content_checksum,
+            canonical_checksum(payload),
+            _EVIDENCE_SEAL,
+        )
+
+    def __post_init__(self) -> None:
+        if self._seal is not _EVIDENCE_SEAL:
+            raise ValueError("membership evidence is not authority verified")
+        if self.basis != "historical_constituents_effective_session":
+            raise ValueError("membership evidence basis is invalid")
+        if (
+            canonical_checksum([record.to_json() for record in self.records])
+            != self.content_checksum
+        ):
+            raise ValueError("membership evidence content checksum mismatch")
+        payload = {
+            "authority_kind": "snapshot_repository",
+            "source": self.source,
+            "source_checksum": self.source_checksum,
+            "basis": self.basis,
+            "content_checksum": self.content_checksum,
+        }
+        if canonical_checksum(payload) != self.checksum:
+            raise ValueError("membership evidence checksum mismatch")
+
+    def as_mapping(self) -> dict[date, set[str]]:
+        return {record.session: set(record.members) for record in self.records}
+
+    def record_on(self, session: date) -> MembershipRecord | None:
+        return next((record for record in self.records if record.session == session), None)
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "source": self.source,
+            "source_checksum": self.source_checksum,
+            "basis": self.basis,
+            "content_checksum": self.content_checksum,
+            "checksum": self.checksum,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkLevel:
+    session: date
+    value: float | None
+    available_at: datetime
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "session": self.session,
+            "value": self.value,
+            "available_at": self.available_at,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BenchmarkInput:
+    kind: str
+    currency: str
+    price_basis: str
+    source: str
+    source_checksum: str
+    levels_data: tuple[BenchmarkLevel, ...]
+    content_checksum: str
+    checksum: str
+    _seal: object
+
+    @classmethod
+    def levels(
+        cls,
+        series: pd.Series,
+        *,
+        available_at: Mapping[date, datetime],
+        source: str,
+        source_checksum: str,
+        price_basis: str,
+        verify: Callable[[Mapping[str, Any]], bool],
+    ) -> BenchmarkInput:
+        if not isinstance(series, pd.Series):
+            raise ValueError("benchmark levels must be a Series")
+        if series.index.has_duplicates:
+            raise ValueError("benchmark level index contains duplicates")
+        source = _strict_string(source, field="benchmark source")
+        source_checksum = _checksum(source_checksum, field="benchmark source checksum")
+        if price_basis not in {"adjusted_close", "strategy_nav"}:
+            raise ValueError("benchmark price basis is invalid")
+        calendar = TradingCalendar()
+        levels: list[BenchmarkLevel] = []
+        sessions: set[date] = set()
+        for index, raw in series.items():
+            session = _strict_date(index, field="benchmark index")
+            if not calendar.is_session(session):
+                raise ValueError("benchmark index must use exact XNYS sessions")
+            sessions.add(session)
+            value = _optional_number(raw, field="benchmark level", positive=True)
+            observed = _aware_utc(available_at.get(session), field="benchmark available_at")
+            close_at = _session_close_utc(calendar, session)
+            next_open = _aware_utc(
+                calendar._calendar.session_open(  # noqa: SLF001
+                    pd.Timestamp(calendar.next_session(session))
+                ),
+                field="next XNYS session open",
+            )
+            if not close_at <= observed < next_open:
+                raise ValueError("benchmark availability is outside the exact XNYS session")
+            levels.append(BenchmarkLevel(session, value, observed))
+        if sessions != set(available_at) or not levels:
+            raise ValueError("benchmark availability must cover the exact level index")
+        ordered = tuple(sorted(levels, key=lambda item: item.session))
+        content_checksum = canonical_checksum([level.to_json() for level in ordered])
+        payload = {
+            "authority_kind": "snapshot_repository",
+            "kind": "level",
+            "currency": "USD",
+            "price_basis": price_basis,
+            "source": source,
+            "source_checksum": source_checksum,
+            "content_checksum": content_checksum,
+            "calendar": "XNYS",
+            "availability": "official_close_until_next_session_open_utc",
+        }
+        _verify_authority(verify, payload, field="benchmark evidence")
+        return cls(
+            "level",
+            "USD",
+            price_basis,
+            source,
+            source_checksum,
+            ordered,
+            content_checksum,
+            canonical_checksum(payload),
+            _EVIDENCE_SEAL,
+        )
+
+    def __post_init__(self) -> None:
+        if self._seal is not _EVIDENCE_SEAL:
+            raise ValueError("benchmark evidence is not authority verified")
+        if self.kind != "level" or self.currency != "USD":
+            raise ValueError("benchmark evidence must be USD levels")
+        if (
+            canonical_checksum([level.to_json() for level in self.levels_data])
+            != self.content_checksum
+        ):
+            raise ValueError("benchmark content checksum mismatch")
+        payload = {
+            "authority_kind": "snapshot_repository",
+            "kind": self.kind,
+            "currency": self.currency,
+            "price_basis": self.price_basis,
+            "source": self.source,
+            "source_checksum": self.source_checksum,
+            "content_checksum": self.content_checksum,
+            "calendar": "XNYS",
+            "availability": "official_close_until_next_session_open_utc",
+        }
+        if canonical_checksum(payload) != self.checksum:
+            raise ValueError("benchmark evidence checksum mismatch")
+
+    def to_series(self) -> pd.Series:
+        return pd.Series(
+            [level.value for level in self.levels_data],
+            index=pd.Index([level.session for level in self.levels_data], name="session"),
+        )
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "kind": self.kind,
+            "currency": self.currency,
+            "price_basis": self.price_basis,
+            "source": self.source,
+            "source_checksum": self.source_checksum,
+            "content_checksum": self.content_checksum,
+            "checksum": self.checksum,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +1176,7 @@ class ExecutionScenario:
 class PortfolioAccount:
     cash: float
     holdings: tuple[tuple[str, float], ...] = ()
+    cost_basis_per_share: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         cash = _finite_number(self.cash, field="cash")
@@ -307,6 +1192,19 @@ class PortfolioAccount:
             seen.add(normalized_ticker)
         object.__setattr__(self, "cash", cash)
         object.__setattr__(self, "holdings", tuple(sorted(normalized)))
+        basis: list[tuple[str, float]] = []
+        seen_basis: set[str] = set()
+        held = {ticker for ticker, _ in normalized}
+        for ticker, value in self.cost_basis_per_share:
+            normalized_ticker = _ticker(ticker, field="cost basis ticker")
+            if normalized_ticker in seen_basis or normalized_ticker not in held:
+                raise ValueError("cost basis tickers must match holdings exactly")
+            amount = _finite_number(value, field="cost basis per share", minimum=1e-12)
+            basis.append((normalized_ticker, amount))
+            seen_basis.add(normalized_ticker)
+        if seen_basis != held:
+            raise ValueError("cost basis is required for every holding")
+        object.__setattr__(self, "cost_basis_per_share", tuple(sorted(basis)))
 
     @classmethod
     def create(cls, initial_cash: float) -> PortfolioAccount:
@@ -314,6 +1212,9 @@ class PortfolioAccount:
 
     def quantities(self) -> dict[str, float]:
         return dict(self.holdings)
+
+    def cost_bases(self) -> dict[str, float]:
+        return dict(self.cost_basis_per_share)
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,6 +1235,7 @@ class DailyPortfolioPoint:
     total_cost: float = 0.0
     status: PointStatus = "valued"
     reason_codes: tuple[str, ...] = ()
+    cost_basis_per_share: tuple[tuple[str, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,6 +1277,30 @@ class StrategyRejection:
 class BenchmarkPoint:
     session: date
     value: float | None
+    status: BenchmarkStatus
+    reason: str | None
+
+    def __post_init__(self) -> None:
+        _strict_date(self.session, field="benchmark point session")
+        value = _optional_number(self.value, field="benchmark point value", positive=True)
+        if self.status == "valued":
+            if value is None or self.reason is not None:
+                raise ValueError("valued benchmark point cannot have a reason")
+        elif self.status == "unavailable":
+            if value is not None or self.reason not in _BENCHMARK_REASONS:
+                raise ValueError("unavailable benchmark point requires a fixed reason")
+        else:
+            raise ValueError("benchmark point status is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionApplication:
+    session: date
+    ticker: str
+    kind: CorporateActionKind
+    shares_delta: float
+    cash_delta: float
+    cost_basis_after: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +1350,7 @@ class StrategyBacktestResult:
     input_checksum: str
     status: ResultStatus
     reason_code: str | None
+    corporate_actions: tuple[CorporateActionApplication, ...]
     checksum: str
 
     @classmethod
@@ -439,7 +1366,12 @@ class StrategyBacktestResult:
         input_checksum: str,
         status: ResultStatus = "completed",
         reason_code: str | None = None,
+        corporate_actions: tuple[CorporateActionApplication, ...] = (),
     ) -> StrategyBacktestResult:
+        if status == "completed" and reason_code is not None:
+            raise ValueError("completed strategy backtest cannot have a reason")
+        if status == "unavailable" and reason_code not in _RESULT_REASONS:
+            raise ValueError("unavailable strategy backtest requires a fixed reason")
         strategy_checksum = canonical_checksum(strategy.to_json())
         total_costs = sum(trade.total_cost for trade in trades)
         turnover = sum(point.turnover for point in daily)
@@ -471,8 +1403,18 @@ class StrategyBacktestResult:
                 for rejection in rejections
             ],
             "benchmarks": [
-                (name, [(point.session, point.value) for point in points])
+                (
+                    name,
+                    [(point.session, point.value, point.status, point.reason) for point in points],
+                )
                 for name, points in benchmarks
+            ],
+            "corporate_actions": [
+                {
+                    field: getattr(application, field)
+                    for field in application.__dataclass_fields__  # type: ignore[attr-defined]
+                }
+                for application in corporate_actions
             ],
             "total_costs": total_costs,
             "turnover": turnover,
@@ -489,6 +1431,7 @@ class StrategyBacktestResult:
             input_checksum,
             status,
             reason_code,
+            corporate_actions,
             canonical_checksum(payload),
         )
 
@@ -550,6 +1493,7 @@ def _score_plan(
     *,
     execution_session: date,
     calendar: TradingCalendar,
+    calendar_evidence: CalendarEvidence | None = None,
 ) -> tuple[tuple[tuple[str, float], ...], tuple[StrategyRejection, ...]]:
     members = membership.get(signal_session)
     if members is None:
@@ -565,7 +1509,11 @@ def _score_plan(
     frame = factor_scores.loc[factor_scores["session"].eq(signal_session)].set_index(
         "ticker", verify_integrity=True
     )
-    decision_at = _session_close_utc(calendar, signal_session)
+    decision_at = (
+        calendar_evidence.close_at(signal_session)
+        if calendar_evidence is not None
+        else _session_close_utc(calendar, signal_session)
+    )
     scored: list[tuple[str, float]] = []
     rejected: list[StrategyRejection] = []
     for ticker in sorted(members):
@@ -616,7 +1564,7 @@ def _score_plan(
     selected = sorted(scored, key=lambda item: (-item[1], item[0]))[: strategy.target_size]
     if not selected:
         return (), tuple(rejected)
-    weight = 1.0 / len(selected)
+    weight = 1.0 / strategy.target_size
     return tuple((ticker, weight) for ticker, _ in selected), tuple(rejected)
 
 
@@ -721,12 +1669,118 @@ def whole_share_orders(
     return tuple(result)
 
 
+def _actions_on(evidence: CorporateActionEvidence, session: date) -> tuple[CorporateAction, ...]:
+    return tuple(action for action in evidence.actions if action.ex_session == session)
+
+
+def _adjust_pending_for_splits(
+    batch: _PendingBatch,
+    actions: Sequence[CorporateAction],
+) -> _PendingBatch:
+    ratios = {
+        action.ticker: float(action.ratio)
+        for action in actions
+        if action.kind == "split" and action.ratio is not None
+    }
+    if not ratios:
+        return batch
+    return _PendingBatch(
+        tuple(
+            OrderIntent(
+                order.signal_session,
+                order.session,
+                order.ticker,
+                order.shares * ratios.get(order.ticker, 1.0),
+                order.target_shares * ratios.get(order.ticker, 1.0),
+            )
+            for order in batch.orders
+        ),
+        batch.sizing_nav,
+    )
+
+
+def _apply_corporate_actions(
+    account: PortfolioAccount,
+    actions: Sequence[CorporateAction],
+    *,
+    whole_shares: bool,
+) -> tuple[
+    PortfolioAccount,
+    tuple[CorporateActionApplication, ...],
+    str | None,
+]:
+    cash = account.cash
+    holdings = account.quantities()
+    cost_bases = account.cost_bases()
+    applications: list[CorporateActionApplication] = []
+    for action in actions:
+        shares = holdings.get(action.ticker, 0.0)
+        if shares <= 0:
+            continue
+        if action.kind == "split":
+            ratio = float(action.ratio)  # validated by CorporateAction
+            after = shares * ratio
+            if whole_shares and not math.isclose(after, round(after), abs_tol=1e-9):
+                return account, (), "fractional_split_entitlement_unavailable"
+            basis_after = cost_bases[action.ticker] / ratio
+            holdings[action.ticker] = after
+            cost_bases[action.ticker] = basis_after
+            applications.append(
+                CorporateActionApplication(
+                    action.ex_session,
+                    action.ticker,
+                    action.kind,
+                    after - shares,
+                    0.0,
+                    basis_after,
+                )
+            )
+        else:
+            credit = shares * float(action.cash_per_share)
+            cash += credit
+            applications.append(
+                CorporateActionApplication(
+                    action.ex_session,
+                    action.ticker,
+                    action.kind,
+                    0.0,
+                    credit,
+                    cost_bases[action.ticker],
+                )
+            )
+    return (
+        PortfolioAccount(cash, tuple(holdings.items()), tuple(cost_bases.items())),
+        tuple(applications),
+        None,
+    )
+
+
+def _volume_on_execution_share_basis(
+    value: float,
+    *,
+    ticker: str,
+    observation_session: date,
+    execution_session: date,
+    actions: CorporateActionEvidence,
+) -> float:
+    result = value
+    for action in actions.actions:
+        if (
+            action.kind == "split"
+            and action.ticker == ticker
+            and observation_session < action.ex_session <= execution_session
+        ):
+            result *= float(action.ratio)
+    return result
+
+
 def _twenty_day_adv(
     bars: pd.DataFrame,
     ticker: str,
     execution_session: date,
     *,
     calendar: TradingCalendar,
+    corporate_actions: CorporateActionEvidence,
 ) -> float | None:
     frame = bars.loc[bars["ticker"].eq(ticker) & bars["session"].lt(execution_session)].sort_values(
         "session"
@@ -741,9 +1795,20 @@ def _twenty_day_adv(
         expected_descending.append(candidate)
     if tuple(frame["session"]) != tuple(reversed(expected_descending)):
         return None
-    values = [
-        _optional_number(value, field="volume", nonnegative=True) for value in frame["volume"]
-    ]
+    values = []
+    for session, raw in frame[["session", "volume"]].itertuples(index=False, name=None):
+        value = _optional_number(raw, field="volume", nonnegative=True)
+        values.append(
+            None
+            if value is None
+            else _volume_on_execution_share_basis(
+                value,
+                ticker=ticker,
+                observation_session=session,
+                execution_session=execution_session,
+                actions=corporate_actions,
+            )
+        )
     if any(value is None or value <= 0 for value in values):
         return None
     return float(np.mean(values))
@@ -756,6 +1821,7 @@ def validate_orders(
     scenario: ExecutionScenario,
     *,
     calendar: TradingCalendar | None = None,
+    corporate_actions: CorporateActionEvidence,
 ) -> tuple[tuple[ValidatedOrder, ...], tuple[StrategyRejection, ...]]:
     exchange = calendar or TradingCalendar()
     lookup = _bar_lookup(bars)
@@ -787,7 +1853,13 @@ def validate_orders(
                 )
             )
             continue
-        adv = _twenty_day_adv(bars, order.ticker, order.session, calendar=exchange)
+        adv = _twenty_day_adv(
+            bars,
+            order.ticker,
+            order.session,
+            calendar=exchange,
+            corporate_actions=corporate_actions,
+        )
         if adv is None:
             rejected.append(
                 StrategyRejection(
@@ -859,6 +1931,7 @@ def execute_orders(
 ) -> tuple[PortfolioAccount, tuple[StrategyTrade, ...]]:
     cash = account.cash
     holdings = account.quantities()
+    cost_bases = account.cost_bases()
     trades: list[StrategyTrade] = []
     for order in orders:
         intent = order.intent
@@ -868,14 +1941,20 @@ def execute_orders(
         )
         execution_price = order.reference_price * (1.0 + side * execution_adjustment)
         cash -= intent.shares * order.reference_price + order.total_cost
-        shares_after = holdings.get(intent.ticker, 0.0) + intent.shares
+        shares_before = holdings.get(intent.ticker, 0.0)
+        shares_after = shares_before + intent.shares
         if shares_after < -1e-9:
             raise ValueError("simulation attempted a short position")
         if shares_after <= 1e-12:
             holdings.pop(intent.ticker, None)
+            cost_bases.pop(intent.ticker, None)
             shares_after = 0.0
         else:
             holdings[intent.ticker] = shares_after
+            if intent.shares > 0:
+                previous_cost = shares_before * cost_bases.get(intent.ticker, 0.0)
+                acquisition_cost = intent.shares * order.reference_price + order.total_cost
+                cost_bases[intent.ticker] = (previous_cost + acquisition_cost) / shares_after
         trades.append(
             StrategyTrade(
                 intent.signal_session,
@@ -896,7 +1975,10 @@ def execute_orders(
         )
     if cash < -1e-8:
         raise ValueError("simulation cash became negative")
-    return PortfolioAccount(max(cash, 0.0), tuple(holdings.items())), tuple(trades)
+    return (
+        PortfolioAccount(max(cash, 0.0), tuple(holdings.items()), tuple(cost_bases.items())),
+        tuple(trades),
+    )
 
 
 def mark_to_market_until_next_rebalance(
@@ -948,6 +2030,7 @@ def mark_to_market_until_next_rebalance(
                     total_cost,
                     "unavailable",
                     tuple(reasons),
+                    account.cost_basis_per_share,
                 )
             )
             continue
@@ -972,79 +2055,126 @@ def mark_to_market_until_next_rebalance(
                 slippage,
                 impact,
                 total_cost,
+                "valued",
+                (),
+                account.cost_basis_per_share,
             )
         )
     return tuple(result)
 
 
 def _equal_weight_path(
-    sessions: Sequence[date], bars: pd.DataFrame, membership: Mapping[date, set[str]]
+    sessions: Sequence[date],
+    bars: pd.DataFrame,
+    membership: MembershipEvidence,
+    corporate_actions: CorporateActionEvidence,
 ) -> tuple[BenchmarkPoint, ...]:
     lookup = _bar_lookup(bars)
     level: float | None = None
     result: list[BenchmarkPoint] = []
-    exchange = TradingCalendar()
+    broken = False
     for index, session in enumerate(sessions):
-        members = membership.get(session)
-        if not members:
-            result.append(BenchmarkPoint(session, None))
+        if broken:
+            result.append(
+                BenchmarkPoint(session, None, "unavailable", "benchmark_path_unavailable")
+            )
+            continue
+        if corporate_actions.status != "complete":
+            result.append(
+                BenchmarkPoint(
+                    session,
+                    None,
+                    "unavailable",
+                    "corporate_action_evidence_unavailable",
+                )
+            )
+            broken = True
+            continue
+        formation_session = session if index == 0 else sessions[index - 1]
+        formation = membership.record_on(formation_session)
+        if formation is None:
+            result.append(BenchmarkPoint(session, None, "unavailable", "missing_membership"))
+            broken = True
             continue
         current = {
             ticker: _valid_price(lookup.get((session, ticker)), "close")
-            for ticker in sorted(members)
+            for ticker in formation.members
         }
-        if any(value is None for value in current.values()):
-            result.append(BenchmarkPoint(session, None))
-            continue
-        if index == 0 or level is None:
+        if index == 0:
+            if any(value is None for value in current.values()):
+                result.append(
+                    BenchmarkPoint(session, None, "unavailable", "missing_constituent_close")
+                )
+                broken = True
+                continue
             level = 1.0
-            result.append(BenchmarkPoint(session, level))
+            result.append(BenchmarkPoint(session, level, "valued", None))
             continue
-        previous = exchange.previous_session(session)
         older = {
-            ticker: _valid_price(lookup.get((previous, ticker)), "close")
-            for ticker in sorted(members)
+            ticker: _valid_price(lookup.get((formation_session, ticker)), "close")
+            for ticker in formation.members
         }
-        if any(value is None for value in older.values()):
-            result.append(BenchmarkPoint(session, None))
+        if any(value is None for value in (*current.values(), *older.values())):
+            result.append(BenchmarkPoint(session, None, "unavailable", "missing_constituent_close"))
+            broken = True
             continue
-        daily_returns = [
-            current[ticker] / older[ticker] - 1.0  # type: ignore[operator]
-            for ticker in sorted(members)
-        ]
+        daily_returns = []
+        for ticker in formation.members:
+            shares = 1.0
+            cash = 0.0
+            actions = (
+                action
+                for action in corporate_actions.actions
+                if action.ticker == ticker and formation_session < action.ex_session <= session
+            )
+            for action in actions:
+                if action.kind == "split":
+                    shares *= float(action.ratio)
+                else:
+                    cash += shares * float(action.cash_per_share)
+            terminal_value = shares * float(current[ticker]) + cash
+            daily_returns.append(terminal_value / float(older[ticker]) - 1.0)
+        assert level is not None
         level *= 1.0 + float(np.mean(daily_returns))
-        result.append(BenchmarkPoint(session, level))
+        result.append(BenchmarkPoint(session, level, "valued", None))
     return tuple(result)
 
 
 def align_benchmarks(
     daily: Sequence[DailyPortfolioPoint],
-    benchmarks: Mapping[str, pd.Series],
+    benchmarks: Mapping[str, BenchmarkInput],
     *,
     bars: pd.DataFrame,
-    membership: Mapping[date, set[str]],
+    membership: MembershipEvidence,
+    corporate_actions: CorporateActionEvidence,
 ) -> tuple[tuple[str, tuple[BenchmarkPoint, ...]], ...]:
     sessions = tuple(point.session for point in daily)
     aligned: dict[str, tuple[BenchmarkPoint, ...]] = {
-        "equal_weight_universe": _equal_weight_path(sessions, bars, membership)
+        "equal_weight_universe": _equal_weight_path(sessions, bars, membership, corporate_actions)
     }
     for name in sorted(_REQUIRED_BENCHMARKS):
-        series = benchmarks[name]
-        by_date = {
-            _strict_date(index, field=f"{name} benchmark index"): value
-            for index, value in series.items()
-        }
+        benchmark = benchmarks[name]
+        by_date = {level.session: level.value for level in benchmark.levels_data}
         base: float | None = None
         points: list[BenchmarkPoint] = []
+        broken = False
         for session in sessions:
+            if broken:
+                points.append(
+                    BenchmarkPoint(session, None, "unavailable", "benchmark_path_unavailable")
+                )
+                continue
             raw = by_date.get(session)
             value = _optional_number(raw, field=f"{name} benchmark", positive=True)
             if value is None:
-                points.append(BenchmarkPoint(session, None))
+                points.append(
+                    BenchmarkPoint(session, None, "unavailable", "missing_benchmark_level")
+                )
+                broken = True
                 continue
             if base is None:
                 base = value
-            points.append(BenchmarkPoint(session, value / base))
+            points.append(BenchmarkPoint(session, value / base, "valued", None))
         aligned[name] = tuple(points)
     return tuple(sorted(aligned.items()))
 
@@ -1053,9 +2183,9 @@ def validate_backtest_inputs(
     *,
     strategy: StrategyRecipe,
     factor_scores: pd.DataFrame,
-    bars: pd.DataFrame,
-    membership: Mapping[date, set[str]],
-    benchmarks: Mapping[str, pd.Series],
+    bars: BarEvidence,
+    membership: MembershipEvidence,
+    benchmarks: Mapping[str, BenchmarkInput],
     initial_cash: float,
     calendar: TradingCalendar,
     max_rows: int,
@@ -1067,32 +2197,37 @@ def validate_backtest_inputs(
     _finite_number(initial_cash, field="initial_cash", minimum=1e-12)
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("resource limit must be a positive integer")
+    if not isinstance(bars, BarEvidence):
+        raise ValueError("bars must be authority-verified BarEvidence")
+    if not isinstance(membership, MembershipEvidence):
+        raise ValueError("membership must be authority-verified MembershipEvidence")
+    if not isinstance(benchmarks, Mapping):
+        raise ValueError("benchmarks must be a mapping of BenchmarkInput values")
+    bar_frame = bars.to_frame()
+    membership_map = membership.as_mapping()
     input_rows = (
         len(factor_scores)
-        + len(bars)
-        + sum(len(series) for series in benchmarks.values())
-        + sum(len(members) for members in membership.values())
+        + len(bar_frame)
+        + sum(
+            len(item.levels_data) if isinstance(item, BenchmarkInput) else 0
+            for item in benchmarks.values()
+        )
+        + sum(len(members) for members in membership_map.values())
     )
     if input_rows > max_rows:
         raise ValueError("backtest resource limit exceeded")
     score_required = {"session", "ticker", "available_at"} | {
         factor.factor_version_id for factor in strategy.factors
     }
-    missing_scores = sorted(score_required.difference(factor_scores.columns))
-    if missing_scores:
-        raise ValueError(f"missing factor score columns: {', '.join(missing_scores)}")
-    bar_required = {"session", "ticker", "open", "close", "volume"}
-    missing_bars = sorted(bar_required.difference(bars.columns))
-    if missing_bars:
-        raise ValueError(f"missing raw tradeable bar columns: {', '.join(missing_bars)}")
+    score_columns = _strict_frame_columns(factor_scores, field="factor score frame")
+    if score_columns != score_required:
+        raise ValueError("factor score columns must match the exact strategy schema")
     if factor_scores.duplicated(["session", "ticker"]).any():
         raise ValueError("duplicate factor score rows are invalid")
-    if bars.duplicated(["session", "ticker"]).any():
-        raise ValueError("duplicate bar rows are invalid")
     score_sessions = tuple(
         _strict_date(value, field="factor score session") for value in factor_scores["session"]
     )
-    bar_sessions = tuple(_strict_date(value, field="bar session") for value in bars["session"])
+    bar_sessions = tuple(_strict_date(value, field="bar session") for value in bar_frame["session"])
     if any(not calendar.is_session(session) for session in set((*score_sessions, *bar_sessions))):
         raise ValueError("all observations must use exact XNYS sessions")
     for observed in factor_scores["available_at"]:
@@ -1105,16 +2240,6 @@ def validate_backtest_inputs(
     for factor in strategy.factors:
         for value in factor_scores[factor.factor_version_id]:
             _optional_number(value, field="factor scores")
-    for column in ("open", "close"):
-        for value in bars[column]:
-            _optional_number(value, field=column, positive=True)
-    for value in bars["volume"]:
-        _optional_number(value, field="volume", nonnegative=True)
-    if "vwap" in bars:
-        for value in bars["vwap"]:
-            _optional_number(value, field="vwap", positive=True)
-    if bars["ticker"].map(lambda value: _ticker(value, field="bar ticker")).isna().any():
-        raise AssertionError("unreachable")
     if (
         factor_scores["ticker"]
         .map(lambda value: _ticker(value, field="factor score ticker"))
@@ -1123,45 +2248,17 @@ def validate_backtest_inputs(
     ):
         raise AssertionError("unreachable")
     score_tickers = set(factor_scores["ticker"])
-    bar_tickers = set(bars["ticker"])
+    bar_tickers = set(bar_frame["ticker"])
     if not score_tickers.issubset(bar_tickers):
         raise ValueError("factor scores contain unknown symbols")
-    if not membership:
-        raise ValueError("historical membership is invalid")
-    for session, members in membership.items():
-        _strict_date(session, field="historical membership session")
-        if not calendar.is_session(session) or not isinstance(members, set):
-            raise ValueError("historical membership is invalid")
-        for member in members:
-            _ticker(member, field="historical membership ticker")
+    for members in membership_map.values():
         if not members.issubset(bar_tickers):
             raise ValueError("historical membership contains unknown symbols")
-    required_membership = rebalance_sessions(
-        score_sessions, strategy.rebalance_rule, calendar=calendar
-    )
-    if any(session not in membership for session in required_membership):
-        raise ValueError("historical membership is required for every signal session")
     if set(benchmarks) != _REQUIRED_BENCHMARKS:
         raise ValueError("SPY, QQQ, and formal_strategy benchmarks are required exactly")
-    for name, series in benchmarks.items():
-        if not isinstance(series, pd.Series):
-            raise ValueError(f"{name} benchmark must be a Series")
-        if series.index.has_duplicates:
-            raise ValueError(f"{name} benchmark index contains duplicates")
-        for index, value in series.items():
-            session = _strict_date(index, field=f"{name} benchmark index")
-            if not calendar.is_session(session):
-                raise ValueError(f"{name} benchmark index must use exact XNYS sessions")
-            _optional_number(value, field=f"{name} benchmark", positive=True)
-    price_basis = bars.attrs.get("price_basis", "raw_tradeable")
-    volume_basis = bars.attrs.get("volume_basis", "raw_shares")
-    if price_basis != "raw_tradeable" or volume_basis != "raw_shares":
-        raise ValueError("bar price and volume basis must be raw_tradeable/raw_shares")
-    provider = bars.attrs.get("vwap_provider")
-    if provider is not None and (
-        not isinstance(provider, str) or not provider.strip() or provider != provider.strip()
-    ):
-        raise ValueError("VWAP provider identity is invalid")
+    for name, benchmark in benchmarks.items():
+        if not isinstance(benchmark, BenchmarkInput):
+            raise ValueError(f"{name} benchmark must be a BenchmarkInput")
     if scenario is not None and not isinstance(scenario, ExecutionScenario):
         raise ValueError("scenario must be an ExecutionScenario")
     if simulation_bounds is not None:
@@ -1170,7 +2267,7 @@ def validate_backtest_inputs(
 
 def _resolve_bounds(
     factor_scores: pd.DataFrame,
-    benchmarks: Mapping[str, pd.Series],
+    benchmarks: Mapping[str, BenchmarkInput],
     strategy: StrategyRecipe,
     scenario: ExecutionScenario,
     calendar: TradingCalendar,
@@ -1180,9 +2277,7 @@ def _resolve_bounds(
         return explicit
     signals = rebalance_sessions(factor_scores, strategy.rebalance_rule, calendar=calendar)
     benchmark_sessions = [
-        _strict_date(index, field="benchmark index")
-        for series in benchmarks.values()
-        for index in series.index
+        level.session for benchmark in benchmarks.values() for level in benchmark.levels_data
     ]
     if not benchmark_sessions:
         raise ValueError("benchmark paths cannot be empty")
@@ -1204,35 +2299,60 @@ def _input_checksum(
     *,
     strategy: StrategyRecipe,
     factor_scores: pd.DataFrame,
-    bars: pd.DataFrame,
-    membership: Mapping[date, set[str]],
-    benchmarks: Mapping[str, pd.Series],
+    bars: BarEvidence,
+    membership: MembershipEvidence,
+    benchmarks: Mapping[str, BenchmarkInput],
     scenario: ExecutionScenario,
     initial_cash: float,
     bounds: SimulationBounds,
+    calendar_evidence: CalendarEvidence,
 ) -> str:
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "strategy": strategy.to_json(),
         "scenario": scenario.to_json(),
         "initial_cash": initial_cash,
         "simulation_bounds": bounds.to_json(),
-        "calendar_policy": _CALENDAR_POLICY,
-        "bar_basis": {
-            "price": bars.attrs.get("price_basis", "raw_tradeable"),
-            "volume": bars.attrs.get("volume_basis", "raw_shares"),
-            "vwap_provider": bars.attrs.get("vwap_provider"),
-        },
+        "calendar_evidence": calendar_evidence.to_json(),
         "factor_scores": _frame_manifest(factor_scores),
-        "bars": _frame_manifest(bars),
-        "membership": [
-            (session, sorted(members)) for session, members in sorted(membership.items())
-        ],
-        "benchmarks": {
-            name: _series_manifest(series) for name, series in sorted(benchmarks.items())
-        },
+        "bars": bars.to_json(),
+        "membership": membership.to_json(),
+        "benchmarks": {name: benchmark.to_json() for name, benchmark in sorted(benchmarks.items())},
     }
     return canonical_checksum(payload)
+
+
+def _validate_materialized_availability(
+    calendar_evidence: CalendarEvidence,
+    *,
+    membership: MembershipEvidence,
+    benchmarks: Mapping[str, BenchmarkInput],
+    corporate_actions: CorporateActionEvidence,
+) -> None:
+    closes = {record.session: record.close_at for record in calendar_evidence.sessions}
+    opens = {record.session: record.open_at for record in calendar_evidence.sessions}
+    ordered_sessions = tuple(record.session for record in calendar_evidence.sessions)
+    next_open_by_session = {
+        session: opens[ordered_sessions[index + 1]]
+        for index, session in enumerate(ordered_sessions[:-1])
+    }
+    for record in membership.records:
+        close_at = closes.get(record.session)
+        if close_at is not None and record.available_at > close_at:
+            raise ValueError("membership availability disagrees with calendar evidence")
+    for benchmark in benchmarks.values():
+        for level in benchmark.levels_data:
+            close_at = closes.get(level.session)
+            next_open = next_open_by_session.get(level.session)
+            if close_at is not None and (
+                next_open is None or not close_at <= level.available_at < next_open
+            ):
+                raise ValueError("benchmark availability disagrees with calendar evidence")
+    for action in corporate_actions.actions:
+        prior = [session for session in closes if session < action.ex_session]
+        close_at = closes[max(prior)] if prior else None
+        if close_at is not None and action.available_at > close_at:
+            raise ValueError("corporate action availability disagrees with calendar evidence")
 
 
 class PortfolioBacktester:
@@ -1252,9 +2372,9 @@ class PortfolioBacktester:
         *,
         strategy: StrategyRecipe,
         factor_scores: pd.DataFrame,
-        bars: pd.DataFrame,
-        membership: Mapping[date, set[str]],
-        benchmarks: Mapping[str, pd.Series],
+        bars: BarEvidence,
+        membership: MembershipEvidence,
+        benchmarks: Mapping[str, BenchmarkInput],
         scenario: ExecutionScenario,
         initial_cash: float,
         simulation_bounds: SimulationBounds | None = None,
@@ -1280,6 +2400,35 @@ class PortfolioBacktester:
             simulation_bounds,
         )
         axis = _sessions_in_bounds(bounds, self._calendar)
+        ordered_bars = bars.to_frame().sort_values(["session", "ticker"], kind="stable")
+        benchmark_sessions = tuple(
+            level.session for benchmark in benchmarks.values() for level in benchmark.levels_data
+        )
+        membership_sessions = tuple(record.session for record in membership.records)
+        calendar_end = max(
+            bounds.end_session,
+            max(ordered_bars["session"]),
+            max(factor_scores["session"]),
+            max(benchmark_sessions),
+            max(membership_sessions),
+        )
+        calendar_bounds = SimulationBounds(
+            min(
+                bounds.start_session,
+                min(ordered_bars["session"]),
+                min(factor_scores["session"]),
+                min(benchmark_sessions),
+                min(membership_sessions),
+            ),
+            self._calendar.next_session(calendar_end),
+        )
+        calendar_evidence = CalendarEvidence.from_calendar(self._calendar, calendar_bounds)
+        _validate_materialized_availability(
+            calendar_evidence,
+            membership=membership,
+            benchmarks=benchmarks,
+            corporate_actions=bars.corporate_actions,
+        )
         input_checksum = _input_checksum(
             strategy=strategy,
             factor_scores=factor_scores,
@@ -1289,10 +2438,10 @@ class PortfolioBacktester:
             scenario=scenario,
             initial_cash=float(initial_cash),
             bounds=bounds,
+            calendar_evidence=calendar_evidence,
         )
         ordered_scores = factor_scores.sort_values(["session", "ticker"], kind="stable").copy()
-        ordered_bars = bars.sort_values(["session", "ticker"], kind="stable").copy()
-        ordered_bars.attrs.update(bars.attrs)
+        membership_map = membership.as_mapping()
         signals = tuple(
             signal
             for signal in rebalance_sessions(
@@ -1302,23 +2451,42 @@ class PortfolioBacktester:
             <= execution_session_for(signal, scenario.execution, calendar=self._calendar)
             <= bounds.end_session
         )
-        if scenario.execution == "next_vwap" and (
-            "vwap" not in ordered_bars
-            or not isinstance(ordered_bars.attrs.get("vwap_provider"), str)
+        unavailable_reason: str | None = None
+        if bars.corporate_actions.status != "complete":
+            unavailable_reason = "corporate_action_evidence_unavailable"
+        elif scenario.whole_shares and any(
+            action.kind == "split"
+            and action.ratio is not None
+            and not float(action.ratio).is_integer()
+            for action in bars.corporate_actions.actions
         ):
-            rejections = tuple(
-                StrategyRejection(
-                    signal,
-                    execution_session_for(signal, scenario.execution, calendar=self._calendar),
-                    "*",
-                    "provider_vwap_unavailable",
-                    0.0,
+            unavailable_reason = "fractional_split_entitlement_unavailable"
+        elif scenario.execution == "next_vwap" and not bars.has_vwap:
+            unavailable_reason = "provider_vwap_unavailable"
+        if unavailable_reason is not None:
+            rejections = (
+                tuple(
+                    StrategyRejection(
+                        signal,
+                        execution_session_for(signal, scenario.execution, calendar=self._calendar),
+                        "*",
+                        "provider_vwap_unavailable",
+                        0.0,
+                    )
+                    for signal in signals
                 )
-                for signal in signals
+                if unavailable_reason == "provider_vwap_unavailable"
+                else ()
             )
             account = PortfolioAccount.create(initial_cash)
             daily = mark_to_market_until_next_rebalance(account, ordered_bars, axis)
-            aligned = align_benchmarks(daily, benchmarks, bars=ordered_bars, membership=membership)
+            aligned = align_benchmarks(
+                daily,
+                benchmarks,
+                bars=ordered_bars,
+                membership=membership,
+                corporate_actions=bars.corporate_actions,
+            )
             return StrategyBacktestResult.create(
                 strategy=strategy,
                 scenario=scenario,
@@ -1328,7 +2496,7 @@ class PortfolioBacktester:
                 benchmarks=aligned,
                 input_checksum=input_checksum,
                 status="unavailable",
-                reason_code="provider_vwap_unavailable",
+                reason_code=unavailable_reason,
             )
 
         account = PortfolioAccount.create(initial_cash)
@@ -1336,6 +2504,7 @@ class PortfolioBacktester:
         trades: list[StrategyTrade] = []
         rejections: list[StrategyRejection] = []
         daily: list[DailyPortfolioPoint] = []
+        corporate_action_applications: list[CorporateActionApplication] = []
         signal_set = set(signals)
         first_event = min((*signals, bounds.start_session))
         event_axis = _sessions_in_bounds(
@@ -1344,14 +2513,23 @@ class PortfolioBacktester:
         for session in event_axis:
             session_trades: tuple[StrategyTrade, ...] = ()
             turnover_denominator: dict[date, float] = {}
+            actions = _actions_on(bars.corporate_actions, session)
+            account, applications, action_error = _apply_corporate_actions(
+                account, actions, whole_shares=scenario.whole_shares
+            )
+            if action_error is not None:
+                raise AssertionError("fractional split must be rejected before simulation")
+            corporate_action_applications.extend(applications)
             batch = pending.pop(session, None)
             if batch is not None:
+                batch = _adjust_pending_for_splits(batch, actions)
                 accepted, rejected = validate_orders(
                     batch.orders,
                     ordered_bars,
                     account,
                     scenario,
                     calendar=self._calendar,
+                    corporate_actions=bars.corporate_actions,
                 )
                 rejections.extend(rejected)
                 if accepted:
@@ -1375,11 +2553,12 @@ class PortfolioBacktester:
             )
             targets, score_rejections = _score_plan(
                 ordered_scores,
-                membership,
+                membership_map,
                 session,
                 strategy,
                 execution_session=execution_session,
                 calendar=self._calendar,
+                calendar_evidence=calendar_evidence,
             )
             rejections.extend(score_rejections)
             if not targets:
@@ -1406,7 +2585,13 @@ class PortfolioBacktester:
                 for ticker, shares in account.holdings
             )
             pending[execution_session] = _PendingBatch(orders, sizing_nav)
-        aligned = align_benchmarks(daily, benchmarks, bars=ordered_bars, membership=membership)
+        aligned = align_benchmarks(
+            daily,
+            benchmarks,
+            bars=ordered_bars,
+            membership=membership,
+            corporate_actions=bars.corporate_actions,
+        )
         return StrategyBacktestResult.create(
             strategy=strategy,
             scenario=scenario,
@@ -1425,4 +2610,5 @@ class PortfolioBacktester:
             ),
             benchmarks=aligned,
             input_checksum=input_checksum,
+            corporate_actions=tuple(corporate_action_applications),
         )

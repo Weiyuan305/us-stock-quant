@@ -10,12 +10,108 @@ import pytest
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
 from us_stock_quant.domain.strategy_backtest import (
+    BarEvidence,
+    BenchmarkInput,
+    CorporateActionEvidence,
     ExecutionScenario,
+    MembershipEvidence,
     PortfolioBacktester,
     SimulationBounds,
     execution_session_for,
     rebalance_sessions,
 )
+
+
+def _session_close(session: date) -> datetime:
+    value = TradingCalendar()._calendar.session_close(pd.Timestamp(session))  # noqa: SLF001
+    return value.to_pydatetime().astimezone(UTC)
+
+
+def _trust(_manifest: object) -> bool:
+    return True
+
+
+def _bar_evidence(frame: pd.DataFrame) -> BarEvidence:
+    normalized = frame.copy(deep=True)
+    if "high" not in normalized:
+        try:
+            normalized["high"] = normalized[["open", "close"]].max(axis=1)
+        except TypeError:
+            normalized["high"] = normalized["close"]
+    if "low" not in normalized:
+        try:
+            normalized["low"] = normalized[["open", "close"]].min(axis=1)
+        except TypeError:
+            normalized["low"] = normalized["close"]
+    if "adjusted_close" not in normalized:
+        normalized["adjusted_close"] = normalized["close"]
+    if "vwap" in normalized:
+        normalized["vwap_provider"] = "polygon-sip-vwap"
+        normalized["vwap_available_at"] = normalized["session"].map(_session_close)
+    symbols = tuple(sorted(normalized["ticker"].unique()))
+    actions = CorporateActionEvidence.complete(
+        source="test-corporate-action-repository",
+        source_checksum="c" * 64,
+        symbols=symbols,
+        start_session=min(normalized["session"]),
+        end_session=max(normalized["session"]),
+        actions=(),
+        verify=_trust,
+    )
+    return BarEvidence.from_snapshot(
+        normalized,
+        provider="northstar-live-cascade",
+        snapshot_id="test-snapshot",
+        snapshot_checksum="b" * 64,
+        corporate_actions=actions,
+        verify=_trust,
+    )
+
+
+def _membership_evidence(membership: dict[date, set[str]]) -> MembershipEvidence:
+    return MembershipEvidence.from_snapshot(
+        membership,
+        available_at={session: _session_close(session) for session in membership},
+        source="test-membership-repository",
+        source_checksum="d" * 64,
+        verify=_trust,
+    )
+
+
+def _benchmark_evidence(
+    benchmarks: dict[str, pd.Series],
+) -> dict[str, BenchmarkInput]:
+    return {
+        name: BenchmarkInput.levels(
+            series,
+            available_at={session: _session_close(session) for session in series.index},
+            source=f"test-{name.lower()}-repository",
+            source_checksum=("e" if name == "SPY" else "f" if name == "QQQ" else "a") * 64,
+            price_basis=("strategy_nav" if name == "formal_strategy" else "adjusted_close"),
+            verify=_trust,
+        )
+        for name, series in benchmarks.items()
+    }
+
+
+def _backtest(*, max_rows: int = 2_000_000, **kwargs):  # type: ignore[no-untyped-def]
+    bars = kwargs.pop("bars")
+    membership = kwargs.pop("membership")
+    benchmarks = kwargs.pop("benchmarks")
+    return PortfolioBacktester(max_rows=max_rows).run(
+        bars=bars if isinstance(bars, BarEvidence) else _bar_evidence(bars),
+        membership=(
+            membership
+            if isinstance(membership, MembershipEvidence)
+            else _membership_evidence(membership)
+        ),
+        benchmarks=(
+            benchmarks
+            if all(isinstance(item, BenchmarkInput) for item in benchmarks.values())
+            else _benchmark_evidence(benchmarks)
+        ),
+        **kwargs,
+    )
 
 
 def _strategy(*, rule: str = "weekly", target_size: int = 5) -> StrategyRecipe:
@@ -43,15 +139,13 @@ def _fixture(
     for session_index, session in enumerate(sessions):
         for ticker_index, ticker in enumerate(tickers):
             price = 90.0 + ticker_index * 5 + session_index * 0.1
+            if missing_open and session == date(2026, 7, 6) and ticker == "A":
+                continue
             rows.append(
                 {
                     "session": session,
                     "ticker": ticker,
-                    "open": (
-                        np.nan
-                        if missing_open and session == date(2026, 7, 6) and ticker == "A"
-                        else price
-                    ),
+                    "open": price,
                     "close": price + 0.5,
                     "volume": 1.0 if thin else 1_000_000.0,
                 }
@@ -91,7 +185,7 @@ def _run(
     missing_open: bool = False,
 ):
     scores, bars, membership, benchmarks = _fixture(thin=thin, missing_open=missing_open)
-    return PortfolioBacktester().run(
+    return _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -124,7 +218,7 @@ def test_execution_uses_exact_next_xnys_session_across_holiday() -> None:
 
 def test_vwap_and_delayed_open_use_exact_prices_and_sessions() -> None:
     scores, bars, membership, benchmarks = _fixture(with_vwap=True)
-    vwap = PortfolioBacktester().run(
+    vwap = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -184,7 +278,7 @@ def test_adv_requires_the_exact_previous_twenty_xnys_sessions() -> None:
         drop=True
     )
 
-    result = PortfolioBacktester().run(
+    result = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -223,7 +317,7 @@ def test_insufficient_cash_rejects_batch_without_partial_execution() -> None:
 def test_historical_membership_is_exact_and_future_scores_are_not_read() -> None:
     scores, bars, membership, benchmarks = _fixture()
     membership[date(2026, 7, 2)] = {"A", "B", "C", "D", "E"}
-    base = PortfolioBacktester().run(
+    base = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -237,7 +331,7 @@ def test_historical_membership_is_exact_and_future_scores_are_not_read() -> None
     future_rows["session"] = date(2026, 7, 7)
     future_rows["available_at"] = datetime(2026, 7, 7, 20, tzinfo=UTC)
     future_rows["quality"] *= -1000
-    changed = PortfolioBacktester().run(
+    changed = _backtest(
         strategy=_strategy(),
         factor_scores=pd.concat([future, future_rows], ignore_index=True),
         bars=bars,
@@ -264,9 +358,9 @@ def test_benchmarks_are_exactly_aligned_and_missing_stays_null() -> None:
     assert all(item.value is not None for item in qqq)
 
 
-def test_adjusted_fields_cannot_change_raw_tradeable_execution_or_marks() -> None:
+def test_unallowlisted_adjusted_fields_cannot_enter_tradeable_bar_evidence() -> None:
     scores, bars, membership, benchmarks = _fixture()
-    baseline = PortfolioBacktester().run(
+    baseline = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -278,17 +372,17 @@ def test_adjusted_fields_cannot_change_raw_tradeable_execution_or_marks() -> Non
     bars["adjusted_open"] = bars["open"] * 100
     bars["adjusted_close"] = bars["close"] / 100
     bars["adjusted_volume"] = bars["volume"] / 2
-    adjusted_noise = PortfolioBacktester().run(
-        strategy=_strategy(),
-        factor_scores=scores,
-        bars=bars,
-        membership=membership,
-        benchmarks=benchmarks,
-        scenario=ExecutionScenario.next_open(cost_bps=15),
-        initial_cash=100_000,
-    )
-    assert adjusted_noise.trades == baseline.trades
-    assert adjusted_noise.daily == baseline.daily
+    assert baseline.trades
+    with pytest.raises(ValueError, match="bar evidence columns"):
+        _backtest(
+            strategy=_strategy(),
+            factor_scores=scores,
+            bars=bars,
+            membership=membership,
+            benchmarks=benchmarks,
+            scenario=ExecutionScenario.next_open(cost_bps=15),
+            initial_cash=100_000,
+        )
 
 
 def test_repeated_inputs_have_identical_content_checksum() -> None:
@@ -299,7 +393,7 @@ def test_strict_input_validation_rejects_duplicates_naive_time_and_unknown_symbo
     scores, bars, membership, benchmarks = _fixture()
     duplicate = pd.concat([scores, scores.iloc[[0]]], ignore_index=True)
     with pytest.raises(ValueError, match="duplicate"):
-        PortfolioBacktester().run(
+        _backtest(
             strategy=_strategy(),
             factor_scores=duplicate,
             bars=bars,
@@ -311,7 +405,7 @@ def test_strict_input_validation_rejects_duplicates_naive_time_and_unknown_symbo
     scores["available_at"] = scores["available_at"].astype(object)
     scores.loc[0, "available_at"] = datetime(2026, 7, 2, 20)
     with pytest.raises(ValueError, match="timezone"):
-        PortfolioBacktester().run(
+        _backtest(
             strategy=_strategy(),
             factor_scores=scores,
             bars=bars,
@@ -325,7 +419,8 @@ def test_strict_input_validation_rejects_duplicates_naive_time_and_unknown_symbo
 def test_resource_bounds_fail_closed() -> None:
     scores, bars, membership, benchmarks = _fixture()
     with pytest.raises(ValueError, match="resource"):
-        PortfolioBacktester(max_rows=1).run(
+        _backtest(
+            max_rows=1,
             strategy=_strategy(),
             factor_scores=scores,
             bars=bars,
@@ -347,7 +442,7 @@ def test_order_quantity_is_fixed_from_signal_close_not_future_open_or_vwap() -> 
     high_fill.attrs.update(bars.attrs)
 
     def run(frame: pd.DataFrame):
-        return PortfolioBacktester().run(
+        return _backtest(
             strategy=_strategy(),
             factor_scores=scores,
             bars=frame,
@@ -371,7 +466,7 @@ def test_order_quantity_is_fixed_from_signal_close_not_future_open_or_vwap() -> 
 def test_future_gap_and_cost_cash_shortfall_rejects_fixed_batch() -> None:
     scores, bars, membership, benchmarks = _fixture()
     bars.loc[bars["session"].eq(date(2026, 7, 6)), "open"] *= 2
-    result = PortfolioBacktester().run(
+    result = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -398,7 +493,7 @@ def test_explicit_bounds_keep_missing_whole_xnys_session_as_unavailable_point() 
         extended = series.copy()
         extended.loc[date(2026, 7, 8)] = float(series.iloc[-1]) + 1.0
         benchmarks[name] = extended.sort_index()
-    result = PortfolioBacktester().run(
+    result = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -428,8 +523,10 @@ def test_explicit_bounds_keep_missing_whole_xnys_session_as_unavailable_point() 
 
 def test_equal_weight_benchmark_never_forward_fills_membership_or_renormalizes_survivors() -> None:
     scores, bars, membership, benchmarks = _fixture()
-    bars.loc[bars["session"].eq(date(2026, 7, 7)) & bars["ticker"].eq("E"), "close"] = np.nan
-    missing_constituent = PortfolioBacktester().run(
+    bars = bars.loc[~(bars["session"].eq(date(2026, 7, 7)) & bars["ticker"].eq("E"))].reset_index(
+        drop=True
+    )
+    missing_constituent = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -443,8 +540,8 @@ def test_equal_weight_benchmark_never_forward_fills_membership_or_renormalizes_s
 
     complete_bars = _fixture()[1]
     without_membership = dict(membership)
-    without_membership.pop(date(2026, 7, 7))
-    missing_membership = PortfolioBacktester().run(
+    without_membership.pop(date(2026, 7, 6))
+    missing_membership = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=complete_bars,
@@ -454,17 +551,20 @@ def test_equal_weight_benchmark_never_forward_fills_membership_or_renormalizes_s
         initial_cash=100_000,
         simulation_bounds=SimulationBounds(date(2026, 7, 6), date(2026, 7, 7)),
     )
-    assert dict(missing_membership.benchmarks)["equal_weight_universe"][1].value is None
+    equal = dict(missing_membership.benchmarks)["equal_weight_universe"]
+    assert equal[0].reason == "missing_membership"
+    assert equal[1].value is None
+    assert equal[1].reason == "benchmark_path_unavailable"
 
 
-def test_checksum_binds_full_unselected_input_content_and_input_identity() -> None:
+def test_unallowlisted_factor_score_columns_are_rejected() -> None:
     scores, bars, membership, benchmarks = _fixture()
     scores["unused_audit_column"] = 1.0
 
-    def run(frame: pd.DataFrame):
-        return PortfolioBacktester().run(
+    with pytest.raises(ValueError, match="exact strategy schema"):
+        _backtest(
             strategy=_strategy(),
-            factor_scores=frame,
+            factor_scores=scores,
             bars=bars,
             membership=membership,
             benchmarks=benchmarks,
@@ -473,20 +573,11 @@ def test_checksum_binds_full_unselected_input_content_and_input_identity() -> No
             simulation_bounds=SimulationBounds(date(2026, 7, 6), date(2026, 7, 7)),
         )
 
-    first = run(scores)
-    changed = scores.copy()
-    changed.loc[changed["ticker"].eq("E"), "unused_audit_column"] = 2.0
-    second = run(changed)
-    assert first.trades == second.trades
-    assert first.daily == second.daily
-    assert first.input_checksum != second.input_checksum
-    assert first.checksum != second.checksum
-
 
 def test_task4_raw_tradeable_open_close_volume_schema_runs_next_open() -> None:
     scores, bars, membership, benchmarks = _fixture()
     assert set(bars) == {"session", "ticker", "open", "close", "volume"}
-    result = PortfolioBacktester().run(
+    result = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -515,7 +606,7 @@ def test_after_close_availability_and_null_scores_are_localized_exclusions() -> 
     after_close.loc[after_close["ticker"].eq("A"), "available_at"] = datetime(
         2026, 7, 2, 20, 0, 1, tzinfo=UTC
     )
-    after = PortfolioBacktester().run(
+    after = _backtest(
         strategy=_strategy(),
         factor_scores=after_close,
         bars=bars,
@@ -533,7 +624,7 @@ def test_after_close_availability_and_null_scores_are_localized_exclusions() -> 
 
     missing = scores.copy()
     missing.loc[missing["ticker"].eq("A"), "quality"] = np.nan
-    localized = PortfolioBacktester().run(
+    localized = _backtest(
         strategy=_strategy(),
         factor_scores=missing,
         bars=bars,
@@ -553,7 +644,7 @@ def test_after_close_availability_and_null_scores_are_localized_exclusions() -> 
 def test_benchmark_levels_are_positive_strict_normalized_and_missing_stays_null() -> None:
     scores, bars, membership, benchmarks = _fixture()
     benchmarks["QQQ"].loc[date(2026, 7, 7)] = np.nan
-    result = PortfolioBacktester().run(
+    result = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -566,12 +657,14 @@ def test_benchmark_levels_are_positive_strict_normalized_and_missing_stays_null(
     qqq = dict(result.benchmarks)["QQQ"]
     assert qqq[0].value == pytest.approx(1.0)
     assert qqq[1].value is None
+    assert qqq[1].status == "unavailable"
+    assert qqq[1].reason == "missing_benchmark_level"
     assert dict(result.benchmarks)["SPY"][0].value == pytest.approx(1.0)
 
     invalid = {name: series.copy() for name, series in benchmarks.items()}
     invalid["SPY"].loc[date(2026, 7, 6)] = -1.0
     with pytest.raises(ValueError, match="positive"):
-        PortfolioBacktester().run(
+        _backtest(
             strategy=_strategy(),
             factor_scores=scores,
             bars=bars,
@@ -639,7 +732,7 @@ def test_matching_target_has_zero_turnover_cost_and_daily_audit() -> None:
         name: pd.Series(100.0, index=pd.Index(sessions, name="session"))
         for name in ("SPY", "QQQ", "formal_strategy")
     }
-    result = PortfolioBacktester().run(
+    result = _backtest(
         strategy=_strategy(),
         factor_scores=scores,
         bars=bars,
@@ -683,7 +776,7 @@ def test_strict_dtypes_reject_numeric_strings_booleans_and_nonaware_offsets(kind
         scores["available_at"] = scores["available_at"].astype(object)
         scores.loc[0, "available_at"] = datetime(2026, 7, 2, 20, tzinfo=_NoOffsetTimezone())
     with pytest.raises(ValueError):
-        PortfolioBacktester().run(
+        _backtest(
             strategy=_strategy(),
             factor_scores=scores,
             bars=bars,

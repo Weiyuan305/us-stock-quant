@@ -735,13 +735,21 @@ class PointInTimePanelBuilder:
                 raise ValueError("context input byte-size checksum mismatch")
             if str(relative).startswith("ohlcv/") and str(relative).endswith(".csv"):
                 frame = pd.read_csv(path)
-                required = {"date", "open", "high", "low", "close", "volume"}
-                if not required <= set(frame):
+                required = {
+                    "date",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "adjusted_close",
+                    "volume",
+                }
+                if set(frame) != required:
                     raise ValueError("context OHLCV schema is invalid")
                 if len(frame) != record["rows"]:
                     raise ValueError("context OHLCV row count mismatch")
                 ticker = Path(str(relative)).stem.upper()
-                frame = frame.rename(columns={"date": "session", "close": "adjusted_close"})
+                frame = frame.rename(columns={"date": "session"})
                 frame["ticker"] = ticker
                 frames.append(frame)
                 inputs[f"context:{relative}"] = {
@@ -786,8 +794,11 @@ class PointInTimePanelBuilder:
         prices["ticker"] = prices["ticker"].astype(str).str.upper()
         if prices.duplicated(["session", "ticker"]).any():
             raise ValueError("duplicate session/ticker keys")
-        _validate_finite(prices, ("open", "high", "low", "adjusted_close", "volume"))
-        if (prices[["open", "high", "low", "adjusted_close"]] <= 0).any().any():
+        _validate_finite(
+            prices,
+            ("open", "high", "low", "close", "adjusted_close", "volume"),
+        )
+        if (prices[["open", "high", "low", "close", "adjusted_close"]] <= 0).any().any():
             raise ValueError("price identity inputs must be positive")
         benchmark["session"] = pd.to_datetime(benchmark["date"], errors="raise").dt.date
         if benchmark.duplicated("session").any():
@@ -803,6 +814,14 @@ class PointInTimePanelBuilder:
         if (
             not isinstance(market_data, dict)
             or market_data.get("calendar") != "XNYS"
+            or market_data.get("price_basis") != "raw_tradeable"
+            or market_data.get("volume_basis") != "raw_shares"
+            or market_data.get("adjusted_close_basis") != "split_and_dividend_adjusted"
+            or market_data.get("corporate_action_evidence")
+            != {
+                "status": "unavailable",
+                "reason": "source_does_not_publish_point_in_time_actions",
+            }
             or not isinstance(expected_values, list)
             or not expected_values
             or not all(type(value) is str for value in expected_values)
@@ -832,6 +851,7 @@ class PointInTimePanelBuilder:
             "open": "finite-positive",
             "high": "finite-positive",
             "low": "finite-positive",
+            "close": "finite-positive-raw-tradeable",
             "adjusted_close": "finite-positive",
             "volume": "finite-nonnegative",
         }
