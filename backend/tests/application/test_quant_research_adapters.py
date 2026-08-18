@@ -470,6 +470,247 @@ def test_context_discard_journal_replays_every_crash_boundary(
         database.engine.dispose()
 
 
+def _leave_context_discard_after_canonical_replace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run_id: str,
+) -> tuple[Database, Path, Path, Path, Path]:
+    database, exporter, artifact = _owned_context_publication(tmp_path, run_id=run_id)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, run_id)
+        assert run is not None
+        run.state = "cancelled"
+        run.current_node = "cancelled"
+        run.execution_owner_id = None
+
+    journal = exporter._discard_journal_path(run_id, artifact.id)
+    journal_root = journal.parent
+    temporary = journal_root / f".{journal.name}.creating"
+    authority = tmp_path / "quant" / "authorities" / run_id / "context"
+    agent = tmp_path / "quant" / "runs" / run_id / "context"
+    original_fsync_directory = AutoQuantHarness._fsync_directory
+
+    class InjectedCrash(RuntimeError):
+        pass
+
+    def crash_before_canonical_parent_fsync(path: Path) -> None:
+        if path == journal_root and journal.exists() and not temporary.exists():
+            raise InjectedCrash("crash after canonical journal replace")
+        original_fsync_directory(path)
+
+    with monkeypatch.context() as crash_patch:
+        crash_patch.setattr(
+            AutoQuantHarness,
+            "_fsync_directory",
+            staticmethod(crash_before_canonical_parent_fsync),
+        )
+        with pytest.raises(InjectedCrash, match="canonical journal replace"):
+            exporter.discard(artifact)
+
+    assert journal.is_file()
+    assert not temporary.exists()
+    assert authority.is_dir()
+    assert agent.is_dir()
+    return database, journal, journal_root, authority, agent
+
+
+def test_context_discard_replay_fsyncs_canonical_journal_root_before_first_tree_move(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from us_stock_quant.application import quant_research_adapters as adapters
+
+    database, journal, journal_root, authority, agent = (
+        _leave_context_discard_after_canonical_replace(
+            tmp_path,
+            monkeypatch,
+            run_id="quant-run-discard-startup-barrier",
+        )
+    )
+    original_fsync_directory = AutoQuantHarness._fsync_directory
+    original_open = adapters.os.open
+    original_fsync = adapters.os.fsync
+    original_replace = adapters.os.replace
+    events: list[str] = []
+    journal_root_descriptors: set[int] = set()
+    journal_root_open_flags: list[int] = []
+
+    def record_directory_fsync(path: Path) -> None:
+        if path == journal_root:
+            events.append("journal_root_fsync")
+        original_fsync_directory(path)
+
+    def record_tree_move(source: object, destination: object) -> None:
+        source_path = Path(source)  # type: ignore[arg-type]
+        if source_path in {authority, agent}:
+            events.append("tree_move")
+        original_replace(source, destination)
+
+    def record_open(
+        path: object,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        descriptor = original_open(path, flags, mode, dir_fd=dir_fd)  # type: ignore[arg-type]
+        if dir_fd is None and Path(path) == journal_root:  # type: ignore[arg-type]
+            journal_root_descriptors.add(descriptor)
+            journal_root_open_flags.append(flags)
+        return descriptor
+
+    def record_fsync(descriptor: int) -> None:
+        if descriptor in journal_root_descriptors:
+            events.append("journal_root_fd_fsync")
+        original_fsync(descriptor)
+
+    try:
+        with monkeypatch.context() as replay_patch:
+            replay_patch.setattr(
+                AutoQuantHarness,
+                "_fsync_directory",
+                staticmethod(record_directory_fsync),
+            )
+            replay_patch.setattr(adapters.os, "open", record_open)
+            replay_patch.setattr(adapters.os, "fsync", record_fsync)
+            replay_patch.setattr(adapters.os, "replace", record_tree_move)
+            NorthstarResearchContextExporter(
+                tmp_path / "quant",
+                data=Data(),  # type: ignore[arg-type]
+                research=Research(),  # type: ignore[arg-type]
+                screenings=Screenings(),  # type: ignore[arg-type]
+                portfolios=Portfolios(),  # type: ignore[arg-type]
+                database=database,
+            )
+
+        assert "tree_move" in events
+        assert events.index("journal_root_fsync") < events.index("tree_move")
+        assert events.index("journal_root_fd_fsync") < events.index("tree_move")
+        assert journal_root_open_flags
+        assert all(flags & getattr(os, "O_DIRECTORY", 0) for flags in journal_root_open_flags)
+        assert all(flags & getattr(os, "O_NOFOLLOW", 0) for flags in journal_root_open_flags)
+        assert not journal.exists()
+    finally:
+        database.engine.dispose()
+
+
+def test_context_discard_replay_survives_canonical_replace_then_tree_move_crashes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from us_stock_quant.application import quant_research_adapters as adapters
+
+    run_id = "quant-run-discard-double-crash"
+    database, journal, journal_root, authority, agent = (
+        _leave_context_discard_after_canonical_replace(
+            tmp_path,
+            monkeypatch,
+            run_id=run_id,
+        )
+    )
+    authority_tombstone = (
+        tmp_path / "quant" / json.loads(journal.read_text())["authority_tombstone_relative"]
+    )
+    original_fsync_directory = AutoQuantHarness._fsync_directory
+    original_replace = adapters.os.replace
+    events: list[str] = []
+
+    class InjectedCrash(RuntimeError):
+        pass
+
+    def record_directory_fsync(path: Path) -> None:
+        if path == journal_root:
+            events.append("journal_root_fsync")
+        original_fsync_directory(path)
+
+    def crash_after_first_tree_move(source: object, destination: object) -> None:
+        source_path = Path(source)  # type: ignore[arg-type]
+        original_replace(source, destination)
+        if source_path == authority:
+            events.append("authority_move")
+            raise InjectedCrash("crash after first tree move")
+
+    try:
+        with monkeypatch.context() as replay_patch:
+            replay_patch.setattr(
+                AutoQuantHarness,
+                "_fsync_directory",
+                staticmethod(record_directory_fsync),
+            )
+            replay_patch.setattr(adapters.os, "replace", crash_after_first_tree_move)
+            with pytest.raises(InjectedCrash, match="first tree move"):
+                NorthstarResearchContextExporter(
+                    tmp_path / "quant",
+                    data=Data(),  # type: ignore[arg-type]
+                    research=Research(),  # type: ignore[arg-type]
+                    screenings=Screenings(),  # type: ignore[arg-type]
+                    portfolios=Portfolios(),  # type: ignore[arg-type]
+                    database=database,
+                )
+
+        assert events.index("journal_root_fsync") < events.index("authority_move")
+        assert journal.is_file()
+        assert not authority.exists()
+        assert agent.is_dir()
+        assert authority_tombstone.is_dir()
+
+        NorthstarResearchContextExporter(
+            tmp_path / "quant",
+            data=Data(),  # type: ignore[arg-type]
+            research=Research(),  # type: ignore[arg-type]
+            screenings=Screenings(),  # type: ignore[arg-type]
+            portfolios=Portfolios(),  # type: ignore[arg-type]
+            database=database,
+        )
+
+        assert not journal.exists()
+        assert not authority.exists()
+        assert not agent.exists()
+        assert not list((tmp_path / "quant").rglob(".context.discard-*"))
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize("duplicate_expected", [False, True])
+def test_context_discard_replay_rejects_valid_journal_under_wrong_name_before_tree_move(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    duplicate_expected: bool,
+) -> None:
+    database, journal, journal_root, authority, agent = (
+        _leave_context_discard_after_canonical_replace(
+            tmp_path,
+            monkeypatch,
+            run_id=f"quant-run-discard-wrong-name-{duplicate_expected}",
+        )
+    )
+    wrong_name = journal_root / "wrong-name.json"
+    if duplicate_expected:
+        wrong_name.write_bytes(journal.read_bytes())
+    else:
+        journal.replace(wrong_name)
+
+    try:
+        with pytest.raises(RuntimeError, match="journal"):
+            NorthstarResearchContextExporter(
+                tmp_path / "quant",
+                data=Data(),  # type: ignore[arg-type]
+                research=Research(),  # type: ignore[arg-type]
+                screenings=Screenings(),  # type: ignore[arg-type]
+                portfolios=Portfolios(),  # type: ignore[arg-type]
+                database=database,
+            )
+
+        assert authority.is_dir()
+        assert agent.is_dir()
+        assert wrong_name.is_file()
+        assert journal.is_file() is duplicate_expected
+        assert not list((tmp_path / "quant").rglob(".context.discard-*"))
+    finally:
+        database.engine.dispose()
+
+
 @pytest.mark.parametrize(
     "crash_point",
     [

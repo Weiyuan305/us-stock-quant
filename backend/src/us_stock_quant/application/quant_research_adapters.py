@@ -1318,6 +1318,8 @@ class NorthstarResearchContextExporter:
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
             raise RuntimeError("research context discard journal is invalid") from None
         validated = self._validate_discard_journal(value)
+        if path != self._discard_journal_path(validated["run_id"], validated["context_id"]):
+            raise RuntimeError("research context discard journal path is invalid")
         if raw != (_canonical_json(validated) + "\n").encode():
             raise RuntimeError("research context discard journal is not canonical")
         return validated
@@ -1681,8 +1683,10 @@ class NorthstarResearchContextExporter:
             if creating_journal:
                 self._discard_journal_target_for_temporary(root, member)
         self._recover_discard_journal_temporaries(root)
-        for path in sorted(root.glob("*.json")):
-            self._execute_discard_journal(self._load_discard_journal(path))
+        AutoQuantHarness._fsync_directory(root)
+        journals = [self._load_discard_journal(path) for path in sorted(root.glob("*.json"))]
+        for journal in journals:
+            self._execute_discard_journal(journal)
 
     def discard(self, artifact: ResearchContextArtifact) -> None:
         manifest = artifact.manifest
@@ -2104,7 +2108,10 @@ class AutoQuantHarness:
 
     @staticmethod
     def _fsync_directory(path: Path) -> None:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        descriptor = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
         try:
             os.fsync(descriptor)
         finally:
