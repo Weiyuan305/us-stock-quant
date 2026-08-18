@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from inspect import signature
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from tests.support.backtest_evidence import InMemoryPortfolioBacktestEvidenceRepository
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
 from us_stock_quant.domain.strategy_backtest import (
@@ -18,6 +20,7 @@ from us_stock_quant.domain.strategy_backtest import (
     ExecutionScenario,
     MembershipEvidence,
     PortfolioBacktester,
+    PortfolioBacktestEvidenceBundle,
     SimulationBounds,
     StrategyBacktestResult,
 )
@@ -35,10 +38,6 @@ def _strategy() -> StrategyRecipe:
 def _session_close(session: date) -> datetime:
     value = TradingCalendar()._calendar.session_close(pd.Timestamp(session))  # noqa: SLF001
     return value.to_pydatetime().astimezone(UTC)
-
-
-def _trust(_manifest: object) -> bool:
-    return True
 
 
 def _sessions() -> tuple[date, ...]:
@@ -84,7 +83,6 @@ def _actions(
         "symbols": symbols,
         "start_session": min(frame["session"]),
         "end_session": max(frame["session"]),
-        "verify": _trust,
     }
     if status == "complete":
         return CorporateActionEvidence.complete(actions=actions, **kwargs)
@@ -105,7 +103,6 @@ def _bar_evidence(
         snapshot_id="snapshot-1",
         snapshot_checksum="b" * 64,
         corporate_actions=actions or _actions(frame),
-        verify=_trust,
     )
 
 
@@ -115,7 +112,6 @@ def _membership(sessions: tuple[date, ...], tickers: set[str]) -> MembershipEvid
         available_at={session: _session_close(session) for session in sessions},
         source="test-membership-repository",
         source_checksum="d" * 64,
-        verify=_trust,
     )
 
 
@@ -133,7 +129,6 @@ def _benchmarks(sessions: tuple[date, ...]) -> dict[str, BenchmarkInput]:
             source=f"test-{name.lower()}-repository",
             source_checksum=("e" if name == "SPY" else "f" if name == "QQQ" else "a") * 64,
             price_basis=("strategy_nav" if name == "formal_strategy" else "adjusted_close"),
-            verify=_trust,
         )
         for name, series in values.items()
     }
@@ -164,16 +159,66 @@ def _run(
     scenario: ExecutionScenario | None = None,
     calendar: TradingCalendar | None = None,
 ):
-    return PortfolioBacktester(calendar=calendar).run(
-        strategy=_strategy(),
-        factor_scores=_scores() if scores is None else scores,
+    evidence = InMemoryPortfolioBacktestEvidenceRepository.from_components(
         bars=bars,
         membership=membership,
         benchmarks=benchmarks,
+        calendar=calendar,
+    )
+    return PortfolioBacktester(calendar=calendar).run(
+        strategy=_strategy(),
+        factor_scores=_scores() if scores is None else scores,
+        evidence=evidence,
         scenario=scenario or ExecutionScenario.next_open(cost_bps=0),
         initial_cash=100_000,
         simulation_bounds=SimulationBounds(date(2026, 7, 6), date(2026, 7, 7)),
     )
+
+
+def test_public_backtest_api_only_accepts_repository_bundle() -> None:
+    parameters = signature(PortfolioBacktester.run).parameters
+
+    assert "evidence" in parameters
+    assert "bars" not in parameters
+    assert "membership" not in parameters
+    assert "benchmarks" not in parameters
+    assert "verify" not in parameters
+    for constructor in (
+        CorporateActionEvidence.complete,
+        CorporateActionEvidence.unavailable,
+        BarEvidence.from_snapshot,
+        MembershipEvidence.from_snapshot,
+        BenchmarkInput.levels,
+    ):
+        assert "verify" not in signature(constructor).parameters
+    for evidence_type in (
+        CorporateActionEvidence,
+        BarEvidence,
+        MembershipEvidence,
+        BenchmarkInput,
+        PortfolioBacktestEvidenceBundle,
+    ):
+        assert "_seal" not in evidence_type.__dataclass_fields__
+
+
+def test_engine_revalidates_repository_bundle_content_before_use() -> None:
+    sessions = _sessions()
+    frame = _bars(sessions)
+    evidence = InMemoryPortfolioBacktestEvidenceRepository.from_components(
+        bars=_bar_evidence(frame),
+        membership=_membership(sessions, set("ABCDE")),
+        benchmarks=_benchmarks(sessions),
+    )
+    object.__setattr__(evidence.bars, "provider", "forged-provider")
+
+    with pytest.raises(ValueError, match="bar evidence checksum"):
+        PortfolioBacktester().run(
+            strategy=_strategy(),
+            factor_scores=_scores(),
+            evidence=evidence,
+            scenario=ExecutionScenario.next_open(cost_bps=0),
+            initial_cash=100_000,
+        )
 
 
 def test_task4_without_corporate_action_evidence_is_structured_unavailable() -> None:
@@ -225,7 +270,6 @@ def test_equal_weight_uses_previous_membership_and_stays_null_after_gap() -> Non
         available_at={session: _session_close(session) for session in sessions},
         source="test-membership-repository",
         source_checksum="d" * 64,
-        verify=_trust,
     )
 
     result = _run(
@@ -246,7 +290,6 @@ def test_equal_weight_uses_previous_membership_and_stays_null_after_gap() -> Non
         available_at={session: _session_close(session) for session in missing_previous},
         source="test-membership-repository",
         source_checksum="d" * 64,
-        verify=_trust,
     )
     unavailable = _run(
         bars=_bar_evidence(frame),
@@ -267,14 +310,11 @@ def test_benchmark_point_and_inputs_are_typed_and_reasoned() -> None:
         BenchmarkPoint(date(2026, 7, 6), 1.0, "valued", "missing_benchmark_level")
 
     sessions = _sessions()
-    frame = _bars(sessions)
-    with pytest.raises(ValueError, match="BenchmarkInput"):
+    with pytest.raises(ValueError, match="repository-produced"):
         PortfolioBacktester().run(
             strategy=_strategy(),
             factor_scores=_scores(),
-            bars=_bar_evidence(frame),
-            membership=_membership(sessions, set("ABCDE")),
-            benchmarks={name: item.to_series() for name, item in _benchmarks(sessions).items()},  # type: ignore[arg-type]
+            evidence={name: item.to_series() for name, item in _benchmarks(sessions).items()},  # type: ignore[arg-type]
             scenario=ExecutionScenario.next_open(cost_bps=0),
             initial_cash=100_000,
         )
@@ -285,13 +325,11 @@ def test_untrusted_vwap_and_nonstring_extra_column_fail_closed() -> None:
     frame = _bars(sessions)
     frame["vwap"] = frame["open"]
     frame.attrs["vwap_provider"] = "x"
-    with pytest.raises(ValueError, match="BarEvidence"):
+    with pytest.raises(ValueError, match="repository-produced"):
         PortfolioBacktester().run(
             strategy=_strategy(),
             factor_scores=_scores(),
-            bars=frame,  # type: ignore[arg-type]
-            membership=_membership(sessions, set("ABCDE")),
-            benchmarks=_benchmarks(sessions),
+            evidence=frame,  # type: ignore[arg-type]
             scenario=ExecutionScenario.next_vwap(cost_bps=0),
             initial_cash=100_000,
         )
@@ -359,7 +397,6 @@ def test_benchmark_reason_and_source_manifest_are_checksum_bound() -> None:
         source="different-spy-repository",
         source_checksum="9" * 64,
         price_basis="adjusted_close",
-        verify=_trust,
     )
     first_result = _run(
         bars=_bar_evidence(frame),
@@ -468,15 +505,17 @@ def test_split_dividend_and_adv_share_basis_are_coherent() -> None:
         available_at={session: _session_close(session) for session in sessions},
         source="test-membership-repository",
         source_checksum="d" * 64,
-        verify=_trust,
     )
 
-    result = PortfolioBacktester().run(
-        strategy=_strategy(),
-        factor_scores=scores,
+    evidence = InMemoryPortfolioBacktestEvidenceRepository.from_components(
         bars=_bar_evidence(frame, actions=action_evidence),
         membership=membership,
         benchmarks=_benchmarks(sessions),
+    )
+    result = PortfolioBacktester().run(
+        strategy=_strategy(),
+        factor_scores=scores,
+        evidence=evidence,
         scenario=ExecutionScenario.next_open(cost_bps=0),
         initial_cash=100_000,
         simulation_bounds=SimulationBounds(date(2026, 6, 29), date(2026, 7, 7)),
@@ -500,3 +539,129 @@ def test_split_dividend_and_adv_share_basis_are_coherent() -> None:
     assert by_session[date(2026, 7, 6)].value / by_session[second_signal].value == pytest.approx(
         1.005
     )
+
+
+def _split_entitlement_result(initial_cash: float, ratio: float) -> StrategyBacktestResult:
+    calendar = TradingCalendar()
+    signal = date(2026, 6, 26)
+    execution = date(2026, 6, 29)
+    ex_session = date(2026, 6, 30)
+    prior: list[date] = []
+    candidate = signal
+    for _ in range(21):
+        candidate = calendar.previous_session(candidate)
+        prior.append(candidate)
+    sessions = tuple(sorted(prior) + [signal, execution, ex_session])
+    frame = pd.DataFrame(
+        [
+            {
+                "session": session,
+                "ticker": ticker,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+                "adjusted_close": 100.0,
+                "volume": 1_000_000.0,
+            }
+            for session in sessions
+            for ticker in tuple("ABCDE")
+        ]
+    )
+    action = CorporateAction.split(
+        ticker="A",
+        ex_session=ex_session,
+        record_session=execution,
+        available_at=_session_close(execution),
+        ratio=ratio,
+    )
+    scores = _scores()
+    scores["session"] = signal
+    scores["available_at"] = _session_close(signal)
+
+    evidence = InMemoryPortfolioBacktestEvidenceRepository.from_components(
+        bars=_bar_evidence(frame, actions=_actions(frame, actions=(action,))),
+        membership=_membership(sessions, set("ABCDE")),
+        benchmarks=_benchmarks(sessions),
+    )
+    return PortfolioBacktester().run(
+        strategy=_strategy(),
+        factor_scores=scores,
+        evidence=evidence,
+        scenario=ExecutionScenario.next_open(cost_bps=0),
+        initial_cash=initial_cash,
+        simulation_bounds=SimulationBounds(execution, ex_session),
+    )
+
+
+@pytest.mark.parametrize(
+    ("initial_cash", "ratio", "shares_after"),
+    ((50_000.0, 0.1, 10.0), (1_000.0, 1.5, 3.0)),
+)
+def test_split_accepts_integer_actual_entitlement(
+    initial_cash: float,
+    ratio: float,
+    shares_after: float,
+) -> None:
+    result = _split_entitlement_result(initial_cash, ratio)
+
+    assert result.status == "completed"
+    split = next(item for item in result.corporate_actions if item.kind == "split")
+    assert dict(result.daily[-1].holdings)["A"] == pytest.approx(shares_after)
+    assert split.shares_delta == pytest.approx(shares_after - initial_cash / 500.0)
+
+
+def test_fractional_actual_split_entitlement_is_structured_unavailable() -> None:
+    result = _split_entitlement_result(1_000.0, 0.1)
+
+    assert result.status == "unavailable"
+    assert result.reason_code == "fractional_split_entitlement_unavailable"
+    assert result.corporate_actions == ()
+
+
+def test_fractional_split_on_unheld_symbol_is_ignored() -> None:
+    sessions = _sessions()
+    frame = pd.concat(
+        [
+            _bars(sessions),
+            _bars(sessions, ("Z",)),
+        ],
+        ignore_index=True,
+    )
+    action = CorporateAction.split(
+        ticker="Z",
+        ex_session=date(2026, 7, 6),
+        record_session=date(2026, 7, 2),
+        available_at=_session_close(date(2026, 7, 2)),
+        ratio=1.5,
+    )
+
+    result = _run(
+        bars=_bar_evidence(frame, actions=_actions(frame, actions=(action,))),
+        membership=_membership(sessions, set("ABCDE")),
+        benchmarks=_benchmarks(sessions),
+    )
+
+    assert result.status == "completed"
+    assert all(item.ticker != "Z" for item in result.corporate_actions)
+
+
+def test_fractional_split_outside_simulation_bounds_is_ignored() -> None:
+    sessions = (*_sessions(), date(2026, 7, 8))
+    frame = _bars(sessions)
+    action = CorporateAction.split(
+        ticker="A",
+        ex_session=date(2026, 7, 8),
+        record_session=date(2026, 7, 7),
+        available_at=_session_close(date(2026, 7, 7)),
+        ratio=1.5,
+    )
+
+    result = _run(
+        bars=_bar_evidence(frame, actions=_actions(frame, actions=(action,))),
+        membership=_membership(sessions, set("ABCDE")),
+        benchmarks=_benchmarks(sessions),
+    )
+
+    assert result.status == "completed"
+    assert all(item.session <= date(2026, 7, 7) for item in result.corporate_actions)

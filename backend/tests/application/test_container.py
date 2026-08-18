@@ -7,9 +7,13 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.domain.holding_overlay import HoldingSyncState
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.backtest_evidence import (
+    ResearchContextBacktestEvidenceRepository,
+)
 from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.orm import (
     FactorEvaluationORM,
@@ -36,6 +40,11 @@ def test_container_wires_massive_holding_provider_and_recovers_interrupted_sync(
     now = datetime(2026, 8, 14, 12, tzinfo=UTC)
     try:
         assert isinstance(container.holding_sync.provider.massive_history, MassiveHistoryProvider)
+        assert isinstance(container.portfolio_backtests, PortfolioBacktestApplication)
+        assert isinstance(
+            container.portfolio_backtests.evidence_repository,
+            ResearchContextBacktestEvidenceRepository,
+        )
         with container.database.session_factory.begin() as session:
             session.add(
                 PortfolioORM(

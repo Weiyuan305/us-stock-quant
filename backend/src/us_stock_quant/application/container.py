@@ -20,6 +20,7 @@ from us_stock_quant.application.news_scheduler import NewsIncrementalScheduler, 
 from us_stock_quant.application.news_service import NewsService
 from us_stock_quant.application.news_universe import NewsUniverseService
 from us_stock_quant.application.point_in_time import PointInTimePanelBuilder
+from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.provider_health import ProviderHealthService
 from us_stock_quant.application.quant_research import QuantResearchService
 from us_stock_quant.application.quant_research_adapters import (
@@ -47,6 +48,9 @@ from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
 from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVantageNewsProvider
+from us_stock_quant.infrastructure.backtest_evidence import (
+    ResearchContextBacktestEvidenceRepository,
+)
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_news_provider import DemoNewsProvider
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
@@ -98,6 +102,7 @@ class Container:
         stocks: StockService,
         portfolios: PortfolioService,
         backtests: BacktestService,
+        portfolio_backtests: PortfolioBacktestApplication,
         research: ResearchService,
         quant_research: QuantResearchService,
         factor_research: FactorResearchService,
@@ -126,6 +131,7 @@ class Container:
         self.stocks = stocks
         self.portfolios = portfolios
         self.backtests = backtests
+        self.portfolio_backtests = portfolio_backtests
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
@@ -406,6 +412,13 @@ class Container:
             stocks=StockService(data, screenings),
             portfolios=portfolios,
             backtests=backtests,
+            portfolio_backtests=PortfolioBacktestApplication(
+                ResearchContextBacktestEvidenceRepository(
+                    database,
+                    store,
+                    quant_research_root,
+                )
+            ),
             research=research,
             quant_research=quant_research,
             factor_research=factor_research,

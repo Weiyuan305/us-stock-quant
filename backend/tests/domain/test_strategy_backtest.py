@@ -7,14 +7,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.support.backtest_evidence import InMemoryPortfolioBacktestEvidenceRepository
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
 from us_stock_quant.domain.strategy_backtest import (
-    BarEvidence,
-    BenchmarkInput,
-    CorporateActionEvidence,
     ExecutionScenario,
-    MembershipEvidence,
     PortfolioBacktester,
     SimulationBounds,
     execution_session_for,
@@ -27,89 +24,17 @@ def _session_close(session: date) -> datetime:
     return value.to_pydatetime().astimezone(UTC)
 
 
-def _trust(_manifest: object) -> bool:
-    return True
-
-
-def _bar_evidence(frame: pd.DataFrame) -> BarEvidence:
-    normalized = frame.copy(deep=True)
-    if "high" not in normalized:
-        try:
-            normalized["high"] = normalized[["open", "close"]].max(axis=1)
-        except TypeError:
-            normalized["high"] = normalized["close"]
-    if "low" not in normalized:
-        try:
-            normalized["low"] = normalized[["open", "close"]].min(axis=1)
-        except TypeError:
-            normalized["low"] = normalized["close"]
-    if "adjusted_close" not in normalized:
-        normalized["adjusted_close"] = normalized["close"]
-    if "vwap" in normalized:
-        normalized["vwap_provider"] = "polygon-sip-vwap"
-        normalized["vwap_available_at"] = normalized["session"].map(_session_close)
-    symbols = tuple(sorted(normalized["ticker"].unique()))
-    actions = CorporateActionEvidence.complete(
-        source="test-corporate-action-repository",
-        source_checksum="c" * 64,
-        symbols=symbols,
-        start_session=min(normalized["session"]),
-        end_session=max(normalized["session"]),
-        actions=(),
-        verify=_trust,
-    )
-    return BarEvidence.from_snapshot(
-        normalized,
-        provider="northstar-live-cascade",
-        snapshot_id="test-snapshot",
-        snapshot_checksum="b" * 64,
-        corporate_actions=actions,
-        verify=_trust,
-    )
-
-
-def _membership_evidence(membership: dict[date, set[str]]) -> MembershipEvidence:
-    return MembershipEvidence.from_snapshot(
-        membership,
-        available_at={session: _session_close(session) for session in membership},
-        source="test-membership-repository",
-        source_checksum="d" * 64,
-        verify=_trust,
-    )
-
-
-def _benchmark_evidence(
-    benchmarks: dict[str, pd.Series],
-) -> dict[str, BenchmarkInput]:
-    return {
-        name: BenchmarkInput.levels(
-            series,
-            available_at={session: _session_close(session) for session in series.index},
-            source=f"test-{name.lower()}-repository",
-            source_checksum=("e" if name == "SPY" else "f" if name == "QQQ" else "a") * 64,
-            price_basis=("strategy_nav" if name == "formal_strategy" else "adjusted_close"),
-            verify=_trust,
-        )
-        for name, series in benchmarks.items()
-    }
-
-
 def _backtest(*, max_rows: int = 2_000_000, **kwargs):  # type: ignore[no-untyped-def]
     bars = kwargs.pop("bars")
     membership = kwargs.pop("membership")
     benchmarks = kwargs.pop("benchmarks")
+    evidence = InMemoryPortfolioBacktestEvidenceRepository(
+        bars=bars,
+        membership=membership,
+        benchmarks=benchmarks,
+    ).load()
     return PortfolioBacktester(max_rows=max_rows).run(
-        bars=bars if isinstance(bars, BarEvidence) else _bar_evidence(bars),
-        membership=(
-            membership
-            if isinstance(membership, MembershipEvidence)
-            else _membership_evidence(membership)
-        ),
-        benchmarks=(
-            benchmarks
-            if all(isinstance(item, BenchmarkInput) for item in benchmarks.values())
-            else _benchmark_evidence(benchmarks)
-        ),
+        evidence=evidence,
         **kwargs,
     )
 

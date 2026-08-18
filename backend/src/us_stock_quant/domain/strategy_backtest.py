@@ -9,10 +9,10 @@ already-fixed batch.  Nothing in this module connects to a broker.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any, Literal
+from typing import Literal
 
 import exchange_calendars as xcals
 import numpy as np
@@ -144,19 +144,6 @@ def _aware_utc(value: object, *, field: str) -> datetime:
     return value.astimezone(UTC)
 
 
-def _verify_authority(
-    verifier: Callable[[Mapping[str, Any]], bool], manifest: Mapping[str, Any], *, field: str
-) -> None:
-    if not callable(verifier):
-        raise ValueError(f"{field} requires an authoritative verifier")
-    try:
-        accepted = verifier(manifest)
-    except Exception as error:
-        raise ValueError(f"{field} authority verification failed") from error
-    if accepted is not True:
-        raise ValueError(f"{field} authority verification failed")
-
-
 def _strict_frame_columns(frame: pd.DataFrame, *, field: str) -> frozenset[str]:
     if not isinstance(frame, pd.DataFrame):
         raise ValueError(f"{field} must be a DataFrame")
@@ -246,9 +233,6 @@ class SimulationBounds:
 
     def to_json(self) -> dict[str, date]:
         return {"start_session": self.start_session, "end_session": self.end_session}
-
-
-_EVIDENCE_SEAL = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -421,11 +405,8 @@ class CorporateActionEvidence:
     actions: tuple[CorporateAction, ...]
     reason: str | None
     checksum: str
-    _seal: object
 
     def __post_init__(self) -> None:
-        if self._seal is not _EVIDENCE_SEAL:
-            raise ValueError("corporate action evidence is not authority verified")
         payload = self._identity_payload(
             status=self.status,
             source=self.source,
@@ -477,7 +458,6 @@ class CorporateActionEvidence:
         end_session: date,
         actions: tuple[CorporateAction, ...],
         reason: str | None,
-        verify: Callable[[Mapping[str, Any]], bool],
     ) -> CorporateActionEvidence:
         source = _strict_string(source, field="corporate action source")
         source_checksum = _checksum(source_checksum, field="corporate action source checksum")
@@ -533,7 +513,6 @@ class CorporateActionEvidence:
             actions=ordered_actions,
             reason=reason,
         )
-        _verify_authority(verify, payload, field="corporate action evidence")
         return cls(
             status,
             source,
@@ -545,7 +524,6 @@ class CorporateActionEvidence:
             ordered_actions,
             reason,
             canonical_checksum(payload),
-            _EVIDENCE_SEAL,
         )
 
     @classmethod
@@ -558,7 +536,6 @@ class CorporateActionEvidence:
         start_session: date,
         end_session: date,
         actions: tuple[CorporateAction, ...],
-        verify: Callable[[Mapping[str, Any]], bool],
     ) -> CorporateActionEvidence:
         return cls._create(
             status="complete",
@@ -569,7 +546,6 @@ class CorporateActionEvidence:
             end_session=end_session,
             actions=actions,
             reason=None,
-            verify=verify,
         )
 
     @classmethod
@@ -582,7 +558,6 @@ class CorporateActionEvidence:
         start_session: date,
         end_session: date,
         reason: str,
-        verify: Callable[[Mapping[str, Any]], bool],
     ) -> CorporateActionEvidence:
         return cls._create(
             status="unavailable",
@@ -593,7 +568,6 @@ class CorporateActionEvidence:
             end_session=end_session,
             actions=(),
             reason=reason,
-            verify=verify,
         )
 
     def to_json(self) -> dict[str, object]:
@@ -655,11 +629,8 @@ class BarEvidence:
     frame_checksum: str
     corporate_actions: CorporateActionEvidence
     checksum: str
-    _seal: object
 
     def __post_init__(self) -> None:
-        if self._seal is not _EVIDENCE_SEAL:
-            raise ValueError("bar evidence is not authority verified")
         if self.price_basis != "raw_tradeable" or self.volume_basis != "raw_shares":
             raise ValueError("bar evidence basis must be raw_tradeable/raw_shares")
         if self.currency != "USD":
@@ -691,7 +662,6 @@ class BarEvidence:
         snapshot_id: str,
         snapshot_checksum: str,
         corporate_actions: CorporateActionEvidence,
-        verify: Callable[[Mapping[str, Any]], bool],
     ) -> BarEvidence:
         columns = _strict_frame_columns(frame, field="bar evidence")
         if columns not in (_BAR_COLUMNS, _BAR_COLUMNS | _VWAP_COLUMNS):
@@ -786,7 +756,6 @@ class BarEvidence:
             "frame_checksum": frame_checksum,
             "corporate_actions": corporate_actions.to_json(),
         }
-        _verify_authority(verify, payload, field="bar evidence")
         return cls(
             provider,
             snapshot_id,
@@ -798,7 +767,6 @@ class BarEvidence:
             frame_checksum,
             corporate_actions,
             canonical_checksum(payload),
-            _EVIDENCE_SEAL,
         )
 
     @property
@@ -842,7 +810,6 @@ class MembershipEvidence:
     records: tuple[MembershipRecord, ...]
     content_checksum: str
     checksum: str
-    _seal: object
 
     @classmethod
     def from_snapshot(
@@ -852,7 +819,6 @@ class MembershipEvidence:
         available_at: Mapping[date, datetime],
         source: str,
         source_checksum: str,
-        verify: Callable[[Mapping[str, Any]], bool],
     ) -> MembershipEvidence:
         if not isinstance(membership, Mapping) or not membership:
             raise ValueError("membership evidence is invalid")
@@ -884,7 +850,6 @@ class MembershipEvidence:
             "basis": "historical_constituents_effective_session",
             "content_checksum": content_checksum,
         }
-        _verify_authority(verify, payload, field="membership evidence")
         return cls(
             source,
             source_checksum,
@@ -892,12 +857,9 @@ class MembershipEvidence:
             ordered,
             content_checksum,
             canonical_checksum(payload),
-            _EVIDENCE_SEAL,
         )
 
     def __post_init__(self) -> None:
-        if self._seal is not _EVIDENCE_SEAL:
-            raise ValueError("membership evidence is not authority verified")
         if self.basis != "historical_constituents_effective_session":
             raise ValueError("membership evidence basis is invalid")
         if (
@@ -955,7 +917,6 @@ class BenchmarkInput:
     levels_data: tuple[BenchmarkLevel, ...]
     content_checksum: str
     checksum: str
-    _seal: object
 
     @classmethod
     def levels(
@@ -966,7 +927,6 @@ class BenchmarkInput:
         source: str,
         source_checksum: str,
         price_basis: str,
-        verify: Callable[[Mapping[str, Any]], bool],
     ) -> BenchmarkInput:
         if not isinstance(series, pd.Series):
             raise ValueError("benchmark levels must be a Series")
@@ -1011,7 +971,6 @@ class BenchmarkInput:
             "calendar": "XNYS",
             "availability": "official_close_until_next_session_open_utc",
         }
-        _verify_authority(verify, payload, field="benchmark evidence")
         return cls(
             "level",
             "USD",
@@ -1021,12 +980,9 @@ class BenchmarkInput:
             ordered,
             content_checksum,
             canonical_checksum(payload),
-            _EVIDENCE_SEAL,
         )
 
     def __post_init__(self) -> None:
-        if self._seal is not _EVIDENCE_SEAL:
-            raise ValueError("benchmark evidence is not authority verified")
         if self.kind != "level" or self.currency != "USD":
             raise ValueError("benchmark evidence must be USD levels")
         if (
@@ -1064,6 +1020,122 @@ class BenchmarkInput:
             "content_checksum": self.content_checksum,
             "checksum": self.checksum,
         }
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class PortfolioBacktestEvidenceBundle:
+    """Immutable repository output accepted by the portfolio engine.
+
+    The public initializer is intentionally disabled. Repository implementations
+    build bundles through the module-private factory after validating their own
+    persistence authority.
+    """
+
+    context_snapshot_id: str
+    context_checksum: str
+    mode: str
+    bars: BarEvidence
+    membership: MembershipEvidence
+    benchmarks: tuple[tuple[str, BenchmarkInput], ...]
+    calendar: CalendarEvidence
+    status: ResultStatus
+    reason_code: str | None
+    checksum: str
+
+    def _identity_payload(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "context_snapshot_id": self.context_snapshot_id,
+            "context_checksum": self.context_checksum,
+            "mode": self.mode,
+            "bars": self.bars.to_json(),
+            "membership": self.membership.to_json(),
+            "benchmarks": {name: benchmark.to_json() for name, benchmark in self.benchmarks},
+            "calendar": self.calendar.to_json(),
+            "status": self.status,
+            "reason_code": self.reason_code,
+        }
+
+    def validate(self) -> None:
+        _strict_string(self.context_snapshot_id, field="context snapshot id")
+        _checksum(self.context_checksum, field="context checksum")
+        if self.mode not in {"live", "test"}:
+            raise ValueError("backtest evidence mode is invalid")
+        if not isinstance(self.bars, BarEvidence):
+            raise ValueError("backtest evidence bars are invalid")
+        if not isinstance(self.membership, MembershipEvidence):
+            raise ValueError("backtest evidence membership is invalid")
+        if not isinstance(self.calendar, CalendarEvidence):
+            raise ValueError("backtest calendar evidence is invalid")
+        self.bars.__post_init__()
+        self.bars.corporate_actions.__post_init__()
+        self.membership.__post_init__()
+        names: list[str] = []
+        for name, benchmark in self.benchmarks:
+            names.append(_strict_string(name, field="benchmark name"))
+            if not isinstance(benchmark, BenchmarkInput):
+                raise ValueError("backtest benchmark evidence is invalid")
+            benchmark.__post_init__()
+        if names != sorted(names) or len(names) != len(set(names)):
+            raise ValueError("backtest benchmark evidence names are invalid")
+        if self.status == "completed":
+            if self.reason_code is not None:
+                raise ValueError("complete backtest evidence cannot have a reason")
+            if set(names) != _REQUIRED_BENCHMARKS:
+                raise ValueError("complete backtest evidence requires exact benchmarks")
+            if self.bars.corporate_actions.status != "complete":
+                raise ValueError("complete backtest evidence requires corporate actions")
+        elif self.status == "unavailable":
+            if self.reason_code != "corporate_action_evidence_unavailable":
+                raise ValueError("unavailable backtest evidence reason is invalid")
+            if self.bars.corporate_actions.status != "unavailable":
+                raise ValueError("unavailable backtest evidence disagrees with corporate actions")
+        else:
+            raise ValueError("backtest evidence status is invalid")
+        if canonical_checksum(self._identity_payload()) != self.checksum:
+            raise ValueError("backtest evidence bundle checksum mismatch")
+
+    def benchmark_mapping(self) -> dict[str, BenchmarkInput]:
+        return dict(self.benchmarks)
+
+    def to_json(self) -> dict[str, object]:
+        return {**self._identity_payload(), "checksum": self.checksum}
+
+
+def _repository_evidence_bundle(
+    *,
+    context_snapshot_id: str,
+    context_checksum: str,
+    mode: str,
+    bars: BarEvidence,
+    membership: MembershipEvidence,
+    benchmarks: Mapping[str, BenchmarkInput],
+    calendar: CalendarEvidence,
+) -> PortfolioBacktestEvidenceBundle:
+    """Build a bundle after a repository has established persistence authority."""
+
+    ordered_benchmarks = tuple(sorted(benchmarks.items()))
+    status: ResultStatus = (
+        "completed" if bars.corporate_actions.status == "complete" else "unavailable"
+    )
+    reason = None if status == "completed" else "corporate_action_evidence_unavailable"
+    bundle = object.__new__(PortfolioBacktestEvidenceBundle)
+    values = {
+        "context_snapshot_id": context_snapshot_id,
+        "context_checksum": context_checksum,
+        "mode": mode,
+        "bars": bars,
+        "membership": membership,
+        "benchmarks": ordered_benchmarks,
+        "calendar": calendar,
+        "status": status,
+        "reason_code": reason,
+    }
+    for name, value in values.items():
+        object.__setattr__(bundle, name, value)
+    object.__setattr__(bundle, "checksum", canonical_checksum(bundle._identity_payload()))
+    bundle.validate()
+    return bundle
 
 
 @dataclass(frozen=True, slots=True)
@@ -1722,6 +1794,8 @@ def _apply_corporate_actions(
             after = shares * ratio
             if whole_shares and not math.isclose(after, round(after), abs_tol=1e-9):
                 return account, (), "fractional_split_entitlement_unavailable"
+            if whole_shares:
+                after = float(round(after))
             basis_after = cost_bases[action.ticker] / ratio
             holdings[action.ticker] = after
             cost_bases[action.ticker] = basis_after
@@ -2299,25 +2373,19 @@ def _input_checksum(
     *,
     strategy: StrategyRecipe,
     factor_scores: pd.DataFrame,
-    bars: BarEvidence,
-    membership: MembershipEvidence,
-    benchmarks: Mapping[str, BenchmarkInput],
+    evidence: PortfolioBacktestEvidenceBundle,
     scenario: ExecutionScenario,
     initial_cash: float,
     bounds: SimulationBounds,
-    calendar_evidence: CalendarEvidence,
 ) -> str:
     payload = {
-        "schema_version": 3,
+        "schema_version": 4,
         "strategy": strategy.to_json(),
         "scenario": scenario.to_json(),
         "initial_cash": initial_cash,
         "simulation_bounds": bounds.to_json(),
-        "calendar_evidence": calendar_evidence.to_json(),
         "factor_scores": _frame_manifest(factor_scores),
-        "bars": bars.to_json(),
-        "membership": membership.to_json(),
-        "benchmarks": {name: benchmark.to_json() for name, benchmark in sorted(benchmarks.items())},
+        "evidence": evidence.to_json(),
     }
     return canonical_checksum(payload)
 
@@ -2372,13 +2440,47 @@ class PortfolioBacktester:
         *,
         strategy: StrategyRecipe,
         factor_scores: pd.DataFrame,
-        bars: BarEvidence,
-        membership: MembershipEvidence,
-        benchmarks: Mapping[str, BenchmarkInput],
+        evidence: PortfolioBacktestEvidenceBundle,
         scenario: ExecutionScenario,
         initial_cash: float,
         simulation_bounds: SimulationBounds | None = None,
     ) -> StrategyBacktestResult:
+        if not isinstance(evidence, PortfolioBacktestEvidenceBundle):
+            raise ValueError("evidence must be a repository-produced bundle")
+        evidence.validate()
+        if not isinstance(strategy, StrategyRecipe):
+            raise ValueError("strategy must be a StrategyRecipe")
+        if not isinstance(scenario, ExecutionScenario):
+            raise ValueError("scenario must be an ExecutionScenario")
+        _finite_number(initial_cash, field="initial_cash", minimum=1e-12)
+        if evidence.status == "unavailable":
+            unavailable_checksum = canonical_checksum(
+                {
+                    "schema_version": 4,
+                    "strategy": strategy.to_json(),
+                    "factor_scores": _frame_manifest(factor_scores),
+                    "evidence": evidence.to_json(),
+                    "scenario": scenario.to_json(),
+                    "initial_cash": float(initial_cash),
+                    "simulation_bounds": (
+                        None if simulation_bounds is None else simulation_bounds.to_json()
+                    ),
+                }
+            )
+            return StrategyBacktestResult.create(
+                strategy=strategy,
+                scenario=scenario,
+                daily=(),
+                trades=(),
+                rejections=(),
+                benchmarks=(),
+                input_checksum=unavailable_checksum,
+                status="unavailable",
+                reason_code=evidence.reason_code,
+            )
+        bars = evidence.bars
+        membership = evidence.membership
+        benchmarks = evidence.benchmark_mapping()
         validate_backtest_inputs(
             strategy=strategy,
             factor_scores=factor_scores,
@@ -2422,7 +2524,10 @@ class PortfolioBacktester:
             ),
             self._calendar.next_session(calendar_end),
         )
-        calendar_evidence = CalendarEvidence.from_calendar(self._calendar, calendar_bounds)
+        expected_calendar = CalendarEvidence.from_calendar(self._calendar, calendar_bounds)
+        if evidence.calendar.checksum != expected_calendar.checksum:
+            raise ValueError("repository calendar evidence does not match backtest inputs")
+        calendar_evidence = evidence.calendar
         _validate_materialized_availability(
             calendar_evidence,
             membership=membership,
@@ -2432,13 +2537,10 @@ class PortfolioBacktester:
         input_checksum = _input_checksum(
             strategy=strategy,
             factor_scores=factor_scores,
-            bars=bars,
-            membership=membership,
-            benchmarks=benchmarks,
+            evidence=evidence,
             scenario=scenario,
             initial_cash=float(initial_cash),
             bounds=bounds,
-            calendar_evidence=calendar_evidence,
         )
         ordered_scores = factor_scores.sort_values(["session", "ticker"], kind="stable").copy()
         membership_map = membership.as_mapping()
@@ -2454,13 +2556,6 @@ class PortfolioBacktester:
         unavailable_reason: str | None = None
         if bars.corporate_actions.status != "complete":
             unavailable_reason = "corporate_action_evidence_unavailable"
-        elif scenario.whole_shares and any(
-            action.kind == "split"
-            and action.ratio is not None
-            and not float(action.ratio).is_integer()
-            for action in bars.corporate_actions.actions
-        ):
-            unavailable_reason = "fractional_split_entitlement_unavailable"
         elif scenario.execution == "next_vwap" and not bars.has_vwap:
             unavailable_reason = "provider_vwap_unavailable"
         if unavailable_reason is not None:
@@ -2518,7 +2613,25 @@ class PortfolioBacktester:
                 account, actions, whole_shares=scenario.whole_shares
             )
             if action_error is not None:
-                raise AssertionError("fractional split must be rejected before simulation")
+                aligned = align_benchmarks(
+                    daily,
+                    benchmarks,
+                    bars=ordered_bars,
+                    membership=membership,
+                    corporate_actions=bars.corporate_actions,
+                )
+                return StrategyBacktestResult.create(
+                    strategy=strategy,
+                    scenario=scenario,
+                    daily=tuple(daily),
+                    trades=tuple(trades),
+                    rejections=tuple(rejections),
+                    benchmarks=aligned,
+                    input_checksum=input_checksum,
+                    status="unavailable",
+                    reason_code=action_error,
+                    corporate_actions=tuple(corporate_action_applications),
+                )
             corporate_action_applications.extend(applications)
             batch = pending.pop(session, None)
             if batch is not None:
