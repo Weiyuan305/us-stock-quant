@@ -321,6 +321,24 @@ def test_free_live_refresh_promotes_an_isolated_usable_snapshot(tmp_path: Path) 
         assert len(bars["ticker"].unique()) == 60
         assert fundamentals["free_cash_flow_margin"].notna().all()
         assert container.screenings.create(DataMode.LIVE)["eligible_count"] >= 40
+        assert container.check_live_consistency() is True
+        before_today = container.today.get()
+        with container.database.session_factory.begin() as session:
+            session.add(
+                ScreeningORM(
+                    id="screen-orphan-startup-check",
+                    snapshot_id=snapshot.id,
+                    mode="live",
+                    session=snapshot.latest_session,
+                    strategy="orphaned-unpublished-screening",
+                    strategy_version_id=None,
+                    payload_json={},
+                    idempotency_key="orphan-startup-check",
+                    created_at=datetime.now(UTC) + timedelta(days=1),
+                )
+            )
+        assert container.check_live_consistency() is False
+        assert container.today.get()["decision_id"] == before_today["decision_id"]
     finally:
         container.close()
 

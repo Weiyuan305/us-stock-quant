@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from sqlalchemy import select
+
 from us_stock_quant.application.active_strategy import ActiveStrategyResolver
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
@@ -49,6 +51,7 @@ from us_stock_quant.application.strategy_backtests import (
 from us_stock_quant.application.strategy_compiler import StrategyCompiler
 from us_stock_quant.application.strategy_promotion import PromotionService
 from us_stock_quant.domain.market_data import MonitoringPlan
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
 from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVantageNewsProvider
@@ -73,6 +76,12 @@ from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistr
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
 from us_stock_quant.infrastructure.news_state_exchange import NewsStateExchange
 from us_stock_quant.infrastructure.openfda_news_provider import OpenFdaNewsProvider
+from us_stock_quant.infrastructure.orm import (
+    ActiveStrategyORM,
+    DataSnapshotORM,
+    ScreeningORM,
+    TodayDecisionORM,
+)
 from us_stock_quant.infrastructure.repositories import (
     LatestQuoteRepository,
     MarketAlertRepository,
@@ -159,6 +168,7 @@ class Container:
         self.live_publication = live_publication
         self.holding_sync = holding_sync
         self.holding_repository = holding_repository
+        self.live_consistency_error = False
 
     @classmethod
     def for_demo(
@@ -483,7 +493,54 @@ class Container:
         )
 
     def recover_startup(self) -> int:
-        return self.holding_sync.recover_interrupted() + self.quant_research.recover_interrupted()
+        recovered = (
+            self.holding_sync.recover_interrupted() + self.quant_research.recover_interrupted()
+        )
+        self.live_consistency_error = not self.check_live_consistency()
+        return recovered
+
+    def check_live_consistency(self) -> bool:
+        """Fail closed when the visible LIVE products do not share one publication identity."""
+        with self.database.session_factory() as session:
+            active_strategy = session.get(ActiveStrategyORM, DataMode.LIVE.value)
+            active_snapshots = tuple(
+                session.scalars(
+                    select(DataSnapshotORM).where(
+                        DataSnapshotORM.mode == DataMode.LIVE.value,
+                        DataSnapshotORM.active.is_(True),
+                    )
+                )
+            )
+            latest_screening = session.scalar(
+                select(ScreeningORM)
+                .where(ScreeningORM.mode == DataMode.LIVE.value)
+                .order_by(ScreeningORM.created_at.desc(), ScreeningORM.id.desc())
+                .limit(1)
+            )
+            latest_today = session.scalar(
+                select(TodayDecisionORM)
+                .where(TodayDecisionORM.mode == DataMode.LIVE.value)
+                .order_by(TodayDecisionORM.created_at.desc(), TodayDecisionORM.id.desc())
+                .limit(1)
+            )
+        if active_strategy is None:
+            consistent = False
+        elif not active_snapshots:
+            consistent = latest_screening is None and latest_today is None
+        elif len(active_snapshots) != 1 or latest_screening is None or latest_today is None:
+            consistent = False
+        else:
+            snapshot = active_snapshots[0]
+            consistent = (
+                latest_screening.snapshot_id == snapshot.id
+                and latest_today.snapshot_id == snapshot.id
+                and latest_screening.session == snapshot.latest_session
+                and latest_today.session == snapshot.latest_session
+                and latest_screening.strategy_version_id == active_strategy.strategy_version_id
+                and latest_today.strategy_version_id == active_strategy.strategy_version_id
+            )
+        self.live_consistency_error = not consistent
+        return consistent
 
     def unit_of_work(self) -> UnitOfWork:
         return UnitOfWork(self.database)

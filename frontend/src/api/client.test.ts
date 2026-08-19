@@ -1483,6 +1483,8 @@ const researchOverviewJson = {
     mode: "live",
     strategy_version_id: "strategy-price-baseline-v2",
     activation_event_id: "event-baseline",
+    activation_id: "activation-baseline",
+    rollback_eligible: false,
     lock_version: 1,
     updated_at: "2026-08-19T10:00:00Z",
   },

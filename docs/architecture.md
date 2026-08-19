@@ -44,9 +44,13 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
 
 ## 两条策略路径
 
-`current-multifactor-v2` 服务当前截面筛选，使用动量、质量、估值和风险；它不是历史回测结果。`price-baseline-v2` 只使用当时可得的价格、成交量和版本化历史成员，负责验证时间顺序、双基准、成本与样本外表现。两者不能用同一个“分数”或绩效状态互相背书。
+`current-multifactor-v2` 服务当前截面筛选，使用动量、质量、估值和风险；它不是历史回测结果。`price-baseline-v2` 是初始正式版本。新的因子和策略必须经过版本化 Agent 提案、固定 Judge、点时数据面板和固定组合回测，才能成为待启用候选。当前截面分数、Price Baseline 历史证据和正式晋级证据不能互相冒充。
 
-V2 回测完成后，应用把 `blocked`、`unvalidated`、`research_only`、`paper_ready` 之一连同检查与限制写入 SQLite。硬性失败阻断运行；缺少退市价格或成熟 LIVE 信号结果只允许研究；`paper_ready` 也只允许进入模拟观察。`LiveResearchRefreshService` 在候选 LIVE 快照提升后先生成筛选，再在一个数据库事务内幂等生成交易月末 `price-baseline-v2` 批次并结算到期的 1/5/20 日结果；任何一步失败都会回滚该事务并恢复上一份 active 快照。SQLite 中的 active 快照是读取的权威依据，`active.json` 只是可修复缓存，避免文件指针与数据库短暂不一致时读到未完成快照。信号基准价、结果、SPY 同期收益和结算快照只追加且不可修改。SEC 点时基本面仍是后续独立子系统。架构中没有订单仓储、券商执行端口或下单 API，策略状态不会触发交易。
+Price Baseline V2 回测继续把 `blocked`、`unvalidated`、`research_only`、`paper_ready` 之一连同检查与限制写入 SQLite。正式晋级则使用 `factor-promotion-v1`：Agent 只能读取开发区间并提出固定 JSON 因子配方；最终 252 个 XNYS 交易日从所有 Agent 可读文件、API 和报告中删除，只能由固定 Judge 在已持久化的试验序号下读取一次。Judge 的结果、试验惩罚、场景、门槛和 artifact 都以内容校验值绑定，失败尝试同样占用试验序号。
+
+人工“申请启用”只创建 `pending` 记录，不移动正式指针。`LivePublicationService` 在下一次成功 LIVE 刷新中，用一个 SQLite 事务写入候选快照、筛选、信号、Today 决策、激活结果和 `active_strategy` 指针；失败会回滚全部数据库写入并清理孤立快照。回滚同样只是创建 pending 记录，下一次成功刷新以新快照重新启用上一正式版本，历史策略、决策和证据不改写。启动时还会核对活动 LIVE 快照、正式策略、最新筛选和 Today 决策的版本身份；不一致时 `/api/v1/data/status` 返回固定 `live_refresh_failed`，不会切到 demo 或发布半成品。
+
+SQLite 中的 active 快照是读取的权威依据，`active.json` 只是可修复缓存。信号基准价、结果、SPY 同期收益、因子版本、Judge 试验、回测场景、激活事件和 Today 决策均只追加。架构中没有订单仓储、券商执行端口或下单 API，任何策略状态都不会触发交易。
 
 ## 两条数据时间线
 

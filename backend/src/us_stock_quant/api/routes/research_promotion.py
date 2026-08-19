@@ -292,6 +292,8 @@ def overview(
             "mode": value.active_strategy.mode.value,
             "strategy_version_id": value.active_strategy.strategy_version_id,
             "activation_event_id": value.active_strategy.activation_event_id,
+            "activation_id": value.active_activation_id,
+            "rollback_eligible": value.rollback_eligible,
             "lock_version": value.active_strategy.lock_version,
             "updated_at": value.active_strategy.updated_at,
         },

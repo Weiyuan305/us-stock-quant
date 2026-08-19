@@ -131,6 +131,32 @@ sqlite3 runtime/quant.sqlite3 \
 
 系统没有券商订单表、订单服务或下单 API。所有状态都只是研究证据；面向客户、私募或真实资金前，还要完成数据许可、模型验证、模拟观察、合规和独立人工审批。
 
+## 因子研究、策略晋级与回滚
+
+研究工作台的四个页签分别展示运行总览、因子版本、固定回测和策略版本。正式流程是：启动 Agent 研究 → 人工批准运行 → Agent 在开发数据内提出结构化因子 → 固定 Judge 登记每一次尝试 → 编译候选策略 → 固定五场景组合回测 → 人工申请启用 → 下一次成功 LIVE 刷新原子发布。Agent 不能修改门槛、成本、purge/embargo、最终 252 日留出集、硬风险规则或试验计数。
+
+“申请启用”成功后页面只显示“等待下一次 LIVE 刷新”，此时 Today 决策和正式策略仍是旧版本。刷新成功后，`/api/v1/research/overview` 返回新的 `active_strategy.activation_id`，页面才显示新的当前正式策略和“申请回滚”。回滚请求也不会立即改变指针；下一次成功 LIVE 刷新才重新启用 `replaced_strategy_version_id`。刷新、激活或回滚中任一步失败，旧活动快照、筛选、信号批次、Today 决策和正式策略一起保留，pending 请求可安全重试，既有历史记录不可修改。
+
+常见安全错误：
+
+| 代码 | 含义 | 操作 |
+| --- | --- | --- |
+| `judge_gate_failed` | 候选没有通过全部固定门槛 | 查看失败门槛；不能人工覆盖 |
+| `stale_evidence` | 数据、正式策略或锁定证据在请求前发生变化 | 重新读取版本和 diff，再提交新请求 |
+| `activation_conflict` | 另一个请求或刷新先改变了正式指针 | 刷新研究页；确认当前正式 activation 后重试 |
+| `live_refresh_failed` | 发布链任一步失败或启动一致性检查失败 | 保留 runtime；修复数据源/磁盘问题后重试，不删库、不切 demo |
+
+启动 API 时会检查 `active_strategy`、活动 LIVE `data_snapshots`、最新 LIVE `screenings` 和 `today_decisions` 的 snapshot/session/strategy identity。若 `/api/v1/data/status?mode=live` 返回 `live_refresh_failed`，先停止写入并备份整个 `runtime/`：
+
+```bash
+cp -a runtime "runtime-backup-$(date +%Y%m%d-%H%M%S)"
+sqlite3 runtime/quant.sqlite3 "PRAGMA integrity_check; PRAGMA foreign_key_check;"
+```
+
+备份必须同时包含 `quant.sqlite3`、可能存在的 `quant.sqlite3-wal`/`quant.sqlite3-shm`、`snapshots/`、`research-contexts/` 和策略回测 artifact；不要只复制一个已打开的 SQLite 主文件。优先在 API 停止后复制。孤立的候选快照和研究暂存目录由确定性恢复流程按所有权 marker、journal 和内容校验值清理；不要手工把它们改名为正式目录。若数据完整性检查失败，保留原目录供审计，从最近一次完整备份恢复后再运行 `make db-upgrade` 和 `make live`。
+
+策略研究只生成因子、策略、回测、激活和人工执行建议。仓库没有 broker/order port，也不会向 Alpaca、IBKR 或其他券商提交订单；浏览器验收会明确失败任何 `/order` 或 `/broker` POST。
+
 ## 新闻与事件中心配置
 
 新闻中心有九个独立来源；配置了凭据只代表“已配置”，真实可用性仍以运行结果、权限和来源健康为准。

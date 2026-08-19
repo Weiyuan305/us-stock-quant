@@ -1067,6 +1067,8 @@ export interface ActiveStrategy {
   mode: "live";
   strategy_version_id: string;
   activation_event_id: string;
+  activation_id: string;
+  rollback_eligible: boolean;
   lock_version: number;
   updated_at: string;
 }

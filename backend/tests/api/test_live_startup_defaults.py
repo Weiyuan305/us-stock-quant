@@ -3,12 +3,27 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from us_stock_quant import cli
 from us_stock_quant.api.app import app
+from us_stock_quant.api.errors import ApiError
+from us_stock_quant.api.routes.system import data_status
+from us_stock_quant.domain.models import DataMode
 
 
 def test_module_app_never_auto_seeds_demo() -> None:
     assert app.state.auto_seed_demo is False
+
+
+def test_live_status_reports_fixed_refresh_failure_for_inconsistent_startup() -> None:
+    container = SimpleNamespace(check_live_consistency=lambda: False)
+
+    with pytest.raises(ApiError) as captured:
+        data_status(DataMode.LIVE, container)  # type: ignore[arg-type]
+
+    assert captured.value.code == "live_refresh_failed"
+    assert captured.value.retryable is True
 
 
 def test_cli_serve_never_auto_seeds_demo(

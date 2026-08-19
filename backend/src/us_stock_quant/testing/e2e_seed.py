@@ -128,6 +128,17 @@ def seed_e2e_live(runtime: Path, project_root: Path) -> None:
     )
     try:
         container.screenings.create(DataMode.LIVE)
+        portfolio = container.portfolios.import_portfolio(
+            "E2E live holdings",
+            [{"ticker": "INTC", "shares": 10, "cost_basis": 22}],
+            mode=DataMode.LIVE,
+            cash_balance_usd=1000,
+        )
+        if portfolio["invalid_tickers"]:
+            raise RuntimeError("E2E live portfolio seed rejected INTC")
+        today = container.today.get(DataMode.LIVE)
+        if today["snapshot_id"] != snapshot_id:
+            raise RuntimeError("E2E live Today seed did not bind the active snapshot")
         provider = _E2ELiveNewsProvider(project_root / "data" / "demo" / "news.json")
         registry = NewsProviderRegistry((provider,))
         coordinator = NewsRunCoordinator(
@@ -150,6 +161,8 @@ def seed_e2e_live(runtime: Path, project_root: Path) -> None:
         )
         if result.event_count != 6:
             raise RuntimeError("E2E live news seed did not create six events")
+        if not container.check_live_consistency():
+            raise RuntimeError("E2E live seed did not publish a consistent LIVE state")
     finally:
         container.close()
 

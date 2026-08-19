@@ -35,6 +35,8 @@ function clientFixture() {
         mode: "live",
         strategy_version_id: formal.id,
         activation_event_id: "event-formal",
+        activation_id: "activation-formal",
+        rollback_eligible: false,
         lock_version: 2,
         updated_at: "2026-08-19T10:00:00Z",
       },

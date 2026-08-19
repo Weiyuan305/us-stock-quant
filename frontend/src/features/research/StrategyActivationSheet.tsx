@@ -139,7 +139,7 @@ export function StrategyActivationSheet({
             </fieldset>
           ) : null}
           <label>
-            <span>审批备注</span>
+            <span>{mode === "activate" ? "审批备注" : "回滚备注"}</span>
             <textarea
               ref={noteRef}
               value={note}

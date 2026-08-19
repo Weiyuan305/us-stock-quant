@@ -2483,6 +2483,8 @@ function decodeActiveStrategy(value: unknown): ResearchOverview["active_strategy
       "mode",
       "strategy_version_id",
       "activation_event_id",
+      "activation_id",
+      "rollback_eligible",
       "lock_version",
       "updated_at",
     ]),
@@ -2503,6 +2505,14 @@ function decodeActiveStrategy(value: unknown): ResearchOverview["active_strategy
     activation_event_id: requiredResearchId(
       value.activation_event_id,
       "active strategy.activation_event_id",
+    ),
+    activation_id: requiredResearchId(
+      value.activation_id,
+      "active strategy.activation_id",
+    ),
+    rollback_eligible: requiredBoolean(
+      value.rollback_eligible,
+      "active strategy.rollback_eligible",
     ),
     lock_version: lockVersion,
     updated_at: requiredTimestamp(value.updated_at, "active strategy.updated_at"),

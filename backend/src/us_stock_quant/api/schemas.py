@@ -756,6 +756,8 @@ class ActiveStrategyRead(StrictResearchApiModel):
     mode: Literal["live"]
     strategy_version_id: str = Field(min_length=1, max_length=64)
     activation_event_id: str = Field(min_length=1, max_length=64)
+    activation_id: str = Field(min_length=1, max_length=64)
+    rollback_eligible: bool
     lock_version: int = Field(ge=0)
     updated_at: datetime
 

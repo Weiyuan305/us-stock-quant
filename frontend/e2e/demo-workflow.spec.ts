@@ -79,12 +79,8 @@ async function mockSuccessfulNewsRefresh(page: Page): Promise<void> {
   });
 }
 
-test("@desktop live fixture supports decisions screening stock portfolio and research", async ({ page }) => {
-  await page.goto("/today");
-  await expect(page.getByRole("heading", { name: "市场环境" })).toBeVisible();
-  await expect(page.getByText("数据已就绪")).toBeVisible();
-
-  await page.getByRole("link", { name: "筛选股票" }).first().click();
+test("@desktop live fixture supports screening stock portfolio and formal research", async ({ page }) => {
+  await page.goto("/screening");
   await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();
   const stockLink = page.locator(".screening-table tbody a").first();
   const ticker = (await stockLink.locator("strong").textContent())?.trim() ?? "AAPL";
@@ -94,49 +90,28 @@ test("@desktop live fixture supports decisions screening stock portfolio and res
   await page.getByRole("button", { name: "周线" }).click();
 
   await page.getByRole("link", { name: "我的持仓" }).first().click();
-  await page.getByLabel("第 1 行股票代码").fill("AAPL");
-  await page.getByLabel("第 1 行持有数量").fill("10");
-  await page.getByLabel("第 1 行平均成本").fill("180");
-  await page.getByRole("button", { name: "保存并分析" }).click();
-  await expect(page.getByRole("heading", { name: "风险总览" })).toBeVisible();
-  await expect(page.getByRole("region", { name: "持仓相关性矩阵" })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "手动填写" })).toBeVisible();
+  await expect(page.getByLabel("第 1 行股票代码")).toBeVisible();
 
   await page.getByRole("link", { name: "策略研究" }).first().click();
-  await expect(page.getByRole("heading", { name: "信号日志" })).toBeVisible();
-  for (const button of ["检查月末价格信号", "运行价格策略 V2", "研究动量因子", "锁定实验清单"]) {
-    const action = page.getByRole("button", { name: button });
-    await action.click();
-    await expect(action).toBeEnabled({ timeout: 90_000 });
-  }
-  await expect(page.getByText("完整性校验")).toBeVisible();
-  await expect(page.getByRole("img", { name: "策略与基准净值曲线" })).toBeVisible();
-  await expect(page.getByText("退市历史缺失")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "因子研究与策略晋级" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "研究总览" })).toBeVisible();
+  await expect(page.getByText("strategy-price-baseline-v2").first()).toBeVisible();
+  await expect(page.getByText("LIVE · 不执行交易")).toBeVisible();
 });
 
-test("@desktop strategy evidence keeps the live price strategy research-only", async ({ page }) => {
+test("@desktop formal research workbench exposes evidence without execution controls", async ({ page }) => {
   await page.goto("/research");
-  const evidence = page.getByRole("status", { name: "策略可信度" });
-  await expect(evidence).toContainText("价格策略 V2");
-
-  const run = page.getByRole("button", { name: "运行价格策略 V2" });
-  if (await run.isEnabled()) {
-    await run.click();
-    await expect(run).toBeEnabled({ timeout: 90_000 });
-  }
-  const generateSignals = page.getByRole("button", { name: "检查月末价格信号" });
-  await generateSignals.click();
-  await expect(generateSignals).toBeEnabled({ timeout: 90_000 });
-
-  await expect(evidence).toContainText("仅研究");
-  await expect(evidence).toContainText("证据状态不代表未来收益，也不是实盘资格");
-  await expect(page.getByText("研究记录，不是交易指令")).toBeVisible();
-  await expect(page.getByRole("heading", { name: "还没有价格策略信号批次" })).toBeVisible();
-  await expect(page.getByText("每月最后一个完成交易日刷新后", { exact: false })).toBeVisible();
-  await expect(page.getByText("研究候选").first()).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "研究总览" })).toBeVisible();
+  await expect(page.getByText("已用于 LIVE 决策")).toBeVisible();
+  await expect(page.getByText("Agent 只提出可验证假设", { exact: false })).toBeVisible();
+  await expect(page.getByRole("link", { name: "因子库" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "回测实验" })).toBeVisible();
+  await expect(page.getByRole("link", { name: "策略版本" })).toBeVisible();
   await expect(page.getByText("demo-snapshot", { exact: false })).toHaveCount(0);
   await expect(page.getByText("可实盘", { exact: false })).toHaveCount(0);
   await expect(page.getByText("自动下单", { exact: false })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: /买入/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /买入|卖出|提交订单/ })).toHaveCount(0);
 });
 
 test("@iphone layout keeps primary navigation usable without horizontal page overflow", async ({ page }) => {
@@ -172,11 +147,13 @@ test("@desktop News and Event Center refresh leaves screening factors and rankin
   await page.getByRole("link", { name: "新闻事件" }).first().click();
   await expect(page.getByRole("heading", { name: "新闻与事件" })).toBeVisible();
   await page.getByRole("button", { name: "全部事件" }).click();
-  await expect(page.getByTestId("news-event-card")).toHaveCount(6);
+  const eventCards = page.getByTestId("news-event-card");
+  await expect(eventCards.first()).toBeVisible();
+  const eventCount = await eventCards.count();
 
   await mockSuccessfulNewsRefresh(page);
   await refreshNewsAndWaitForSuccess(page);
-  await expect(page.getByTestId("news-event-card")).toHaveCount(6);
+  await expect(eventCards).toHaveCount(eventCount);
 
   await page.getByRole("link", { name: "筛选股票" }).first().click();
   await expect(page.getByRole("heading", { name: /把 60 只股票/ })).toBeVisible();

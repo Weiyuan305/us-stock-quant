@@ -255,6 +255,8 @@ class _PromotionStub:
                 "mode": "live",
                 "strategy_version_id": "strategy-price-baseline-v2",
                 "activation_event_id": "event-baseline",
+                "activation_id": "activation-baseline",
+                "rollback_eligible": False,
                 "lock_version": 1,
                 "updated_at": NOW,
             },

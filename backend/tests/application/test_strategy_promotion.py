@@ -592,6 +592,8 @@ def test_overview_and_details_derive_status_without_mutating_versions(promotion_
     after = service.strategy_detail(candidate_id)
 
     assert overview.active_strategy.strategy_version_id == BASELINE_ID
+    assert overview.active_activation_id == "activation-price-baseline-v2-bootstrap"
+    assert overview.rollback_eligible is False
     assert overview.pending_activation == activation
     assert after.status == "pending"
     assert before.detail.version == after.detail.version
@@ -599,3 +601,21 @@ def test_overview_and_details_derive_status_without_mutating_versions(promotion_
         assert session.get(StrategyActivationORM, activation.id) is not None
         assert session.get(PortfolioORM, "not-created-by-promotion") is None
         assert session.scalar(select(func.count()).select_from(PositionORM)) == 0
+
+
+def test_overview_exposes_durable_rollback_authority_after_activation(
+    promotion_fixture,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, candidate_id, clock = promotion_fixture
+    activation = service.request_activation(
+        candidate_id,
+        warnings=(),
+        note="Activate after refresh",
+        idempotency_key="request-overview-rollback-authority",
+    )
+    _activate_pending(service, database, activation, clock)
+
+    overview = service.overview()
+    assert overview.active_strategy.strategy_version_id == candidate_id
+    assert overview.active_activation_id == activation.id
+    assert overview.rollback_eligible is True

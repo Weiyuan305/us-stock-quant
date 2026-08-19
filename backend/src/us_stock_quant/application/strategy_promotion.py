@@ -148,6 +148,8 @@ class StrategyPromotionDetail:
 @dataclass(frozen=True, slots=True)
 class PromotionOverview:
     active_strategy: ActiveStrategyRecord
+    active_activation_id: str
+    rollback_eligible: bool
     pending_activation: StrategyActivationRecord | None
     factors: tuple[FactorVersionDetail, ...]
     strategies: tuple[StrategyPromotionDetail, ...]
@@ -337,6 +339,30 @@ class PromotionService:
             if active is None:
                 raise PromotionError("activation_conflict")
             pending = self._pending(unit)
+            active_event = unit.activations.get_event(active.activation_event_id)
+            if (
+                active_event is None
+                or active_event.strategy_version_id != active.strategy_version_id
+                or active_event.event_type not in {"activated", "reactivated"}
+                or type(active_event.payload_json.get("activation_id")) is not str
+            ):
+                raise PromotionError("activation_conflict")
+            active_activation_id = active_event.payload_json["activation_id"]
+            assert isinstance(active_activation_id, str)
+            active_activation = unit.activations.get_activation(active_activation_id)
+            if (
+                active_activation is None
+                or active_activation.strategy_version_id != active.strategy_version_id
+                or active_activation.state != "activated"
+                or active_activation.effective_snapshot_id
+                != active_event.payload_json.get("effective_snapshot_id")
+                or active_activation.effective_signal_batch_id
+                != active_event.payload_json.get("effective_signal_batch_id")
+            ):
+                raise PromotionError("activation_conflict")
+            rollback_eligible = (
+                pending is None and active_activation.replaced_strategy_version_id is not None
+            )
             factor_records, _factor_cursor = unit.factors.list_factor_versions(100, None)
             factor_details = tuple(unit.factors.get_detail(record.id) for record in factor_records)
             strategies, _strategy_cursor = unit.strategies.list_strategy_versions(100, None)
@@ -344,10 +370,12 @@ class PromotionService:
             raise ValueError("persisted factor version disappeared during overview")
         details = tuple(self.strategy_detail(item.id) for item in strategies)
         return PromotionOverview(
-            active,
-            pending,
-            tuple(detail for detail in factor_details if detail is not None),
-            details,
+            active_strategy=active,
+            active_activation_id=active_activation_id,
+            rollback_eligible=rollback_eligible,
+            pending_activation=pending,
+            factors=tuple(detail for detail in factor_details if detail is not None),
+            strategies=details,
         )
 
     def diff(self, strategy_version_id: str) -> StrategyVersionDiff:

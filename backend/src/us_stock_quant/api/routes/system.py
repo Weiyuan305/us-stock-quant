@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 
-from us_stock_quant.api.errors import ApiError
+from us_stock_quant.api.errors import ApiError, research_api_error
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import RefreshRequest, RunAccepted
 from us_stock_quant.application.container import Container
@@ -19,6 +19,8 @@ def data_status(
     mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
+    if mode is DataMode.LIVE and not container.check_live_consistency():
+        raise research_api_error("live_refresh_failed")
     return container.data.status(mode)
 
 

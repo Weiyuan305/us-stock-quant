@@ -1059,6 +1059,8 @@
 .backtest-diff-grid span { color: var(--ink-secondary); font-size: .66rem; }
 
 .strategy-version-workspace { display: grid; grid-template-columns: minmax(260px, .6fr) minmax(0, 1.4fr); gap: 28px; align-items: start; }
+.research-active-strategy { margin: 0 0 18px; padding: 12px 15px; border-left: 3px solid var(--accent); background: var(--accent-soft); color: var(--ink-secondary); font-size: .7rem; }
+.research-active-strategy strong { color: var(--ink); font-family: var(--font-mono); overflow-wrap: anywhere; }
 .strategy-version-list { display: grid; border-top: 1px solid var(--border); }
 .strategy-version-list button { display: grid; min-width: 0; gap: 7px; border: 0; border-bottom: 1px solid var(--border); background: var(--surface); color: var(--ink); padding: 15px; font: inherit; text-align: left; cursor: pointer; }
 .strategy-version-list button[aria-current="true"] { box-shadow: inset 3px 0 var(--accent); background: var(--accent-soft); }
