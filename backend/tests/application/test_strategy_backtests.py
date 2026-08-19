@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError
 
 from tests.infrastructure.test_backtest_evidence import (
     _persist_task4_context,
@@ -37,6 +38,7 @@ from us_stock_quant.infrastructure.orm import (
     BacktestScenarioORM,
     BacktestScenarioPartitionORM,
     ResearchContextSnapshotORM,
+    StrategyBacktestTrialCompletionORM,
     StrategyBacktestTrialORM,
 )
 from us_stock_quant.infrastructure.research_repositories import ResearchUnitOfWork
@@ -177,10 +179,25 @@ class FixedInputAuthority:
         assert context_snapshot_id == self.value.context_snapshot_id
         return self.value
 
+    def reserve_inputs(
+        self, strategy_version_id: str, context_snapshot_id: str
+    ) -> StrategyBacktestInputs:
+        assert strategy_version_id == self.value.strategy_version_id
+        assert context_snapshot_id == self.value.context_snapshot_id
+        return self.value
+
+    def load_exploration(
+        self, strategy_version_id: str, context_snapshot_id: str
+    ) -> StrategyBacktestInputs:
+        return self.load(strategy_version_id, context_snapshot_id)
+
     def verify(self, value: StrategyBacktestInputs) -> None:
         self.verify_calls += 1
         if value != self.value:
             raise ValueError("stale strategy backtest authority")
+
+    def verify_exploration(self, value: StrategyBacktestInputs) -> None:
+        self.verify(value)
 
 
 class DeterministicRunner:
@@ -511,9 +528,71 @@ def test_every_scenario_partition_has_distinct_complete_immutable_artifact(
     )
 
 
+def test_versioned_parent_equity_and_trades_are_sql_immutable_but_legacy_remains_mutable(
+    promotion_service,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    result = service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+    with database.engine.begin() as connection:
+        snapshot_id = connection.execute(
+            text("SELECT snapshot_id FROM backtests WHERE id=:id"), {"id": result.id}
+        ).scalar_one()
+        connection.execute(
+            text(
+                "INSERT INTO backtest_trades "
+                "(backtest_id,signal_session,session,ticker,shares,price,cost) "
+                "VALUES (:id,'2026-08-17','2026-08-18','AAPL',1,100,1)"
+            ),
+            {"id": result.id},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO backtests "
+                "(id,snapshot_id,mode,strategy,strategy_version_id,parameters_json,"
+                "metrics_json,checksum,created_at) VALUES "
+                "('legacy-test',:snapshot,'live','legacy',NULL,'{}','{}',:checksum,"
+                "CURRENT_TIMESTAMP)"
+            ),
+            {"snapshot": snapshot_id, "checksum": "9" * 64},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO backtest_equity "
+                "(backtest_id,session,nav,benchmark_nav,drawdown) "
+                "VALUES ('legacy-test','2026-08-18',100,100,0)"
+            )
+        )
+    for statement in (
+        "UPDATE backtests SET strategy='changed' WHERE id=:id",
+        "DELETE FROM backtest_equity WHERE backtest_id=:id",
+        "UPDATE backtest_trades SET cost=2 WHERE backtest_id=:id",
+    ):
+        with (
+            database.engine.begin() as connection,
+            pytest.raises(IntegrityError, match="immutable"),
+        ):
+            connection.execute(text(statement), {"id": result.id})
+    with database.engine.begin() as connection:
+        connection.execute(
+            text("UPDATE backtests SET strategy='legacy-changed' WHERE id='legacy-test'")
+        )
+        connection.execute(text("DELETE FROM backtest_equity WHERE backtest_id='legacy-test'"))
+        connection.execute(text("DELETE FROM backtests WHERE id='legacy-test'"))
+
+
 @pytest.mark.parametrize(
     "corruption",
-    ("parent", "scenario", "partition", "equity", "trade", "rejection", "artifact"),
+    (
+        "parent",
+        "scenario",
+        "partition",
+        "equity",
+        "trade",
+        "rejection",
+        "artifact",
+        "completion",
+        "completion_missing",
+    ),
 )
 def test_retry_rejects_every_missing_or_corrupt_evidence_layer(
     promotion_service,
@@ -530,6 +609,7 @@ def test_retry_rejects_every_missing_or_corrupt_evidence_layer(
             {"backtest_id": first.id},
         ).scalar_one()
         if corruption == "parent":
+            connection.exec_driver_sql("DROP TRIGGER trg_backtests_update_versioned_immutable")
             connection.execute(
                 text("UPDATE backtests SET checksum=:checksum WHERE id=:id"),
                 {"checksum": "f" * 64, "id": first.id},
@@ -551,6 +631,9 @@ def test_retry_rejects_every_missing_or_corrupt_evidence_layer(
                 )
             )
         elif corruption == "equity":
+            connection.exec_driver_sql(
+                "DROP TRIGGER trg_backtest_equity_delete_versioned_immutable"
+            )
             connection.execute(
                 text(
                     "DELETE FROM backtest_equity WHERE id=(SELECT id FROM backtest_equity "
@@ -589,6 +672,21 @@ def test_retry_rejects_every_missing_or_corrupt_evidence_layer(
 
             manifest = json.loads(relative)
             (service.artifact_root / manifest["relative_path"]).unlink()
+        elif corruption == "completion":
+            connection.exec_driver_sql(
+                "DROP TRIGGER trg_strategy_backtest_trial_completions_update_immutable"
+            )
+            connection.execute(
+                text(
+                    "UPDATE strategy_backtest_trial_completions SET completion_checksum=:checksum"
+                ),
+                {"checksum": "f" * 64},
+            )
+        elif corruption == "completion_missing":
+            connection.exec_driver_sql(
+                "DROP TRIGGER trg_strategy_backtest_trial_completions_delete_immutable"
+            )
+            connection.execute(text("DELETE FROM strategy_backtest_trial_completions"))
 
     with pytest.raises(ValueError, match="immutable|artifact"):
         service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
@@ -639,6 +737,59 @@ def test_protocol_is_strict_and_exploration_never_uses_final_holdout(promotion_s
         service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="other")
 
 
+def test_promotion_reserves_durably_before_full_inputs_or_evidence_are_loaded(
+    promotion_service,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    repository = service.evidence_repository
+
+    class OrderedAuthority(FixedInputAuthority):
+        def reserve_inputs(self, strategy_version_id: str, context_snapshot_id: str):  # type: ignore[no-untyped-def]
+            assert strategy_version_id == self.value.strategy_version_id
+            assert context_snapshot_id == self.value.context_snapshot_id
+            return self.value
+
+        def load(self, strategy_version_id: str, context_snapshot_id: str):  # type: ignore[no-untyped-def]
+            with database.session_factory() as session:
+                assert session.query(StrategyBacktestTrialORM).count() == 1
+            return super().load(strategy_version_id, context_snapshot_id)
+
+    class OrderedEvidence:
+        def load(self, context_snapshot_id: str):  # type: ignore[no-untyped-def]
+            with database.session_factory() as session:
+                assert session.query(StrategyBacktestTrialORM).count() == 1
+            return repository.load(context_snapshot_id)
+
+    service.input_authority = OrderedAuthority(authority.value)
+    service.evidence_repository = OrderedEvidence()
+    service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+
+def test_exploration_uses_only_development_redacted_authority_views(
+    promotion_service,
+) -> None:  # type: ignore[no-untyped-def]
+    service, _database, authority = promotion_service
+    repository = service.evidence_repository
+
+    class RedactedAuthority(FixedInputAuthority):
+        def load(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("full holdout inputs were materialized")
+
+        def load_exploration(self, strategy_version_id: str, context_snapshot_id: str):  # type: ignore[no-untyped-def]
+            return super().load(strategy_version_id, context_snapshot_id)
+
+    class RedactedEvidence:
+        def load(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("full holdout evidence was materialized")
+
+        def load_exploration(self, context_snapshot_id: str):
+            return repository.load(context_snapshot_id)
+
+    service.input_authority = RedactedAuthority(authority.value)
+    service.evidence_repository = RedactedEvidence()
+    service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="exploration")
+
+
 def test_rejected_orders_are_structured_rows_not_arbitrary_metrics(promotion_service) -> None:  # type: ignore[no-untyped-def]
     service, database, authority = promotion_service
     service.backtester = RejectingRunner()
@@ -662,7 +813,17 @@ def test_rejected_orders_are_structured_rows_not_arbitrary_metrics(promotion_ser
 
 def test_one_unavailable_fixed_scenario_rolls_back_the_complete_set(promotion_service) -> None:  # type: ignore[no-untyped-def]
     service, database, authority = promotion_service
-    service.backtester = PartialRunner()
+
+    class RecordingPartialRunner(PartialRunner):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run(self, **kwargs):  # type: ignore[no-untyped-def]
+            self.calls += 1
+            return super().run(**kwargs)
+
+    runner = RecordingPartialRunner()
+    service.backtester = runner
 
     result = service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
 
@@ -671,9 +832,57 @@ def test_one_unavailable_fixed_scenario_rolls_back_the_complete_set(promotion_se
     assert next(item for item in result.scenarios if item.code == "next_vwap").status == (
         "unavailable"
     )
+    assert runner.calls == len(PROMOTION_SCENARIOS) * 7 * 2
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(BacktestORM)) == 0
         assert session.scalar(select(func.count()).select_from(BacktestScenarioORM)) == 0
+        assert session.scalar(select(func.count()).select_from(BacktestScenarioPartitionORM)) == 35
+        assert (
+            session.scalar(select(func.count()).select_from(StrategyBacktestTrialCompletionORM))
+            == 1
+        )
+
+
+@pytest.mark.parametrize("corruption", ("partition", "completion", "artifact"))
+def test_unavailable_retry_rejects_corrupt_trial_owned_evidence(
+    promotion_service,
+    corruption: str,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    service.backtester = PartialRunner()
+    service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+    with database.engine.begin() as connection:
+        if corruption == "partition":
+            connection.exec_driver_sql(
+                "DROP TRIGGER trg_backtest_scenario_partitions_update_immutable"
+            )
+            connection.execute(
+                text(
+                    "UPDATE backtest_scenario_partitions SET checksum=:checksum "
+                    "WHERE id=(SELECT id FROM backtest_scenario_partitions ORDER BY id LIMIT 1)"
+                ),
+                {"checksum": "f" * 64},
+            )
+        elif corruption == "completion":
+            connection.exec_driver_sql(
+                "DROP TRIGGER trg_strategy_backtest_trial_completions_delete_immutable"
+            )
+            connection.execute(text("DELETE FROM strategy_backtest_trial_completions"))
+        else:
+            import json
+
+            manifest = json.loads(
+                connection.execute(
+                    text(
+                        "SELECT artifact_manifest_json FROM backtest_scenario_partitions "
+                        "ORDER BY id LIMIT 1"
+                    )
+                ).scalar_one()
+            )
+            (service.artifact_root / manifest["relative_path"]).unlink()
+
+    with pytest.raises(ValueError, match="immutable|artifact|completion"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
 
 
 def test_missing_mandatory_metric_is_null_and_cannot_be_promotion_evidence(
@@ -858,6 +1067,27 @@ def test_final_transaction_rechecks_durable_trial_reservation_authority(
         service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(StrategyBacktestTrialORM)) == 1
+        assert session.scalar(select(func.count()).select_from(BacktestORM)) == 0
+        assert session.scalar(select(func.count()).select_from(BacktestScenarioORM)) == 0
+        assert session.scalar(select(func.count()).select_from(BacktestScenarioPartitionORM)) == 0
+
+
+def test_final_transaction_rechecks_current_live_active_pointer(
+    promotion_service,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+
+    def mutate_active_pointer() -> None:
+        with database.engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER trg_active_strategy_update_consistency")
+            connection.execute(
+                text("UPDATE active_strategy SET lock_version=lock_version + 1 WHERE mode='live'")
+            )
+
+    service.final_write_hook = mutate_active_pointer
+    with pytest.raises(ValueError, match="LIVE formal"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+    with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(BacktestORM)) == 0
         assert session.scalar(select(func.count()).select_from(BacktestScenarioORM)) == 0
         assert session.scalar(select(func.count()).select_from(BacktestScenarioPartitionORM)) == 0

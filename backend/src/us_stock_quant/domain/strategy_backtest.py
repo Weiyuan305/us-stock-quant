@@ -59,6 +59,7 @@ _RESULT_REASONS = frozenset(
         "benchmark_evidence_unavailable",
         "corporate_action_evidence_unavailable",
         "fractional_split_entitlement_unavailable",
+        "execution_failed",
         "provider_vwap_unavailable",
     )
 )

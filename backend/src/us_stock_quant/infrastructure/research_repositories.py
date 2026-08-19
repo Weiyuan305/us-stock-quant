@@ -32,6 +32,7 @@ from us_stock_quant.domain.research_protocol import (
     canonical_strategy_id,
 )
 from us_stock_quant.domain.signals import canonical_checksum, canonical_json
+from us_stock_quant.domain.strategy_trials import StrategyDsrEvidence
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     BASELINE_CONTENT_CHECKSUM,
@@ -1006,6 +1007,8 @@ class StrategyBacktestTrialRecord:
     run_id: str | None
     strategy_version_id: str
     formal_strategy_version_id: str
+    active_strategy_event_id: str
+    active_strategy_lock_version: int
     context_snapshot_id: str
     protocol: str
     semantic_checksum: str
@@ -1024,11 +1027,17 @@ class StrategyBacktestTrialRecord:
             "id",
             "strategy_version_id",
             "formal_strategy_version_id",
+            "active_strategy_event_id",
             "context_snapshot_id",
         ):
             _nonblank(getattr(self, field), field.replace("_", " "), 64)
         if self.run_id is not None:
             _nonblank(self.run_id, "strategy trial run id", 64)
+        _integer(
+            self.active_strategy_lock_version,
+            "active strategy lock version",
+            minimum=1,
+        )
         if self.protocol != "promotion":
             raise ValueError("strategy trial protocol must be promotion")
         for field in (
@@ -1054,8 +1063,10 @@ class StrategyBacktestTrialCompletionRecord:
     gates_checksum: str
     strategy_content_checksum: str
     context_checksum: str
+    input_checksum: str
     evidence_checksum: str
-    dsr_evidence_json: Mapping[str, object]
+    formal_evidence_checksum: str
+    dsr_evidence: StrategyDsrEvidence
     completion_checksum: str
     completed_at: datetime
 
@@ -1079,15 +1090,15 @@ class StrategyBacktestTrialCompletionRecord:
             "gates_checksum",
             "strategy_content_checksum",
             "context_checksum",
+            "input_checksum",
             "evidence_checksum",
+            "formal_evidence_checksum",
             "completion_checksum",
         ):
             _checksum(getattr(self, field), field.replace("_", " "))
-        object.__setattr__(
-            self,
-            "dsr_evidence_json",
-            _freeze_mapping(self.dsr_evidence_json, "strategy DSR evidence"),
-        )
+        if not isinstance(self.dsr_evidence, StrategyDsrEvidence):
+            raise ValueError("strategy DSR evidence is invalid")
+        self.dsr_evidence.__post_init__()
         object.__setattr__(self, "completed_at", _aware(self.completed_at, "completed_at"))
 
 
@@ -3165,6 +3176,8 @@ def _strategy_trial_from_row(row: StrategyBacktestTrialORM) -> StrategyBacktestT
         run_id=row.run_id,
         strategy_version_id=row.strategy_version_id,
         formal_strategy_version_id=row.formal_strategy_version_id,
+        active_strategy_event_id=row.active_strategy_event_id,
+        active_strategy_lock_version=row.active_strategy_lock_version,
         context_snapshot_id=row.context_snapshot_id,
         protocol=row.protocol,
         semantic_checksum=row.semantic_checksum,
@@ -3190,8 +3203,10 @@ def _strategy_trial_completion_from_row(
         gates_checksum=row.gates_checksum,
         strategy_content_checksum=row.strategy_content_checksum,
         context_checksum=row.context_checksum,
+        input_checksum=row.input_checksum,
         evidence_checksum=row.evidence_checksum,
-        dsr_evidence_json=row.dsr_evidence_json,
+        formal_evidence_checksum=row.formal_evidence_checksum,
+        dsr_evidence=StrategyDsrEvidence.from_json(row.dsr_evidence_json),
         completion_checksum=row.completion_checksum,
         completed_at=_from_db_time(row.completed_at),
     )
@@ -3208,6 +3223,8 @@ class BacktestRepository:
         run_id: str | None,
         strategy_version_id: str,
         formal_strategy_version_id: str,
+        active_strategy_event_id: str,
+        active_strategy_lock_version: int,
         context_snapshot_id: str,
         strategy_content_checksum: str,
         formal_strategy_content_checksum: str,
@@ -3223,6 +3240,8 @@ class BacktestRepository:
             "run_id": run_id,
             "strategy_version_id": strategy_version_id,
             "formal_strategy_version_id": formal_strategy_version_id,
+            "active_strategy_event_id": active_strategy_event_id,
+            "active_strategy_lock_version": active_strategy_lock_version,
             "context_snapshot_id": context_snapshot_id,
             "protocol": "promotion",
             "strategy_content_checksum": strategy_content_checksum,
@@ -3258,6 +3277,8 @@ class BacktestRepository:
             run_id=run_id,
             strategy_version_id=strategy_version_id,
             formal_strategy_version_id=formal_strategy_version_id,
+            active_strategy_event_id=active_strategy_event_id,
+            active_strategy_lock_version=active_strategy_lock_version,
             context_snapshot_id=context_snapshot_id,
             protocol="promotion",
             semantic_checksum=semantic_checksum,
@@ -3290,10 +3311,11 @@ class BacktestRepository:
         )
         if trial is None:
             raise ValueError("strategy trial completion requires a durable reservation")
+        if record.dsr_evidence.trial_count != trial.sequence:
+            raise ValueError("strategy DSR trial count disagrees with durable reservation")
         if (
             record.strategy_content_checksum != trial.strategy_content_checksum
             or record.context_checksum != trial.context_checksum
-            or record.evidence_checksum != trial.evidence_checksum
         ):
             raise ValueError("strategy trial completion authority changed")
         expected_completion_checksum = canonical_checksum(
@@ -3307,8 +3329,10 @@ class BacktestRepository:
                 "gates_checksum": record.gates_checksum,
                 "strategy_content_checksum": record.strategy_content_checksum,
                 "context_checksum": record.context_checksum,
+                "input_checksum": record.input_checksum,
                 "evidence_checksum": record.evidence_checksum,
-                "dsr_evidence": _thaw_json(record.dsr_evidence_json),
+                "formal_evidence_checksum": record.formal_evidence_checksum,
+                "dsr_evidence": record.dsr_evidence.to_json(),
             }
         )
         if record.completion_checksum != expected_completion_checksum:
@@ -3328,8 +3352,10 @@ class BacktestRepository:
                 gates_checksum=record.gates_checksum,
                 strategy_content_checksum=record.strategy_content_checksum,
                 context_checksum=record.context_checksum,
+                input_checksum=record.input_checksum,
                 evidence_checksum=record.evidence_checksum,
-                dsr_evidence_json=_thaw_json(record.dsr_evidence_json),
+                formal_evidence_checksum=record.formal_evidence_checksum,
+                dsr_evidence_json=record.dsr_evidence.to_json(),
                 completion_checksum=record.completion_checksum,
                 completed_at=record.completed_at,
             )

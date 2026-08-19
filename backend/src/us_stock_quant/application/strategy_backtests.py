@@ -15,13 +15,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from statistics import NormalDist
 from typing import Literal, Protocol
 from uuid import uuid4
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.application.strategy_compiler import decode_agent_proposal
@@ -47,8 +46,10 @@ from us_stock_quant.domain.strategy_backtest import (
     SimulationBounds,
     StrategyBacktestResult,
 )
+from us_stock_quant.domain.strategy_trials import StrategyDsrEvidence
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    ActiveStrategyORM,
     AgentTrialAttemptCompletionORM,
     AgentTrialAttemptORM,
     AgentTrialProposalORM,
@@ -62,6 +63,10 @@ from us_stock_quant.infrastructure.orm import (
     FactorCandidateLockORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
+    StrategyActivationORM,
+    StrategyBacktestTrialCompletionORM,
+    StrategyBacktestTrialORM,
+    StrategyVersionEventORM,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
 from us_stock_quant.infrastructure.research_repositories import (
@@ -143,62 +148,11 @@ class StrategyPromotionMetrics:
         return {field: getattr(self, field) for field in self.__dataclass_fields__}
 
 
-@dataclass(frozen=True, slots=True)
-class StrategyDsrEvidence:
-    formula: str
-    fold_sharpes: tuple[float, ...]
-    trial_count: int
-    mean_sharpe: float
-    dispersion: float
-    standard_error: float
-    penalty: float
-    probability: float
-
-    def to_json(self) -> dict[str, object]:
-        return {
-            "formula": self.formula,
-            "fold_sharpes": list(self.fold_sharpes),
-            "trial_count": self.trial_count,
-            "mean_sharpe": self.mean_sharpe,
-            "dispersion": self.dispersion,
-            "standard_error": self.standard_error,
-            "penalty": self.penalty,
-            "probability": self.probability,
-        }
-
-
 def _deflated_strategy_sharpe(
     fold_sharpes: Sequence[float], *, trial_count: int
 ) -> StrategyDsrEvidence:
     values = tuple(float(value) for value in fold_sharpes)
-    if (
-        len(values) < 2
-        or any(not math.isfinite(value) for value in values)
-        or type(trial_count) is not int
-        or trial_count < 1
-    ):
-        raise ValueError("strategy DSR requires finite folds and a durable positive trial count")
-    mean = float(np.mean(values))
-    dispersion = float(np.std(values, ddof=1))
-    effective_dispersion = max(dispersion, 0.25)
-    standard_error = effective_dispersion / math.sqrt(len(values))
-    penalty = (
-        0.0
-        if trial_count == 1
-        else effective_dispersion * math.sqrt(2.0 * math.log(float(trial_count)))
-    )
-    z_score = (mean - penalty) / standard_error
-    probability = float(NormalDist().cdf(z_score))
-    return StrategyDsrEvidence(
-        "strategy-dsr-v1",
-        values,
-        trial_count,
-        mean,
-        dispersion,
-        standard_error,
-        penalty,
-        probability,
-    )
+    return StrategyDsrEvidence.completed(values, trial_count=trial_count)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +166,7 @@ class StrategyGate:
 
 @dataclass(frozen=True, slots=True, init=False)
 class StrategyBacktestInputs:
+    view: Literal["promotion", "exploration"]
     strategy_version_id: str
     run_id: str | None
     parent_version_id: str | None
@@ -278,8 +233,15 @@ class StrategyBacktestInputs:
             or not 0 <= float(probability) <= 1
         ):
             raise ValueError("deflated Sharpe probability is invalid")
-        if len(self.holdout_sessions) != FACTOR_PROMOTION_V1.holdout_sessions:
+        if self.view not in {"promotion", "exploration"}:
+            raise ValueError("strategy backtest input view is invalid")
+        if (
+            self.view == "promotion"
+            and len(self.holdout_sessions) != FACTOR_PROMOTION_V1.holdout_sessions
+        ):
             raise ValueError("strategy backtest requires the exact final holdout")
+        if self.view == "exploration" and self.holdout_sessions:
+            raise ValueError("strategy exploration input view contains final holdout")
         all_sessions = self.development_sessions + self.holdout_sessions
         if (
             not self.development_sessions
@@ -358,6 +320,50 @@ class StrategyBacktestInputs:
             raise ValueError("strategy backtest input checksum is stale")
 
 
+@dataclass(frozen=True, slots=True)
+class StrategyBacktestReservationInputs:
+    run_id: str | None
+    strategy_version_id: str
+    formal_strategy_version_id: str
+    active_strategy_event_id: str
+    active_strategy_lock_version: int
+    context_snapshot_id: str
+    strategy_content_checksum: str
+    formal_strategy_content_checksum: str
+    context_checksum: str
+    authority_checksum: str
+    source_identity_checksum: str
+    formal_authority_checksum: str
+
+    def validate(self) -> None:
+        if self.run_id is not None and not self.run_id:
+            raise ValueError("strategy reservation run id is invalid")
+        for field in (
+            "strategy_version_id",
+            "formal_strategy_version_id",
+            "active_strategy_event_id",
+            "context_snapshot_id",
+        ):
+            if not getattr(self, field):
+                raise ValueError(f"strategy reservation {field} is invalid")
+        if (
+            type(self.active_strategy_lock_version) is not int
+            or self.active_strategy_lock_version < 1
+        ):
+            raise ValueError("strategy reservation active pointer is invalid")
+        for field in (
+            "strategy_content_checksum",
+            "formal_strategy_content_checksum",
+            "context_checksum",
+            "authority_checksum",
+            "source_identity_checksum",
+            "formal_authority_checksum",
+        ):
+            value = getattr(self, field)
+            if type(value) is not str or len(value) != 64:
+                raise ValueError(f"strategy reservation {field} is invalid")
+
+
 def _frame_identity(frame: pd.DataFrame) -> dict[str, object]:
     ordered = frame.sort_values(["session", "ticker"], kind="stable")
     records: list[dict[str, object]] = []
@@ -394,6 +400,7 @@ def _fold_json(fold: WalkForwardFold, index: int) -> dict[str, object]:
 def _inputs_payload(value: StrategyBacktestInputs, *, include_checksum: bool) -> dict[str, object]:
     payload = {
         "schema_version": 1,
+        "view": value.view,
         "strategy_version_id": value.strategy_version_id,
         "run_id": value.run_id,
         "parent_version_id": value.parent_version_id,
@@ -442,6 +449,7 @@ def _strategy_backtest_inputs(
     formal_strategy: StrategyRecipe | None = None,
     formal_factor_scores: pd.DataFrame | None = None,
     formal_evidence_checksum: str | None = None,
+    view: Literal["promotion", "exploration"] = "promotion",
 ) -> StrategyBacktestInputs:
     resolved_formal_strategy = formal_strategy or strategy
     resolved_formal_id = formal_strategy_version_id or parent_version_id or strategy_version_id
@@ -459,6 +467,7 @@ def _strategy_backtest_inputs(
     )
     value = object.__new__(StrategyBacktestInputs)
     fields: dict[str, object] = {
+        "view": view,
         "strategy_version_id": strategy_version_id,
         "run_id": run_id,
         "parent_version_id": parent_version_id,
@@ -490,15 +499,27 @@ def _strategy_backtest_inputs(
 
 
 class StrategyBacktestInputAuthority(Protocol):
+    def reserve_inputs(
+        self, strategy_version_id: str, context_snapshot_id: str
+    ) -> StrategyBacktestReservationInputs: ...
+
     def load(
+        self, strategy_version_id: str, context_snapshot_id: str
+    ) -> StrategyBacktestInputs: ...
+
+    def load_exploration(
         self, strategy_version_id: str, context_snapshot_id: str
     ) -> StrategyBacktestInputs: ...
 
     def verify(self, value: StrategyBacktestInputs) -> None: ...
 
+    def verify_exploration(self, value: StrategyBacktestInputs) -> None: ...
+
 
 class PortfolioEvidenceRepository(Protocol):
     def load(self, context_snapshot_id: str) -> PortfolioBacktestEvidenceBundle: ...
+
+    def load_exploration(self, context_snapshot_id: str) -> PortfolioBacktestEvidenceBundle: ...
 
 
 class FullPanelBuilder(Protocol):
@@ -522,7 +543,146 @@ class DatabaseStrategyBacktestInputAuthority:
     def _aware(value: datetime) -> datetime:
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
+    def reserve_inputs(
+        self, strategy_version_id: str, context_snapshot_id: str
+    ) -> StrategyBacktestReservationInputs:
+        """Read only durable relational identities; never opens panels or artifacts."""
+        try:
+            with ResearchUnitOfWork(self.database) as unit:
+                candidate = unit.strategies.get_detail(strategy_version_id)
+            with self.database.session_factory() as session:
+                context = session.get(ResearchContextSnapshotORM, context_snapshot_id)
+                active = session.get(ActiveStrategyORM, "live")
+                if candidate is None or context is None or active is None:
+                    raise ValueError
+                run_id = candidate.version.created_by_run_id
+                run = None if run_id is None else session.get(QuantResearchRunORM, run_id)
+                lock = (
+                    None
+                    if run_id is None
+                    else session.scalar(
+                        select(FactorCandidateLockORM).where(
+                            FactorCandidateLockORM.run_id == run_id
+                        )
+                    )
+                )
+                lock_completion = (
+                    None if lock is None else session.get(FactorCandidateLockCompletionORM, lock.id)
+                )
+                event = session.get(StrategyVersionEventORM, active.activation_event_id)
+                activation_id = None if event is None else event.payload_json.get("activation_id")
+                activation = (
+                    None
+                    if type(activation_id) is not str
+                    else session.get(StrategyActivationORM, activation_id)
+                )
+                if (
+                    run is None
+                    or lock is None
+                    or lock_completion is None
+                    or run.mode != "live"
+                    or run.state != "succeeded"
+                    or run.context_id != context_snapshot_id
+                    or context.run_id != run_id
+                    or context.manifest_json.get("mode") != "live"
+                    or context.manifest_json.get("strategy_id")
+                    != candidate.version.parent_version_id
+                    or active.mode != "live"
+                    or active.lock_version < 1
+                    or event is None
+                    or event.mode != "live"
+                    or event.strategy_version_id != active.strategy_version_id
+                    or event.event_type not in {"activated", "reactivated"}
+                    or activation is None
+                    or activation.mode != "live"
+                    or activation.state != "activated"
+                    or activation.strategy_version_id != active.strategy_version_id
+                ):
+                    raise ValueError
+                source_snapshot_id = context.manifest_json.get("snapshot_id")
+                if type(source_snapshot_id) is not str:
+                    raise ValueError
+                lock_identity = lock.lock_checksum
+                completion_identity = lock_completion.completion_checksum
+                active_identity = {
+                    "mode": active.mode,
+                    "strategy_version_id": active.strategy_version_id,
+                    "lock_version": active.lock_version,
+                    "activation_event_id": active.activation_event_id,
+                    "activation_id": activation.id,
+                    "activation_evidence_checksum": activation.evidence_checksum,
+                }
+            with ResearchUnitOfWork(self.database) as unit:
+                formal = unit.strategies.get_detail(active.strategy_version_id)
+            if formal is None:
+                raise ValueError
+            formal_authority_checksum = canonical_checksum(
+                {
+                    "authority": "northstar-current-formal-strategy-v1",
+                    **active_identity,
+                    "content_checksum": formal.version.content_checksum,
+                    "factors": [factor.to_json() for factor in formal.domain.factors],
+                }
+            )
+            source_identity_checksum = canonical_checksum(
+                {
+                    "source_snapshot_id": source_snapshot_id,
+                    "context_snapshot_id": context_snapshot_id,
+                    "context_checksum": context.checksum,
+                }
+            )
+            authority_checksum = canonical_checksum(
+                {
+                    "authority": "northstar-strategy-backtest-reservation-v1",
+                    "run_id": run_id,
+                    "strategy_version_id": strategy_version_id,
+                    "strategy_content_checksum": candidate.version.content_checksum,
+                    "context_snapshot_id": context_snapshot_id,
+                    "context_checksum": context.checksum,
+                    "candidate_lock_checksum": lock_identity,
+                    "candidate_completion_checksum": completion_identity,
+                    "source_identity_checksum": source_identity_checksum,
+                    "formal_authority_checksum": formal_authority_checksum,
+                    "active_strategy_mode": active_identity["mode"],
+                    "active_strategy_version_id": active_identity["strategy_version_id"],
+                    "active_strategy_lock_version": active_identity["lock_version"],
+                    "active_strategy_event_id": active_identity["activation_event_id"],
+                }
+            )
+            value = StrategyBacktestReservationInputs(
+                run_id=run_id,
+                strategy_version_id=strategy_version_id,
+                formal_strategy_version_id=formal.version.id,
+                active_strategy_event_id=active_identity["activation_event_id"],  # type: ignore[arg-type]
+                active_strategy_lock_version=active_identity["lock_version"],  # type: ignore[arg-type]
+                context_snapshot_id=context_snapshot_id,
+                strategy_content_checksum=candidate.version.content_checksum,
+                formal_strategy_content_checksum=formal.version.content_checksum,
+                context_checksum=context.checksum,
+                authority_checksum=authority_checksum,
+                source_identity_checksum=source_identity_checksum,
+                formal_authority_checksum=formal_authority_checksum,
+            )
+            value.validate()
+            return value
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("compiled strategy reservation authority is invalid") from None
+
     def load(self, strategy_version_id: str, context_snapshot_id: str) -> StrategyBacktestInputs:
+        return self._load(strategy_version_id, context_snapshot_id, agent_visible=False)
+
+    def load_exploration(
+        self, strategy_version_id: str, context_snapshot_id: str
+    ) -> StrategyBacktestInputs:
+        return self._load(strategy_version_id, context_snapshot_id, agent_visible=True)
+
+    def _load(
+        self,
+        strategy_version_id: str,
+        context_snapshot_id: str,
+        *,
+        agent_visible: bool,
+    ) -> StrategyBacktestInputs:
         try:
             with ResearchUnitOfWork(self.database) as unit:
                 detail = unit.strategies.get_detail(strategy_version_id)
@@ -532,10 +692,37 @@ class DatabaseStrategyBacktestInputAuthority:
             with self.database.session_factory() as session:
                 run = session.get(QuantResearchRunORM, run_id)
                 context = session.get(ResearchContextSnapshotORM, context_snapshot_id)
+                active = session.get(ActiveStrategyORM, "live")
                 lock = session.scalar(
                     select(FactorCandidateLockORM).where(FactorCandidateLockORM.run_id == run_id)
                 )
-                if run is None or context is None or lock is None:
+                if run is None or context is None or lock is None or active is None:
+                    raise ValueError
+                active_event = session.get(StrategyVersionEventORM, active.activation_event_id)
+                activation_id = (
+                    None if active_event is None else active_event.payload_json.get("activation_id")
+                )
+                activation = (
+                    None
+                    if type(activation_id) is not str
+                    else session.get(StrategyActivationORM, activation_id)
+                )
+                if (
+                    active.mode != "live"
+                    or active.lock_version < 1
+                    or active_event is None
+                    or active_event.mode != "live"
+                    or active_event.strategy_version_id != active.strategy_version_id
+                    or active_event.event_type not in {"activated", "reactivated"}
+                    or activation is None
+                    or activation.mode != "live"
+                    or activation.state != "activated"
+                    or activation.strategy_version_id != active.strategy_version_id
+                    or activation.effective_snapshot_id
+                    != active_event.payload_json.get("effective_snapshot_id")
+                    or activation.effective_signal_batch_id
+                    != active_event.payload_json.get("effective_signal_batch_id")
+                ):
                     raise ValueError
                 proposal = decode_agent_proposal(lock.proposal_json)
                 factor_ids = tuple(canonical_factor_id(item) for item in proposal.factor_recipes)
@@ -557,13 +744,14 @@ class DatabaseStrategyBacktestInputAuthority:
                     if key != "context_checksum"
                 }
                 source_snapshot_id = context.manifest_json.get("snapshot_id")
-                formal_strategy_version_id = context.manifest_json.get("strategy_id")
+                context_parent_version_id = context.manifest_json.get("strategy_id")
+                formal_strategy_version_id = active.strategy_version_id
                 if (
                     context.manifest_json.get("context_checksum") != context.checksum
                     or canonical_checksum(manifest_identity) != context.checksum
                     or type(source_snapshot_id) is not str
-                    or type(formal_strategy_version_id) is not str
-                    or detail.version.parent_version_id != formal_strategy_version_id
+                    or type(context_parent_version_id) is not str
+                    or detail.version.parent_version_id != context_parent_version_id
                 ):
                     raise ValueError
                 proposal_checksum = canonical_checksum(proposal.to_json())
@@ -706,7 +894,7 @@ class DatabaseStrategyBacktestInputAuthority:
                 if factor_detail is None:
                     raise ValueError
                 panel = self.panel_builder.build(
-                    factor_id, context_snapshot_id, agent_visible=False
+                    factor_id, context_snapshot_id, agent_visible=agent_visible
                 )
                 formal_panels.append(panel)
                 formal_factor_checksums.append(factor_detail.version.code_checksum)
@@ -722,32 +910,38 @@ class DatabaseStrategyBacktestInputAuthority:
                     or evaluation.verdict != "qualified"
                 ):
                     raise ValueError
-                self.artifact_store.read_evaluation(
-                    evaluation.id,
-                    expected_manifest=evaluation.artifacts_manifest_json,
-                    expected_metadata={
-                        "schema_version": 1,
-                        "mode": "live",
-                        "evaluation_id": evaluation.id,
-                        "factor_version_id": evaluation.factor_version_id,
-                        "context_snapshot_id": evaluation.context_snapshot_id,
-                        "data_manifest_checksum": evaluation.data_manifest_checksum,
-                        "judge_policy_version": evaluation.judge_policy_version,
-                        "verdict": evaluation.verdict,
-                        "created_at": evaluation.created_at.isoformat(),
-                    },
-                )
+                if not agent_visible:
+                    self.artifact_store.read_evaluation(
+                        evaluation.id,
+                        expected_manifest=evaluation.artifacts_manifest_json,
+                        expected_metadata={
+                            "schema_version": 1,
+                            "mode": "live",
+                            "evaluation_id": evaluation.id,
+                            "factor_version_id": evaluation.factor_version_id,
+                            "context_snapshot_id": evaluation.context_snapshot_id,
+                            "data_manifest_checksum": evaluation.data_manifest_checksum,
+                            "judge_policy_version": evaluation.judge_policy_version,
+                            "verdict": evaluation.verdict,
+                            "created_at": evaluation.created_at.isoformat(),
+                        },
+                    )
                 panel = self.panel_builder.build(
-                    factor_id, context_snapshot_id, agent_visible=False
+                    factor_id, context_snapshot_id, agent_visible=agent_visible
                 )
-                if panel.manifest_checksum != evaluation.data_manifest_checksum:
+                if (
+                    not agent_visible
+                    and panel.manifest_checksum != evaluation.data_manifest_checksum
+                ):
                     raise ValueError
                 panels.append(panel)
                 evaluations.append(evaluation)
             first = panels[0]
             development = tuple(first.development_sessions)
             holdout = tuple(first.holdout_sessions)
-            if len(holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
+            if not agent_visible and len(holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
+                raise ValueError
+            if agent_visible and holdout:
                 raise ValueError
             keys = first.features[["session", "ticker", "decision_at"]].copy()
             keys = keys.rename(columns={"decision_at": "available_at"})
@@ -841,6 +1035,12 @@ class DatabaseStrategyBacktestInputAuthority:
                     "formal_strategy_version_id": formal_strategy_version_id,
                     "formal_strategy_content_checksum": formal_detail.version.content_checksum,
                     "formal_evidence_checksum": formal_evidence_checksum,
+                    "active_strategy_mode": active.mode,
+                    "active_strategy_version_id": active.strategy_version_id,
+                    "active_strategy_lock_version": active.lock_version,
+                    "active_strategy_event_id": active.activation_event_id,
+                    "active_strategy_activation_id": activation.id,
+                    "active_strategy_activation_evidence_checksum": activation.evidence_checksum,
                 }
             )
             return _strategy_backtest_inputs(
@@ -864,6 +1064,7 @@ class DatabaseStrategyBacktestInputAuthority:
                 formal_strategy=formal_detail.domain,
                 formal_factor_scores=formal_score_frame,
                 formal_evidence_checksum=formal_evidence_checksum,
+                view="exploration" if agent_visible else "promotion",
             )
         except (KeyError, TypeError, ValueError):
             raise ValueError("compiled strategy backtest authority is invalid") from None
@@ -872,6 +1073,11 @@ class DatabaseStrategyBacktestInputAuthority:
         current = self.load(value.strategy_version_id, value.context_snapshot_id)
         if current.checksum != value.checksum:
             raise ValueError("stale strategy backtest authority")
+
+    def verify_exploration(self, value: StrategyBacktestInputs) -> None:
+        current = self.load_exploration(value.strategy_version_id, value.context_snapshot_id)
+        if current.checksum != value.checksum:
+            raise ValueError("stale strategy exploration authority")
 
 
 @dataclass(frozen=True, slots=True)
@@ -908,7 +1114,9 @@ class ScenarioComparison:
 @dataclass(frozen=True, slots=True)
 class PartitionEvidence:
     id: str
-    scenario_id: str
+    trial_id: str
+    scenario_id: str | None
+    scenario_code: str
     partition: str
     start_session: date
     end_session: date
@@ -1774,7 +1982,13 @@ class StrategyBacktestService:
         target = self.artifact_root / relative
         with self.database.session_factory() as session:
             existing_parent = session.get(BacktestORM, backtest_id) is not None
-        if existing_parent and not target.is_file():
+            registered = any(
+                row.get("relative_path") == relative.as_posix()
+                for row in session.scalars(
+                    select(BacktestScenarioPartitionORM.artifact_manifest_json)
+                )
+            )
+        if (existing_parent or registered) and not target.is_file():
             raise ValueError("immutable strategy backtest artifact is missing")
         target.parent.mkdir(parents=True, exist_ok=True)
         if self.artifact_root.is_symlink() or target.parent.is_symlink():
@@ -1823,6 +2037,7 @@ class StrategyBacktestService:
         self,
         *,
         identity: str,
+        trial: StrategyBacktestTrialRecord,
         inputs: StrategyBacktestInputs,
         records: Sequence[BacktestScenarioRecord],
         results: Mapping[str, ScenarioComparison],
@@ -1845,6 +2060,10 @@ class StrategyBacktestService:
                     "formal_strategy_version_id": inputs.formal_strategy_version_id,
                     "formal_content_checksum": inputs.formal_strategy_content_checksum,
                     "formal_evidence_checksum": inputs.formal_evidence_checksum,
+                    "active_strategy_mode": "live",
+                    "active_strategy_version_id": trial.formal_strategy_version_id,
+                    "active_strategy_event_id": trial.active_strategy_event_id,
+                    "active_strategy_lock_version": trial.active_strategy_lock_version,
                     "context_snapshot_id": inputs.context_snapshot_id,
                     "context_checksum": inputs.context_checksum,
                     "portfolio_evidence_checksum": pair.candidate.input_checksum,
@@ -1857,7 +2076,8 @@ class StrategyBacktestService:
                 artifact_payload = {
                     "schema_version": 1,
                     "backtest_id": identity,
-                    "scenario_id": scenario_ids[scenario_code],
+                    "trial_id": trial.id,
+                    "scenario_id": scenario_ids.get(scenario_code),
                     "scenario": scenario_code,
                     "partition": pair.partition,
                     "axis": list(axis_json),
@@ -1878,11 +2098,14 @@ class StrategyBacktestService:
                     PartitionEvidence(
                         id=canonical_checksum(
                             {
-                                "scenario_id": scenario_ids[scenario_code],
+                                "trial_id": trial.id,
+                                "scenario": scenario_code,
                                 "partition": pair.partition,
                             }
                         ),
-                        scenario_id=scenario_ids[scenario_code],
+                        trial_id=trial.id,
+                        scenario_id=scenario_ids.get(scenario_code),
+                        scenario_code=scenario_code,
                         partition=pair.partition,
                         start_session=pair.expected_sessions[0],
                         end_session=pair.expected_sessions[-1],
@@ -1920,8 +2143,15 @@ class StrategyBacktestService:
         self,
         inputs: StrategyBacktestInputs,
         expected: PortfolioBacktestEvidenceBundle,
+        *,
+        exploration: bool = False,
     ) -> None:
-        current = self.evidence_repository.load(inputs.context_snapshot_id)
+        loader = (
+            self.evidence_repository.load_exploration
+            if exploration
+            else self.evidence_repository.load
+        )
+        current = loader(inputs.context_snapshot_id)
         if not isinstance(current, PortfolioBacktestEvidenceBundle):
             raise ValueError("portfolio evidence repository returned invalid evidence")
         current.validate()
@@ -1943,11 +2173,30 @@ class StrategyBacktestService:
     ) -> StrategyBacktestRun:
         if protocol not in {"exploration", "promotion"}:
             raise ValueError("invalid backtest protocol")
-        inputs = self.input_authority.load(strategy_version_id, context_snapshot_id)
+        if protocol == "exploration":
+            inputs = self.input_authority.load_exploration(strategy_version_id, context_snapshot_id)
+            evidence = self.evidence_repository.load_exploration(context_snapshot_id)
+            trial = None
+        else:
+            reservation = self.input_authority.reserve_inputs(
+                strategy_version_id, context_snapshot_id
+            )
+            if not isinstance(
+                reservation,
+                (StrategyBacktestInputs, StrategyBacktestReservationInputs),
+            ):
+                raise ValueError("strategy reservation authority returned invalid evidence")
+            reservation.validate()
+            trial = self._reserve_trial(reservation)
+            try:
+                inputs = self.input_authority.load(strategy_version_id, context_snapshot_id)
+                evidence = self.evidence_repository.load(context_snapshot_id)
+            except Exception:
+                self._abandon_trial(trial)
+                raise
         if not isinstance(inputs, StrategyBacktestInputs):
             raise ValueError("strategy input authority returned invalid evidence")
         inputs.validate()
-        evidence = self.evidence_repository.load(context_snapshot_id)
         if not isinstance(evidence, PortfolioBacktestEvidenceBundle):
             raise ValueError("portfolio evidence repository returned invalid evidence")
         evidence.validate()
@@ -1999,8 +2248,8 @@ class StrategyBacktestService:
                     inputs.development_sessions[0], inputs.development_sessions[-1]
                 ),
             )
-            self.input_authority.verify(inputs)
-            self._verify_evidence(inputs, evidence)
+            self.input_authority.verify_exploration(inputs)
+            self._verify_evidence(inputs, evidence, exploration=True)
             outcome = ScenarioOutcome(
                 "base_open",
                 scenario.status,
@@ -2022,13 +2271,65 @@ class StrategyBacktestService:
                 gates=(),
                 persisted=False,
             )
-        trial = self._reserve_trial(inputs, evidence)
+        assert trial is not None
+        if (
+            trial.strategy_version_id != inputs.strategy_version_id
+            or trial.formal_strategy_version_id != inputs.formal_strategy_version_id
+            or trial.context_snapshot_id != inputs.context_snapshot_id
+            or trial.strategy_content_checksum
+            != canonical_strategy_content_checksum(inputs.strategy)
+            or trial.formal_strategy_content_checksum != inputs.formal_strategy_content_checksum
+            or trial.context_checksum != inputs.context_checksum
+        ):
+            raise ValueError("strategy authority changed after trial reservation")
         return self._run_promotion(identity, inputs, evidence, trial)
+
+    def _abandon_trial(
+        self, trial: StrategyBacktestTrialRecord
+    ) -> StrategyBacktestTrialCompletionRecord:
+        dsr = StrategyDsrEvidence.unavailable(trial_count=trial.sequence)
+        scenario_checksum = _scenario_outcomes_checksum(())
+        gate_checksum = _gates_checksum(())
+        payload = {
+            "authority": "northstar-strategy-backtest-trial-completion-v1",
+            "trial_id": trial.id,
+            "reservation_checksum": trial.reservation_checksum,
+            "status": "abandoned",
+            "reason_code": "abandoned",
+            "scenario_results_checksum": scenario_checksum,
+            "gates_checksum": gate_checksum,
+            "strategy_content_checksum": trial.strategy_content_checksum,
+            "context_checksum": trial.context_checksum,
+            "input_checksum": trial.input_checksum,
+            "evidence_checksum": trial.evidence_checksum,
+            "formal_evidence_checksum": trial.formal_evidence_checksum,
+            "dsr_evidence": dsr.to_json(),
+        }
+        record = StrategyBacktestTrialCompletionRecord(
+            trial_id=trial.id,
+            status="abandoned",
+            reason_code="abandoned",
+            scenario_results_checksum=scenario_checksum,
+            gates_checksum=gate_checksum,
+            strategy_content_checksum=trial.strategy_content_checksum,
+            context_checksum=trial.context_checksum,
+            input_checksum=trial.input_checksum,
+            evidence_checksum=trial.evidence_checksum,
+            formal_evidence_checksum=trial.formal_evidence_checksum,
+            dsr_evidence=dsr,
+            completion_checksum=canonical_checksum(payload),
+            completed_at=self.clock(),
+        )
+        with ResearchUnitOfWork(self.database) as unit:
+            assert unit.session is not None
+            unit.session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            stored = unit.backtests.complete_strategy_trial(record)
+            unit.commit()
+            return stored
 
     def _reserve_trial(
         self,
-        inputs: StrategyBacktestInputs,
-        evidence: PortfolioBacktestEvidenceBundle,
+        inputs: StrategyBacktestInputs | StrategyBacktestReservationInputs,
     ) -> StrategyBacktestTrialRecord:
         created_at = self.clock()
         if not isinstance(created_at, datetime) or created_at.tzinfo is None:
@@ -2038,17 +2339,44 @@ class StrategyBacktestService:
             if session is None:
                 raise RuntimeError("research unit of work did not open a session")
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            active = session.get(ActiveStrategyORM, "live")
+            if active is None or active.strategy_version_id != inputs.formal_strategy_version_id:
+                raise ValueError("current LIVE formal strategy authority is unavailable")
+            if isinstance(inputs, StrategyBacktestReservationInputs) and (
+                active.activation_event_id != inputs.active_strategy_event_id
+                or active.lock_version != inputs.active_strategy_lock_version
+            ):
+                raise ValueError("current LIVE formal strategy authority changed")
             trial = unit.backtests.reserve_strategy_trial(
                 run_id=inputs.run_id,
                 strategy_version_id=inputs.strategy_version_id,
                 formal_strategy_version_id=inputs.formal_strategy_version_id,
+                active_strategy_event_id=active.activation_event_id,
+                active_strategy_lock_version=active.lock_version,
                 context_snapshot_id=inputs.context_snapshot_id,
-                strategy_content_checksum=canonical_strategy_content_checksum(inputs.strategy),
+                strategy_content_checksum=(
+                    inputs.strategy_content_checksum
+                    if isinstance(inputs, StrategyBacktestReservationInputs)
+                    else canonical_strategy_content_checksum(inputs.strategy)
+                ),
                 formal_strategy_content_checksum=inputs.formal_strategy_content_checksum,
                 context_checksum=inputs.context_checksum,
-                input_checksum=inputs.checksum,
-                evidence_checksum=evidence.checksum,
-                formal_evidence_checksum=inputs.formal_evidence_checksum,
+                input_checksum=inputs.authority_checksum,
+                evidence_checksum=(
+                    inputs.source_identity_checksum
+                    if isinstance(inputs, StrategyBacktestReservationInputs)
+                    else canonical_checksum(
+                        {
+                            "source_snapshot_id": inputs.source_snapshot_id,
+                            "context_checksum": inputs.context_checksum,
+                        }
+                    )
+                ),
+                formal_evidence_checksum=(
+                    inputs.formal_authority_checksum
+                    if isinstance(inputs, StrategyBacktestReservationInputs)
+                    else inputs.formal_evidence_checksum
+                ),
                 created_at=created_at,
             )
             unit.commit()
@@ -2064,7 +2392,7 @@ class StrategyBacktestService:
         reason_code: str | None,
         outcomes: Sequence[ScenarioOutcome],
         gates: Sequence[StrategyGate],
-        dsr_evidence: Mapping[str, object],
+        dsr_evidence: StrategyDsrEvidence,
         unit: ResearchUnitOfWork | None = None,
     ) -> StrategyBacktestTrialCompletionRecord:
         scenario_checksum = _scenario_outcomes_checksum(outcomes)
@@ -2079,8 +2407,10 @@ class StrategyBacktestService:
             "gates_checksum": gate_checksum,
             "strategy_content_checksum": trial.strategy_content_checksum,
             "context_checksum": inputs.context_checksum,
+            "input_checksum": inputs.checksum,
             "evidence_checksum": evidence.checksum,
-            "dsr_evidence": _plain_json(dsr_evidence),
+            "formal_evidence_checksum": inputs.formal_evidence_checksum,
+            "dsr_evidence": dsr_evidence.to_json(),
         }
         record = StrategyBacktestTrialCompletionRecord(
             trial_id=trial.id,
@@ -2090,8 +2420,10 @@ class StrategyBacktestService:
             gates_checksum=gate_checksum,
             strategy_content_checksum=trial.strategy_content_checksum,
             context_checksum=inputs.context_checksum,
+            input_checksum=inputs.checksum,
             evidence_checksum=evidence.checksum,
-            dsr_evidence_json=dsr_evidence,
+            formal_evidence_checksum=inputs.formal_evidence_checksum,
+            dsr_evidence=dsr_evidence,
             completion_checksum=canonical_checksum(payload),
             completed_at=self.clock(),
         )
@@ -2126,24 +2458,6 @@ class StrategyBacktestService:
                 full_bounds,
                 partition="full",
             )
-            if full.candidate.status != "completed" or full.formal.status != "completed":
-                unavailable = (
-                    full.candidate if full.candidate.status != "completed" else full.formal
-                )
-                outcomes.append(
-                    ScenarioOutcome(
-                        spec.code,
-                        "unavailable",
-                        unavailable.reason_code,
-                        full.candidate.checksum,
-                        (),
-                        None,
-                        full.formal.checksum,
-                        (),
-                        None,
-                    )
-                )
-                continue
             folds = tuple(
                 self._run_pair(
                     inputs,
@@ -2161,7 +2475,9 @@ class StrategyBacktestService:
                 holdout_bounds,
                 partition="final_holdout",
             )
-            all_parts = (*folds, holdout)
+            comparison = ScenarioComparison(full, folds, holdout)
+            results[spec.code] = comparison
+            all_parts = comparison.all_partitions()
             unavailable = next(
                 (
                     result
@@ -2186,7 +2502,6 @@ class StrategyBacktestService:
                     )
                 )
                 continue
-            results[spec.code] = ScenarioComparison(full, folds, holdout)
             outcomes.append(
                 ScenarioOutcome(
                     spec.code,
@@ -2202,29 +2517,20 @@ class StrategyBacktestService:
             )
         self.input_authority.verify(inputs)
         self._verify_evidence(inputs, evidence)
-        if len(results) != len(PROMOTION_SCENARIOS):
-            missing = {item.code for item in PROMOTION_SCENARIOS} - {item.code for item in outcomes}
-            for code in sorted(missing):
-                outcomes.append(
-                    ScenarioOutcome(
-                        code, "unavailable", None, identity, (), None, identity, (), None
-                    )
-                )
+        if any(item.status == "unavailable" for item in outcomes):
             null_metrics = StrategyPromotionMetrics(*((None,) * 12))
             null_gates = evaluate_strategy_gates(null_metrics)
-            self._complete_trial(
-                trial,
-                inputs,
-                evidence,
+            self._persist_failed_attempt(
+                identity=identity,
+                trial=trial,
+                inputs=inputs,
+                evidence=evidence,
+                results=results,
+                outcomes=tuple(outcomes),
+                gates=null_gates,
                 status="unavailable",
                 reason_code="mandatory_scenario_unavailable",
-                outcomes=outcomes,
-                gates=null_gates,
-                dsr_evidence={
-                    "formula": "strategy-dsr-v1",
-                    "status": "unavailable",
-                    "trial_count": trial.sequence,
-                },
+                dsr=StrategyDsrEvidence.unavailable(trial_count=trial.sequence),
             )
             return _result(
                 identity=identity,
@@ -2239,23 +2545,17 @@ class StrategyBacktestService:
         metrics, dsr = _promotion_metrics(inputs, results, trial_count=trial.sequence)
         gates = evaluate_strategy_gates(metrics)
         if any(gate.actual is None for gate in gates):
-            self._complete_trial(
-                trial,
-                inputs,
-                evidence,
+            self._persist_failed_attempt(
+                identity=identity,
+                trial=trial,
+                inputs=inputs,
+                evidence=evidence,
+                results=results,
+                outcomes=tuple(outcomes),
+                gates=gates,
                 status="failed",
                 reason_code="mandatory_metric_unavailable",
-                outcomes=outcomes,
-                gates=gates,
-                dsr_evidence=(
-                    dsr.to_json()
-                    if dsr is not None
-                    else {
-                        "formula": "strategy-dsr-v1",
-                        "status": "unavailable",
-                        "trial_count": trial.sequence,
-                    }
-                ),
+                dsr=dsr or StrategyDsrEvidence.unavailable(trial_count=trial.sequence),
             )
             return _result(
                 identity=identity,
@@ -2313,6 +2613,161 @@ class StrategyBacktestService:
             persisted=True,
         )
 
+    def _persist_failed_attempt(
+        self,
+        *,
+        identity: str,
+        trial: StrategyBacktestTrialRecord,
+        inputs: StrategyBacktestInputs,
+        evidence: PortfolioBacktestEvidenceBundle,
+        results: Mapping[str, ScenarioComparison],
+        outcomes: tuple[ScenarioOutcome, ...],
+        gates: tuple[StrategyGate, ...],
+        status: str,
+        reason_code: str,
+        dsr: StrategyDsrEvidence,
+    ) -> None:
+        created_at = self.clock()
+        partitions = self._partition_evidence(
+            identity=identity,
+            trial=trial,
+            inputs=inputs,
+            records=(),
+            results=results,
+            created_at=created_at,
+        )
+        with ResearchUnitOfWork(self.database) as unit:
+            session = unit.session
+            if session is None:
+                raise RuntimeError("research unit of work did not open a session")
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            self.input_authority.verify(inputs)
+            self._verify_evidence(inputs, evidence)
+            self._verify_partition_files(partitions)
+            if unit.backtests.get_strategy_trial(trial.id) != trial:
+                raise ValueError("strategy trial reservation authority changed")
+            active = session.get(ActiveStrategyORM, "live")
+            if (
+                active is None
+                or active.strategy_version_id != trial.formal_strategy_version_id
+                or active.activation_event_id != trial.active_strategy_event_id
+                or active.lock_version != trial.active_strategy_lock_version
+            ):
+                raise ValueError("stale current LIVE formal strategy authority")
+            existing = session.get(StrategyBacktestTrialCompletionORM, trial.id)
+            existing_partition_count = session.scalar(
+                select(func.count())
+                .select_from(BacktestScenarioPartitionORM)
+                .where(BacktestScenarioPartitionORM.trial_id == trial.id)
+            )
+            if existing is None and existing_partition_count:
+                raise ValueError("immutable strategy backtest completion conflict")
+            if existing is not None:
+                stored = tuple(
+                    session.scalars(
+                        select(BacktestScenarioPartitionORM)
+                        .where(BacktestScenarioPartitionORM.trial_id == trial.id)
+                        .order_by(
+                            BacktestScenarioPartitionORM.scenario_code,
+                            BacktestScenarioPartitionORM.partition,
+                        )
+                    ).all()
+                )
+                proposed = {row.id: row for row in partitions}
+                valid_rows = len(stored) == len(partitions)
+                for row in stored:
+                    expected = proposed.get(row.id)
+                    payload = {
+                        "schema_version": 1,
+                        "backtest_id": identity,
+                        "trial_id": row.trial_id,
+                        "scenario_id": row.scenario_id,
+                        "scenario": row.scenario_code,
+                        "partition": row.partition,
+                        "axis": row.axis_json,
+                        "axis_checksum": row.axis_checksum,
+                        "candidate": row.candidate_result_json,
+                        "formal": row.formal_result_json,
+                        "metrics": row.comparison_metrics_json,
+                        "authority": row.authority_json,
+                        "artifact_manifest": row.artifact_manifest_json,
+                    }
+                    valid_rows = (
+                        valid_rows
+                        and expected is not None
+                        and (
+                            canonical_checksum(payload) == row.checksum == expected.checksum
+                            and row.trial_id == expected.trial_id
+                            and row.scenario_id is None
+                            and row.scenario_code == expected.scenario_code
+                            and row.partition == expected.partition
+                            and row.start_session == expected.start_session
+                            and row.end_session == expected.end_session
+                            and tuple(row.axis_json) == expected.axis_json
+                            and row.axis_checksum == expected.axis_checksum
+                            and row.candidate_result_json
+                            == _plain_json(expected.candidate_result_json)
+                            and row.candidate_result_checksum == expected.candidate_result_checksum
+                            and row.formal_result_json == _plain_json(expected.formal_result_json)
+                            and row.formal_result_checksum == expected.formal_result_checksum
+                            and row.comparison_metrics_json
+                            == _plain_json(expected.comparison_metrics_json)
+                            and row.authority_json == _plain_json(expected.authority_json)
+                            and row.artifact_manifest_json
+                            == _plain_json(expected.artifact_manifest_json)
+                        )
+                    )
+                if not valid_rows:
+                    raise ValueError("immutable strategy backtest partition conflict")
+                self._complete_trial(
+                    trial,
+                    inputs,
+                    evidence,
+                    status=status,
+                    reason_code=reason_code,
+                    outcomes=outcomes,
+                    gates=gates,
+                    dsr_evidence=dsr,
+                    unit=unit,
+                )
+                unit.rollback()
+                return
+            session.add_all(
+                BacktestScenarioPartitionORM(
+                    id=partition.id,
+                    trial_id=partition.trial_id,
+                    scenario_id=None,
+                    scenario_code=partition.scenario_code,
+                    partition=partition.partition,
+                    start_session=partition.start_session,
+                    end_session=partition.end_session,
+                    axis_json=list(partition.axis_json),
+                    axis_checksum=partition.axis_checksum,
+                    candidate_result_json=_plain_json(partition.candidate_result_json),
+                    candidate_result_checksum=partition.candidate_result_checksum,
+                    formal_result_json=_plain_json(partition.formal_result_json),
+                    formal_result_checksum=partition.formal_result_checksum,
+                    comparison_metrics_json=_plain_json(partition.comparison_metrics_json),
+                    authority_json=_plain_json(partition.authority_json),
+                    artifact_manifest_json=_plain_json(partition.artifact_manifest_json),
+                    checksum=partition.checksum,
+                    created_at=partition.created_at,
+                )
+                for partition in partitions
+            )
+            self._complete_trial(
+                trial,
+                inputs,
+                evidence,
+                status=status,
+                reason_code=reason_code,
+                outcomes=outcomes,
+                gates=gates,
+                dsr_evidence=dsr,
+                unit=unit,
+            )
+            unit.commit()
+
     def _run_pair(
         self,
         inputs: StrategyBacktestInputs,
@@ -2323,22 +2778,42 @@ class StrategyBacktestService:
         partition: str,
     ) -> PairedStrategyResult:
         expected_sessions = _sessions_between(bounds)
-        candidate = self.backtester.run(
-            strategy=inputs.strategy,
-            factor_scores=inputs.factor_scores,
-            evidence=evidence,
-            scenario=scenario,
-            initial_cash=self._INITIAL_CASH,
-            simulation_bounds=bounds,
-        )
-        formal = self.backtester.run(
-            strategy=inputs.formal_strategy,
-            factor_scores=inputs.formal_factor_scores,
-            evidence=evidence,
-            scenario=scenario,
-            initial_cash=self._INITIAL_CASH,
-            simulation_bounds=bounds,
-        )
+
+        def execute(
+            strategy: StrategyRecipe, factor_scores: pd.DataFrame
+        ) -> StrategyBacktestResult:
+            try:
+                return self.backtester.run(
+                    strategy=strategy,
+                    factor_scores=factor_scores,
+                    evidence=evidence,
+                    scenario=scenario,
+                    initial_cash=self._INITIAL_CASH,
+                    simulation_bounds=bounds,
+                )
+            except Exception:
+                return StrategyBacktestResult.create(
+                    strategy=strategy,
+                    scenario=scenario,
+                    daily=(),
+                    trades=(),
+                    rejections=(),
+                    benchmarks=(),
+                    input_checksum=canonical_checksum(
+                        {
+                            "authority": "northstar-strategy-execution-failure-v1",
+                            "evidence_checksum": evidence.checksum,
+                            "strategy": strategy.to_json(),
+                            "scenario": scenario.to_json(),
+                            "bounds": bounds.to_json(),
+                        }
+                    ),
+                    status="unavailable",
+                    reason_code="execution_failed",
+                )
+
+        candidate = execute(inputs.strategy, inputs.factor_scores)
+        formal = execute(inputs.formal_strategy, inputs.formal_factor_scores)
         if candidate.status == "completed":
             _validate_result_axis(candidate, expected_sessions)
         if formal.status == "completed":
@@ -2434,6 +2909,7 @@ class StrategyBacktestService:
         base = results["base_open"].full
         partitions = self._partition_evidence(
             identity=identity,
+            trial=trial,
             inputs=inputs,
             records=records,
             results=results,
@@ -2489,6 +2965,14 @@ class StrategyBacktestService:
             stored_trial = unit.backtests.get_strategy_trial(trial.id)
             if stored_trial != trial:
                 raise ValueError("strategy trial reservation authority changed")
+            active = session.get(ActiveStrategyORM, "live")
+            if (
+                active is None
+                or active.strategy_version_id != trial.formal_strategy_version_id
+                or active.activation_event_id != trial.active_strategy_event_id
+                or active.lock_version != trial.active_strategy_lock_version
+            ):
+                raise ValueError("stale current LIVE formal strategy authority")
             existing = session.get(BacktestORM, identity)
             if existing is not None:
                 unit.rollback()
@@ -2521,7 +3005,9 @@ class StrategyBacktestService:
                 session.add_all(
                     BacktestScenarioPartitionORM(
                         id=partition.id,
+                        trial_id=partition.trial_id,
                         scenario_id=partition.scenario_id,
+                        scenario_code=partition.scenario_code,
                         partition=partition.partition,
                         start_session=partition.start_session,
                         end_session=partition.end_session,
@@ -2589,7 +3075,7 @@ class StrategyBacktestService:
                         )
                         for item in metrics["gates"]  # type: ignore[index]
                     ),
-                    dsr_evidence=dsr.to_json(),
+                    dsr_evidence=dsr,
                     unit=unit,
                 )
                 unit.commit()
@@ -2606,6 +3092,19 @@ class StrategyBacktestService:
     ) -> None:
         with self.database.session_factory() as session:
             parent = session.get(BacktestORM, identity)
+            trial_id = partitions[0].trial_id if partitions else None
+            trial_row = (
+                None
+                if trial_id is None
+                else session.scalar(
+                    select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == trial_id)
+                )
+            )
+            completion_row = (
+                None
+                if trial_id is None
+                else session.get(StrategyBacktestTrialCompletionORM, trial_id)
+            )
             rows = tuple(
                 session.scalars(
                     select(BacktestScenarioORM)
@@ -2651,6 +3150,28 @@ class StrategyBacktestService:
                     .order_by(BacktestTradeORM.id)
                 ).all()
             )
+        if trial_row is None or completion_row is None:
+            raise ValueError("immutable strategy backtest completion conflict")
+        StrategyDsrEvidence.from_json(completion_row.dsr_evidence_json)
+        completion_checksum = canonical_checksum(
+            {
+                "authority": "northstar-strategy-backtest-trial-completion-v1",
+                "trial_id": trial_row.id,
+                "reservation_checksum": trial_row.reservation_checksum,
+                "status": completion_row.status,
+                "reason_code": completion_row.reason_code,
+                "scenario_results_checksum": completion_row.scenario_results_checksum,
+                "gates_checksum": completion_row.gates_checksum,
+                "strategy_content_checksum": completion_row.strategy_content_checksum,
+                "context_checksum": completion_row.context_checksum,
+                "input_checksum": completion_row.input_checksum,
+                "evidence_checksum": completion_row.evidence_checksum,
+                "formal_evidence_checksum": completion_row.formal_evidence_checksum,
+                "dsr_evidence": completion_row.dsr_evidence_json,
+            }
+        )
+        if completion_checksum != completion_row.completion_checksum:
+            raise ValueError("immutable strategy backtest completion conflict")
         self._verify_partition_files(partitions)
         expected = {record.scenario: record.checksum for record in records}
         actual: dict[str, str] = {}
@@ -2702,6 +3223,7 @@ class StrategyBacktestService:
             row_payload = {
                 "schema_version": 1,
                 "backtest_id": identity,
+                "trial_id": row.trial_id,
                 "scenario_id": row.scenario_id,
                 "scenario": scenario_name,
                 "partition": row.partition,
@@ -2802,6 +3324,15 @@ class StrategyBacktestService:
             or set(actual_partitions) != set(expected_partitions)
             or actual_equity != expected_equity
             or actual_trades != expected_trades
+            or completion_row.status != "completed"
+            or completion_row.reason_code is not None
+            or completion_row.strategy_content_checksum != trial_row.strategy_content_checksum
+            or completion_row.context_checksum != trial_row.context_checksum
+            or completion_row.input_checksum
+            != parent.parameters_json.get("strategy_input_checksum")
+            or completion_row.evidence_checksum != parent.parameters_json.get("evidence_checksum")
+            or completion_row.formal_evidence_checksum
+            != parent.parameters_json.get("formal_evidence_checksum")
         ):
             raise ValueError("immutable strategy backtest conflict")
 

@@ -476,6 +476,36 @@ def _repository(context: _PersistedContext) -> ResearchContextBacktestEvidenceRe
     )
 
 
+def test_exploration_repository_returns_a_development_only_evidence_view(
+    tmp_path: Path,
+) -> None:
+    from us_stock_quant.domain.calendar import TradingCalendar
+
+    calendar = TradingCalendar()
+    sessions = [date(2020, 1, 2)]
+    while len(sessions) < 1300:
+        sessions.append(calendar.next_session(sessions[-1]))
+    persisted = _persist_task4_context(
+        tmp_path,
+        evidence_start=sessions[0],
+        evidence_end=sessions[-1],
+        complete_backtest_evidence=True,
+    )
+    repository = _repository(persisted)
+
+    promotion = repository.load(persisted.context_id)
+    exploration = repository.load_exploration(persisted.context_id)
+
+    assert len(exploration.calendar.sessions) == len(promotion.calendar.sessions) - 252
+    final_visible = exploration.calendar.sessions[-2].session
+    assert max(record.session for record in exploration.bars.records) <= final_visible
+    assert max(record.session for record in exploration.membership.records) <= final_visible
+    assert all(
+        max(level.session for level in benchmark.levels_data) <= final_visible
+        for _name, benchmark in exploration.benchmarks
+    )
+
+
 def test_real_task4_context_roundtrips_as_structured_unavailable(tmp_path: Path) -> None:
     context = _persist_task4_context(tmp_path)
     try:

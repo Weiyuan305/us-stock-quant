@@ -215,6 +215,14 @@ class ResearchContextBacktestEvidenceRepository:
         self.context_root = context_root.resolve()
 
     def load(self, context_snapshot_id: str) -> PortfolioBacktestEvidenceBundle:
+        return self._load(context_snapshot_id, development_only=False)
+
+    def load_exploration(self, context_snapshot_id: str) -> PortfolioBacktestEvidenceBundle:
+        return self._load(context_snapshot_id, development_only=True)
+
+    def _load(
+        self, context_snapshot_id: str, *, development_only: bool
+    ) -> PortfolioBacktestEvidenceBundle:
         if (
             type(context_snapshot_id) is not str
             or not context_snapshot_id
@@ -269,6 +277,7 @@ class ResearchContextBacktestEvidenceRepository:
             records,
             source_manifest,
             source_frames,
+            development_only=development_only,
         )
 
     def _context_authority(
@@ -448,6 +457,8 @@ class ResearchContextBacktestEvidenceRepository:
         records: Mapping[str, Mapping[str, object]],
         source_manifest: Mapping[str, object],
         source_frames: Mapping[str, pd.DataFrame],
+        *,
+        development_only: bool,
     ) -> PortfolioBacktestEvidenceBundle:
         del authority
         market_data = manifest.get("market_data")
@@ -529,6 +540,66 @@ class ResearchContextBacktestEvidenceRepository:
             max(bars_frame["session"]),
             context_created_at,
         )
+        benchmarks = self._benchmarks(
+            artifacts,
+            records,
+            source_frames["market"],
+            sessions,
+            calendar,
+            market_data=market_data,
+            strategy_id=str(manifest["strategy_id"]),
+            context_created_at=context_created_at,
+        )
+        output_sessions = sessions
+        if development_only:
+            if len(sessions) <= 252:
+                raise ValueError("development evidence axis is unavailable")
+            output_sessions = sessions[:-252]
+            visible = set(output_sessions)
+            membership = {
+                session: members for session, members in membership.items() if session in visible
+            }
+            bars_frame = bars_frame.loc[bars_frame["session"].isin(visible)].copy()
+            action_symbols = tuple(sorted(str(item) for item in bars_frame["ticker"].unique()))
+            actions = tuple(
+                item
+                for item in corporate_actions.actions
+                if item.session in visible and item.ticker in action_symbols
+            )
+            if corporate_actions.status == "complete":
+                corporate_actions = CorporateActionEvidence.complete(
+                    source=corporate_actions.source,
+                    source_checksum=corporate_actions.source_checksum,
+                    symbols=action_symbols,
+                    start_session=output_sessions[0],
+                    end_session=output_sessions[-1],
+                    actions=actions,
+                )
+            else:
+                corporate_actions = CorporateActionEvidence.unavailable(
+                    source=corporate_actions.source,
+                    source_checksum=corporate_actions.source_checksum,
+                    symbols=action_symbols,
+                    start_session=output_sessions[0],
+                    end_session=output_sessions[-1],
+                    reason=corporate_actions.reason or "corporate_action_evidence_unavailable",
+                )
+            redacted_benchmarks: dict[str, BenchmarkInput] = {}
+            for name, benchmark in benchmarks.items():
+                levels = tuple(item for item in benchmark.levels_data if item.session in visible)
+                series = pd.Series(
+                    [item.value for item in levels],
+                    index=[item.session for item in levels],
+                    dtype=float,
+                )
+                redacted_benchmarks[name] = BenchmarkInput.levels(
+                    series,
+                    available_at={item.session: item.available_at for item in levels},
+                    source=benchmark.source,
+                    source_checksum=benchmark.source_checksum,
+                    price_basis=benchmark.price_basis,
+                )
+            benchmarks = redacted_benchmarks
         bars = BarEvidence.from_snapshot(
             bars_frame,
             provider=provider,
@@ -542,19 +613,9 @@ class ResearchContextBacktestEvidenceRepository:
             source="research-context-development-membership",
             source_checksum=membership_checksum,
         )
-        benchmarks = self._benchmarks(
-            artifacts,
-            records,
-            source_frames["market"],
-            sessions,
-            calendar,
-            market_data=market_data,
-            strategy_id=str(manifest["strategy_id"]),
-            context_created_at=context_created_at,
-        )
         calendar_evidence = CalendarEvidence.from_calendar(
             calendar,
-            SimulationBounds(sessions[0], calendar.next_session(sessions[-1])),
+            SimulationBounds(output_sessions[0], calendar.next_session(output_sessions[-1])),
         )
         return _repository_evidence_bundle(
             context_snapshot_id=str(row["id"]),

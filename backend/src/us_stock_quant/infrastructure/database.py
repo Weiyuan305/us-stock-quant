@@ -17,6 +17,13 @@ from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     prepare_absent_factor_research_schema_v0011,
 )
 from us_stock_quant.infrastructure.orm import Base
+from us_stock_quant.infrastructure.strategy_backtest_schema_v0014 import (
+    TABLES as STRATEGY_BACKTEST_TABLES_V0014,
+)
+from us_stock_quant.infrastructure.strategy_backtest_schema_v0014 import (
+    assert_strategy_backtest_schema_v0014,
+    strategy_backtest_trigger_sql,
+)
 
 _EMPTY_LEGACY_RUNTIME_TABLES = frozenset(RUNTIME_AUTHORITY_TABLES) - {
     "autoquant_workspace_publications"
@@ -234,11 +241,23 @@ def _create_table_immutable_triggers(connection: Connection, table: str) -> None
         connection.execute(text(_immutable_trigger_sql(table, operation)))
 
 
-def _create_immutable_triggers(connection: Connection) -> None:
+def _create_immutable_triggers(
+    connection: Connection, *, include_strategy_backtests: bool = False
+) -> None:
     existing_tables = set(inspect(connection).get_table_names())
     for table in IMMUTABLE_TABLES:
         if table in existing_tables:
             _create_table_immutable_triggers(connection, table)
+    revision = (
+        connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one_or_none()
+        if "alembic_version" in existing_tables
+        else None
+    )
+    if STRATEGY_BACKTEST_TABLES_V0014 <= existing_tables and (
+        include_strategy_backtests or revision == "20260819_0014"
+    ):
+        for sql in strategy_backtest_trigger_sql().values():
+            connection.execute(text(sql))
 
 
 def _create_active_run_insert_triggers(connection: Connection) -> None:
@@ -566,12 +585,16 @@ def migrate_legacy_news_universe_state(connection: Connection) -> bool:
     return migrated
 
 
-def install_immutable_triggers(bind: Engine | Connection) -> None:
+def install_immutable_triggers(
+    bind: Engine | Connection, *, include_strategy_backtests: bool = False
+) -> None:
     if isinstance(bind, Engine):
         with bind.begin() as connection:
-            _create_immutable_triggers(connection)
+            _create_immutable_triggers(
+                connection, include_strategy_backtests=include_strategy_backtests
+            )
     else:
-        _create_immutable_triggers(bind)
+        _create_immutable_triggers(bind, include_strategy_backtests=include_strategy_backtests)
 
 
 def install_active_run_insert_triggers(bind: Engine | Connection) -> None:
@@ -719,6 +742,7 @@ class Database:
         assert_current_factor_research_orm_parity(Base.metadata)
         with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             existing_tables = set(inspect(connection).get_table_names())
+            assert_strategy_backtest_schema_v0014(connection, require_triggers=False)
             factor_schema_state = factor_research_schema_state(connection)
             if factor_schema_state == "unseeded":
                 bootstrap_factor_research_schema_v0011(
@@ -752,9 +776,10 @@ class Database:
                 connection,
                 allow_unseeded=factor_schema_state == "absent",
             )
-        install_immutable_triggers(self.engine)
+        install_immutable_triggers(self.engine, include_strategy_backtests=True)
         install_active_run_insert_triggers(self.engine)
         install_market_alert_triggers(self.engine)
         install_news_triggers(self.engine)
         with self.engine.connect() as connection:
             assert_current_factor_research_runtime_schema_v0013(connection)
+            assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
