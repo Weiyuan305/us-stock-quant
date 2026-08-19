@@ -75,12 +75,17 @@ from us_stock_quant.infrastructure.research_repositories import (
     ResearchUnitOfWork,
     StrategyBacktestTrialCompletionRecord,
     StrategyBacktestTrialRecord,
+    StrategyBacktestTrialReservationConflictError,
 )
 
 GateState = Literal["passed", "failed"]
 ExecutionKind = Literal["next_open", "next_vwap", "delayed_open"]
 RunStatus = Literal["completed", "failed"]
 ScenarioStatus = Literal["completed", "unavailable"]
+
+
+class _FinalAuthorityChanged(ValueError):
+    pass
 
 
 @dataclass(frozen=True, slots=True)
@@ -2164,6 +2169,19 @@ class StrategyBacktestService:
         ):
             raise ValueError("stale portfolio backtest evidence")
 
+    def _verify_final_authority(
+        self,
+        inputs: StrategyBacktestInputs,
+        evidence: PortfolioBacktestEvidenceBundle,
+        partitions: Sequence[PartitionEvidence] = (),
+    ) -> None:
+        try:
+            self.input_authority.verify(inputs)
+            self._verify_evidence(inputs, evidence)
+            self._verify_partition_files(partitions)
+        except ValueError as error:
+            raise _FinalAuthorityChanged(str(error)) from error
+
     def run(
         self,
         strategy_version_id: str,
@@ -2176,24 +2194,56 @@ class StrategyBacktestService:
         if protocol == "exploration":
             inputs = self.input_authority.load_exploration(strategy_version_id, context_snapshot_id)
             evidence = self.evidence_repository.load_exploration(context_snapshot_id)
-            trial = None
-        else:
-            reservation = self.input_authority.reserve_inputs(
-                strategy_version_id, context_snapshot_id
+            return self._run_loaded(
+                inputs,
+                evidence,
+                context_snapshot_id=context_snapshot_id,
+                protocol="exploration",
+                trial=None,
             )
-            if not isinstance(
-                reservation,
-                (StrategyBacktestInputs, StrategyBacktestReservationInputs),
-            ):
-                raise ValueError("strategy reservation authority returned invalid evidence")
-            reservation.validate()
-            trial = self._reserve_trial(reservation)
+        reservation = self.input_authority.reserve_inputs(strategy_version_id, context_snapshot_id)
+        if not isinstance(
+            reservation,
+            (StrategyBacktestInputs, StrategyBacktestReservationInputs),
+        ):
+            raise ValueError("strategy reservation authority returned invalid evidence")
+        reservation.validate()
+        trial = self._reserve_trial(reservation)
+        try:
+            inputs = self.input_authority.load(strategy_version_id, context_snapshot_id)
+            evidence = self.evidence_repository.load(context_snapshot_id)
+            return self._run_loaded(
+                inputs,
+                evidence,
+                context_snapshot_id=context_snapshot_id,
+                protocol="promotion",
+                trial=trial,
+            )
+        except Exception as error:
             try:
-                inputs = self.input_authority.load(strategy_version_id, context_snapshot_id)
-                evidence = self.evidence_repository.load(context_snapshot_id)
-            except Exception:
-                self._abandon_trial(trial)
-                raise
+                self._terminalize_trial(
+                    trial,
+                    reason_code=(
+                        "final_authority_changed"
+                        if isinstance(error, _FinalAuthorityChanged)
+                        else "abandoned"
+                    ),
+                )
+            except StrategyBacktestTrialReservationConflictError:
+                pass
+            if isinstance(error, _FinalAuthorityChanged) and error.__cause__ is not None:
+                raise error.__cause__ from None
+            raise
+
+    def _run_loaded(
+        self,
+        inputs: object,
+        evidence: object,
+        *,
+        context_snapshot_id: str,
+        protocol: Literal["exploration", "promotion"],
+        trial: StrategyBacktestTrialRecord | None,
+    ) -> StrategyBacktestRun:
         if not isinstance(inputs, StrategyBacktestInputs):
             raise ValueError("strategy input authority returned invalid evidence")
         inputs.validate()
@@ -2281,21 +2331,25 @@ class StrategyBacktestService:
             or trial.formal_strategy_content_checksum != inputs.formal_strategy_content_checksum
             or trial.context_checksum != inputs.context_checksum
         ):
-            raise ValueError("strategy authority changed after trial reservation")
+            raise _FinalAuthorityChanged("strategy authority changed after trial reservation")
         return self._run_promotion(identity, inputs, evidence, trial)
 
-    def _abandon_trial(
-        self, trial: StrategyBacktestTrialRecord
-    ) -> StrategyBacktestTrialCompletionRecord:
+    def _terminalize_trial(
+        self,
+        trial: StrategyBacktestTrialRecord,
+        *,
+        reason_code: Literal["abandoned", "final_authority_changed"],
+    ) -> None:
         dsr = StrategyDsrEvidence.unavailable(trial_count=trial.sequence)
         scenario_checksum = _scenario_outcomes_checksum(())
         gate_checksum = _gates_checksum(())
+        status = "abandoned" if reason_code == "abandoned" else "failed"
         payload = {
             "authority": "northstar-strategy-backtest-trial-completion-v1",
             "trial_id": trial.id,
             "reservation_checksum": trial.reservation_checksum,
-            "status": "abandoned",
-            "reason_code": "abandoned",
+            "status": status,
+            "reason_code": reason_code,
             "scenario_results_checksum": scenario_checksum,
             "gates_checksum": gate_checksum,
             "strategy_content_checksum": trial.strategy_content_checksum,
@@ -2307,8 +2361,8 @@ class StrategyBacktestService:
         }
         record = StrategyBacktestTrialCompletionRecord(
             trial_id=trial.id,
-            status="abandoned",
-            reason_code="abandoned",
+            status=status,
+            reason_code=reason_code,
             scenario_results_checksum=scenario_checksum,
             gates_checksum=gate_checksum,
             strategy_content_checksum=trial.strategy_content_checksum,
@@ -2323,9 +2377,11 @@ class StrategyBacktestService:
         with ResearchUnitOfWork(self.database) as unit:
             assert unit.session is not None
             unit.session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            stored = unit.backtests.complete_strategy_trial(record)
+            if unit.session.get(StrategyBacktestTrialCompletionORM, trial.id) is not None:
+                unit.rollback()
+                return
+            unit.backtests.complete_strategy_trial(record)
             unit.commit()
-            return stored
 
     def _reserve_trial(
         self,
@@ -2515,8 +2571,7 @@ class StrategyBacktestService:
                     holdout.formal.checksum,
                 )
             )
-        self.input_authority.verify(inputs)
-        self._verify_evidence(inputs, evidence)
+        self._verify_final_authority(inputs, evidence)
         if any(item.status == "unavailable" for item in outcomes):
             null_metrics = StrategyPromotionMetrics(*((None,) * 12))
             null_gates = evaluate_strategy_gates(null_metrics)
@@ -2641,11 +2696,9 @@ class StrategyBacktestService:
             if session is None:
                 raise RuntimeError("research unit of work did not open a session")
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            self.input_authority.verify(inputs)
-            self._verify_evidence(inputs, evidence)
-            self._verify_partition_files(partitions)
+            self._verify_final_authority(inputs, evidence, partitions)
             if unit.backtests.get_strategy_trial(trial.id) != trial:
-                raise ValueError("strategy trial reservation authority changed")
+                raise _FinalAuthorityChanged("strategy trial reservation authority changed")
             active = session.get(ActiveStrategyORM, "live")
             if (
                 active is None
@@ -2653,7 +2706,7 @@ class StrategyBacktestService:
                 or active.activation_event_id != trial.active_strategy_event_id
                 or active.lock_version != trial.active_strategy_lock_version
             ):
-                raise ValueError("stale current LIVE formal strategy authority")
+                raise _FinalAuthorityChanged("stale current LIVE formal strategy authority")
             existing = session.get(StrategyBacktestTrialCompletionORM, trial.id)
             existing_partition_count = session.scalar(
                 select(func.count())
@@ -2934,7 +2987,19 @@ class StrategyBacktestService:
                 created_at,
             )
         except IntegrityError:
-            self._assert_existing(identity, records, rejections, partitions, checksum)
+            self._assert_existing(
+                identity,
+                inputs,
+                evidence,
+                records,
+                rejections,
+                partitions,
+                checksum,
+                trial,
+                outcomes,
+                gates,
+                dsr,
+            )
 
     def _persist_once(
         self,
@@ -2959,12 +3024,10 @@ class StrategyBacktestService:
             if session is None:
                 raise RuntimeError("research unit of work did not open a session")
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
-            self.input_authority.verify(inputs)
-            self._verify_evidence(inputs, evidence)
-            self._verify_partition_files(partitions)
+            self._verify_final_authority(inputs, evidence, partitions)
             stored_trial = unit.backtests.get_strategy_trial(trial.id)
             if stored_trial != trial:
-                raise ValueError("strategy trial reservation authority changed")
+                raise _FinalAuthorityChanged("strategy trial reservation authority changed")
             active = session.get(ActiveStrategyORM, "live")
             if (
                 active is None
@@ -2972,7 +3035,7 @@ class StrategyBacktestService:
                 or active.activation_event_id != trial.active_strategy_event_id
                 or active.lock_version != trial.active_strategy_lock_version
             ):
-                raise ValueError("stale current LIVE formal strategy authority")
+                raise _FinalAuthorityChanged("stale current LIVE formal strategy authority")
             existing = session.get(BacktestORM, identity)
             if existing is not None:
                 unit.rollback()
@@ -3080,15 +3143,42 @@ class StrategyBacktestService:
                 )
                 unit.commit()
         if existing_seen:
-            self._assert_existing(identity, records, rejections, partitions, checksum)
+            self._assert_existing(
+                identity,
+                inputs,
+                evidence,
+                records,
+                rejections,
+                partitions,
+                checksum,
+                trial,
+                outcomes,
+                tuple(
+                    StrategyGate(
+                        item["code"],
+                        item["state"],
+                        item["actual"],
+                        item["threshold"],
+                        item["reason"],
+                    )
+                    for item in metrics["gates"]  # type: ignore[index]
+                ),
+                dsr,
+            )
 
     def _assert_existing(
         self,
         identity: str,
+        inputs: StrategyBacktestInputs,
+        evidence: PortfolioBacktestEvidenceBundle,
         records: Sequence[BacktestScenarioRecord],
         rejections: Sequence[BacktestRejectionRecord],
         partitions: Sequence[PartitionEvidence],
         checksum: str,
+        trial: StrategyBacktestTrialRecord,
+        outcomes: Sequence[ScenarioOutcome],
+        gates: Sequence[StrategyGate],
+        dsr: StrategyDsrEvidence,
     ) -> None:
         with self.database.session_factory() as session:
             parent = session.get(BacktestORM, identity)
@@ -3152,25 +3242,47 @@ class StrategyBacktestService:
             )
         if trial_row is None or completion_row is None:
             raise ValueError("immutable strategy backtest completion conflict")
-        StrategyDsrEvidence.from_json(completion_row.dsr_evidence_json)
-        completion_checksum = canonical_checksum(
+        if trial_id != trial.id or trial_row.id != trial.id:
+            raise ValueError("immutable strategy backtest completion conflict")
+        stored_dsr = StrategyDsrEvidence.from_json(completion_row.dsr_evidence_json)
+        expected_dsr_json = dsr.to_json()
+        expected_scenario_checksum = _scenario_outcomes_checksum(outcomes)
+        expected_gate_checksum = _gates_checksum(gates)
+        expected_completion_checksum = canonical_checksum(
             {
                 "authority": "northstar-strategy-backtest-trial-completion-v1",
-                "trial_id": trial_row.id,
-                "reservation_checksum": trial_row.reservation_checksum,
-                "status": completion_row.status,
-                "reason_code": completion_row.reason_code,
-                "scenario_results_checksum": completion_row.scenario_results_checksum,
-                "gates_checksum": completion_row.gates_checksum,
-                "strategy_content_checksum": completion_row.strategy_content_checksum,
-                "context_checksum": completion_row.context_checksum,
-                "input_checksum": completion_row.input_checksum,
-                "evidence_checksum": completion_row.evidence_checksum,
-                "formal_evidence_checksum": completion_row.formal_evidence_checksum,
-                "dsr_evidence": completion_row.dsr_evidence_json,
+                "trial_id": trial.id,
+                "reservation_checksum": trial.reservation_checksum,
+                "status": "completed",
+                "reason_code": None,
+                "scenario_results_checksum": expected_scenario_checksum,
+                "gates_checksum": expected_gate_checksum,
+                "strategy_content_checksum": trial.strategy_content_checksum,
+                "context_checksum": inputs.context_checksum,
+                "input_checksum": inputs.checksum,
+                "evidence_checksum": evidence.checksum,
+                "formal_evidence_checksum": inputs.formal_evidence_checksum,
+                "dsr_evidence": expected_dsr_json,
             }
         )
-        if completion_checksum != completion_row.completion_checksum:
+        if (
+            trial_row.sequence != trial.sequence
+            or trial_row.reservation_checksum != trial.reservation_checksum
+            or trial_row.strategy_content_checksum != trial.strategy_content_checksum
+            or trial_row.context_checksum != trial.context_checksum
+            or completion_row.status != "completed"
+            or completion_row.reason_code is not None
+            or completion_row.scenario_results_checksum != expected_scenario_checksum
+            or completion_row.gates_checksum != expected_gate_checksum
+            or completion_row.strategy_content_checksum != trial.strategy_content_checksum
+            or completion_row.context_checksum != inputs.context_checksum
+            or completion_row.input_checksum != inputs.checksum
+            or completion_row.evidence_checksum != evidence.checksum
+            or completion_row.formal_evidence_checksum != inputs.formal_evidence_checksum
+            or stored_dsr != dsr
+            or completion_row.dsr_evidence_json != expected_dsr_json
+            or completion_row.completion_checksum != expected_completion_checksum
+        ):
             raise ValueError("immutable strategy backtest completion conflict")
         self._verify_partition_files(partitions)
         expected = {record.scenario: record.checksum for record in records}

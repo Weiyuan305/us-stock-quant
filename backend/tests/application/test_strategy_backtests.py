@@ -30,6 +30,7 @@ from us_stock_quant.domain.strategy_backtest import (
     StrategyBacktestResult,
     StrategyRejection,
 )
+from us_stock_quant.domain.strategy_trials import StrategyDsrEvidence
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
 from us_stock_quant.infrastructure.orm import (
@@ -41,7 +42,10 @@ from us_stock_quant.infrastructure.orm import (
     StrategyBacktestTrialCompletionORM,
     StrategyBacktestTrialORM,
 )
-from us_stock_quant.infrastructure.research_repositories import ResearchUnitOfWork
+from us_stock_quant.infrastructure.research_repositories import (
+    BacktestRepository,
+    ResearchUnitOfWork,
+)
 
 
 def _qualified_metrics(**changes: float | int) -> StrategyPromotionMetrics:
@@ -488,6 +492,131 @@ def test_complete_scenario_set_is_atomic_persisted_and_idempotent(promotion_serv
         assert session.scalar(select(func.count()).select_from(BacktestScenarioORM)) == 5
 
 
+def test_post_holdout_exception_terminalizes_original_trial_and_retry_uses_new_sequence(
+    promotion_service,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    original_verify = authority.verify
+    calls = 0
+
+    def fail_once(value: StrategyBacktestInputs) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("post-holdout verification failed")
+        original_verify(value)
+
+    authority.verify = fail_once  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="post-holdout"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    with database.session_factory() as session:
+        first_trial = session.scalar(select(StrategyBacktestTrialORM))
+        first_completion = session.scalar(select(StrategyBacktestTrialCompletionORM))
+        assert first_trial is not None
+        assert first_trial.sequence == 1
+        assert first_completion is not None
+        assert first_completion.trial_id == first_trial.id
+        assert (first_completion.status, first_completion.reason_code) == (
+            "abandoned",
+            "abandoned",
+        )
+
+    result = service.run(
+        BASELINE_ID,
+        authority.value.context_snapshot_id,
+        protocol="promotion",
+    )
+
+    assert result.status == "completed"
+    with database.session_factory() as session:
+        trials = tuple(
+            session.scalars(
+                select(StrategyBacktestTrialORM).order_by(StrategyBacktestTrialORM.sequence)
+            ).all()
+        )
+        completions = tuple(session.scalars(select(StrategyBacktestTrialCompletionORM)).all())
+    assert [trial.sequence for trial in trials] == [1, 2]
+    assert {row.trial_id: row.status for row in completions} == {
+        trials[0].id: "abandoned",
+        trials[1].id: "completed",
+    }
+
+
+def test_terminalization_repository_failure_is_not_hidden(
+    promotion_service,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+
+    def fail_verify(_value: StrategyBacktestInputs) -> None:
+        raise RuntimeError("post-holdout verification failed")
+
+    def fail_completion(
+        _repository: BacktestRepository,
+        _record: object,
+    ) -> None:
+        raise RuntimeError("terminalization database write failed")
+
+    authority.verify = fail_verify  # type: ignore[method-assign]
+    monkeypatch.setattr(BacktestRepository, "complete_strategy_trial", fail_completion)
+
+    with pytest.raises(RuntimeError, match="terminalization database write failed"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(StrategyBacktestTrialORM)) == 1
+        assert (
+            session.scalar(select(func.count()).select_from(StrategyBacktestTrialCompletionORM))
+            == 0
+        )
+
+
+@pytest.mark.parametrize("forgery", ("scenario_results", "gates", "dsr"))
+def test_success_retry_rejects_self_consistent_but_semantically_forged_completion(
+    promotion_service,
+    forgery: str,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+    with database.session_factory.begin() as session:
+        session.connection().exec_driver_sql(
+            "DROP TRIGGER trg_strategy_backtest_trial_completions_update_immutable"
+        )
+        trial = session.scalar(select(StrategyBacktestTrialORM))
+        completion = session.scalar(select(StrategyBacktestTrialCompletionORM))
+        assert trial is not None and completion is not None
+        if forgery == "scenario_results":
+            completion.scenario_results_checksum = "8" * 64
+        elif forgery == "gates":
+            completion.gates_checksum = "7" * 64
+        else:
+            completion.dsr_evidence_json = StrategyDsrEvidence.completed(
+                (-0.7, -0.6, -0.5, -0.4, -0.3),
+                trial_count=trial.sequence,
+            ).to_json()
+        completion.completion_checksum = canonical_checksum(
+            {
+                "authority": "northstar-strategy-backtest-trial-completion-v1",
+                "trial_id": trial.id,
+                "reservation_checksum": trial.reservation_checksum,
+                "status": completion.status,
+                "reason_code": completion.reason_code,
+                "scenario_results_checksum": completion.scenario_results_checksum,
+                "gates_checksum": completion.gates_checksum,
+                "strategy_content_checksum": completion.strategy_content_checksum,
+                "context_checksum": completion.context_checksum,
+                "input_checksum": completion.input_checksum,
+                "evidence_checksum": completion.evidence_checksum,
+                "formal_evidence_checksum": completion.formal_evidence_checksum,
+                "dsr_evidence": completion.dsr_evidence_json,
+            }
+        )
+
+    with pytest.raises(ValueError, match="immutable"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+
 def test_every_scenario_partition_has_distinct_complete_immutable_artifact(
     promotion_service,
 ) -> None:  # type: ignore[no-untyped-def]
@@ -914,6 +1043,12 @@ def test_stale_input_authority_blocks_write_after_scenarios_run(promotion_servic
         service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(BacktestORM)) == 0
+        completion = session.scalar(select(StrategyBacktestTrialCompletionORM))
+        assert completion is not None
+        assert (completion.status, completion.reason_code) == (
+            "failed",
+            "final_authority_changed",
+        )
 
 
 def test_same_identity_cannot_overwrite_different_scenario_results(promotion_service) -> None:  # type: ignore[no-untyped-def]

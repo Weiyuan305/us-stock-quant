@@ -171,6 +171,10 @@ class ResearchUnitOfWorkLifecycleError(RuntimeError):
     """A repository handle was used outside its owning active unit of work."""
 
 
+class StrategyBacktestTrialReservationConflictError(ValueError):
+    """A completion was built against a changed durable trial reservation."""
+
+
 @dataclass(slots=True)
 class _UnitOfWorkToken:
     generation: int
@@ -3251,16 +3255,48 @@ class BacktestRepository:
             "evidence_checksum": evidence_checksum,
             "formal_evidence_checksum": formal_evidence_checksum,
         }
-        semantic_checksum = canonical_checksum(semantic_payload)
+        base_semantic_checksum = canonical_checksum(semantic_payload)
         existing = self.session.scalar(
-            select(StrategyBacktestTrialORM).where(
-                StrategyBacktestTrialORM.semantic_checksum == semantic_checksum
+            select(StrategyBacktestTrialORM)
+            .where(
+                StrategyBacktestTrialORM.run_id == run_id,
+                StrategyBacktestTrialORM.strategy_version_id == strategy_version_id,
+                StrategyBacktestTrialORM.formal_strategy_version_id == formal_strategy_version_id,
+                StrategyBacktestTrialORM.active_strategy_event_id == active_strategy_event_id,
+                StrategyBacktestTrialORM.active_strategy_lock_version
+                == active_strategy_lock_version,
+                StrategyBacktestTrialORM.context_snapshot_id == context_snapshot_id,
+                StrategyBacktestTrialORM.protocol == "promotion",
+                StrategyBacktestTrialORM.strategy_content_checksum == strategy_content_checksum,
+                StrategyBacktestTrialORM.formal_strategy_content_checksum
+                == formal_strategy_content_checksum,
+                StrategyBacktestTrialORM.context_checksum == context_checksum,
+                StrategyBacktestTrialORM.input_checksum == input_checksum,
+                StrategyBacktestTrialORM.evidence_checksum == evidence_checksum,
+                StrategyBacktestTrialORM.formal_evidence_checksum == formal_evidence_checksum,
             )
+            .order_by(StrategyBacktestTrialORM.sequence.desc())
         )
         if existing is not None:
-            return _strategy_trial_from_row(existing)
+            completion = self.session.get(StrategyBacktestTrialCompletionORM, existing.id)
+            if completion is None or completion.reason_code not in {
+                "abandoned",
+                "final_authority_changed",
+            }:
+                return _strategy_trial_from_row(existing)
         sequence = int(
             (self.session.scalar(select(func.max(StrategyBacktestTrialORM.sequence))) or 0) + 1
+        )
+        semantic_checksum = (
+            base_semantic_checksum
+            if existing is None
+            else canonical_checksum(
+                {
+                    "authority": "northstar-strategy-backtest-trial-attempt-v1",
+                    "base_semantic_checksum": base_semantic_checksum,
+                    "sequence": sequence,
+                }
+            )
         )
         trial_id = canonical_checksum({"strategy_backtest_trial": semantic_checksum})
         reservation_checksum = canonical_checksum(
@@ -3336,7 +3372,9 @@ class BacktestRepository:
             }
         )
         if record.completion_checksum != expected_completion_checksum:
-            raise ValueError("strategy trial completion checksum is invalid")
+            raise StrategyBacktestTrialReservationConflictError(
+                "strategy trial completion checksum is invalid"
+            )
         existing = self.session.get(StrategyBacktestTrialCompletionORM, record.trial_id)
         if existing is not None:
             stored = _strategy_trial_completion_from_row(existing)
@@ -3903,6 +3941,7 @@ __all__ = [
     "StrategyActivationRecord",
     "StrategyBacktestTrialCompletionRecord",
     "StrategyBacktestTrialRecord",
+    "StrategyBacktestTrialReservationConflictError",
     "StrategyRepository",
     "StrategyVersionDetail",
     "StrategyVersionEventRecord",
