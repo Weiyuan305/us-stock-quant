@@ -1296,3 +1296,680 @@ describe("ApiClient", () => {
     });
   });
 });
+
+const researchChecksum = "a".repeat(64);
+const researchFactorGateCodes = [
+  "minimum_price_market_sessions",
+  "minimum_sec_quarters",
+  "minimum_news_sessions",
+  "minimum_news_clusters",
+  "minimum_median_coverage",
+  "minimum_fold_coverage",
+  "minimum_rank_ic_20d",
+  "minimum_icir",
+  "minimum_direction_hit_rate",
+  "minimum_aligned_horizons",
+  "maximum_reverse_rank_ic",
+  "minimum_quintile_fold_ratio",
+  "minimum_neutralized_rank_ic",
+  "maximum_rank_correlation",
+  "minimum_ablation_sharpe_gain",
+  "minimum_deflated_sharpe_probability",
+  "optional_source_coverage",
+] as const;
+const researchStrategyGateCodes = [
+  "positive_holdout_sharpe",
+  "sharpe_improvement",
+  "net_return_improvement",
+  "drawdown_tolerance",
+  "walk_forward_majority",
+  "cost_30bps_ir",
+  "stress_50bps",
+  "delay_resilience",
+  "breakeven_cost",
+  "adv_capacity",
+  "portfolio_validity",
+  "deflated_sharpe",
+] as const;
+const researchScenarioCodes = [
+  "base_open",
+  "cost_30",
+  "cost_50",
+  "next_vwap",
+  "delay_one_session",
+] as const;
+
+const researchMetricsJson = {
+  minimum_price_market_sessions: 1260,
+  minimum_sec_quarters: null,
+  minimum_news_sessions: null,
+  minimum_news_clusters: null,
+  minimum_median_coverage: 0.82,
+  minimum_fold_coverage: 0.71,
+  minimum_rank_ic_20d: 0.03,
+  minimum_icir: 0.4,
+  minimum_direction_hit_rate: 0.56,
+  minimum_aligned_horizons: 3,
+  maximum_reverse_rank_ic: 0,
+  minimum_quintile_fold_ratio: 0.8,
+  minimum_neutralized_rank_ic: 0.02,
+  maximum_rank_correlation: 0.4,
+  minimum_ablation_sharpe_gain: null,
+  minimum_deflated_sharpe_probability: 0.97,
+  optional_source_coverage: null,
+};
+const researchEvaluationJson = {
+  id: "evaluation-1",
+  factor_version_id: "factor-1",
+  context_snapshot_id: "context-1",
+  data_manifest_checksum: researchChecksum,
+  judge_policy_version: "factor-promotion-v1",
+  metrics: researchMetricsJson,
+  gates: researchFactorGateCodes.map((code) => ({
+    code,
+    state: code === "optional_source_coverage" ? "not_applicable" : "passed",
+    actual: code === "optional_source_coverage" ? null : 1,
+    threshold: code === "optional_source_coverage" ? null : 0,
+    hard: code !== "optional_source_coverage",
+    reason: `${code} was evaluated.`,
+  })),
+  verdict: "qualified",
+  checksum: researchChecksum,
+  created_at: "2026-08-19T12:00:00Z",
+};
+const researchFactorSummaryJson = {
+  id: "factor-1",
+  name: "Price momentum",
+  family: "momentum",
+  source_dependencies: ["price_volume"],
+  expected_direction: 1,
+  primary_horizon: 20,
+  code_checksum: researchChecksum,
+  parent_factor_version_id: null,
+  created_by_run_id: "research-run-1",
+  created_at: "2026-08-19T11:00:00Z",
+  latest_evaluation: researchEvaluationJson,
+};
+const researchFactorDetailJson = {
+  version: researchFactorSummaryJson,
+  expression: { operator: "column", name: "momentum_20d" },
+  observation_policy: { as_of: "session_close", lag_sessions: 1, missing: null },
+  evaluations: [researchEvaluationJson],
+};
+const researchStrategyGatesJson = researchStrategyGateCodes.map((code) => ({
+  code,
+  state: "passed",
+  actual: 1,
+  threshold: 0,
+  reason: `${code} was evaluated.`,
+}));
+const researchStrategySummaryJson = {
+  id: "strategy-1",
+  parent_version_id: "strategy-price-baseline-v2",
+  target_size: 15,
+  rebalance_rule: "weekly",
+  hard_risk_policy_id: "northstar-hard-risk-v1",
+  created_by_run_id: "research-run-1",
+  content_checksum: researchChecksum,
+  created_at: "2026-08-19T11:00:00Z",
+  status: "candidate",
+  backtest_id: "backtest-1",
+  gates: researchStrategyGatesJson,
+  required_warnings: [],
+  activation_eligible: true,
+  failure: null,
+};
+const researchScenariosJson = researchScenarioCodes.map((code) => ({
+  code,
+  status: "completed",
+  reason_code: null,
+  full_checksum: researchChecksum,
+  fold_checksums: Array.from({ length: 5 }, () => researchChecksum),
+  holdout_checksum: researchChecksum,
+  formal_full_checksum: researchChecksum,
+  formal_fold_checksums: Array.from({ length: 5 }, () => researchChecksum),
+  formal_holdout_checksum: researchChecksum,
+}));
+const researchPromotionMetricsJson = {
+  holdout_sharpe: 0.8,
+  holdout_sharpe_gain: 0.2,
+  holdout_net_return_gain: 0.04,
+  drawdown_degradation: 0.01,
+  better_fold_ratio: 0.8,
+  cost_30bps_ir: 0.2,
+  stress_holdout_return: 0.01,
+  delayed_excess_return: 0.02,
+  breakeven_cost_multiple: 2.4,
+  maximum_adv_participation: 0.02,
+  portfolio_valid: 1,
+  deflated_sharpe_probability: 0.97,
+};
+const researchStrategyDetailJson = {
+  version: researchStrategySummaryJson,
+  factors: [
+    {
+      factor_version_id: "factor-1",
+      weight: 1,
+      direction: 1,
+      transform: { operator: "identity" },
+      missing_policy: { missing: null },
+    },
+  ],
+  events: [],
+  scenarios: researchScenariosJson,
+  metrics: researchPromotionMetricsJson,
+};
+const researchDiffJson = {
+  formal_strategy_version_id: "strategy-price-baseline-v2",
+  candidate_strategy_version_id: "strategy-1",
+  factor_changes: [
+    {
+      factor_version_id: "factor-1",
+      formal_weight: 0.5,
+      candidate_weight: 1,
+      formal_direction: 1,
+      candidate_direction: 1,
+    },
+  ],
+  target_size: { formal: 20, candidate: 15 },
+  rebalance_rule: { formal: "monthly", candidate: "weekly" },
+  holdings: { formal: [], candidate: [] },
+  cash: { formal: 1_000_000, candidate: 1_000_000 },
+  turnover: { formal: 0, candidate: 0 },
+  evidence_checksum: researchChecksum,
+};
+const researchOverviewJson = {
+  active_strategy: {
+    mode: "live",
+    strategy_version_id: "strategy-price-baseline-v2",
+    activation_event_id: "event-baseline",
+    lock_version: 1,
+    updated_at: "2026-08-19T10:00:00Z",
+  },
+  pending_activation: null,
+  factors: [researchFactorSummaryJson],
+  strategies: [researchStrategySummaryJson],
+};
+
+function directJsonResponse(payload: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  } as Response;
+}
+
+describe("research promotion client", () => {
+  it("strictly decodes every read surface and keeps formal research LIVE-only", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(researchOverviewJson))
+      .mockResolvedValueOnce(jsonResponse({ items: [researchFactorSummaryJson], next_cursor: null }))
+      .mockResolvedValueOnce(jsonResponse(researchFactorDetailJson))
+      .mockResolvedValueOnce(jsonResponse({ items: [researchEvaluationJson], next_cursor: null }))
+      .mockResolvedValueOnce(jsonResponse({ items: [researchStrategySummaryJson], next_cursor: null }))
+      .mockResolvedValueOnce(jsonResponse(researchStrategyDetailJson))
+      .mockResolvedValueOnce(jsonResponse(researchDiffJson));
+    const client = new ApiClient("", fetcher);
+    client.setMode("demo");
+    const controller = new AbortController();
+
+    await expect(client.researchOverview(controller.signal)).resolves.toMatchObject({
+      active_strategy: { mode: "live" },
+    });
+    await expect(client.factorVersions(20, undefined, controller.signal)).resolves.toMatchObject({
+      items: [{ id: "factor-1", latest_evaluation: { verdict: "qualified" } }],
+    });
+    await expect(client.factorVersion("factor-1", controller.signal)).resolves.toMatchObject({
+      expression: { operator: "column", name: "momentum_20d" },
+    });
+    await expect(
+      client.factorEvaluations("factor-1", 20, undefined, controller.signal),
+    ).resolves.toMatchObject({ items: [{ metrics: { minimum_ablation_sharpe_gain: null } }] });
+    await expect(client.strategyVersions(20, undefined, controller.signal)).resolves.toMatchObject({
+      items: [{ id: "strategy-1", activation_eligible: true }],
+    });
+    const strategy = await client.strategyVersion("strategy-1", controller.signal);
+    expect(strategy.scenarios.map((scenario) => scenario.code)).toEqual(researchScenarioCodes);
+    await expect(
+      client.strategyVersionDiff("strategy-1", controller.signal),
+    ).resolves.toMatchObject({ target_size: { formal: 20, candidate: 15 } });
+
+    expect(fetcher.mock.calls.map((call) => String(call[0]))).toEqual([
+      "/api/v1/research/overview",
+      "/api/v1/research/factors?limit=20",
+      "/api/v1/research/factors/factor-1",
+      "/api/v1/research/factors/factor-1/evaluations?limit=20",
+      "/api/v1/research/strategy-versions?limit=20",
+      "/api/v1/research/strategy-versions/strategy-1",
+      "/api/v1/research/strategy-versions/strategy-1/diff",
+    ]);
+    expect(fetcher.mock.calls.every((call) => call[1]?.signal === controller.signal)).toBe(true);
+  });
+
+  it("encodes cursors and rejects invalid list inputs before fetching", async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      jsonResponse({ items: [researchFactorSummaryJson], next_cursor: "next-cursor" }),
+    );
+    const client = new ApiClient("", fetcher);
+
+    await client.factorVersions(50, "cursor +/= value");
+    expect(String(fetcher.mock.calls[0][0])).toBe(
+      "/api/v1/research/factors?limit=50&cursor=cursor+%2B%2F%3D+value",
+    );
+    await expect(client.factorVersions(0)).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(client.strategyVersions(51)).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(client.factorEvaluations("factor-1", 20, " ")).rejects.toMatchObject({
+      code: "invalid_request",
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["top-level extra", { ...researchFactorDetailJson, raw_payload: { api_key: "unsafe" } }],
+    [
+      "nested expression extra",
+      {
+        ...researchFactorDetailJson,
+        expression: {
+          ...researchFactorDetailJson.expression,
+          raw_payload: { api_key: "unsafe" },
+        },
+      },
+    ],
+    [
+      "non-finite metric",
+      {
+        ...researchFactorDetailJson,
+        version: {
+          ...researchFactorSummaryJson,
+          latest_evaluation: {
+            ...researchEvaluationJson,
+            metrics: { ...researchMetricsJson, minimum_rank_ic_20d: Number.NaN },
+          },
+        },
+        evaluations: [
+          {
+            ...researchEvaluationJson,
+            metrics: { ...researchMetricsJson, minimum_rank_ic_20d: Number.NaN },
+          },
+        ],
+      },
+    ],
+    [
+      "unknown gate",
+      {
+        ...researchFactorDetailJson,
+        version: {
+          ...researchFactorSummaryJson,
+          latest_evaluation: {
+            ...researchEvaluationJson,
+            gates: [
+              ...researchEvaluationJson.gates.slice(0, -1),
+              { ...researchEvaluationJson.gates.at(-1), code: "agent_override" },
+            ],
+          },
+        },
+        evaluations: [
+          {
+            ...researchEvaluationJson,
+            gates: [
+              ...researchEvaluationJson.gates.slice(0, -1),
+              { ...researchEvaluationJson.gates.at(-1), code: "agent_override" },
+            ],
+          },
+        ],
+      },
+    ],
+  ])("rejects unsafe factor detail: %s", async (_name, payload) => {
+    const client = new ApiClient("", vi.fn().mockResolvedValue(directJsonResponse(payload)));
+
+    await expect(client.factorVersion("factor-1")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it("preserves numeric zero separately from missing null", async () => {
+    const zero = {
+      ...researchEvaluationJson,
+      metrics: {
+        ...researchMetricsJson,
+        maximum_reverse_rank_ic: 0,
+        minimum_ablation_sharpe_gain: null,
+      },
+    };
+    const client = new ApiClient(
+      "",
+      vi.fn().mockResolvedValue(jsonResponse({ items: [zero], next_cursor: null })),
+    );
+
+    const result = await client.factorEvaluations("factor-1");
+
+    expect(result.items[0].metrics.maximum_reverse_rank_ic).toBe(0);
+    expect(result.items[0].metrics.minimum_ablation_sharpe_gain).toBeNull();
+  });
+
+  it("preserves nullable strategy, activation, scenario, and diff fields", async () => {
+    const fixedFailure = {
+      code: "judge_gate_failed",
+      retryable: false,
+      message: "The strategy has not passed every fixed promotion gate.",
+    };
+    const strategyWithoutEvidence = {
+      ...researchStrategySummaryJson,
+      parent_version_id: null,
+      created_by_run_id: null,
+      backtest_id: null,
+      gates: [],
+      required_warnings: ["short_shadow_history"],
+      activation_eligible: false,
+      failure: fixedFailure,
+    };
+    const pendingActivation = {
+      id: "activation-pending",
+      mode: "live",
+      strategy_version_id: "strategy-1",
+      replaced_strategy_version_id: null,
+      request_event_id: null,
+      approved_by: "user-1",
+      approved_at: "2026-08-19T12:00:00Z",
+      evidence_checksum: researchChecksum,
+      effective_snapshot_id: null,
+      effective_signal_batch_id: null,
+      rollback_of_activation_id: null,
+      state: "pending",
+      warnings: [],
+      note: "Reviewed",
+      idempotency_key: "activate-1",
+      safe_error: null,
+      created_at: "2026-08-19T12:00:00Z",
+      activated_at: null,
+    };
+    const unavailableScenarios = researchScenariosJson.map((scenario) =>
+      scenario.code === "next_vwap"
+        ? { ...scenario, status: "unavailable", reason_code: "provider_vwap_unavailable" }
+        : scenario,
+    );
+    const nullableDiff = {
+      ...researchDiffJson,
+      factor_changes: [
+        {
+          factor_version_id: "factor-1",
+          formal_weight: null,
+          candidate_weight: 1,
+          formal_direction: null,
+          candidate_direction: 1,
+        },
+      ],
+    };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({
+        ...researchOverviewJson,
+        pending_activation: pendingActivation,
+        strategies: [strategyWithoutEvidence],
+      }))
+      .mockResolvedValueOnce(jsonResponse({
+        version: strategyWithoutEvidence,
+        factors: researchStrategyDetailJson.factors,
+        events: [],
+        scenarios: [],
+        metrics: null,
+      }))
+      .mockResolvedValueOnce(jsonResponse({
+        ...researchStrategyDetailJson,
+        scenarios: unavailableScenarios,
+      }))
+      .mockResolvedValueOnce(jsonResponse(nullableDiff));
+    const client = new ApiClient("", fetcher);
+
+    const overview = await client.researchOverview();
+    expect(overview.pending_activation).toMatchObject({
+      replaced_strategy_version_id: null,
+      request_event_id: null,
+      safe_error: null,
+      activated_at: null,
+    });
+    expect(overview.strategies[0]).toMatchObject({
+      parent_version_id: null,
+      created_by_run_id: null,
+      backtest_id: null,
+      failure: fixedFailure,
+    });
+    await expect(client.strategyVersion("strategy-1")).resolves.toMatchObject({
+      metrics: null,
+      scenarios: [],
+    });
+    const unavailable = await client.strategyVersion("strategy-1");
+    expect(unavailable.scenarios[3]).toMatchObject({
+      status: "unavailable",
+      reason_code: "provider_vwap_unavailable",
+    });
+    await expect(client.strategyVersionDiff("strategy-1")).resolves.toMatchObject({
+      factor_changes: [{ formal_weight: null, formal_direction: null }],
+    });
+  });
+
+  it.each([
+    ["top-level extra", { ...researchStrategyDetailJson, raw_payload: { secret: "unsafe" } }],
+    [
+      "nested factor extra",
+      {
+        ...researchStrategyDetailJson,
+        factors: [
+          { ...researchStrategyDetailJson.factors[0], api_key: "must-not-survive" },
+        ],
+      },
+    ],
+    [
+      "non-finite metric",
+      {
+        ...researchStrategyDetailJson,
+        metrics: { ...researchPromotionMetricsJson, holdout_sharpe: Number.POSITIVE_INFINITY },
+      },
+    ],
+    [
+      "unknown gate",
+      {
+        ...researchStrategyDetailJson,
+        version: {
+          ...researchStrategySummaryJson,
+          gates: [
+            ...researchStrategyGatesJson.slice(0, -1),
+            { ...researchStrategyGatesJson.at(-1), code: "agent_override" },
+          ],
+        },
+      },
+    ],
+  ])("rejects unsafe strategy detail: %s", async (_name, payload) => {
+    const client = new ApiClient("", vi.fn().mockResolvedValue(directJsonResponse(payload)));
+
+    await expect(client.strategyVersion("strategy-1")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it("sanitizes HTTP error details and rejects non-object details", async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse({
+        error: {
+          code: "stale_evidence",
+          message: "The promotion evidence is stale and must be refreshed.",
+          details: { api_key: "must-not-survive", raw_payload: { secret: "unsafe" } },
+          retryable: true,
+        },
+      }, 409))
+      .mockResolvedValueOnce(jsonResponse({
+        error: {
+          code: "stale_evidence",
+          message: "The promotion evidence is stale and must be refreshed.",
+          details: "unsafe",
+          retryable: true,
+        },
+      }, 409));
+    const client = new ApiClient("", fetcher);
+
+    const safe = await client.researchOverview().catch((reason: unknown) => reason);
+    expect(safe).toMatchObject({ code: "stale_evidence", details: {}, retryable: true });
+    expect(JSON.stringify(safe)).not.toMatch(/api_key|raw_payload|secret/i);
+    await expect(client.researchOverview()).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
+  it("honors an already-aborted promotion write without fetching", async () => {
+    const fetcher = vi.fn();
+    const controller = new AbortController();
+    controller.abort();
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.requestStrategyActivation("strategy-1", {
+      warnings: [],
+      note: "Reviewed",
+      idempotency_key: "activate-1",
+    }, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it("polls activation, rollback, and versioned backtest writes with exact bodies", async () => {
+    vi.useFakeTimers();
+    try {
+      const terminal = {
+        id: "run-1",
+        kind: "strategy_activation_request",
+        state: "succeeded",
+        progress: 1,
+        result_id: "activation-1",
+        error: null,
+        created_at: "2026-08-19T12:00:00Z",
+        updated_at: "2026-08-19T12:00:01Z",
+      };
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ run_id: "run-1", state: "queued" }, 202))
+        .mockResolvedValueOnce(jsonResponse(terminal))
+        .mockResolvedValueOnce(jsonResponse({ run_id: "run-2", state: "queued" }, 202))
+        .mockResolvedValueOnce(jsonResponse({ ...terminal, id: "run-2", result_id: "rollback-1" }))
+        .mockResolvedValueOnce(jsonResponse({ run_id: "run-3", state: "queued" }, 202))
+        .mockResolvedValueOnce(jsonResponse({ ...terminal, id: "run-3", result_id: "backtest-1" }));
+      const client = new ApiClient("", fetcher, 10);
+
+      const activation = client.requestStrategyActivation("strategy-1", {
+        warnings: ["optional_provider_coverage"],
+        note: "Activate after LIVE refresh",
+        idempotency_key: "activate-1",
+      });
+      await vi.runAllTimersAsync();
+      await expect(activation).resolves.toMatchObject({ result_id: "activation-1" });
+      const rollback = client.requestStrategyRollback("activation-1", {
+        note: "Restore prior formal strategy",
+        idempotency_key: "rollback-1",
+      });
+      await vi.runAllTimersAsync();
+      await expect(rollback).resolves.toMatchObject({ result_id: "rollback-1" });
+      const backtest = client.createVersionedBacktest({
+        strategy_version_id: "strategy-1",
+        context_snapshot_id: "context-1",
+        protocol: "promotion",
+      });
+      await vi.runAllTimersAsync();
+      await expect(backtest).resolves.toMatchObject({ result_id: "backtest-1" });
+
+      expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toEqual({
+        warnings: ["optional_provider_coverage"],
+        note: "Activate after LIVE refresh",
+        idempotency_key: "activate-1",
+      });
+      expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body))).toEqual({
+        note: "Restore prior formal strategy",
+        idempotency_key: "rollback-1",
+      });
+      expect(JSON.parse(String(fetcher.mock.calls[4][1]?.body))).toEqual({
+        strategy_version_id: "strategy-1",
+        context_snapshot_id: "context-1",
+        protocol: "promotion",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("sanitizes failed promotion Run details and rejects malformed error shapes", async () => {
+    vi.useFakeTimers();
+    try {
+      const failed = {
+        id: "run-failed",
+        kind: "strategy_activation_request",
+        state: "failed",
+        progress: 1,
+        result_id: null,
+        error: {
+          code: "stale_evidence",
+          message: "The promotion evidence is stale and must be refreshed.",
+          details: { api_key: "must-not-survive", raw_payload: { secret: "unsafe" } },
+          retryable: true,
+        },
+        created_at: "2026-08-19T12:00:00Z",
+        updated_at: "2026-08-19T12:00:01Z",
+      };
+      const fetcher = vi
+        .fn()
+        .mockResolvedValueOnce(jsonResponse({ run_id: "run-failed", state: "queued" }, 202))
+        .mockResolvedValueOnce(jsonResponse(failed))
+        .mockResolvedValueOnce(jsonResponse({ run_id: "run-invalid", state: "queued" }, 202))
+        .mockResolvedValueOnce(
+          jsonResponse({
+            ...failed,
+            id: "run-invalid",
+            error: { ...failed.error, details: "unsafe" },
+          }),
+        );
+      const client = new ApiClient("", fetcher, 10);
+
+      const failedRequest = client.requestStrategyActivation("strategy-1", {
+        warnings: [],
+        note: "Reviewed",
+        idempotency_key: "activate-1",
+      }).catch((reason: unknown) => reason);
+      await vi.runAllTimersAsync();
+      const error = await failedRequest;
+      expect(error).toMatchObject({
+        code: "stale_evidence",
+        details: {},
+        retryable: true,
+      });
+      expect(JSON.stringify(error)).not.toMatch(/api_key|raw_payload|secret/i);
+
+      const invalidRequest = client.requestStrategyActivation("strategy-1", {
+        warnings: [],
+        note: "Reviewed",
+        idempotency_key: "activate-2",
+      }).catch((reason: unknown) => reason);
+      await vi.runAllTimersAsync();
+      await expect(invalidRequest).resolves.toMatchObject({ code: "invalid_response" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects unsafe request fields and invalid identifiers before fetching", async () => {
+    const fetcher = vi.fn();
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.requestStrategyActivation("strategy-1", {
+      warnings: [],
+      note: "Reviewed",
+      idempotency_key: "activate-1",
+      judge_override: true,
+    } as never)).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(client.requestStrategyRollback("invalid\nidentity", {
+      note: "Reviewed",
+      idempotency_key: "rollback-1",
+    })).rejects.toMatchObject({ code: "invalid_request" });
+    await expect(client.createVersionedBacktest({
+      strategy_version_id: "strategy-1",
+      context_snapshot_id: "context-1",
+      protocol: "unsafe",
+    } as never)).rejects.toMatchObject({ code: "invalid_request" });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+});

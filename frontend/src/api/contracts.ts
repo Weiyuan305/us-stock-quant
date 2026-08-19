@@ -797,6 +797,325 @@ export interface FactorStudy {
   created_at: string;
 }
 
+export type ResearchFailureCode =
+  | "insufficient_history"
+  | "point_in_time_invalid"
+  | "lookahead_detected"
+  | "provider_coverage_low"
+  | "judge_gate_failed"
+  | "backtest_execution_failed"
+  | "stale_evidence"
+  | "activation_conflict"
+  | "live_refresh_failed"
+  | "agent_failed";
+
+export interface ResearchFailure {
+  code: ResearchFailureCode;
+  retryable: boolean;
+  message: string;
+}
+
+export type FactorGateCode =
+  | "minimum_price_market_sessions"
+  | "minimum_sec_quarters"
+  | "minimum_news_sessions"
+  | "minimum_news_clusters"
+  | "minimum_median_coverage"
+  | "minimum_fold_coverage"
+  | "minimum_rank_ic_20d"
+  | "minimum_icir"
+  | "minimum_direction_hit_rate"
+  | "minimum_aligned_horizons"
+  | "maximum_reverse_rank_ic"
+  | "minimum_quintile_fold_ratio"
+  | "minimum_neutralized_rank_ic"
+  | "maximum_rank_correlation"
+  | "minimum_ablation_sharpe_gain"
+  | "minimum_deflated_sharpe_probability"
+  | "optional_source_coverage";
+
+export interface FactorMetrics {
+  minimum_price_market_sessions: number | null;
+  minimum_sec_quarters: number | null;
+  minimum_news_sessions: number | null;
+  minimum_news_clusters: number | null;
+  minimum_median_coverage: number | null;
+  minimum_fold_coverage: number | null;
+  minimum_rank_ic_20d: number | null;
+  minimum_icir: number | null;
+  minimum_direction_hit_rate: number | null;
+  minimum_aligned_horizons: number | null;
+  maximum_reverse_rank_ic: number | null;
+  minimum_quintile_fold_ratio: number | null;
+  minimum_neutralized_rank_ic: number | null;
+  maximum_rank_correlation: number | null;
+  minimum_ablation_sharpe_gain: number | null;
+  minimum_deflated_sharpe_probability: number | null;
+  optional_source_coverage: number | null;
+}
+
+export interface FactorGate {
+  code: FactorGateCode;
+  state: "passed" | "failed" | "warning" | "not_applicable";
+  actual: number | null;
+  threshold: number | null;
+  hard: boolean;
+  reason: string;
+}
+
+export interface FactorEvaluation {
+  id: string;
+  factor_version_id: string;
+  context_snapshot_id: string;
+  data_manifest_checksum: string;
+  judge_policy_version: "factor-promotion-v1";
+  metrics: FactorMetrics;
+  gates: FactorGate[];
+  verdict: "qualified" | "limited" | "blocked" | "failed";
+  checksum: string;
+  created_at: string;
+}
+
+export interface FactorVersionSummary {
+  id: string;
+  name: string;
+  family: string;
+  source_dependencies: Array<"price_volume" | "market" | "sec" | "news_ai">;
+  expected_direction: -1 | 1;
+  primary_horizon: 1 | 5 | 20 | 60;
+  code_checksum: string;
+  parent_factor_version_id: string | null;
+  created_by_run_id: string | null;
+  created_at: string;
+  latest_evaluation: FactorEvaluation | null;
+}
+
+export interface FactorVersionDetail {
+  version: FactorVersionSummary;
+  expression: Record<string, unknown>;
+  observation_policy: {
+    as_of: "session_close";
+    lag_sessions: 1;
+    missing: null;
+  };
+  evaluations: FactorEvaluation[];
+}
+
+export interface FactorVersionPage {
+  items: FactorVersionSummary[];
+  next_cursor: string | null;
+}
+
+export interface FactorEvaluationPage {
+  items: FactorEvaluation[];
+  next_cursor: string | null;
+}
+
+export type ActivationWarning =
+  | "short_shadow_history"
+  | "optional_provider_coverage"
+  | "large_holding_change"
+  | "small_regime_sample";
+
+export type StrategyGateCode =
+  | "positive_holdout_sharpe"
+  | "sharpe_improvement"
+  | "net_return_improvement"
+  | "drawdown_tolerance"
+  | "walk_forward_majority"
+  | "cost_30bps_ir"
+  | "stress_50bps"
+  | "delay_resilience"
+  | "breakeven_cost"
+  | "adv_capacity"
+  | "portfolio_validity"
+  | "deflated_sharpe";
+
+export interface StrategyGate {
+  code: StrategyGateCode;
+  state: "passed" | "failed";
+  actual: number | null;
+  threshold: number;
+  reason: string;
+}
+
+export interface StrategyPromotionMetrics {
+  holdout_sharpe: number | null;
+  holdout_sharpe_gain: number | null;
+  holdout_net_return_gain: number | null;
+  drawdown_degradation: number | null;
+  better_fold_ratio: number | null;
+  cost_30bps_ir: number | null;
+  stress_holdout_return: number | null;
+  delayed_excess_return: number | null;
+  breakeven_cost_multiple: number | null;
+  maximum_adv_participation: number | null;
+  portfolio_valid: 0 | 1 | null;
+  deflated_sharpe_probability: number | null;
+}
+
+export type BacktestScenarioCode =
+  | "base_open"
+  | "cost_30"
+  | "cost_50"
+  | "next_vwap"
+  | "delay_one_session";
+
+export interface BacktestScenario {
+  code: BacktestScenarioCode;
+  status: "completed" | "unavailable";
+  reason_code: string | null;
+  full_checksum: string;
+  fold_checksums: string[];
+  holdout_checksum: string;
+  formal_full_checksum: string;
+  formal_fold_checksums: string[];
+  formal_holdout_checksum: string;
+}
+
+export type StrategyVersionStatus =
+  | "formal"
+  | "pending"
+  | "candidate"
+  | "validating"
+  | "rejected"
+  | "shadow"
+  | "paper_ready"
+  | "retired"
+  | "rollback_pending";
+
+export interface StrategyVersionSummary {
+  id: string;
+  parent_version_id: string | null;
+  target_size: number;
+  rebalance_rule: "weekly" | "biweekly" | "monthly";
+  hard_risk_policy_id: "northstar-hard-risk-v1";
+  created_by_run_id: string | null;
+  content_checksum: string;
+  created_at: string;
+  status: StrategyVersionStatus;
+  backtest_id: string | null;
+  gates: StrategyGate[];
+  required_warnings: ActivationWarning[];
+  activation_eligible: boolean;
+  failure: ResearchFailure | null;
+}
+
+export interface StrategyFactor {
+  factor_version_id: string;
+  weight: number;
+  direction: -1 | 1;
+  transform: { operator: "identity" };
+  missing_policy: { missing: null };
+}
+
+export interface StrategyEvent {
+  id: string;
+  strategy_version_id: string;
+  event_type:
+    | "created"
+    | "validation_started"
+    | "validation_failed"
+    | "shadow_started"
+    | "paper_ready"
+    | "activation_requested"
+    | "activated"
+    | "superseded"
+    | "rejected"
+    | "rollback_requested"
+    | "reactivated";
+  actor_type: "system" | "agent" | "user";
+  actor_id: string | null;
+  created_at: string;
+}
+
+export interface StrategyVersionDetail {
+  version: StrategyVersionSummary;
+  factors: StrategyFactor[];
+  events: StrategyEvent[];
+  scenarios: BacktestScenario[];
+  metrics: StrategyPromotionMetrics | null;
+}
+
+export interface StrategyVersionPage {
+  items: StrategyVersionSummary[];
+  next_cursor: string | null;
+}
+
+export interface StrategyVersionDiff {
+  formal_strategy_version_id: string;
+  candidate_strategy_version_id: string;
+  factor_changes: Array<{
+    factor_version_id: string;
+    formal_weight: number | null;
+    candidate_weight: number | null;
+    formal_direction: -1 | 1 | null;
+    candidate_direction: -1 | 1 | null;
+  }>;
+  target_size: { formal: number; candidate: number };
+  rebalance_rule: { formal: string; candidate: string };
+  holdings: {
+    formal: Array<{ ticker: string; weight: number }>;
+    candidate: Array<{ ticker: string; weight: number }>;
+  };
+  cash: { formal: number; candidate: number };
+  turnover: { formal: number; candidate: number };
+  evidence_checksum: string;
+}
+
+export interface ActiveStrategy {
+  mode: "live";
+  strategy_version_id: string;
+  activation_event_id: string;
+  lock_version: number;
+  updated_at: string;
+}
+
+export interface StrategyActivation {
+  id: string;
+  mode: "live";
+  strategy_version_id: string;
+  replaced_strategy_version_id: string | null;
+  request_event_id: string | null;
+  approved_by: string;
+  approved_at: string;
+  evidence_checksum: string;
+  effective_snapshot_id: string | null;
+  effective_signal_batch_id: string | null;
+  rollback_of_activation_id: string | null;
+  state: "pending" | "activated" | "failed" | "cancelled" | "superseded";
+  warnings: ActivationWarning[];
+  note: string;
+  idempotency_key: string;
+  safe_error: ResearchFailure | null;
+  created_at: string;
+  activated_at: string | null;
+}
+
+export interface ResearchOverview {
+  active_strategy: ActiveStrategy;
+  pending_activation: StrategyActivation | null;
+  factors: FactorVersionSummary[];
+  strategies: StrategyVersionSummary[];
+}
+
+export interface StrategyActivationInput {
+  warnings: ActivationWarning[];
+  note: string;
+  idempotency_key: string;
+}
+
+export interface StrategyRollbackInput {
+  note: string;
+  idempotency_key: string;
+}
+
+export interface VersionedBacktestInput {
+  strategy_version_id: string;
+  context_snapshot_id: string;
+  protocol: "exploration" | "promotion";
+}
+
 export interface Experiment {
   id: string;
   name: string;

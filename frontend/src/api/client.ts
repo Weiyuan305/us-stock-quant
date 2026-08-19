@@ -7,13 +7,23 @@ import type {
   AiResearchRequest,
   AiResearchResult,
   AiResearchStatus,
+  ActivationWarning,
+  BacktestScenario,
   BacktestSummary,
   DataMode,
   DataStatus,
   EquityPoint,
   ErrorBody,
   Experiment,
+  FactorEvaluation,
+  FactorEvaluationPage,
+  FactorGate,
+  FactorGateCode,
+  FactorMetrics,
   FactorStudy,
+  FactorVersionDetail,
+  FactorVersionPage,
+  FactorVersionSummary,
   HealthResponse,
   HoldingSyncStage,
   HoldingSyncState,
@@ -59,6 +69,9 @@ import type {
   NewsSummaryAi,
   NewsVersionSummary,
   ResearchNote,
+  ResearchFailure,
+  ResearchFailureCode,
+  ResearchOverview,
   Run,
   SafeHoldingError,
   Screening,
@@ -66,7 +79,21 @@ import type {
   SignalBatch,
   StockDetail,
   StrategyEvidence,
+  StrategyActivation,
+  StrategyActivationInput,
+  StrategyEvent,
+  StrategyFactor,
+  StrategyGate,
+  StrategyGateCode,
+  StrategyPromotionMetrics,
+  StrategyRollbackInput,
+  StrategyVersionDetail,
+  StrategyVersionDiff,
+  StrategyVersionPage,
+  StrategyVersionStatus,
+  StrategyVersionSummary,
   TodayDecision,
+  VersionedBacktestInput,
 } from "./contracts";
 
 type Fetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -1363,6 +1390,1370 @@ function decodeAiResearchResult(value: unknown): AiResearchResult {
   };
 }
 
+const RESEARCH_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+const RESEARCH_CHECKSUM = /^[0-9a-f]{64}$/;
+const RESEARCH_CURSOR = /^[A-Za-z0-9_-]+$/;
+const RESEARCH_IDEMPOTENCY_KEY = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+const RESEARCH_FAILURES: Readonly<
+  Record<ResearchFailureCode, { message: string; retryable: boolean }>
+> = {
+  insufficient_history: {
+    message: "The required research history is incomplete.",
+    retryable: false,
+  },
+  point_in_time_invalid: {
+    message: "The point-in-time research evidence is invalid.",
+    retryable: false,
+  },
+  lookahead_detected: {
+    message: "Future information was detected in the evidence.",
+    retryable: false,
+  },
+  provider_coverage_low: {
+    message: "Required provider coverage is below the threshold.",
+    retryable: true,
+  },
+  judge_gate_failed: {
+    message: "The strategy has not passed every fixed promotion gate.",
+    retryable: false,
+  },
+  backtest_execution_failed: {
+    message: "The fixed backtest could not be completed.",
+    retryable: false,
+  },
+  stale_evidence: {
+    message: "The promotion evidence is stale and must be refreshed.",
+    retryable: true,
+  },
+  activation_conflict: {
+    message: "The active strategy changed; reload before retrying.",
+    retryable: true,
+  },
+  live_refresh_failed: {
+    message: "The LIVE refresh failed; the prior strategy remains active.",
+    retryable: true,
+  },
+  agent_failed: {
+    message: "The research Agent stopped without a promotable result.",
+    retryable: true,
+  },
+};
+const RESEARCH_FAILURE_CODES = new Set<ResearchFailureCode>(
+  Object.keys(RESEARCH_FAILURES) as ResearchFailureCode[],
+);
+const FACTOR_GATE_CODES = [
+  "minimum_price_market_sessions",
+  "minimum_sec_quarters",
+  "minimum_news_sessions",
+  "minimum_news_clusters",
+  "minimum_median_coverage",
+  "minimum_fold_coverage",
+  "minimum_rank_ic_20d",
+  "minimum_icir",
+  "minimum_direction_hit_rate",
+  "minimum_aligned_horizons",
+  "maximum_reverse_rank_ic",
+  "minimum_quintile_fold_ratio",
+  "minimum_neutralized_rank_ic",
+  "maximum_rank_correlation",
+  "minimum_ablation_sharpe_gain",
+  "minimum_deflated_sharpe_probability",
+  "optional_source_coverage",
+] as const satisfies readonly FactorGateCode[];
+const FACTOR_GATE_CODE_SET = new Set<FactorGateCode>(FACTOR_GATE_CODES);
+const FACTOR_GATE_STATES = new Set<FactorGate["state"]>([
+  "passed",
+  "failed",
+  "warning",
+  "not_applicable",
+]);
+const FACTOR_SOURCES = new Set<FactorVersionSummary["source_dependencies"][number]>([
+  "price_volume",
+  "market",
+  "sec",
+  "news_ai",
+]);
+const FACTOR_HORIZONS = new Set<FactorVersionSummary["primary_horizon"]>([1, 5, 20, 60]);
+const FACTOR_VERDICTS = new Set<FactorEvaluation["verdict"]>([
+  "qualified",
+  "limited",
+  "blocked",
+  "failed",
+]);
+const FACTOR_GATE_STATES_BY_CODE: Readonly<
+  Partial<Record<FactorGateCode, ReadonlySet<FactorGate["state"]>>>
+> = {
+  optional_source_coverage: new Set(["passed", "warning", "not_applicable"]),
+};
+
+function requiredBoundedString(value: unknown, label: string, maximum: number): string {
+  const text = requiredNonblankString(value, label);
+  if ([...text].length > maximum) {
+    throw new ApiError(500, "invalid_response", `${label} is too long.`);
+  }
+  return text;
+}
+
+function requiredResearchId(value: unknown, label: string): string {
+  const text = requiredString(value, label);
+  if (!RESEARCH_ID.test(text)) {
+    throw new ApiError(500, "invalid_response", `${label} is invalid.`);
+  }
+  return text;
+}
+
+function requiredResearchChecksum(value: unknown, label: string): string {
+  const text = requiredString(value, label);
+  if (!RESEARCH_CHECKSUM.test(text)) {
+    throw new ApiError(500, "invalid_response", `${label} is invalid.`);
+  }
+  return text;
+}
+
+function nullableInteger(value: unknown, label: string): number | null {
+  return value === null ? null : requiredInteger(value, label);
+}
+
+function decodeResearchCursor(value: unknown, label: string): string | null {
+  const cursor = nullableString(value, label);
+  if (cursor !== null && (cursor.length > 512 || !RESEARCH_CURSOR.test(cursor))) {
+    throw new ApiError(500, "invalid_response", `${label} is invalid.`);
+  }
+  return cursor;
+}
+
+function requireUnique<T>(items: readonly T[], label: string): void {
+  if (new Set(items).size !== items.length) {
+    throw new ApiError(500, "invalid_response", `${label} contains duplicates.`);
+  }
+}
+
+function decodeResearchFailure(value: unknown): ResearchFailure {
+  requiredExactObject(value, "research failure", new Set(["code", "retryable", "message"]));
+  const code = requiredEnum(value.code, "research failure.code", RESEARCH_FAILURE_CODES);
+  const retryable = requiredBoolean(value.retryable, "research failure.retryable");
+  const message = requiredBoundedString(value.message, "research failure.message", 500);
+  const fixed = RESEARCH_FAILURES[code];
+  if (retryable !== fixed.retryable || message !== fixed.message) {
+    throw new ApiError(500, "invalid_response", "research failure is not a fixed safe error.");
+  }
+  return { code, retryable, message };
+}
+
+function decodeFactorMetrics(value: unknown): FactorMetrics {
+  const keys = [
+    "minimum_price_market_sessions",
+    "minimum_sec_quarters",
+    "minimum_news_sessions",
+    "minimum_news_clusters",
+    "minimum_median_coverage",
+    "minimum_fold_coverage",
+    "minimum_rank_ic_20d",
+    "minimum_icir",
+    "minimum_direction_hit_rate",
+    "minimum_aligned_horizons",
+    "maximum_reverse_rank_ic",
+    "minimum_quintile_fold_ratio",
+    "minimum_neutralized_rank_ic",
+    "maximum_rank_correlation",
+    "minimum_ablation_sharpe_gain",
+    "minimum_deflated_sharpe_probability",
+    "optional_source_coverage",
+  ];
+  requiredExactObject(value, "factor metrics", new Set(keys));
+  return {
+    minimum_price_market_sessions: nullableInteger(
+      value.minimum_price_market_sessions,
+      "factor metrics.minimum_price_market_sessions",
+    ),
+    minimum_sec_quarters: nullableInteger(
+      value.minimum_sec_quarters,
+      "factor metrics.minimum_sec_quarters",
+    ),
+    minimum_news_sessions: nullableInteger(
+      value.minimum_news_sessions,
+      "factor metrics.minimum_news_sessions",
+    ),
+    minimum_news_clusters: nullableInteger(
+      value.minimum_news_clusters,
+      "factor metrics.minimum_news_clusters",
+    ),
+    minimum_median_coverage: nullableNumber(
+      value.minimum_median_coverage,
+      "factor metrics.minimum_median_coverage",
+    ),
+    minimum_fold_coverage: nullableNumber(
+      value.minimum_fold_coverage,
+      "factor metrics.minimum_fold_coverage",
+    ),
+    minimum_rank_ic_20d: nullableNumber(
+      value.minimum_rank_ic_20d,
+      "factor metrics.minimum_rank_ic_20d",
+    ),
+    minimum_icir: nullableNumber(value.minimum_icir, "factor metrics.minimum_icir"),
+    minimum_direction_hit_rate: nullableNumber(
+      value.minimum_direction_hit_rate,
+      "factor metrics.minimum_direction_hit_rate",
+    ),
+    minimum_aligned_horizons: nullableInteger(
+      value.minimum_aligned_horizons,
+      "factor metrics.minimum_aligned_horizons",
+    ),
+    maximum_reverse_rank_ic: nullableNumber(
+      value.maximum_reverse_rank_ic,
+      "factor metrics.maximum_reverse_rank_ic",
+    ),
+    minimum_quintile_fold_ratio: nullableNumber(
+      value.minimum_quintile_fold_ratio,
+      "factor metrics.minimum_quintile_fold_ratio",
+    ),
+    minimum_neutralized_rank_ic: nullableNumber(
+      value.minimum_neutralized_rank_ic,
+      "factor metrics.minimum_neutralized_rank_ic",
+    ),
+    maximum_rank_correlation: nullableNumber(
+      value.maximum_rank_correlation,
+      "factor metrics.maximum_rank_correlation",
+    ),
+    minimum_ablation_sharpe_gain: nullableNumber(
+      value.minimum_ablation_sharpe_gain,
+      "factor metrics.minimum_ablation_sharpe_gain",
+    ),
+    minimum_deflated_sharpe_probability: nullableNumber(
+      value.minimum_deflated_sharpe_probability,
+      "factor metrics.minimum_deflated_sharpe_probability",
+    ),
+    optional_source_coverage: nullableNumber(
+      value.optional_source_coverage,
+      "factor metrics.optional_source_coverage",
+    ),
+  };
+}
+
+function decodeFactorGate(value: unknown, index: number): FactorGate {
+  const label = `factor gate[${index}]`;
+  requiredExactObject(
+    value,
+    label,
+    new Set(["code", "state", "actual", "threshold", "hard", "reason"]),
+  );
+  const code = requiredEnum(value.code, `${label}.code`, FACTOR_GATE_CODE_SET);
+  const state = requiredEnum(value.state, `${label}.state`, FACTOR_GATE_STATES);
+  if (FACTOR_GATE_STATES_BY_CODE[code] && !FACTOR_GATE_STATES_BY_CODE[code]?.has(state)) {
+    throw new ApiError(500, "invalid_response", `${label}.state is invalid for its code.`);
+  }
+  return {
+    code,
+    state,
+    actual: nullableNumber(value.actual, `${label}.actual`),
+    threshold: nullableNumber(value.threshold, `${label}.threshold`),
+    hard: requiredBoolean(value.hard, `${label}.hard`),
+    reason: rejectUnsafeResearchText(
+      requiredBoundedString(value.reason, `${label}.reason`, 500),
+      `${label}.reason`,
+    ),
+  };
+}
+
+function decodeFactorEvaluation(value: unknown): FactorEvaluation {
+  requiredExactObject(
+    value,
+    "factor evaluation",
+    new Set([
+      "id",
+      "factor_version_id",
+      "context_snapshot_id",
+      "data_manifest_checksum",
+      "judge_policy_version",
+      "metrics",
+      "gates",
+      "verdict",
+      "checksum",
+      "created_at",
+    ]),
+  );
+  const gates = requiredArray(value.gates, "factor evaluation.gates").map(decodeFactorGate);
+  if (
+    gates.length !== FACTOR_GATE_CODES.length
+    || gates.some((gate, index) => gate.code !== FACTOR_GATE_CODES[index])
+  ) {
+    throw new ApiError(500, "invalid_response", "factor evaluation gates are incomplete.");
+  }
+  const policy = requiredString(value.judge_policy_version, "factor evaluation.judge_policy_version");
+  if (policy !== "factor-promotion-v1") {
+    throw new ApiError(500, "invalid_response", "factor evaluation policy is invalid.");
+  }
+  return {
+    id: requiredResearchId(value.id, "factor evaluation.id"),
+    factor_version_id: requiredResearchId(
+      value.factor_version_id,
+      "factor evaluation.factor_version_id",
+    ),
+    context_snapshot_id: requiredResearchId(
+      value.context_snapshot_id,
+      "factor evaluation.context_snapshot_id",
+    ),
+    data_manifest_checksum: requiredResearchChecksum(
+      value.data_manifest_checksum,
+      "factor evaluation.data_manifest_checksum",
+    ),
+    judge_policy_version: policy,
+    metrics: decodeFactorMetrics(value.metrics),
+    gates,
+    verdict: requiredEnum(value.verdict, "factor evaluation.verdict", FACTOR_VERDICTS),
+    checksum: requiredResearchChecksum(value.checksum, "factor evaluation.checksum"),
+    created_at: requiredTimestamp(value.created_at, "factor evaluation.created_at"),
+  };
+}
+
+function decodeFactorVersionSummary(value: unknown): FactorVersionSummary {
+  requiredExactObject(
+    value,
+    "factor version",
+    new Set([
+      "id",
+      "name",
+      "family",
+      "source_dependencies",
+      "expected_direction",
+      "primary_horizon",
+      "code_checksum",
+      "parent_factor_version_id",
+      "created_by_run_id",
+      "created_at",
+      "latest_evaluation",
+    ]),
+  );
+  const sourceDependencies = requiredArray(
+    value.source_dependencies,
+    "factor version.source_dependencies",
+  ).map((item, index) => requiredEnum(
+    item,
+    `factor version.source_dependencies[${index}]`,
+    FACTOR_SOURCES,
+  ));
+  if (sourceDependencies.length < 1 || sourceDependencies.length > 4) {
+    throw new ApiError(500, "invalid_response", "factor version sources are out of bounds.");
+  }
+  requireUnique(sourceDependencies, "factor version sources");
+  const direction = requiredInteger(value.expected_direction, "factor version.expected_direction");
+  if (direction !== -1 && direction !== 1) {
+    throw new ApiError(500, "invalid_response", "factor version direction is invalid.");
+  }
+  const horizon = requiredInteger(value.primary_horizon, "factor version.primary_horizon");
+  if (!FACTOR_HORIZONS.has(horizon as FactorVersionSummary["primary_horizon"])) {
+    throw new ApiError(500, "invalid_response", "factor version horizon is invalid.");
+  }
+  return {
+    id: requiredResearchId(value.id, "factor version.id"),
+    name: requiredBoundedString(value.name, "factor version.name", 200),
+    family: requiredBoundedString(value.family, "factor version.family", 120),
+    source_dependencies: sourceDependencies,
+    expected_direction: direction,
+    primary_horizon: horizon as FactorVersionSummary["primary_horizon"],
+    code_checksum: requiredResearchChecksum(value.code_checksum, "factor version.code_checksum"),
+    parent_factor_version_id: value.parent_factor_version_id === null
+      ? null
+      : requiredResearchId(value.parent_factor_version_id, "factor version.parent_factor_version_id"),
+    created_by_run_id: value.created_by_run_id === null
+      ? null
+      : requiredResearchId(value.created_by_run_id, "factor version.created_by_run_id"),
+    created_at: requiredTimestamp(value.created_at, "factor version.created_at"),
+    latest_evaluation: value.latest_evaluation === null
+      ? null
+      : decodeFactorEvaluation(value.latest_evaluation),
+  };
+}
+
+function decodeFactorExpression(value: unknown, depth = 0): Record<string, unknown> {
+  if (depth > 16) {
+    throw new ApiError(500, "invalid_response", "factor expression is too deep.");
+  }
+  requiredObject(value, "factor expression");
+  const operator = requiredString(value.operator, "factor expression.operator");
+  if (operator === "column") {
+    requiredExactObject(value, "factor expression", new Set(["operator", "name"]));
+    return { operator, name: requiredBoundedString(value.name, "factor expression.name", 120) };
+  }
+  if (operator === "return") {
+    requiredExactObject(value, "factor expression", new Set(["operator", "input", "period"]));
+    const period = requiredInteger(value.period, "factor expression.period");
+    if (period < 1 || period > 2520) {
+      throw new ApiError(500, "invalid_response", "factor expression period is invalid.");
+    }
+    return { operator, input: decodeFactorExpression(value.input, depth + 1), period };
+  }
+  if (operator === "rolling_mean" || operator === "rolling_std") {
+    requiredExactObject(value, "factor expression", new Set(["operator", "input", "window"]));
+    const window = requiredInteger(value.window, "factor expression.window");
+    if (window < 1 || window > 2520) {
+      throw new ApiError(500, "invalid_response", "factor expression window is invalid.");
+    }
+    return { operator, input: decodeFactorExpression(value.input, depth + 1), window };
+  }
+  if (operator === "ratio" || operator === "difference") {
+    requiredExactObject(value, "factor expression", new Set(["operator", "left", "right"]));
+    return {
+      operator,
+      left: decodeFactorExpression(value.left, depth + 1),
+      right: decodeFactorExpression(value.right, depth + 1),
+    };
+  }
+  if (operator === "negate" || operator === "zscore") {
+    requiredExactObject(value, "factor expression", new Set(["operator", "input"]));
+    return { operator, input: decodeFactorExpression(value.input, depth + 1) };
+  }
+  if (operator === "winsorize") {
+    requiredExactObject(
+      value,
+      "factor expression",
+      new Set(["operator", "input", "lower", "upper"]),
+    );
+    const lower = requiredNumber(value.lower, "factor expression.lower");
+    const upper = requiredNumber(value.upper, "factor expression.upper");
+    if (lower < 0 || lower >= upper || upper > 1) {
+      throw new ApiError(500, "invalid_response", "factor expression bounds are invalid.");
+    }
+    return { operator, input: decodeFactorExpression(value.input, depth + 1), lower, upper };
+  }
+  if (operator === "weighted_sum") {
+    requiredExactObject(value, "factor expression", new Set(["operator", "terms"]));
+    const terms = requiredArray(value.terms, "factor expression.terms");
+    if (terms.length < 1 || terms.length > 32) {
+      throw new ApiError(500, "invalid_response", "factor expression terms are out of bounds.");
+    }
+    return {
+      operator,
+      terms: terms.map((term, index) => {
+        const label = `factor expression.terms[${index}]`;
+        requiredExactObject(term, label, new Set(["weight", "input"]));
+        const weight = requiredNumber(term.weight, `${label}.weight`);
+        if (weight < -1000 || weight > 1000) {
+          throw new ApiError(500, "invalid_response", `${label}.weight is invalid.`);
+        }
+        return { weight, input: decodeFactorExpression(term.input, depth + 1) };
+      }),
+    };
+  }
+  throw new ApiError(500, "invalid_response", "factor expression operator is invalid.");
+}
+
+function decodeFactorVersionDetail(value: unknown): FactorVersionDetail {
+  requiredExactObject(
+    value,
+    "factor detail",
+    new Set(["version", "expression", "observation_policy", "evaluations"]),
+  );
+  requiredExactObject(
+    value.observation_policy,
+    "factor detail.observation_policy",
+    new Set(["as_of", "lag_sessions", "missing"]),
+  );
+  const asOf = requiredString(value.observation_policy.as_of, "factor observation.as_of");
+  const lag = requiredInteger(value.observation_policy.lag_sessions, "factor observation.lag_sessions");
+  if (asOf !== "session_close" || lag !== 1 || value.observation_policy.missing !== null) {
+    throw new ApiError(500, "invalid_response", "factor observation policy is invalid.");
+  }
+  const version = decodeFactorVersionSummary(value.version);
+  const evaluations = requiredArray(value.evaluations, "factor detail.evaluations").map(
+    decodeFactorEvaluation,
+  );
+  requireUnique(evaluations.map((evaluation) => evaluation.id), "factor evaluations");
+  if (evaluations.some((evaluation) => evaluation.factor_version_id !== version.id)) {
+    throw new ApiError(500, "invalid_response", "factor evaluations are not version-bound.");
+  }
+  const latest = evaluations.at(-1) ?? null;
+  if (
+    (latest === null) !== (version.latest_evaluation === null)
+    || (
+      latest !== null
+      && JSON.stringify(version.latest_evaluation) !== JSON.stringify(latest)
+    )
+  ) {
+    throw new ApiError(500, "invalid_response", "factor latest evaluation is inconsistent.");
+  }
+  return {
+    version,
+    expression: decodeFactorExpression(value.expression),
+    observation_policy: { as_of: "session_close", lag_sessions: 1, missing: null },
+    evaluations,
+  };
+}
+
+function decodeFactorVersionPage(value: unknown): FactorVersionPage {
+  requiredExactObject(value, "factor versions", new Set(["items", "next_cursor"]));
+  const items = requiredArray(value.items, "factor versions.items").map(decodeFactorVersionSummary);
+  requireUnique(items.map((item) => item.id), "factor versions");
+  return { items, next_cursor: decodeResearchCursor(value.next_cursor, "factor versions.next_cursor") };
+}
+
+function decodeFactorEvaluationPage(value: unknown): FactorEvaluationPage {
+  requiredExactObject(value, "factor evaluations", new Set(["items", "next_cursor"]));
+  const items = requiredArray(value.items, "factor evaluations.items").map(decodeFactorEvaluation);
+  requireUnique(items.map((item) => item.id), "factor evaluations");
+  return {
+    items,
+    next_cursor: decodeResearchCursor(value.next_cursor, "factor evaluations.next_cursor"),
+  };
+}
+
+const RESEARCH_UNSAFE_TEXT =
+  /(?:\bbearer\s+|(?:api[_ -]?key|access[_ -]?token|password|passwd|secret)\s*[:=])/i;
+const ACTIVATION_WARNINGS = new Set<ActivationWarning>([
+  "short_shadow_history",
+  "optional_provider_coverage",
+  "large_holding_change",
+  "small_regime_sample",
+]);
+const STRATEGY_GATE_CODES = [
+  "positive_holdout_sharpe",
+  "sharpe_improvement",
+  "net_return_improvement",
+  "drawdown_tolerance",
+  "walk_forward_majority",
+  "cost_30bps_ir",
+  "stress_50bps",
+  "delay_resilience",
+  "breakeven_cost",
+  "adv_capacity",
+  "portfolio_validity",
+  "deflated_sharpe",
+] as const satisfies readonly StrategyGateCode[];
+const STRATEGY_GATE_CODE_SET = new Set<StrategyGateCode>(STRATEGY_GATE_CODES);
+const STRATEGY_GATE_STATES = new Set<StrategyGate["state"]>(["passed", "failed"]);
+const STRATEGY_VERSION_STATUSES = new Set<StrategyVersionStatus>([
+  "formal",
+  "pending",
+  "candidate",
+  "validating",
+  "rejected",
+  "shadow",
+  "paper_ready",
+  "retired",
+  "rollback_pending",
+]);
+const STRATEGY_REBALANCE_RULES = new Set<StrategyVersionSummary["rebalance_rule"]>([
+  "weekly",
+  "biweekly",
+  "monthly",
+]);
+const BACKTEST_SCENARIO_CODES = [
+  "base_open",
+  "cost_30",
+  "cost_50",
+  "next_vwap",
+  "delay_one_session",
+] as const satisfies readonly BacktestScenario["code"][];
+const BACKTEST_SCENARIO_CODE_SET = new Set<BacktestScenario["code"]>(
+  BACKTEST_SCENARIO_CODES,
+);
+const STRATEGY_EVENT_TYPES = new Set<StrategyEvent["event_type"]>([
+  "created",
+  "validation_started",
+  "validation_failed",
+  "shadow_started",
+  "paper_ready",
+  "activation_requested",
+  "activated",
+  "superseded",
+  "rejected",
+  "rollback_requested",
+  "reactivated",
+]);
+const STRATEGY_ACTOR_TYPES = new Set<StrategyEvent["actor_type"]>([
+  "system",
+  "agent",
+  "user",
+]);
+const STRATEGY_ACTIVATION_STATES = new Set<StrategyActivation["state"]>([
+  "pending",
+  "activated",
+  "failed",
+  "cancelled",
+  "superseded",
+]);
+const RESEARCH_RUN_STATES = new Set<Run["state"]>([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+]);
+const TICKER = /^[A-Z0-9][A-Z0-9.-]{0,15}$/;
+
+function rejectUnsafeResearchText(text: string, label: string): string {
+  if (RESEARCH_UNSAFE_TEXT.test(text)) {
+    throw new ApiError(500, "invalid_response", `${label} is unsafe.`);
+  }
+  return text;
+}
+
+function decodeStrategyGate(value: unknown, index: number): StrategyGate {
+  const label = `strategy gate[${index}]`;
+  requiredExactObject(
+    value,
+    label,
+    new Set(["code", "state", "actual", "threshold", "reason"]),
+  );
+  return {
+    code: requiredEnum(value.code, `${label}.code`, STRATEGY_GATE_CODE_SET),
+    state: requiredEnum(value.state, `${label}.state`, STRATEGY_GATE_STATES),
+    actual: nullableNumber(value.actual, `${label}.actual`),
+    threshold: requiredNumber(value.threshold, `${label}.threshold`),
+    reason: rejectUnsafeResearchText(
+      requiredBoundedString(value.reason, `${label}.reason`, 500),
+      `${label}.reason`,
+    ),
+  };
+}
+
+function decodeStrategyPromotionMetrics(value: unknown): StrategyPromotionMetrics {
+  const keys = [
+    "holdout_sharpe",
+    "holdout_sharpe_gain",
+    "holdout_net_return_gain",
+    "drawdown_degradation",
+    "better_fold_ratio",
+    "cost_30bps_ir",
+    "stress_holdout_return",
+    "delayed_excess_return",
+    "breakeven_cost_multiple",
+    "maximum_adv_participation",
+    "portfolio_valid",
+    "deflated_sharpe_probability",
+  ];
+  requiredExactObject(value, "strategy metrics", new Set(keys));
+  const portfolioValid = nullableInteger(value.portfolio_valid, "strategy metrics.portfolio_valid");
+  if (portfolioValid !== null && portfolioValid !== 0 && portfolioValid !== 1) {
+    throw new ApiError(500, "invalid_response", "strategy metrics.portfolio_valid is invalid.");
+  }
+  return {
+    holdout_sharpe: nullableNumber(value.holdout_sharpe, "strategy metrics.holdout_sharpe"),
+    holdout_sharpe_gain: nullableNumber(
+      value.holdout_sharpe_gain,
+      "strategy metrics.holdout_sharpe_gain",
+    ),
+    holdout_net_return_gain: nullableNumber(
+      value.holdout_net_return_gain,
+      "strategy metrics.holdout_net_return_gain",
+    ),
+    drawdown_degradation: nullableNumber(
+      value.drawdown_degradation,
+      "strategy metrics.drawdown_degradation",
+    ),
+    better_fold_ratio: nullableNumber(
+      value.better_fold_ratio,
+      "strategy metrics.better_fold_ratio",
+    ),
+    cost_30bps_ir: nullableNumber(value.cost_30bps_ir, "strategy metrics.cost_30bps_ir"),
+    stress_holdout_return: nullableNumber(
+      value.stress_holdout_return,
+      "strategy metrics.stress_holdout_return",
+    ),
+    delayed_excess_return: nullableNumber(
+      value.delayed_excess_return,
+      "strategy metrics.delayed_excess_return",
+    ),
+    breakeven_cost_multiple: nullableNumber(
+      value.breakeven_cost_multiple,
+      "strategy metrics.breakeven_cost_multiple",
+    ),
+    maximum_adv_participation: nullableNumber(
+      value.maximum_adv_participation,
+      "strategy metrics.maximum_adv_participation",
+    ),
+    portfolio_valid: portfolioValid,
+    deflated_sharpe_probability: nullableNumber(
+      value.deflated_sharpe_probability,
+      "strategy metrics.deflated_sharpe_probability",
+    ),
+  };
+}
+
+function decodeScenarioChecksums(value: unknown, label: string): string[] {
+  const checksums = requiredArray(value, label).map((item, index) =>
+    requiredResearchChecksum(item, `${label}[${index}]`),
+  );
+  if (checksums.length !== 5) {
+    throw new ApiError(500, "invalid_response", `${label} must contain five folds.`);
+  }
+  return checksums;
+}
+
+function decodeBacktestScenario(value: unknown, index: number): BacktestScenario {
+  const label = `backtest scenario[${index}]`;
+  requiredExactObject(
+    value,
+    label,
+    new Set([
+      "code",
+      "status",
+      "reason_code",
+      "full_checksum",
+      "fold_checksums",
+      "holdout_checksum",
+      "formal_full_checksum",
+      "formal_fold_checksums",
+      "formal_holdout_checksum",
+    ]),
+  );
+  const status = requiredEnum(
+    value.status,
+    `${label}.status`,
+    new Set<BacktestScenario["status"]>(["completed", "unavailable"]),
+  );
+  const reasonCode = value.reason_code === null
+    ? null
+    : requiredBoundedString(value.reason_code, `${label}.reason_code`, 80);
+  if ((status === "completed") !== (reasonCode === null)) {
+    throw new ApiError(500, "invalid_response", `${label} status and reason do not agree.`);
+  }
+  return {
+    code: requiredEnum(value.code, `${label}.code`, BACKTEST_SCENARIO_CODE_SET),
+    status,
+    reason_code: reasonCode,
+    full_checksum: requiredResearchChecksum(value.full_checksum, `${label}.full_checksum`),
+    fold_checksums: decodeScenarioChecksums(value.fold_checksums, `${label}.fold_checksums`),
+    holdout_checksum: requiredResearchChecksum(
+      value.holdout_checksum,
+      `${label}.holdout_checksum`,
+    ),
+    formal_full_checksum: requiredResearchChecksum(
+      value.formal_full_checksum,
+      `${label}.formal_full_checksum`,
+    ),
+    formal_fold_checksums: decodeScenarioChecksums(
+      value.formal_fold_checksums,
+      `${label}.formal_fold_checksums`,
+    ),
+    formal_holdout_checksum: requiredResearchChecksum(
+      value.formal_holdout_checksum,
+      `${label}.formal_holdout_checksum`,
+    ),
+  };
+}
+
+function decodeActivationWarnings(value: unknown, label: string): ActivationWarning[] {
+  const warnings = requiredArray(value, label).map((item, index) =>
+    requiredEnum(item, `${label}[${index}]`, ACTIVATION_WARNINGS),
+  );
+  if (warnings.length > 4) {
+    throw new ApiError(500, "invalid_response", `${label} contains too many warnings.`);
+  }
+  requireUnique(warnings, label);
+  return warnings;
+}
+
+function decodeStrategyVersionSummary(value: unknown): StrategyVersionSummary {
+  requiredExactObject(
+    value,
+    "strategy version",
+    new Set([
+      "id",
+      "parent_version_id",
+      "target_size",
+      "rebalance_rule",
+      "hard_risk_policy_id",
+      "created_by_run_id",
+      "content_checksum",
+      "created_at",
+      "status",
+      "backtest_id",
+      "gates",
+      "required_warnings",
+      "activation_eligible",
+      "failure",
+    ]),
+  );
+  const targetSize = requiredInteger(value.target_size, "strategy version.target_size");
+  if (targetSize < 5 || targetSize > 40) {
+    throw new ApiError(500, "invalid_response", "strategy version.target_size is invalid.");
+  }
+  const riskPolicy = requiredString(
+    value.hard_risk_policy_id,
+    "strategy version.hard_risk_policy_id",
+  );
+  if (riskPolicy !== "northstar-hard-risk-v1") {
+    throw new ApiError(500, "invalid_response", "strategy risk policy is invalid.");
+  }
+  const gates = requiredArray(value.gates, "strategy version.gates").map(decodeStrategyGate);
+  if (
+    gates.length !== 0
+    && (
+      gates.length !== STRATEGY_GATE_CODES.length
+      || gates.some((gate, index) => gate.code !== STRATEGY_GATE_CODES[index])
+    )
+  ) {
+    throw new ApiError(500, "invalid_response", "strategy gates are incomplete.");
+  }
+  const activationEligible = requiredBoolean(
+    value.activation_eligible,
+    "strategy version.activation_eligible",
+  );
+  if (
+    activationEligible
+    && (gates.length === 0 || gates.some((gate) => gate.state !== "passed"))
+  ) {
+    throw new ApiError(500, "invalid_response", "eligible strategy has failed fixed gates.");
+  }
+  return {
+    id: requiredResearchId(value.id, "strategy version.id"),
+    parent_version_id: value.parent_version_id === null
+      ? null
+      : requiredResearchId(value.parent_version_id, "strategy version.parent_version_id"),
+    target_size: targetSize,
+    rebalance_rule: requiredEnum(
+      value.rebalance_rule,
+      "strategy version.rebalance_rule",
+      STRATEGY_REBALANCE_RULES,
+    ),
+    hard_risk_policy_id: "northstar-hard-risk-v1",
+    created_by_run_id: value.created_by_run_id === null
+      ? null
+      : requiredResearchId(value.created_by_run_id, "strategy version.created_by_run_id"),
+    content_checksum: requiredResearchChecksum(
+      value.content_checksum,
+      "strategy version.content_checksum",
+    ),
+    created_at: requiredTimestamp(value.created_at, "strategy version.created_at"),
+    status: requiredEnum(value.status, "strategy version.status", STRATEGY_VERSION_STATUSES),
+    backtest_id: value.backtest_id === null
+      ? null
+      : requiredResearchId(value.backtest_id, "strategy version.backtest_id"),
+    gates,
+    required_warnings: decodeActivationWarnings(
+      value.required_warnings,
+      "strategy version.required_warnings",
+    ),
+    activation_eligible: activationEligible,
+    failure: value.failure === null ? null : decodeResearchFailure(value.failure),
+  };
+}
+
+function decodeStrategyFactor(value: unknown, index: number): StrategyFactor {
+  const label = `strategy factor[${index}]`;
+  requiredExactObject(
+    value,
+    label,
+    new Set(["factor_version_id", "weight", "direction", "transform", "missing_policy"]),
+  );
+  requiredExactObject(value.transform, `${label}.transform`, new Set(["operator"]));
+  requiredExactObject(value.missing_policy, `${label}.missing_policy`, new Set(["missing"]));
+  if (value.transform.operator !== "identity" || value.missing_policy.missing !== null) {
+    throw new ApiError(500, "invalid_response", `${label} policy is invalid.`);
+  }
+  const direction = requiredInteger(value.direction, `${label}.direction`);
+  if (direction !== -1 && direction !== 1) {
+    throw new ApiError(500, "invalid_response", `${label}.direction is invalid.`);
+  }
+  const weight = requiredNumber(value.weight, `${label}.weight`);
+  if (weight <= 0) {
+    throw new ApiError(500, "invalid_response", `${label}.weight is invalid.`);
+  }
+  return {
+    factor_version_id: requiredResearchId(
+      value.factor_version_id,
+      `${label}.factor_version_id`,
+    ),
+    weight,
+    direction,
+    transform: { operator: "identity" },
+    missing_policy: { missing: null },
+  };
+}
+
+function decodeStrategyEvent(value: unknown, index: number): StrategyEvent {
+  const label = `strategy event[${index}]`;
+  requiredExactObject(
+    value,
+    label,
+    new Set([
+      "id",
+      "strategy_version_id",
+      "event_type",
+      "actor_type",
+      "actor_id",
+      "created_at",
+    ]),
+  );
+  return {
+    id: requiredResearchId(value.id, `${label}.id`),
+    strategy_version_id: requiredResearchId(
+      value.strategy_version_id,
+      `${label}.strategy_version_id`,
+    ),
+    event_type: requiredEnum(value.event_type, `${label}.event_type`, STRATEGY_EVENT_TYPES),
+    actor_type: requiredEnum(value.actor_type, `${label}.actor_type`, STRATEGY_ACTOR_TYPES),
+    actor_id: value.actor_id === null
+      ? null
+      : requiredBoundedString(value.actor_id, `${label}.actor_id`, 128),
+    created_at: requiredTimestamp(value.created_at, `${label}.created_at`),
+  };
+}
+
+function decodeStrategyVersionDetail(value: unknown): StrategyVersionDetail {
+  requiredExactObject(
+    value,
+    "strategy detail",
+    new Set(["version", "factors", "events", "scenarios", "metrics"]),
+  );
+  const version = decodeStrategyVersionSummary(value.version);
+  const factors = requiredArray(value.factors, "strategy detail.factors").map(decodeStrategyFactor);
+  if (factors.length === 0) {
+    throw new ApiError(500, "invalid_response", "strategy factors are empty.");
+  }
+  requireUnique(factors.map((factor) => factor.factor_version_id), "strategy factors");
+  const totalWeight = factors.reduce((sum, factor) => sum + factor.weight, 0);
+  if (Math.abs(totalWeight - 1) > 1e-12) {
+    throw new ApiError(500, "invalid_response", "strategy factor weights do not sum to one.");
+  }
+  const events = requiredArray(value.events, "strategy detail.events").map(decodeStrategyEvent);
+  requireUnique(events.map((event) => event.id), "strategy events");
+  if (events.some((event) => event.strategy_version_id !== version.id)) {
+    throw new ApiError(500, "invalid_response", "strategy events are not version-bound.");
+  }
+  const scenarios = requiredArray(value.scenarios, "strategy detail.scenarios").map(
+    decodeBacktestScenario,
+  );
+  if (
+    scenarios.length !== 0
+    && (
+      scenarios.length !== BACKTEST_SCENARIO_CODES.length
+      || scenarios.some((scenario, index) => scenario.code !== BACKTEST_SCENARIO_CODES[index])
+    )
+  ) {
+    throw new ApiError(500, "invalid_response", "strategy scenarios are incomplete.");
+  }
+  const metrics = value.metrics === null ? null : decodeStrategyPromotionMetrics(value.metrics);
+  const hasEvidence = version.backtest_id !== null;
+  if (
+    (scenarios.length > 0) !== hasEvidence
+    || (metrics !== null) !== hasEvidence
+    || (version.gates.length > 0) !== hasEvidence
+  ) {
+    throw new ApiError(500, "invalid_response", "strategy evidence is incomplete.");
+  }
+  return { version, factors, events, scenarios, metrics };
+}
+
+function decodeStrategyVersionPage(value: unknown): StrategyVersionPage {
+  requiredExactObject(value, "strategy versions", new Set(["items", "next_cursor"]));
+  const items = requiredArray(value.items, "strategy versions.items").map(
+    decodeStrategyVersionSummary,
+  );
+  requireUnique(items.map((item) => item.id), "strategy versions");
+  return {
+    items,
+    next_cursor: decodeResearchCursor(value.next_cursor, "strategy versions.next_cursor"),
+  };
+}
+
+function decodeNullableDirection(value: unknown, label: string): -1 | 1 | null {
+  if (value === null) return null;
+  const direction = requiredInteger(value, label);
+  if (direction !== -1 && direction !== 1) {
+    throw new ApiError(500, "invalid_response", `${label} is invalid.`);
+  }
+  return direction;
+}
+
+function decodeDiffNumberPair(value: unknown, label: string): { formal: number; candidate: number } {
+  requiredExactObject(value, label, new Set(["formal", "candidate"]));
+  return {
+    formal: requiredNumber(value.formal, `${label}.formal`),
+    candidate: requiredNumber(value.candidate, `${label}.candidate`),
+  };
+}
+
+function decodeHoldingWeights(value: unknown, label: string): Array<{ ticker: string; weight: number }> {
+  const holdings = requiredArray(value, label).map((item, index) => {
+    const itemLabel = `${label}[${index}]`;
+    requiredExactObject(item, itemLabel, new Set(["ticker", "weight"]));
+    const ticker = requiredString(item.ticker, `${itemLabel}.ticker`);
+    const weight = requiredNumber(item.weight, `${itemLabel}.weight`);
+    if (!TICKER.test(ticker) || weight < 0 || weight > 1) {
+      throw new ApiError(500, "invalid_response", `${itemLabel} is invalid.`);
+    }
+    return { ticker, weight };
+  });
+  requireUnique(holdings.map((holding) => holding.ticker), label);
+  return holdings;
+}
+
+function decodeStrategyVersionDiff(value: unknown): StrategyVersionDiff {
+  requiredExactObject(
+    value,
+    "strategy diff",
+    new Set([
+      "formal_strategy_version_id",
+      "candidate_strategy_version_id",
+      "factor_changes",
+      "target_size",
+      "rebalance_rule",
+      "holdings",
+      "cash",
+      "turnover",
+      "evidence_checksum",
+    ]),
+  );
+  const factorChanges = requiredArray(value.factor_changes, "strategy diff.factor_changes").map(
+    (item, index) => {
+      const label = `strategy diff.factor_changes[${index}]`;
+      requiredExactObject(
+        item,
+        label,
+        new Set([
+          "factor_version_id",
+          "formal_weight",
+          "candidate_weight",
+          "formal_direction",
+          "candidate_direction",
+        ]),
+      );
+      return {
+        factor_version_id: requiredResearchId(item.factor_version_id, `${label}.factor_version_id`),
+        formal_weight: nullableNumber(item.formal_weight, `${label}.formal_weight`),
+        candidate_weight: nullableNumber(item.candidate_weight, `${label}.candidate_weight`),
+        formal_direction: decodeNullableDirection(item.formal_direction, `${label}.formal_direction`),
+        candidate_direction: decodeNullableDirection(
+          item.candidate_direction,
+          `${label}.candidate_direction`,
+        ),
+      };
+    },
+  );
+  requireUnique(factorChanges.map((change) => change.factor_version_id), "strategy factor changes");
+  requiredExactObject(value.target_size, "strategy diff.target_size", new Set(["formal", "candidate"]));
+  const formalTargetSize = requiredInteger(value.target_size.formal, "strategy diff.target_size.formal");
+  const candidateTargetSize = requiredInteger(
+    value.target_size.candidate,
+    "strategy diff.target_size.candidate",
+  );
+  requiredExactObject(
+    value.rebalance_rule,
+    "strategy diff.rebalance_rule",
+    new Set(["formal", "candidate"]),
+  );
+  requiredExactObject(value.holdings, "strategy diff.holdings", new Set(["formal", "candidate"]));
+  const formalHoldings = decodeHoldingWeights(
+    value.holdings.formal,
+    "strategy diff.holdings.formal",
+  );
+  const candidateHoldings = decodeHoldingWeights(
+    value.holdings.candidate,
+    "strategy diff.holdings.candidate",
+  );
+  return {
+    formal_strategy_version_id: requiredResearchId(
+      value.formal_strategy_version_id,
+      "strategy diff.formal_strategy_version_id",
+    ),
+    candidate_strategy_version_id: requiredResearchId(
+      value.candidate_strategy_version_id,
+      "strategy diff.candidate_strategy_version_id",
+    ),
+    factor_changes: factorChanges,
+    target_size: { formal: formalTargetSize, candidate: candidateTargetSize },
+    rebalance_rule: {
+      formal: requiredBoundedString(
+        value.rebalance_rule.formal,
+        "strategy diff.rebalance_rule.formal",
+        80,
+      ),
+      candidate: requiredBoundedString(
+        value.rebalance_rule.candidate,
+        "strategy diff.rebalance_rule.candidate",
+        80,
+      ),
+    },
+    holdings: { formal: formalHoldings, candidate: candidateHoldings },
+    cash: decodeDiffNumberPair(value.cash, "strategy diff.cash"),
+    turnover: decodeDiffNumberPair(value.turnover, "strategy diff.turnover"),
+    evidence_checksum: requiredResearchChecksum(
+      value.evidence_checksum,
+      "strategy diff.evidence_checksum",
+    ),
+  };
+}
+
+function decodeActiveStrategy(value: unknown): ResearchOverview["active_strategy"] {
+  requiredExactObject(
+    value,
+    "active strategy",
+    new Set([
+      "mode",
+      "strategy_version_id",
+      "activation_event_id",
+      "lock_version",
+      "updated_at",
+    ]),
+  );
+  if (value.mode !== "live") {
+    throw new ApiError(500, "invalid_response", "active strategy mode is invalid.");
+  }
+  const lockVersion = requiredInteger(value.lock_version, "active strategy.lock_version");
+  if (lockVersion < 0) {
+    throw new ApiError(500, "invalid_response", "active strategy.lock_version is invalid.");
+  }
+  return {
+    mode: "live",
+    strategy_version_id: requiredResearchId(
+      value.strategy_version_id,
+      "active strategy.strategy_version_id",
+    ),
+    activation_event_id: requiredResearchId(
+      value.activation_event_id,
+      "active strategy.activation_event_id",
+    ),
+    lock_version: lockVersion,
+    updated_at: requiredTimestamp(value.updated_at, "active strategy.updated_at"),
+  };
+}
+
+function decodeStrategyActivation(value: unknown): StrategyActivation {
+  requiredExactObject(
+    value,
+    "strategy activation",
+    new Set([
+      "id",
+      "mode",
+      "strategy_version_id",
+      "replaced_strategy_version_id",
+      "request_event_id",
+      "approved_by",
+      "approved_at",
+      "evidence_checksum",
+      "effective_snapshot_id",
+      "effective_signal_batch_id",
+      "rollback_of_activation_id",
+      "state",
+      "warnings",
+      "note",
+      "idempotency_key",
+      "safe_error",
+      "created_at",
+      "activated_at",
+    ]),
+  );
+  if (value.mode !== "live") {
+    throw new ApiError(500, "invalid_response", "strategy activation mode is invalid.");
+  }
+  const state = requiredEnum(
+    value.state,
+    "strategy activation.state",
+    STRATEGY_ACTIVATION_STATES,
+  );
+  const activatedAt = value.activated_at === null
+    ? null
+    : requiredTimestamp(value.activated_at, "strategy activation.activated_at");
+  const safeError = value.safe_error === null ? null : decodeResearchFailure(value.safe_error);
+  if (
+    (state === "pending" && (activatedAt !== null || safeError !== null))
+    || (state === "activated" && (activatedAt === null || safeError !== null))
+    || (state === "failed" && (activatedAt !== null || safeError === null))
+    || (["cancelled", "superseded"].includes(state) && (activatedAt !== null || safeError !== null))
+  ) {
+    throw new ApiError(500, "invalid_response", "strategy activation outcome is invalid.");
+  }
+  const approvedBy = rejectUnsafeResearchText(
+    requiredBoundedString(value.approved_by, "strategy activation.approved_by", 128),
+    "strategy activation.approved_by",
+  );
+  const note = rejectUnsafeResearchText(
+    requiredBoundedString(value.note, "strategy activation.note", 1000),
+    "strategy activation.note",
+  );
+  const idempotencyKey = requiredString(
+    value.idempotency_key,
+    "strategy activation.idempotency_key",
+  );
+  if (!RESEARCH_IDEMPOTENCY_KEY.test(idempotencyKey)) {
+    throw new ApiError(500, "invalid_response", "strategy activation idempotency key is invalid.");
+  }
+  const nullableId = (item: unknown, label: string) =>
+    item === null ? null : requiredResearchId(item, label);
+  return {
+    id: requiredResearchId(value.id, "strategy activation.id"),
+    mode: "live",
+    strategy_version_id: requiredResearchId(
+      value.strategy_version_id,
+      "strategy activation.strategy_version_id",
+    ),
+    replaced_strategy_version_id: nullableId(
+      value.replaced_strategy_version_id,
+      "strategy activation.replaced_strategy_version_id",
+    ),
+    request_event_id: nullableId(value.request_event_id, "strategy activation.request_event_id"),
+    approved_by: approvedBy,
+    approved_at: requiredTimestamp(value.approved_at, "strategy activation.approved_at"),
+    evidence_checksum: requiredResearchChecksum(
+      value.evidence_checksum,
+      "strategy activation.evidence_checksum",
+    ),
+    effective_snapshot_id: nullableId(
+      value.effective_snapshot_id,
+      "strategy activation.effective_snapshot_id",
+    ),
+    effective_signal_batch_id: nullableId(
+      value.effective_signal_batch_id,
+      "strategy activation.effective_signal_batch_id",
+    ),
+    rollback_of_activation_id: nullableId(
+      value.rollback_of_activation_id,
+      "strategy activation.rollback_of_activation_id",
+    ),
+    state,
+    warnings: decodeActivationWarnings(value.warnings, "strategy activation.warnings"),
+    note,
+    idempotency_key: idempotencyKey,
+    safe_error: safeError,
+    created_at: requiredTimestamp(value.created_at, "strategy activation.created_at"),
+    activated_at: activatedAt,
+  };
+}
+
+function decodeResearchOverview(value: unknown): ResearchOverview {
+  requiredExactObject(
+    value,
+    "research overview",
+    new Set(["active_strategy", "pending_activation", "factors", "strategies"]),
+  );
+  const factors = requiredArray(value.factors, "research overview.factors").map(
+    decodeFactorVersionSummary,
+  );
+  const strategies = requiredArray(value.strategies, "research overview.strategies").map(
+    decodeStrategyVersionSummary,
+  );
+  requireUnique(factors.map((factor) => factor.id), "research overview factors");
+  requireUnique(strategies.map((strategy) => strategy.id), "research overview strategies");
+  return {
+    active_strategy: decodeActiveStrategy(value.active_strategy),
+    pending_activation: value.pending_activation === null
+      ? null
+      : decodeStrategyActivation(value.pending_activation),
+    factors,
+    strategies,
+  };
+}
+
+function decodeResearchRun(value: unknown): Run {
+  requiredExactObject(
+    value,
+    "research run",
+    new Set([
+      "id",
+      "kind",
+      "state",
+      "progress",
+      "result_id",
+      "error",
+      "created_at",
+      "updated_at",
+    ]),
+  );
+  const state = requiredEnum(value.state, "research run.state", RESEARCH_RUN_STATES);
+  const progress = requiredNumber(value.progress, "research run.progress");
+  if (progress < 0 || progress > 1) {
+    throw new ApiError(500, "invalid_response", "research run.progress is invalid.");
+  }
+  let error: ErrorBody | null = null;
+  if (value.error !== null) {
+    requiredExactObject(
+      value.error,
+      "research run.error",
+      new Set(["code", "message", "details", "retryable"]),
+    );
+    requiredObject(value.error.details, "research run.error.details");
+    error = {
+      code: requiredBoundedString(value.error.code, "research run.error.code", 80),
+      message: rejectUnsafeResearchText(
+        requiredBoundedString(value.error.message, "research run.error.message", 500),
+        "research run.error.message",
+      ),
+      details: {},
+      retryable: requiredBoolean(value.error.retryable, "research run.error.retryable"),
+    };
+  }
+  if ((state === "failed") !== (error !== null)) {
+    throw new ApiError(500, "invalid_response", "research run state and error do not agree.");
+  }
+  requiredTimestamp(value.created_at, "research run.created_at");
+  requiredTimestamp(value.updated_at, "research run.updated_at");
+  return {
+    id: requiredResearchId(value.id, "research run.id"),
+    kind: requiredBoundedString(value.kind, "research run.kind", 80),
+    state,
+    progress,
+    result_id: value.result_id === null
+      ? null
+      : requiredResearchId(value.result_id, "research run.result_id"),
+    error,
+  };
+}
+
+function decodeResearchRunAccepted(value: unknown): { run_id: string; state: "queued" } {
+  requiredExactObject(value, "research run accepted", new Set(["run_id", "state"]));
+  if (value.state !== "queued") {
+    throw new ApiError(500, "invalid_response", "research run accepted state is invalid.");
+  }
+  return {
+    run_id: requiredResearchId(value.run_id, "research run accepted.run_id"),
+    state: "queued",
+  };
+}
+
+function invalidRequest(message: string): never {
+  throw new ApiError(400, "invalid_request", message);
+}
+
+function validateResearchRequestId(value: unknown, label: string): string {
+  if (typeof value !== "string" || !RESEARCH_ID.test(value)) {
+    return invalidRequest(`${label} is invalid.`);
+  }
+  return value;
+}
+
+function validateResearchListInput(limit: number, cursor?: string): URLSearchParams {
+  if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
+    return invalidRequest("Research list limit must be between 1 and 50.");
+  }
+  if (cursor !== undefined && (!cursor.trim() || cursor.length > 512)) {
+    return invalidRequest("Research cursor is invalid.");
+  }
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (cursor !== undefined) params.set("cursor", cursor);
+  return params;
+}
+
+function validateResearchNote(value: unknown, label: string): string {
+  if (typeof value !== "string") return invalidRequest(`${label} is invalid.`);
+  const normalized = value.trim();
+  if (!normalized || [...normalized].length > 1000 || RESEARCH_UNSAFE_TEXT.test(normalized)) {
+    return invalidRequest(`${label} is invalid.`);
+  }
+  return normalized;
+}
+
+function validateIdempotencyKey(value: unknown): string {
+  if (typeof value !== "string" || !RESEARCH_IDEMPOTENCY_KEY.test(value)) {
+    return invalidRequest("Research idempotency key is invalid.");
+  }
+  return value;
+}
+
+function exactRequestObject(
+  value: unknown,
+  label: string,
+  keys: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return invalidRequest(`${label} is invalid.`);
+  }
+  if (Object.keys(value).some((key) => !keys.has(key))) {
+    return invalidRequest(`${label} contains an unknown field.`);
+  }
+  return value as Record<string, unknown>;
+}
+
 export class ApiClient {
   private dataMode: DataMode = "live";
 
@@ -1387,13 +2778,19 @@ export class ApiClient {
     const payload: unknown = await response.json();
     requiredObject(payload, path);
     if (!response.ok) {
-      const body = payload.error as ErrorBody | undefined;
+      requiredExactObject(payload, `${path} error envelope`, new Set(["error"]));
+      requiredExactObject(
+        payload.error,
+        `${path} error`,
+        new Set(["code", "message", "details", "retryable"]),
+      );
+      requiredObject(payload.error.details, `${path} error.details`);
       throw new ApiError(
         response.status,
-        body?.code ?? "request_failed",
-        body?.message ?? `Request failed with status ${response.status}.`,
-        body?.details ?? {},
-        body?.retryable ?? false,
+        requiredBoundedString(payload.error.code, `${path} error.code`, 80),
+        requiredBoundedString(payload.error.message, `${path} error.message`, 500),
+        {},
+        requiredBoolean(payload.error.retryable, `${path} error.retryable`),
       );
     }
     return payload as T;
@@ -1436,6 +2833,61 @@ export class ApiClient {
           error?.message ?? "Run failed.",
           error?.details,
           error?.retryable,
+        );
+      }
+    }
+  }
+
+  private waitForResearchPoll(signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+        return;
+      }
+      const timer = window.setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, this.pollIntervalMs);
+      const onAbort = () => {
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private async acceptedResearch(
+    path: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    if (signal?.aborted) {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }
+    const accepted = decodeResearchRunAccepted(
+      await this.request<unknown>(path, {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal,
+      }),
+    );
+    for (;;) {
+      await this.waitForResearchPoll(signal);
+      const run = decodeResearchRun(
+        await this.request<unknown>(`/api/v1/runs/${encodeURIComponent(accepted.run_id)}`, {
+          signal,
+        }),
+      );
+      if (run.state === "succeeded") return run;
+      if (run.state === "failed") {
+        const error = run.error;
+        throw new ApiError(
+          409,
+          error?.code ?? "run_failed",
+          error?.message ?? "The background operation failed.",
+          {},
+          error?.retryable ?? false,
         );
       }
     }
@@ -1721,6 +3173,156 @@ export class ApiClient {
   async strategyEvidence(signal?: AbortSignal): Promise<StrategyEvidence> {
     return decodeStrategyEvidence(
       await this.request<unknown>(this.modePath("/api/v1/research/strategy-evidence"), { signal }),
+    );
+  }
+  async researchOverview(signal?: AbortSignal): Promise<ResearchOverview> {
+    return decodeResearchOverview(
+      await this.request<unknown>("/api/v1/research/overview", { signal }),
+    );
+  }
+  async factorVersions(
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<FactorVersionPage> {
+    const params = validateResearchListInput(limit, cursor);
+    return decodeFactorVersionPage(
+      await this.request<unknown>(`/api/v1/research/factors?${params.toString()}`, { signal }),
+    );
+  }
+  async factorVersion(id: string, signal?: AbortSignal): Promise<FactorVersionDetail> {
+    const factorId = validateResearchRequestId(id, "Factor version identity");
+    return decodeFactorVersionDetail(
+      await this.request<unknown>(`/api/v1/research/factors/${encodeURIComponent(factorId)}`, {
+        signal,
+      }),
+    );
+  }
+  async factorEvaluations(
+    id: string,
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<FactorEvaluationPage> {
+    const factorId = validateResearchRequestId(id, "Factor version identity");
+    const params = validateResearchListInput(limit, cursor);
+    return decodeFactorEvaluationPage(
+      await this.request<unknown>(
+        `/api/v1/research/factors/${encodeURIComponent(factorId)}/evaluations?${params.toString()}`,
+        { signal },
+      ),
+    );
+  }
+  async strategyVersions(
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<StrategyVersionPage> {
+    const params = validateResearchListInput(limit, cursor);
+    return decodeStrategyVersionPage(
+      await this.request<unknown>(
+        `/api/v1/research/strategy-versions?${params.toString()}`,
+        { signal },
+      ),
+    );
+  }
+  async strategyVersion(id: string, signal?: AbortSignal): Promise<StrategyVersionDetail> {
+    const strategyId = validateResearchRequestId(id, "Strategy version identity");
+    return decodeStrategyVersionDetail(
+      await this.request<unknown>(
+        `/api/v1/research/strategy-versions/${encodeURIComponent(strategyId)}`,
+        { signal },
+      ),
+    );
+  }
+  async strategyVersionDiff(id: string, signal?: AbortSignal): Promise<StrategyVersionDiff> {
+    const strategyId = validateResearchRequestId(id, "Strategy version identity");
+    return decodeStrategyVersionDiff(
+      await this.request<unknown>(
+        `/api/v1/research/strategy-versions/${encodeURIComponent(strategyId)}/diff`,
+        { signal },
+      ),
+    );
+  }
+  async requestStrategyActivation(
+    id: string,
+    input: StrategyActivationInput,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    const strategyId = validateResearchRequestId(id, "Strategy version identity");
+    const row = exactRequestObject(
+      input,
+      "Strategy activation request",
+      new Set(["warnings", "note", "idempotency_key"]),
+    );
+    if (!Array.isArray(row.warnings) || row.warnings.length > 4) {
+      return invalidRequest("Strategy activation warnings are invalid.");
+    }
+    const warnings = row.warnings.map((item) => {
+      if (typeof item !== "string" || !ACTIVATION_WARNINGS.has(item as ActivationWarning)) {
+        return invalidRequest("Strategy activation warnings are invalid.");
+      }
+      return item as ActivationWarning;
+    });
+    if (new Set(warnings).size !== warnings.length) {
+      return invalidRequest("Strategy activation warnings must be unique.");
+    }
+    return this.acceptedResearch(
+      `/api/v1/research/strategy-versions/${encodeURIComponent(strategyId)}/activation-requests`,
+      {
+        warnings,
+        note: validateResearchNote(row.note, "Strategy activation note"),
+        idempotency_key: validateIdempotencyKey(row.idempotency_key),
+      },
+      signal,
+    );
+  }
+  async requestStrategyRollback(
+    activationId: string,
+    input: StrategyRollbackInput,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    const id = validateResearchRequestId(activationId, "Strategy activation identity");
+    const row = exactRequestObject(
+      input,
+      "Strategy rollback request",
+      new Set(["note", "idempotency_key"]),
+    );
+    return this.acceptedResearch(
+      `/api/v1/research/strategy-activations/${encodeURIComponent(id)}/rollback-requests`,
+      {
+        note: validateResearchNote(row.note, "Strategy rollback note"),
+        idempotency_key: validateIdempotencyKey(row.idempotency_key),
+      },
+      signal,
+    );
+  }
+  async createVersionedBacktest(
+    input: VersionedBacktestInput,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    const row = exactRequestObject(
+      input,
+      "Versioned backtest request",
+      new Set(["strategy_version_id", "context_snapshot_id", "protocol"]),
+    );
+    if (row.protocol !== "exploration" && row.protocol !== "promotion") {
+      return invalidRequest("Versioned backtest protocol is invalid.");
+    }
+    return this.acceptedResearch(
+      "/api/v1/backtests/versioned",
+      {
+        strategy_version_id: validateResearchRequestId(
+          row.strategy_version_id,
+          "Strategy version identity",
+        ),
+        context_snapshot_id: validateResearchRequestId(
+          row.context_snapshot_id,
+          "Research context identity",
+        ),
+        protocol: row.protocol,
+      },
+      signal,
     );
   }
   factorStudies(signal?: AbortSignal) { return this.request<{ items: FactorStudy[] }>(this.modePath("/api/v1/research/factors"), { signal }); }
