@@ -3196,6 +3196,30 @@ def _strategy_trial_from_row(row: StrategyBacktestTrialORM) -> StrategyBacktestT
     )
 
 
+def _strategy_trial_reservation_checksum(trial: StrategyBacktestTrialRecord) -> str:
+    return canonical_checksum(
+        {
+            "authority": "northstar-strategy-backtest-trial-v1",
+            "run_id": trial.run_id,
+            "strategy_version_id": trial.strategy_version_id,
+            "formal_strategy_version_id": trial.formal_strategy_version_id,
+            "active_strategy_event_id": trial.active_strategy_event_id,
+            "active_strategy_lock_version": trial.active_strategy_lock_version,
+            "context_snapshot_id": trial.context_snapshot_id,
+            "protocol": trial.protocol,
+            "strategy_content_checksum": trial.strategy_content_checksum,
+            "formal_strategy_content_checksum": trial.formal_strategy_content_checksum,
+            "context_checksum": trial.context_checksum,
+            "input_checksum": trial.input_checksum,
+            "evidence_checksum": trial.evidence_checksum,
+            "formal_evidence_checksum": trial.formal_evidence_checksum,
+            "id": trial.id,
+            "sequence": trial.sequence,
+            "semantic_checksum": trial.semantic_checksum,
+        }
+    )
+
+
 def _strategy_trial_completion_from_row(
     row: StrategyBacktestTrialCompletionORM,
 ) -> StrategyBacktestTrialCompletionRecord:
@@ -3337,6 +3361,22 @@ class BacktestRepository:
             select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == trial_id)
         )
         return None if row is None else _strategy_trial_from_row(row)
+
+    def assert_strategy_trial_reservation(
+        self,
+        expected: StrategyBacktestTrialRecord,
+    ) -> StrategyBacktestTrialRecord:
+        self.token.assert_active()
+        stored = self.get_strategy_trial(expected.id)
+        if (
+            stored is None
+            or stored != expected
+            or stored.reservation_checksum != _strategy_trial_reservation_checksum(stored)
+        ):
+            raise StrategyBacktestTrialReservationConflictError(
+                "strategy trial reservation authority changed"
+            )
+        return stored
 
     def complete_strategy_trial(
         self, record: StrategyBacktestTrialCompletionRecord

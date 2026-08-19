@@ -543,6 +543,102 @@ def test_post_holdout_exception_terminalizes_original_trial_and_retry_uses_new_s
     }
 
 
+def test_orphan_partition_artifacts_do_not_block_next_terminal_attempt(
+    promotion_service,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    hook_calls = 0
+
+    def fail_once_after_artifacts() -> None:
+        nonlocal hook_calls
+        hook_calls += 1
+        if hook_calls == 1:
+            raise RuntimeError("failed after partition artifacts")
+
+    service.final_write_hook = fail_once_after_artifacts
+    with pytest.raises(RuntimeError, match="after partition artifacts"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    result = service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    assert result.status == "completed"
+    with database.session_factory() as session:
+        trials = tuple(
+            session.scalars(
+                select(StrategyBacktestTrialORM).order_by(StrategyBacktestTrialORM.sequence)
+            ).all()
+        )
+        completions = tuple(session.scalars(select(StrategyBacktestTrialCompletionORM)).all())
+        assert session.scalar(select(func.count()).select_from(BacktestORM)) == 1
+    assert [trial.sequence for trial in trials] == [1, 2]
+    assert {row.trial_id: row.status for row in completions} == {
+        trials[0].id: "abandoned",
+        trials[1].id: "completed",
+    }
+    artifact_paths = tuple(service.artifact_root.rglob("*.json"))
+    assert len(artifact_paths) == 70
+    assert {path.relative_to(service.artifact_root).parts[1] for path in artifact_paths} == {
+        trial.id for trial in trials
+    }
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    (
+        ("formal_strategy_content_checksum", "1" * 64),
+        ("active_strategy_event_id", "changed-active-event"),
+        ("active_strategy_lock_version", 999),
+        ("input_checksum", "2" * 64),
+        ("evidence_checksum", "3" * 64),
+        ("formal_evidence_checksum", "4" * 64),
+    ),
+)
+def test_terminalization_requires_exact_unchanged_durable_reservation(
+    promotion_service,
+    column: str,
+    value: str | int,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+
+    def mutate_reservation_then_fail(_value: StrategyBacktestInputs) -> None:
+        if column == "active_strategy_event_id":
+            connection = database.engine.raw_connection()
+            cursor = connection.cursor()
+            try:
+                cursor.execute("PRAGMA foreign_keys=OFF")
+                cursor.execute("DROP TRIGGER trg_strategy_backtest_trials_update_immutable")
+                cursor.execute(
+                    f"UPDATE strategy_backtest_trials SET {column}=?",  # noqa: S608
+                    (value,),
+                )
+                connection.commit()
+                cursor.execute("PRAGMA foreign_keys=ON")
+            finally:
+                cursor.close()
+                connection.close()
+        else:
+            with database.engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "DROP TRIGGER trg_strategy_backtest_trials_update_immutable"
+                )
+                connection.execute(
+                    text(f"UPDATE strategy_backtest_trials SET {column}=:value"),
+                    {"value": value},
+                )
+        raise RuntimeError("post-holdout verification failed")
+
+    authority.verify = mutate_reservation_then_fail  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="post-holdout verification failed"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(StrategyBacktestTrialORM)) == 1
+        assert (
+            session.scalar(select(func.count()).select_from(StrategyBacktestTrialCompletionORM))
+            == 0
+        )
+
+
 def test_terminalization_repository_failure_is_not_hidden(
     promotion_service,
     monkeypatch: pytest.MonkeyPatch,

@@ -1979,11 +1979,12 @@ class StrategyBacktestService:
         self,
         *,
         backtest_id: str,
+        trial_id: str,
         scenario: str,
         partition: str,
         payload: Mapping[str, object],
     ) -> dict[str, object]:
-        relative = Path(backtest_id) / scenario / f"{partition}.json"
+        relative = Path(backtest_id) / trial_id / scenario / f"{partition}.json"
         target = self.artifact_root / relative
         with self.database.session_factory() as session:
             existing_parent = session.get(BacktestORM, backtest_id) is not None
@@ -2094,6 +2095,7 @@ class StrategyBacktestService:
                 }
                 manifest = self._write_partition_artifact(
                     backtest_id=identity,
+                    trial_id=trial.id,
                     scenario=scenario_code,
                     partition=pair.partition,
                     payload=artifact_payload,
@@ -2380,6 +2382,7 @@ class StrategyBacktestService:
             if unit.session.get(StrategyBacktestTrialCompletionORM, trial.id) is not None:
                 unit.rollback()
                 return
+            unit.backtests.assert_strategy_trial_reservation(trial)
             unit.backtests.complete_strategy_trial(record)
             unit.commit()
 
