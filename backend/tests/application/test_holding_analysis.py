@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -10,6 +11,7 @@ from us_stock_quant.application.holding_analysis import PortfolioDataNotReadyErr
 from us_stock_quant.application.services import PortfolioService
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
 from us_stock_quant.infrastructure.holding_repositories import (
     HoldingBarRecord,
     HoldingFactorSnapshotRecord,
@@ -78,6 +80,7 @@ class Screenings:
             "id": "screen-live",
             "snapshot_id": "base-live",
             "mode": "live",
+            "strategy_version_id": BASELINE_ID,
             "session": _sessions()[-1].isoformat(),
             "rows": [
                 {
@@ -116,6 +119,63 @@ def services(tmp_path: Path):  # type: ignore[no-untyped-def]
         holding_repository=holding_repository,
     )
     return database, holding_repository, portfolios
+
+
+def test_live_portfolio_targets_use_active_target_size_with_fixed_risk_limits(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "versioned-portfolio.sqlite3")
+    database.initialize()
+    with database.session_factory.begin() as session:
+        session.add(
+            DataSnapshotORM(
+                id="base-live",
+                mode="live",
+                state="fresh",
+                latest_session=_sessions()[-1],
+                manifest_json={},
+                checksum="base-live-checksum",
+                active=True,
+                created_at=NOW,
+            )
+        )
+
+    class ActiveStrategies:
+        def resolve(self, mode: DataMode):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            return SimpleNamespace(
+                version_id=BASELINE_ID,
+                recipe=SimpleNamespace(
+                    target_size=5,
+                    hard_risk_policy_id="northstar-hard-risk-v1",
+                ),
+            )
+
+    portfolios = PortfolioService(
+        database,
+        Data(),
+        Screenings(),
+        holding_repository=HoldingRepository(database),
+        active_strategies=ActiveStrategies(),  # type: ignore[arg-type]
+    )
+    imported = portfolios.import_portfolio(
+        "Versioned",
+        [{"ticker": "AAPL", "shares": 1, "cost_basis": 200}],
+        mode=DataMode.LIVE,
+    )
+
+    analysis = portfolios.analysis(imported["id"], mode=DataMode.LIVE)
+
+    assert analysis is not None
+    assert analysis["strategy_version_id"] == BASELINE_ID
+    assert analysis["target_model"] == {
+        "strategy_version_id": BASELINE_ID,
+        "target_size": 5,
+        "position_weight": 0.2,
+        "sector_limit": 1,
+        "hard_risk_policy_id": "northstar-hard-risk-v1",
+    }
+    assert analysis["target_positions"][0]["weight"] == 0.2
 
 
 def _seed_intc(repository: HoldingRepository, *, eligible: bool = True) -> None:

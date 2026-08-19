@@ -22,8 +22,6 @@ from us_stock_quant.domain.money import cents_to_usd, usd_to_cents
 from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
 from us_stock_quant.domain.portfolio import (
     TARGET_POSITION_COUNT,
-    TARGET_POSITION_WEIGHT,
-    TARGET_SECTOR_POSITION_LIMIT,
     PortfolioActionItem,
     PortfolioCandidate,
     build_target_portfolio,
@@ -58,10 +56,17 @@ from us_stock_quant.infrastructure.orm import (
     SignalORM,
     SignalOutcomeORM,
     StrategyEvidenceORM,
+    TodayDecisionORM,
 )
-from us_stock_quant.infrastructure.repositories import ScreeningRecord, UnitOfWork
+from us_stock_quant.infrastructure.repositories import (
+    ResearchUnitOfWork,
+    ScreeningRecord,
+    UnitOfWork,
+)
+from us_stock_quant.infrastructure.research_repositories import TodayDecisionRecord
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
+from .active_strategy import ActiveStrategyResolver
 from .data_coordinator import DailySnapshotCoordinator
 from .holding_analysis import HoldingAnalysisService, PortfolioDataNotReadyError
 from .holding_decisions import HoldingDecisionBuilder
@@ -261,9 +266,16 @@ class MarketService:
 
 
 class ScreeningService:
-    def __init__(self, database: Database, data: DataService) -> None:
+    def __init__(
+        self,
+        database: Database,
+        data: DataService,
+        *,
+        active_strategies: ActiveStrategyResolver | None = None,
+    ) -> None:
         self.database = database
         self.data = data
+        self.active_strategies = active_strategies or ActiveStrategyResolver(database)
 
     def _build_frame(self, mode: DataMode) -> pd.DataFrame:
         bars = self.data.read_frame("bars", mode)
@@ -330,10 +342,14 @@ class ScreeningService:
                     "latest_session": snapshot.latest_session.isoformat(),
                 },
             )
+        resolved = self.active_strategies.resolve(mode) if mode is DataMode.LIVE else None
+        strategy = "formal-versioned-v1" if resolved is not None else "current-multifactor-v1"
+        strategy_version_id = None if resolved is None else resolved.version_id
         key = canonical_checksum(
             {
                 "snapshot_id": snapshot.id,
-                "strategy": "current-multifactor-v1",
+                "strategy": strategy,
+                "strategy_version_id": strategy_version_id,
                 "session": snapshot.latest_session,
             }
         )
@@ -344,20 +360,26 @@ class ScreeningService:
             if existing is not None:
                 return dict(existing.payload_json)
 
-        screening = run_screening(self._build_frame(mode))
+        screening = run_screening(self._build_frame(mode), resolved)
         screening_id = f"screen-{key[:16]}"
         payload = {
             "id": screening_id,
             "snapshot_id": snapshot.id,
             "mode": mode.value,
             "session": snapshot.latest_session,
-            "strategy": "current-multifactor-v1",
+            "strategy": strategy,
+            "strategy_version_id": strategy_version_id,
             "eligible_count": screening.eligible_count,
             "excluded_count": screening.excluded_count,
             "rows": [row.to_dict() for row in screening.rows],
             "created_at": datetime.now(UTC),
         }
         payload = jsonable(payload)
+        if resolved is not None and self.active_strategies.resolve(mode) != resolved:
+            raise StaleDataError(
+                "The active strategy changed while building the screening.",
+                details={"snapshot_id": snapshot.id},
+            )
         record = ScreeningRecord(
             screening_id,
             snapshot.id,
@@ -367,6 +389,7 @@ class ScreeningService:
             payload,
             key,
             datetime.now(UTC),
+            strategy_version_id,
         )
         try:
             with UnitOfWork(self.database) as unit:
@@ -389,12 +412,20 @@ class ScreeningService:
 
     def latest(self, mode: DataMode | None = None) -> dict[str, Any]:
         snapshot = self.data.active_snapshot(mode)
+        strategy_version_id = (
+            self.active_strategies.resolve(DataMode.LIVE).version_id
+            if snapshot.mode is DataMode.LIVE
+            else None
+        )
         with self.database.session_factory() as session:
+            statement = select(ScreeningORM).where(ScreeningORM.mode == snapshot.mode.value)
+            statement = (
+                statement.where(ScreeningORM.strategy_version_id == strategy_version_id)
+                if strategy_version_id is not None
+                else statement.where(ScreeningORM.strategy_version_id.is_(None))
+            )
             row = session.scalar(
-                select(ScreeningORM)
-                .where(ScreeningORM.mode == snapshot.mode.value)
-                .order_by(ScreeningORM.created_at.desc(), ScreeningORM.id.desc())
-                .limit(1)
+                statement.order_by(ScreeningORM.created_at.desc(), ScreeningORM.id.desc()).limit(1)
             )
             if row is not None and row.snapshot_id == snapshot.id:
                 return dict(row.payload_json)
@@ -403,15 +434,23 @@ class ScreeningService:
     def latest_existing(self, mode: DataMode) -> dict[str, Any] | None:
         """Read the active snapshot's latest screening without generating one."""
         snapshot = self.data.active_snapshot(mode)
+        strategy_version_id = (
+            self.active_strategies.resolve(DataMode.LIVE).version_id
+            if mode is DataMode.LIVE
+            else None
+        )
         with self.database.session_factory() as session:
+            statement = select(ScreeningORM).where(
+                ScreeningORM.mode == snapshot.mode.value,
+                ScreeningORM.snapshot_id == snapshot.id,
+            )
+            statement = (
+                statement.where(ScreeningORM.strategy_version_id == strategy_version_id)
+                if strategy_version_id is not None
+                else statement.where(ScreeningORM.strategy_version_id.is_(None))
+            )
             row = session.scalar(
-                select(ScreeningORM)
-                .where(
-                    ScreeningORM.mode == snapshot.mode.value,
-                    ScreeningORM.snapshot_id == snapshot.id,
-                )
-                .order_by(ScreeningORM.created_at.desc(), ScreeningORM.id.desc())
-                .limit(1)
+                statement.order_by(ScreeningORM.created_at.desc(), ScreeningORM.id.desc()).limit(1)
             )
             return dict(row.payload_json) if row is not None else None
 
@@ -486,12 +525,14 @@ class PortfolioService:
         *,
         holding_repository=None,  # type: ignore[no-untyped-def]
         holding_sync_submit=None,  # type: ignore[no-untyped-def]
+        active_strategies: ActiveStrategyResolver | None = None,
     ) -> None:
         self.database = database
         self.data = data
         self.screenings = screenings
         self.holding_analysis = HoldingAnalysisService(data, holding_repository)
         self.holding_sync_submit = holding_sync_submit
+        self.active_strategies = active_strategies
 
     @staticmethod
     def _portfolio_ticker(value: object) -> str | None:
@@ -664,6 +705,19 @@ class PortfolioService:
         )
         sectors = dict(inputs.sectors)
         screening = self.screenings.latest(analysis_mode)
+        resolved = (
+            self.active_strategies.resolve(DataMode.LIVE)
+            if analysis_mode is DataMode.LIVE and self.active_strategies is not None
+            else None
+        )
+        if resolved is not None and screening.get("strategy_version_id") != resolved.version_id:
+            raise StaleDataError(
+                "The screening does not match the active strategy.",
+                details={"snapshot_id": screening.get("snapshot_id")},
+            )
+        target_size = TARGET_POSITION_COUNT if resolved is None else resolved.recipe.target_size
+        position_weight = 1.0 / target_size
+        sector_limit = max(1, int(target_size * 0.25))
         candidates = [
             PortfolioCandidate(row["ticker"], row["sector"], row["rank"], row["total_score"])
             for row in screening["rows"]
@@ -683,7 +737,13 @@ class PortfolioService:
                         float(candidate["score"]),
                     )
                 )
-        plan = build_target_portfolio(candidates, set(weights))
+        plan = build_target_portfolio(
+            candidates,
+            set(weights),
+            target_size=target_size,
+            position_weight=position_weight,
+            sector_limit=sector_limit,
+        )
         cash_balance_usd = cents_to_usd(portfolio.cash_balance_cents)
         account_value = total + (0.0 if cash_balance_usd is None else cash_balance_usd)
         account_weights = {ticker: value / account_value for ticker, value in values.items()}
@@ -696,7 +756,7 @@ class PortfolioService:
                 if inputs.origins[ticker] == "holding_overlay" and ticker not in selected
             }
             protected_weight = sum(account_weights[ticker] for ticker in protected_tickers)
-            if target_count * TARGET_POSITION_WEIGHT + protected_weight <= 1.0 + 1e-12:
+            if target_count * position_weight + protected_weight <= 1.0 + 1e-12:
                 target_positions = plan.positions[:target_count]
                 break
         selected_tickers = {position.ticker for position in target_positions}
@@ -751,6 +811,7 @@ class PortfolioService:
             "cash_balance_usd": cash_balance_usd,
             "snapshot_id": screening["snapshot_id"],
             "mode": analysis_mode.value,
+            "strategy_version_id": None if resolved is None else resolved.version_id,
             "session": screening["session"],
             "positions": [
                 {
@@ -789,9 +850,15 @@ class PortfolioService:
             "review_weight": protected_weight,
             "unavailable_positions": [item.to_dict() for item in inputs.unavailable],
             "target_model": {
-                "target_size": TARGET_POSITION_COUNT,
-                "position_weight": TARGET_POSITION_WEIGHT,
-                "sector_limit": TARGET_SECTOR_POSITION_LIMIT,
+                "strategy_version_id": None if resolved is None else resolved.version_id,
+                "target_size": target_size,
+                "position_weight": position_weight,
+                "sector_limit": sector_limit,
+                "hard_risk_policy_id": (
+                    "northstar-hard-risk-v1"
+                    if resolved is None
+                    else resolved.recipe.hard_risk_policy_id
+                ),
             },
         }
 
@@ -807,12 +874,16 @@ class TodayDecisionService:
         portfolios: PortfolioService,
         *,
         news_repository=None,  # type: ignore[no-untyped-def]
+        database: Database | None = None,
+        active_strategies: ActiveStrategyResolver | None = None,
     ) -> None:
         self.data = data
         self.market = market
         self.screenings = screenings
         self.portfolios = portfolios
         self.holding_decisions = HoldingDecisionBuilder(news_repository)
+        self.database = database
+        self.active_strategies = active_strategies
 
     @staticmethod
     def _is_consistent(
@@ -1100,6 +1171,11 @@ class TodayDecisionService:
     def _get_consistent(self, mode: DataMode) -> dict[str, Any]:
         for _attempt in range(2):
             before = self.data.active_snapshot(mode)
+            resolved = (
+                self.active_strategies.resolve(DataMode.LIVE)
+                if mode is DataMode.LIVE and self.active_strategies is not None
+                else None
+            )
             status = self.data.status(mode)
             market = self.market.overview(mode)
             screening = self.screenings.latest(mode)
@@ -1111,15 +1187,31 @@ class TodayDecisionService:
             )
             if portfolio is not None and analysis is None:
                 raise KeyError("portfolio_analysis")
+            if resolved is not None and (
+                screening.get("strategy_version_id") != resolved.version_id
+                or (
+                    analysis is not None
+                    and analysis.get("strategy_version_id") != resolved.version_id
+                )
+            ):
+                continue
             after = self.data.active_snapshot(mode)
-            if not self._is_consistent(
-                before,
-                after,
-                status,
-                market,
-                screening,
-                portfolio,
-                analysis,
+            resolved_after = (
+                self.active_strategies.resolve(DataMode.LIVE)
+                if mode is DataMode.LIVE and self.active_strategies is not None
+                else None
+            )
+            if (
+                not self._is_consistent(
+                    before,
+                    after,
+                    status,
+                    market,
+                    screening,
+                    portfolio,
+                    analysis,
+                )
+                or resolved_after != resolved
             ):
                 continue
             actions = (
@@ -1127,8 +1219,9 @@ class TodayDecisionService:
                 if analysis is not None
                 else []
             )
-            return {
+            result = {
                 "snapshot_id": before.id,
+                "strategy_version_id": None if resolved is None else resolved.version_id,
                 "mode": before.mode.value,
                 "session": str(before.latest_session),
                 "generated_at": datetime.now(UTC).isoformat(),
@@ -1145,10 +1238,127 @@ class TodayDecisionService:
                     list(analysis.get("unavailable_positions", [])) if analysis is not None else []
                 ),
             }
+            if resolved is not None and self.database is not None:
+                result["decision_id"] = self._persist_decision(
+                    before,
+                    resolved.version_id,
+                    actions,
+                )
+            return result
         raise StaleDataError(
             "The active snapshot changed while building today's decision.",
             details={"mode": mode.value},
         )
+
+    def _persist_decision(
+        self,
+        snapshot: SnapshotRef,
+        strategy_version_id: str,
+        actions: list[dict[str, Any]],
+    ) -> str:
+        if self.database is None:
+            raise AssertionError("today decision database is unavailable")
+        action_types = {
+            "increase": "initiate",
+            "retain": "hold",
+            "add": "initiate",
+        }
+        decision_actions: list[dict[str, object]] = []
+        for action in actions:
+            action_type = action_types.get(str(action["action"]), str(action["action"]))
+            if action_type not in {"review", "hold", "initiate", "reduce", "exit", "cash"}:
+                action_type = "review"
+            current_holding = bool(action.get("current_holding", False))
+            reason_code = (
+                "cash_reserve"
+                if action_type == "cash"
+                else "holding_review"
+                if action_type in {"review", "exit", "reduce"}
+                else "target_rebalance"
+                if current_holding
+                else "candidate_rank"
+            )
+            rank = action.get("rank")
+            score = action.get("score")
+            target_weight = action.get("target_weight")
+            decision_actions.append(
+                {
+                    "ticker": str(action["ticker"]),
+                    "action": action_type,
+                    "rank": 0 if rank is None else int(rank),
+                    "score": 0.0 if score is None else float(score),
+                    "current_holding": current_holding,
+                    "target_weight": 0.0 if target_weight is None else float(target_weight),
+                    "reason_code": reason_code,
+                }
+            )
+        decision_json = {"actions": decision_actions, "manual_execution": True}
+        checksum = canonical_checksum(
+            {
+                "snapshot_id": snapshot.id,
+                "strategy_version_id": strategy_version_id,
+                "session": snapshot.latest_session,
+                "decision_json": decision_json,
+            }
+        )
+        decision_id = f"today-{checksum[:16]}"
+        with self.database.session_factory() as session:
+            existing = session.scalar(
+                select(TodayDecisionORM).where(
+                    TodayDecisionORM.snapshot_id == snapshot.id,
+                    TodayDecisionORM.strategy_version_id == strategy_version_id,
+                )
+            )
+            if existing is not None:
+                if existing.checksum != checksum or existing.id != decision_id:
+                    raise StaleDataError(
+                        "The persisted Today decision conflicts with the current inputs.",
+                        details={"snapshot_id": snapshot.id},
+                    )
+                return existing.id
+        record = TodayDecisionRecord(
+            id=decision_id,
+            snapshot_id=snapshot.id,
+            strategy_version_id=strategy_version_id,
+            mode=DataMode.LIVE,
+            session=snapshot.latest_session,
+            decision_json=decision_json,
+            checksum=checksum,
+            created_at=datetime.now(UTC),
+        )
+        try:
+            with ResearchUnitOfWork(self.database) as unit:
+                unit.today_decisions.add(record)
+                unit.commit()
+        except IntegrityError:
+            with self.database.session_factory() as session:
+                existing = session.scalar(
+                    select(TodayDecisionORM).where(
+                        TodayDecisionORM.snapshot_id == snapshot.id,
+                        TodayDecisionORM.strategy_version_id == strategy_version_id,
+                    )
+                )
+                if existing is None or existing.id != decision_id or existing.checksum != checksum:
+                    raise
+        return decision_id
+
+    def historical(self, decision_id: str) -> dict[str, Any] | None:
+        if self.database is None:
+            return None
+        with ResearchUnitOfWork(self.database) as unit:
+            record = unit.today_decisions.get(decision_id)
+        if record is None:
+            return None
+        return {
+            "id": record.id,
+            "snapshot_id": record.snapshot_id,
+            "strategy_version_id": record.strategy_version_id,
+            "mode": record.mode.value,
+            "session": record.session.isoformat(),
+            "decision": jsonable(dict(record.decision_json)),
+            "checksum": record.checksum,
+            "created_at": record.created_at.isoformat(),
+        }
 
     def get(self, mode: DataMode = DataMode.LIVE) -> dict[str, Any]:
         read_guard = self.data.live_refresh_lock() if mode is DataMode.LIVE else nullcontext()

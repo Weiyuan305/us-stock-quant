@@ -23,6 +23,7 @@ from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
 from us_stock_quant.infrastructure.orm import SignalBatchORM, SignalORM, SignalOutcomeORM
 from us_stock_quant.infrastructure.repositories import UnitOfWork
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
@@ -100,6 +101,25 @@ def test_month_end_baseline_signal_is_immutable_and_idempotent(tmp_path: Path) -
         signals = session.scalars(select(SignalORM).order_by(SignalORM.rank)).all()
         assert len(signals) == 2
         assert all(signal.reference_price is not None for signal in signals)
+
+
+def test_production_live_signal_batch_carries_exact_active_strategy_version(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    snapshot = SnapshotRef("snapshot-versioned", DataMode.LIVE, date(2026, 7, 31), DataState.FRESH)
+    _add_snapshot(database, snapshot)
+    service = SignalObservationService(database, FrameData(snapshot, _frames()))
+
+    batch_id = service.generate(DataMode.LIVE)
+
+    assert batch_id is not None
+    with database.session_factory() as session:
+        batch = session.get(SignalBatchORM, batch_id)
+        assert batch is not None
+        assert batch.strategy == "formal-versioned-v1"
+        assert batch.strategy_version_id == BASELINE_ID
 
 
 def test_non_month_end_session_does_not_create_baseline_signal(tmp_path: Path) -> None:

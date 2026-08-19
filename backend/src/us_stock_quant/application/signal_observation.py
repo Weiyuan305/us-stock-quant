@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -16,6 +16,8 @@ from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import membership_by_session
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import SignalBatchORM, SignalORM, SignalOutcomeORM
+
+from .active_strategy import ActiveStrategyResolver, ResolvedStrategy, rebalance_due
 
 _STRATEGY = "price-baseline-v2"
 _HORIZONS = (1, 5, 20)
@@ -31,12 +33,27 @@ def _month_end_session(session: date) -> bool:
 
 
 class SignalObservationService:
-    def __init__(self, database: Database, data: Any, *, target_size: int = 20) -> None:
-        if target_size <= 0:
+    def __init__(
+        self,
+        database: Database,
+        data: Any,
+        *,
+        target_size: int | None = None,
+        active_strategies: ActiveStrategyResolver | None = None,
+        screenings: Any | None = None,
+    ) -> None:
+        if target_size is not None and target_size <= 0:
             raise ValueError("target_size must be positive")
         self.database = database
         self.data = data
         self.target_size = target_size
+        self.active_strategies = active_strategies or ActiveStrategyResolver(database)
+        self.screenings = screenings
+
+    def _resolved(self, mode: DataMode) -> ResolvedStrategy | None:
+        if mode is DataMode.LIVE and self.target_size is None:
+            return self.active_strategies.resolve(mode)
+        return None
 
     def generate(self, mode: DataMode, *, session: Session | None = None) -> str | None:
         if session is None:
@@ -48,8 +65,16 @@ class SignalObservationService:
         snapshot = self.data.active_snapshot(mode)
         if snapshot.state not in {DataState.FRESH, DataState.PARTIAL}:
             return None
+        resolved = self._resolved(mode)
+        target_size = self.target_size if resolved is None else resolved.recipe.target_size
+        if target_size is None:
+            raise AssertionError("signal target size is unavailable")
         bars = self.data.read_frame("bars", mode)
-        if not _month_end_session(snapshot.latest_session):
+        if resolved is None:
+            due = _month_end_session(snapshot.latest_session)
+        else:
+            due = rebalance_due(snapshot.latest_session, resolved.recipe.rebalance_rule)
+        if not due:
             return None
         market = self.data.read_frame("market", mode)
         spy = market[market["series"] == "SPY"].sort_values("session")
@@ -65,11 +90,18 @@ class SignalObservationService:
             return None
         history = membership_by_session(self.data.read_frame("universe_history", mode))
         universe = _universe_on(history, snapshot.latest_session)
-        parameters = {"target_size": self.target_size}
+        strategy = _STRATEGY if resolved is None else "formal-versioned-v1"
+        strategy_version_id = None if resolved is None else resolved.version_id
+        parameters = {
+            "target_size": target_size,
+            "rebalance_rule": "monthly" if resolved is None else resolved.recipe.rebalance_rule,
+            "strategy_version_id": strategy_version_id,
+        }
         parameters_checksum = canonical_checksum(parameters)
         batch_key = canonical_checksum(
             {
-                "strategy": _STRATEGY,
+                "strategy": strategy,
+                "strategy_version_id": strategy_version_id,
                 "mode": mode.value,
                 "session": snapshot.latest_session,
                 "parameters_checksum": parameters_checksum,
@@ -80,21 +112,65 @@ class SignalObservationService:
         )
         if existing is not None:
             return existing.id
-        candidates = price_baseline_candidates(
-            bars,
-            benchmark,
-            universe=universe,
-            session=snapshot.latest_session,
-            target_size=self.target_size,
-        )
-        if not candidates:
+        signal_rows: list[dict[str, object]]
+        if resolved is not None and self.screenings is not None:
+            screening = self.screenings.latest_existing(mode)
+            if (
+                screening is None
+                or screening.get("snapshot_id") != snapshot.id
+                or screening.get("strategy_version_id") != resolved.version_id
+                or str(screening.get("session")) != snapshot.latest_session.isoformat()
+            ):
+                raise RuntimeError("versioned signal requires the exact current screening")
+            selected = sorted(
+                (
+                    row
+                    for row in screening.get("rows", [])
+                    if row.get("eligible") is True and isinstance(row.get("rank"), int)
+                ),
+                key=lambda row: (int(row["rank"]), str(row["ticker"])),
+            )[:target_size]
+            signal_rows = [
+                {
+                    "ticker": str(row["ticker"]),
+                    "rank": int(row["rank"]),
+                    "score": float(row["total_score"]),
+                    "reference_price": float(row["reference_price"]),
+                    "target_weight": 1.0 / target_size,
+                }
+                for row in selected
+            ]
+        elif resolved is None or resolved.version_id == "strategy-price-baseline-v2":
+            candidates = price_baseline_candidates(
+                bars,
+                benchmark,
+                universe=universe,
+                session=snapshot.latest_session,
+                target_size=target_size,
+            )
+            signal_rows = [
+                {
+                    "ticker": candidate.ticker,
+                    "rank": candidate.rank,
+                    "score": candidate.score,
+                    "reference_price": candidate.reference_price,
+                    "target_weight": candidate.target_weight,
+                }
+                for candidate in candidates
+            ]
+        else:
+            raise RuntimeError("candidate signal generation requires versioned screening evidence")
+        if not signal_rows:
             return None
+        if resolved is not None and self.active_strategies.resolve(mode) != resolved:
+            raise RuntimeError("active strategy changed while building the signal batch")
         batch_id = f"signals-{batch_key[:16]}"
         created_at = datetime.now(UTC)
         batch_insert = sqlite_insert(SignalBatchORM).values(
             id=batch_id,
             batch_key=batch_key,
-            strategy=_STRATEGY,
+            strategy=strategy,
+            strategy_version_id=strategy_version_id,
             session=snapshot.latest_session,
             snapshot_id=snapshot.id,
             mode=mode.value,
@@ -115,19 +191,23 @@ class SignalObservationService:
             sqlite_insert(SignalORM),
             [
                 {
-                    "id": f"signal-{batch_key[:10]}-{candidate.ticker}",
+                    "id": f"signal-{batch_key[:10]}-{candidate['ticker']}",
                     "batch_id": batch_id,
-                    "ticker": candidate.ticker,
-                    "rank": candidate.rank,
-                    "score": candidate.score,
+                    "ticker": candidate["ticker"],
+                    "rank": candidate["rank"],
+                    "score": candidate["score"],
                     "action": PortfolioAction.ADD.value,
                     "reasons_json": [
-                        "价格策略 V2 月末研究候选",
-                        f"目标权重 {candidate.target_weight:.2%}",
+                        (
+                            "正式策略调仓研究候选"
+                            if resolved is not None
+                            else "价格策略 V2 月末研究候选"
+                        ),
+                        f"目标权重 {float(candidate['target_weight']):.2%}",
                     ],
-                    "reference_price": candidate.reference_price,
+                    "reference_price": candidate["reference_price"],
                 }
-                for candidate in candidates
+                for candidate in signal_rows
             ],
         )
         return batch_id
@@ -155,7 +235,10 @@ class SignalObservationService:
         batches = session.scalars(
             select(SignalBatchORM).where(
                 SignalBatchORM.mode == mode.value,
-                SignalBatchORM.strategy == _STRATEGY,
+                or_(
+                    SignalBatchORM.strategy_version_id.is_not(None),
+                    SignalBatchORM.strategy == _STRATEGY,
+                ),
                 SignalBatchORM.session < snapshot.latest_session,
             )
         ).all()

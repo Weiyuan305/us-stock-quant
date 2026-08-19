@@ -3,11 +3,83 @@ from datetime import date
 from pathlib import Path
 from threading import Barrier
 
+import pandas as pd
 import pytest
+from sqlalchemy import select
 
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.services import ScreeningService
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
+from us_stock_quant.infrastructure.orm import ScreeningORM
+from us_stock_quant.infrastructure.repositories import UnitOfWork
+
+
+class _LiveScreeningData:
+    def __init__(self, snapshot: SnapshotRef) -> None:
+        self.snapshot = snapshot
+
+    def active_snapshot(self, mode: DataMode | None = None) -> SnapshotRef:
+        assert mode in {None, DataMode.LIVE}
+        return self.snapshot
+
+    def manifest(self, mode: DataMode) -> dict[str, object]:
+        assert mode is DataMode.LIVE
+        return {"metadata": {"exclusions": []}}
+
+
+def _versioned_screening_frame() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "ticker": f"T{index:03d}",
+                "sector": f"Sector {index % 5}",
+                "price": 50.0 + index,
+                "median_dollar_volume_20d": 50_000_000.0,
+                "valid_sessions": 300,
+                "price_coverage": 1.0,
+                "price_state": "fresh",
+                "momentum_12_1": float(index + 1),
+                "momentum_6_1": float(index + 1),
+                "roe": None,
+                "net_margin": None,
+                "fcf_margin": None,
+                "debt_to_equity": None,
+                "earnings_yield": None,
+                "fcf_yield": None,
+                "volatility_63d": float(30 - index),
+                "max_drawdown_252d": float(30 - index),
+                "beta_252d": 1.0,
+            }
+            for index in range(25)
+        ]
+    )
+
+
+def test_live_screening_persists_exact_active_strategy_without_relabeling_legacy(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    snapshot = SnapshotRef("live-screening", DataMode.LIVE, date(2026, 8, 17), DataState.FRESH)
+    with UnitOfWork(database) as unit:
+        unit.snapshots.add(snapshot, {}, "live-screening-checksum", active=True)
+        unit.commit()
+    service = ScreeningService(database, _LiveScreeningData(snapshot))  # type: ignore[arg-type]
+    service._build_frame = lambda mode: _versioned_screening_frame()  # type: ignore[method-assign]
+
+    result = service.create(DataMode.LIVE)
+
+    assert result["strategy"] == "formal-versioned-v1"
+    assert result["strategy_version_id"] == BASELINE_ID
+    assert sum(row["status"] == "candidate" for row in result["rows"]) == 20
+    with database.session_factory() as session:
+        stored = session.scalar(select(ScreeningORM).where(ScreeningORM.id == result["id"]))
+        assert stored is not None
+        assert stored.strategy_version_id == BASELINE_ID
+    assert service.latest(DataMode.LIVE)["id"] == result["id"]
 
 
 def test_demo_seed_and_screening_are_deterministic_and_idempotent(tmp_path: Path) -> None:

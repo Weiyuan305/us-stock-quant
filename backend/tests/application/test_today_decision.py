@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from datetime import date
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 
+from us_stock_quant.application.active_strategy import ActiveStrategyResolver
 from us_stock_quant.application.services import TodayDecisionService
 from us_stock_quant.domain.errors import StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
+from us_stock_quant.infrastructure.orm import DataSnapshotORM
 
 SNAPSHOT = SnapshotRef("live-2026-08-12", DataMode.LIVE, date(2026, 8, 12), DataState.FRESH)
 
@@ -455,6 +460,50 @@ def test_today_decision_defaults_to_live_mode() -> None:
     service(data, None).get()
 
     assert data.calls == 2
+
+
+def test_today_decision_persists_and_reads_exact_strategy_bound_history(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "today.sqlite3")
+    database.initialize()
+    with database.session_factory.begin() as session:
+        session.add(
+            DataSnapshotORM(
+                id=SNAPSHOT.id,
+                mode="live",
+                state="fresh",
+                latest_session=SNAPSHOT.latest_session,
+                manifest_json={},
+                checksum="today-snapshot-checksum",
+                active=True,
+                created_at=datetime(2026, 8, 12, tzinfo=UTC),
+            )
+        )
+
+    class VersionedScreenings(Screenings):
+        def latest(self, mode: DataMode) -> dict[str, object]:
+            result = super().latest(mode)
+            result["strategy_version_id"] = BASELINE_ID
+            return result
+
+    today = TodayDecisionService(
+        Data(),
+        Market(),
+        VersionedScreenings(),
+        Portfolios(None),
+        database=database,
+        active_strategies=ActiveStrategyResolver(database),
+    )  # type: ignore[arg-type]
+
+    first = today.get(DataMode.LIVE)
+    second = today.get(DataMode.LIVE)
+    historical = today.historical(first["decision_id"])
+
+    assert first["strategy_version_id"] == BASELINE_ID
+    assert second["decision_id"] == first["decision_id"]
+    assert historical is not None
+    assert historical["strategy_version_id"] == BASELINE_ID
+    assert historical["snapshot_id"] == SNAPSHOT.id
+    assert historical["decision"] == {"actions": [], "manual_execution": True}
 
 
 def test_today_decision_holds_the_live_refresh_lock_for_the_complete_read() -> None:

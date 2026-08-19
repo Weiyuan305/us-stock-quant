@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from typing import TYPE_CHECKING
 
 import pandas as pd
 
 from us_stock_quant.domain.errors import InsufficientDataError
+from us_stock_quant.domain.factor_judge import evaluate_expression
 from us_stock_quant.domain.statistics import (
     annualized_volatility,
     beta,
@@ -14,6 +16,9 @@ from us_stock_quant.domain.statistics import (
     weighted_available_score,
     winsorize_series,
 )
+
+if TYPE_CHECKING:
+    from us_stock_quant.application.active_strategy import ResolvedStrategy
 
 MOMENTUM_WEIGHTS = {"momentum_12_1": 0.60, "momentum_6_1": 0.40}
 QUALITY_WEIGHTS = {
@@ -132,6 +137,46 @@ def score_price_strategy(frame: pd.DataFrame) -> pd.DataFrame:
     result["risk_score"] = risk_scores
     result["score"] = final_scores
     return result.sort_values(["score", "ticker"], ascending=[False, True]).reset_index(drop=True)
+
+
+def score_strategy(frame: pd.DataFrame, resolved_strategy: ResolvedStrategy) -> pd.DataFrame:
+    from us_stock_quant.application.active_strategy import ResolvedStrategy
+
+    if not isinstance(resolved_strategy, ResolvedStrategy):
+        raise ValueError("resolved strategy is required")
+    required = {"ticker", "sector"}
+    missing = sorted(required.difference(frame.columns))
+    if missing:
+        raise ValueError(f"missing strategy score columns: {', '.join(missing)}")
+    if frame.empty:
+        return frame.copy()
+    if frame["ticker"].duplicated().any():
+        raise ValueError("strategy score tickers must be unique")
+    if resolved_strategy.version_id == "strategy-price-baseline-v2":
+        result = score_price_strategy(frame)
+        result["rank"] = range(1, len(result) + 1)
+        return result
+
+    result = frame.copy(deep=True)
+    features = result.copy(deep=True)
+    if "session" not in features:
+        features["session"] = date(1970, 1, 1)
+    contributions: list[pd.Series] = []
+    available_weight = pd.Series(0.0, index=result.index, dtype=float)
+    recipes = {item.version_id: item.recipe for item in resolved_strategy.factors}
+    for link in resolved_strategy.recipe.factors:
+        values = evaluate_expression(recipes[link.factor_version_id].expression, features)
+        result[link.factor_version_id] = values
+        usable = values.notna()
+        available_weight = available_weight.add(usable.astype(float) * link.weight)
+        contributions.append(values.mul(link.weight * link.direction))
+    result["factor_coverage"] = available_weight
+    result["score"] = pd.concat(contributions, axis=1).sum(axis=1, min_count=len(contributions))
+    result.loc[available_weight < 1.0 - 1e-12, "score"] = pd.NA
+    result = result.sort_values(["score", "ticker"], ascending=[False, True], na_position="last")
+    result = result.reset_index(drop=True)
+    result["rank"] = result["score"].notna().cumsum().where(result["score"].notna())
+    return result
 
 
 def normalize_factor_groups(frame: pd.DataFrame) -> pd.DataFrame:

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
-from us_stock_quant.domain.factors import normalize_factor_groups
+from us_stock_quant.domain.factors import normalize_factor_groups, score_strategy
 from us_stock_quant.domain.models import ExclusionReason, ScreeningStatus
+
+if TYPE_CHECKING:
+    from us_stock_quant.application.active_strategy import ResolvedStrategy
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,20 +95,63 @@ def _rounded_optional_score(value: float | None) -> float | None:
 def _driver_labels(scores: dict[str, float | None]) -> tuple[tuple[str, ...], str]:
     names = {"momentum": "动量", "quality": "质量", "value": "估值", "risk": "风险"}
     available = {key: value for key, value in scores.items() if value is not None}
+    if not available:
+        return (), ""
     ordered = sorted(available, key=lambda key: (-available[key], key))
     positive = tuple(f"{names[key]} {available[key]:.0f}" for key in ordered[:2])
     weakest = min(available, key=lambda key: (available[key], key))
     return positive, f"{names[weakest]} {available[weakest]:.0f}"
 
 
-def run_screening(frame: pd.DataFrame) -> ScreeningRun:
+def _score_resolved_strategy(
+    frame: pd.DataFrame, resolved_strategy: ResolvedStrategy
+) -> pd.DataFrame:
+    scored = score_strategy(frame, resolved_strategy)
+    if "factor_coverage" not in scored:
+        scored["factor_coverage"] = scored["score"].notna().astype(float)
+    if resolved_strategy.version_id == "strategy-price-baseline-v2":
+        scored["total_score"] = scored["score"]
+        scored["quality_score"] = None
+        scored["value_score"] = None
+        return scored
+
+    links = {item.factor_version_id: item for item in resolved_strategy.recipe.factors}
+    recipes = {item.version_id: item.recipe for item in resolved_strategy.factors}
+    for family in ("momentum", "quality", "value", "risk"):
+        members = [factor_id for factor_id, recipe in recipes.items() if recipe.family == family]
+        family_weight = sum(links[factor_id].weight for factor_id in members)
+        if not members or family_weight <= 0:
+            scored[f"{family}_score"] = None
+            continue
+        contributions = [
+            pd.to_numeric(scored[factor_id], errors="coerce").mul(
+                links[factor_id].weight * links[factor_id].direction
+            )
+            for factor_id in members
+        ]
+        scored[f"{family}_score"] = (
+            pd.concat(contributions, axis=1)
+            .sum(axis=1, min_count=len(contributions))
+            .div(family_weight)
+        )
+    scored["total_score"] = scored["score"]
+    return scored
+
+
+def run_screening(
+    frame: pd.DataFrame, resolved_strategy: ResolvedStrategy | None = None
+) -> ScreeningRun:
     working = frame.copy()
     working["_reasons"] = working.apply(_eligibility_reasons, axis=1)
     eligible = working[working["_reasons"].map(len) == 0].copy()
     excluded = working[working["_reasons"].map(len) > 0].copy()
 
     if not eligible.empty:
-        eligible = normalize_factor_groups(eligible)
+        eligible = (
+            normalize_factor_groups(eligible)
+            if resolved_strategy is None
+            else _score_resolved_strategy(eligible, resolved_strategy)
+        )
         missing_factor_coverage = eligible["total_score"].isna()
         for index in eligible[missing_factor_coverage].index:
             existing = list(eligible.at[index, "_reasons"])
@@ -125,11 +171,13 @@ def run_screening(frame: pd.DataFrame) -> ScreeningRun:
 
     rows: list[ScreeningRow] = []
     for rank, (_, row) in enumerate(eligible.iterrows(), start=1):
+        candidate_limit = 20 if resolved_strategy is None else resolved_strategy.recipe.target_size
+        watch_limit = candidate_limit * 2
         status = (
             ScreeningStatus.CANDIDATE
-            if rank <= 20
+            if rank <= candidate_limit
             else ScreeningStatus.WATCH
-            if rank <= 40
+            if rank <= watch_limit
             else ScreeningStatus.OUTSIDE
         )
         group_scores = {

@@ -44,6 +44,7 @@ class ScreeningRecord:
     payload: dict[str, Any]
     idempotency_key: str
     created_at: datetime
+    strategy_version_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +288,7 @@ class ScreeningRepository:
                 mode=record.mode.value,
                 session=record.session,
                 strategy=record.strategy,
+                strategy_version_id=record.strategy_version_id,
                 payload_json=record.payload,
                 idempotency_key=record.idempotency_key,
                 created_at=record.created_at,
@@ -316,6 +318,7 @@ class ScreeningRepository:
             dict(row.payload_json),
             row.idempotency_key,
             _aware(row.created_at),
+            row.strategy_version_id,
         )
 
 

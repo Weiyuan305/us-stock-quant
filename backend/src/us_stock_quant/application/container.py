@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from us_stock_quant.application.active_strategy import ActiveStrategyResolver
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
@@ -209,9 +210,19 @@ class Container:
             demo_provider,
             live_coordinator,
         )
-        screenings = ScreeningService(database, data)
+        active_strategies = ActiveStrategyResolver(database)
+        screenings = ScreeningService(
+            database,
+            data,
+            active_strategies=active_strategies,
+        )
         backtests = BacktestService(database, data)
-        signal_observations = SignalObservationService(database, data)
+        signal_observations = SignalObservationService(
+            database,
+            data,
+            active_strategies=active_strategies,
+            screenings=screenings,
+        )
         live_research = LiveResearchRefreshService(data, screenings, signal_observations)
         holding_repository = HoldingRepository(database)
         massive_history = (
@@ -238,6 +249,7 @@ class Container:
             data,
             screenings,
             holding_repository=holding_repository,
+            active_strategies=active_strategies,
         )
         market = MarketService(data)
         holding_sync = HoldingSyncService(
@@ -356,6 +368,8 @@ class Container:
             screenings,
             portfolios,
             news_repository=news_repository,
+            database=database,
+            active_strategies=active_strategies,
         )
         news_scheduler = NewsIncrementalScheduler(
             news_schedule,
