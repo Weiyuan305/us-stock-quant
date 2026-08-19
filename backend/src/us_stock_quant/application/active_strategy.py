@@ -65,21 +65,35 @@ class ActiveStrategyResolver:
             active = unit.activations.get_active(mode)
             if active is None:
                 raise LookupError("active LIVE strategy is unavailable")
-            detail = unit.strategies.get_detail(active.strategy_version_id)
-            if detail is None:
-                raise LookupError("active LIVE strategy version is unavailable")
-            resolved_factors: list[ResolvedFactor] = []
-            for link in detail.domain.factors:
-                factor = unit.factors.get_detail(link.factor_version_id)
-                if factor is None:
-                    raise LookupError("active LIVE factor version is unavailable")
-                resolved_factors.append(
-                    ResolvedFactor(link.factor_version_id, factor.domain.recipe)
-                )
+            return self._resolve(unit, active.strategy_version_id, active.lock_version)
+
+    def resolve_version(self, strategy_version_id: str, *, lock_version: int) -> ResolvedStrategy:
+        if type(strategy_version_id) is not str or not strategy_version_id.strip():
+            raise ValueError("strategy version id is required")
+        if type(lock_version) is not int or lock_version < 1:
+            raise ValueError("strategy lock version is invalid")
+        with ResearchUnitOfWork(self.database) as unit:
+            return self._resolve(unit, strategy_version_id.strip(), lock_version)
+
+    @staticmethod
+    def _resolve(
+        unit: ResearchUnitOfWork,
+        strategy_version_id: str,
+        lock_version: int,
+    ) -> ResolvedStrategy:
+        detail = unit.strategies.get_detail(strategy_version_id)
+        if detail is None:
+            raise LookupError("LIVE strategy version is unavailable")
+        resolved_factors: list[ResolvedFactor] = []
+        for link in detail.domain.factors:
+            factor = unit.factors.get_detail(link.factor_version_id)
+            if factor is None:
+                raise LookupError("LIVE factor version is unavailable")
+            resolved_factors.append(ResolvedFactor(link.factor_version_id, factor.domain.recipe))
         return ResolvedStrategy(
             version_id=detail.version.id,
             recipe=detail.domain,
-            lock_version=active.lock_version,
+            lock_version=lock_version,
             factors=tuple(resolved_factors),
         )
 

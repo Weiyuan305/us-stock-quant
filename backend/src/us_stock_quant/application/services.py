@@ -66,8 +66,7 @@ from us_stock_quant.infrastructure.repositories import (
 from us_stock_quant.infrastructure.research_repositories import TodayDecisionRecord
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
-from .active_strategy import ActiveStrategyResolver
-from .data_coordinator import DailySnapshotCoordinator
+from .active_strategy import ActiveStrategyResolver, ResolvedStrategy
 from .holding_analysis import HoldingAnalysisService, PortfolioDataNotReadyError
 from .holding_decisions import HoldingDecisionBuilder
 
@@ -82,19 +81,15 @@ class DataService:
         database: Database,
         store: SnapshotStore,
         demo_provider: DemoProvider,
-        live_coordinator: DailySnapshotCoordinator,
     ) -> None:
         self.database = database
         self.store = store
         self.demo_provider = demo_provider
-        self.live_coordinator = live_coordinator
 
     def ensure_demo(self) -> SnapshotRef:
         with UnitOfWork(self.database) as unit:
             active = unit.snapshots.get_active(DataMode.DEMO)
         if active is not None:
-            manifest = self.store.manifest_for(DataMode.DEMO, active.id)
-            self.store.activate(manifest)
             return active
 
         payload = self.demo_provider.seed_payload
@@ -116,7 +111,7 @@ class DataService:
                 "provider_version": "demo-v1",
             },
         )
-        manifest = self.store.promote(staged)
+        manifest = self.store.materialize(staged)
         snapshot = SnapshotRef(
             snapshot_id,
             DataMode.DEMO,
@@ -129,32 +124,8 @@ class DataService:
                 unit.commit()
         return snapshot
 
-    def refresh_live(self, *, years: int = 10) -> SnapshotRef:
-        return self.live_coordinator.refresh(years=years)
-
     def live_refresh_lock(self):  # type: ignore[no-untyped-def]
         return self.store.live_refresh_lock()
-
-    def restore_active(
-        self,
-        mode: DataMode,
-        snapshot: SnapshotRef | None,
-        manifest: dict[str, Any] | None,
-    ) -> None:
-        if (snapshot is None) != (manifest is None):
-            raise ValueError("snapshot and manifest must either both exist or both be absent")
-        if snapshot is not None:
-            identity_mismatch = (
-                snapshot.mode is not mode
-                or manifest is None
-                or manifest.get("snapshot_id") != snapshot.id
-            )
-            if identity_mismatch:
-                raise ModeMismatchError("restored snapshot identity does not match its manifest")
-        with UnitOfWork(self.database) as unit:
-            unit.snapshots.activate(mode, snapshot.id if snapshot is not None else None)
-            unit.commit()
-        self.store.activate(manifest, mode=mode)
 
     def active_snapshot(self, mode: DataMode | None = None) -> SnapshotRef:
         modes = [mode or DataMode.LIVE]
@@ -332,8 +303,14 @@ class ScreeningService:
         """Return an isolated factor input for sample-out holding scoring."""
         return self._build_frame(mode).copy(deep=True)
 
-    def create(self, mode: DataMode) -> dict[str, Any]:
-        snapshot = self.data.active_snapshot(mode)
+    def build_record(
+        self,
+        snapshot: SnapshotRef,
+        resolved: ResolvedStrategy | None,
+        *,
+        created_at: datetime | None = None,
+    ) -> tuple[dict[str, Any], ScreeningRecord]:
+        mode = snapshot.mode
         if snapshot.state not in {DataState.FRESH, DataState.PARTIAL}:
             raise StaleDataError(
                 "Latest snapshot is not fresh enough to generate signals.",
@@ -342,6 +319,49 @@ class ScreeningService:
                     "latest_session": snapshot.latest_session.isoformat(),
                 },
             )
+        if (mode is DataMode.LIVE) != (resolved is not None):
+            raise ModeMismatchError("LIVE screening requires one formal strategy")
+        strategy = "formal-versioned-v1" if resolved is not None else "current-multifactor-v1"
+        strategy_version_id = None if resolved is None else resolved.version_id
+        key = canonical_checksum(
+            {
+                "snapshot_id": snapshot.id,
+                "strategy": strategy,
+                "strategy_version_id": strategy_version_id,
+                "session": snapshot.latest_session,
+            }
+        )
+        screening = run_screening(self._build_frame(mode), resolved)
+        screening_id = f"screen-{key[:16]}"
+        now = created_at or datetime.now(UTC)
+        payload = jsonable(
+            {
+                "id": screening_id,
+                "snapshot_id": snapshot.id,
+                "mode": mode.value,
+                "session": snapshot.latest_session,
+                "strategy": strategy,
+                "strategy_version_id": strategy_version_id,
+                "eligible_count": screening.eligible_count,
+                "excluded_count": screening.excluded_count,
+                "rows": [row.to_dict() for row in screening.rows],
+                "created_at": now,
+            }
+        )
+        return payload, ScreeningRecord(
+            screening_id,
+            snapshot.id,
+            mode,
+            snapshot.latest_session,
+            strategy,
+            payload,
+            key,
+            now,
+            strategy_version_id,
+        )
+
+    def create(self, mode: DataMode) -> dict[str, Any]:
+        snapshot = self.data.active_snapshot(mode)
         resolved = self.active_strategies.resolve(mode) if mode is DataMode.LIVE else None
         strategy = "formal-versioned-v1" if resolved is not None else "current-multifactor-v1"
         strategy_version_id = None if resolved is None else resolved.version_id
@@ -360,37 +380,12 @@ class ScreeningService:
             if existing is not None:
                 return dict(existing.payload_json)
 
-        screening = run_screening(self._build_frame(mode), resolved)
-        screening_id = f"screen-{key[:16]}"
-        payload = {
-            "id": screening_id,
-            "snapshot_id": snapshot.id,
-            "mode": mode.value,
-            "session": snapshot.latest_session,
-            "strategy": strategy,
-            "strategy_version_id": strategy_version_id,
-            "eligible_count": screening.eligible_count,
-            "excluded_count": screening.excluded_count,
-            "rows": [row.to_dict() for row in screening.rows],
-            "created_at": datetime.now(UTC),
-        }
-        payload = jsonable(payload)
+        payload, record = self.build_record(snapshot, resolved)
         if resolved is not None and self.active_strategies.resolve(mode) != resolved:
             raise StaleDataError(
                 "The active strategy changed while building the screening.",
                 details={"snapshot_id": snapshot.id},
             )
-        record = ScreeningRecord(
-            screening_id,
-            snapshot.id,
-            mode,
-            snapshot.latest_session,
-            "current-multifactor-v1",
-            payload,
-            key,
-            datetime.now(UTC),
-            strategy_version_id,
-        )
         try:
             with UnitOfWork(self.database) as unit:
                 unit.screenings.add(record)
@@ -1258,6 +1253,47 @@ class TodayDecisionService:
     ) -> str:
         if self.database is None:
             raise AssertionError("today decision database is unavailable")
+        record = self.build_decision_record(snapshot, strategy_version_id, actions)
+        checksum = record.checksum
+        decision_id = record.id
+        with self.database.session_factory() as session:
+            existing = session.scalar(
+                select(TodayDecisionORM).where(
+                    TodayDecisionORM.snapshot_id == snapshot.id,
+                    TodayDecisionORM.strategy_version_id == strategy_version_id,
+                )
+            )
+            if existing is not None:
+                if existing.checksum != checksum or existing.id != decision_id:
+                    raise StaleDataError(
+                        "The persisted Today decision conflicts with the current inputs.",
+                        details={"snapshot_id": snapshot.id},
+                    )
+                return existing.id
+        try:
+            with ResearchUnitOfWork(self.database) as unit:
+                unit.today_decisions.add(record)
+                unit.commit()
+        except IntegrityError:
+            with self.database.session_factory() as session:
+                existing = session.scalar(
+                    select(TodayDecisionORM).where(
+                        TodayDecisionORM.snapshot_id == snapshot.id,
+                        TodayDecisionORM.strategy_version_id == strategy_version_id,
+                    )
+                )
+                if existing is None or existing.id != decision_id or existing.checksum != checksum:
+                    raise
+        return decision_id
+
+    @staticmethod
+    def build_decision_record(
+        snapshot: SnapshotRef,
+        strategy_version_id: str,
+        actions: list[dict[str, Any]],
+        *,
+        created_at: datetime | None = None,
+    ) -> TodayDecisionRecord:
         action_types = {
             "increase": "initiate",
             "retain": "hold",
@@ -1301,46 +1337,16 @@ class TodayDecisionService:
                 "decision_json": decision_json,
             }
         )
-        decision_id = f"today-{checksum[:16]}"
-        with self.database.session_factory() as session:
-            existing = session.scalar(
-                select(TodayDecisionORM).where(
-                    TodayDecisionORM.snapshot_id == snapshot.id,
-                    TodayDecisionORM.strategy_version_id == strategy_version_id,
-                )
-            )
-            if existing is not None:
-                if existing.checksum != checksum or existing.id != decision_id:
-                    raise StaleDataError(
-                        "The persisted Today decision conflicts with the current inputs.",
-                        details={"snapshot_id": snapshot.id},
-                    )
-                return existing.id
-        record = TodayDecisionRecord(
-            id=decision_id,
+        return TodayDecisionRecord(
+            id=f"today-{checksum[:16]}",
             snapshot_id=snapshot.id,
             strategy_version_id=strategy_version_id,
             mode=DataMode.LIVE,
             session=snapshot.latest_session,
             decision_json=decision_json,
             checksum=checksum,
-            created_at=datetime.now(UTC),
+            created_at=created_at or datetime.now(UTC),
         )
-        try:
-            with ResearchUnitOfWork(self.database) as unit:
-                unit.today_decisions.add(record)
-                unit.commit()
-        except IntegrityError:
-            with self.database.session_factory() as session:
-                existing = session.scalar(
-                    select(TodayDecisionORM).where(
-                        TodayDecisionORM.snapshot_id == snapshot.id,
-                        TodayDecisionORM.strategy_version_id == strategy_version_id,
-                    )
-                )
-                if existing is None or existing.id != decision_id or existing.checksum != checksum:
-                    raise
-        return decision_id
 
     def historical(self, decision_id: str) -> dict[str, Any] | None:
         if self.database is None:

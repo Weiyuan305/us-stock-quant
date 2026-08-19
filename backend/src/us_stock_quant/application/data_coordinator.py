@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
@@ -17,13 +18,19 @@ from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.provider_errors import ProviderError
-from us_stock_quant.infrastructure.repositories import UnitOfWork
-from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
+from us_stock_quant.infrastructure.snapshot_store import SnapshotStore, StagedSnapshot
 
 
 def _frame_hash(frame: pd.DataFrame) -> str:
     values = pd.util.hash_pandas_object(frame, index=True).values.tobytes()
     return hashlib.sha256(values).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotCandidate:
+    snapshot: SnapshotRef
+    staged: StagedSnapshot
+    checksum: str
 
 
 class DailySnapshotCoordinator:
@@ -137,7 +144,7 @@ class DailySnapshotCoordinator:
             raise ProviderError(f"market series are missing: {', '.join(missing)}", retryable=True)
         return combined, macro_latest
 
-    def refresh(self, *, years: int = 10) -> SnapshotRef:
+    def stage(self, *, years: int = 10) -> SnapshotCandidate:
         if not 2 <= years <= 20:
             raise ValueError("live history must be between 2 and 20 years")
         now = self.clock()
@@ -312,16 +319,6 @@ class DailySnapshotCoordinator:
             }
         )
         snapshot_id = f"live-{latest_session.isoformat()}-{checksum[:10]}"
-        with UnitOfWork(self.database) as unit:
-            existing = unit.snapshots.get(snapshot_id)
-        if existing is not None:
-            manifest = self.store.manifest_for(DataMode.LIVE, snapshot_id)
-            with UnitOfWork(self.database) as unit:
-                unit.snapshots.activate(DataMode.LIVE, snapshot_id)
-                unit.commit()
-            self.store.activate(manifest)
-            return existing
-
         expected = TradingCalendar().latest_completed_session(now)
         state = classify_freshness(expected, latest_session)
         partial = (
@@ -340,9 +337,5 @@ class DailySnapshotCoordinator:
             "dataset_checksum": checksum,
         }
         staged = self.store.stage(snapshot_id, DataMode.LIVE, frames, metadata)
-        manifest = self.store.promote(staged)
         snapshot = SnapshotRef(snapshot_id, DataMode.LIVE, latest_session, state)
-        with UnitOfWork(self.database) as unit:
-            unit.snapshots.add(snapshot, manifest, checksum, active=True)
-            unit.commit()
-        return snapshot
+        return SnapshotCandidate(snapshot=snapshot, staged=staged, checksum=checksum)

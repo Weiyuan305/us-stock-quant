@@ -8,7 +8,7 @@ from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
 def test_container_wires_pinned_history_separately_from_current_listing(tmp_path: Path) -> None:
     container = Container.for_demo(tmp_path, project_root=Path(__file__).parents[3])
     try:
-        provider = container.data.live_coordinator.historical_universe_provider
+        provider = container.live_publication.coordinator.historical_universe_provider
 
         assert isinstance(provider, Sp500Provider)
         assert provider.reference_manifest.name == "sp500-source.json"

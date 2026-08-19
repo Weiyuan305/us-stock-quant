@@ -5,11 +5,12 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import threading
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,16 @@ _LIVE_REFRESH_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 _LIVE_REFRESH_THREAD_LOCKS_GUARD = threading.Lock()
 _MANIFEST_KEYS = frozenset({"snapshot_id", "mode", "created_at", "metadata", "files", "checksum"})
 _FILE_KEYS = frozenset({"path", "rows", "sha256", "schema"})
+
+
+def _valid_snapshot_id(value: object) -> bool:
+    return (
+        type(value) is str
+        and 0 < len(value) <= 64
+        and value.strip() == value
+        and not value.startswith(".")
+        and all(character.isalnum() or character in "-_" for character in value)
+    )
 
 
 def _live_refresh_thread_lock(path: Path) -> threading.Lock:
@@ -47,6 +58,30 @@ def _file_checksum(path: Path) -> str:
         for block in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _fsync_regular_file(path: Path) -> None:
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise SnapshotValidationError("snapshot member must be one private regular file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _fsync_directory(path: Path) -> None:
+    metadata = path.lstat()
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise SnapshotValidationError("snapshot directory must be a real directory")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _frame_schema(frame: pd.DataFrame) -> dict[str, str]:
@@ -73,8 +108,12 @@ def _json_with_unique_keys(path: Path) -> dict[str, Any]:
 
 class SnapshotStore:
     def __init__(self, root: Path) -> None:
+        if root.is_symlink():
+            raise SnapshotValidationError("snapshot root must not be a symbolic link")
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        if self.root.is_symlink() or not self.root.is_dir():
+            raise SnapshotValidationError("snapshot root must be a real directory")
 
     def stage(
         self,
@@ -83,10 +122,22 @@ class SnapshotStore:
         frames: dict[str, pd.DataFrame],
         metadata: dict[str, Any],
     ) -> StagedSnapshot:
+        if not _valid_snapshot_id(snapshot_id):
+            raise SnapshotValidationError("snapshot id is invalid")
         if not frames or any(frame.empty for frame in frames.values()):
             raise SnapshotValidationError("every snapshot frame must be nonempty")
+        if any(
+            type(name) is not str
+            or not name
+            or len(name) > 80
+            or not name.replace("_", "").replace("-", "").isalnum()
+            for name in frames
+        ):
+            raise SnapshotValidationError("snapshot frame name is invalid")
         mode_root = self.root / mode.value
         mode_root.mkdir(parents=True, exist_ok=True)
+        if mode_root.is_symlink() or not mode_root.is_dir():
+            raise SnapshotValidationError("snapshot mode root must be a real directory")
         staging = mode_root / f".staging-{snapshot_id}-{uuid.uuid4().hex}"
         staging.mkdir()
         try:
@@ -120,7 +171,8 @@ class SnapshotStore:
             shutil.rmtree(staging, ignore_errors=True)
             raise
 
-    def promote(self, staged: StagedSnapshot) -> dict[str, Any]:
+    def materialize(self, staged: StagedSnapshot) -> dict[str, Any]:
+        """Publish immutable snapshot files without changing an active pointer."""
         mode = DataMode(staged.manifest["mode"])
         self._validate_manifest_identity(
             staged.manifest,
@@ -129,7 +181,26 @@ class SnapshotStore:
         )
         mode_root = self.root / mode.value
         final = mode_root / str(staged.manifest["snapshot_id"])
+        expected_staging_prefix = f".staging-{staged.manifest['snapshot_id']}-"
+        if (
+            staged.path.parent != mode_root
+            or not staged.path.name.startswith(expected_staging_prefix)
+            or staged.path.is_symlink()
+            or not staged.path.is_dir()
+        ):
+            raise SnapshotValidationError("staged snapshot path is invalid")
+        expected_members = {
+            "manifest.json",
+            *(str(item["path"]) for item in staged.manifest["files"].values()),
+        }
+        if {item.name for item in staged.path.iterdir()} != expected_members:
+            raise SnapshotValidationError("staged snapshot members are invalid")
+        for member in sorted(expected_members):
+            _fsync_regular_file(staged.path / member)
+        _fsync_directory(staged.path)
         if final.exists():
+            if final.is_symlink() or not final.is_dir():
+                raise SnapshotValidationError("materialized snapshot path is invalid")
             existing = self.manifest_for(mode, final.name)
             identity_keys = ("snapshot_id", "mode", "metadata", "files")
             existing_identity = {key: existing[key] for key in identity_keys}
@@ -140,11 +211,66 @@ class SnapshotStore:
                     f"snapshot {final.name} already exists with conflicts"
                 )
             shutil.rmtree(staged.path)
-            self.activate(existing)
+            _fsync_directory(mode_root)
             return existing
         os.replace(staged.path, final)
-        self.activate(staged.manifest)
+        _fsync_directory(mode_root)
         return staged.manifest
+
+    def cleanup_orphans(
+        self,
+        mode: DataMode,
+        referenced_snapshot_ids: set[str],
+        *,
+        older_than: timedelta = timedelta(hours=24),
+        now: datetime | None = None,
+        limit: int = 100,
+    ) -> tuple[str, ...]:
+        """Remove only old, direct-child snapshot artifacts not referenced by the DB."""
+        if older_than < timedelta(hours=24):
+            raise ValueError("snapshot orphan retention must be at least 24 hours")
+        if limit <= 0 or limit > 100:
+            raise ValueError("snapshot orphan cleanup limit must be between 1 and 100")
+        current = now or datetime.now(UTC)
+        if current.tzinfo is None:
+            raise ValueError("snapshot orphan cleanup clock must be timezone-aware")
+        cutoff = current.timestamp() - older_than.total_seconds()
+        mode_root = self.root / mode.value
+        if not mode_root.exists():
+            return ()
+        removed: list[str] = []
+        for candidate in sorted(mode_root.iterdir(), key=lambda item: item.name):
+            if len(removed) >= limit:
+                break
+            try:
+                metadata = candidate.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISDIR(metadata.st_mode) or metadata.st_mtime > cutoff:
+                continue
+            is_staging = candidate.name.startswith(".staging-")
+            if candidate.name.startswith(".") and not is_staging:
+                continue
+            if not is_staging:
+                if candidate.name in referenced_snapshot_ids:
+                    continue
+                try:
+                    self.manifest_for(mode, candidate.name)
+                except SnapshotValidationError:
+                    continue
+            if any(item.is_symlink() for item in candidate.rglob("*")):
+                continue
+            shutil.rmtree(candidate)
+            removed.append(candidate.name)
+        if removed:
+            _fsync_directory(mode_root)
+        return tuple(removed)
+
+    def promote(self, staged: StagedSnapshot) -> dict[str, Any]:
+        """Legacy cache-writing wrapper; database-backed publication uses materialize()."""
+        manifest = self.materialize(staged)
+        self.activate(manifest)
+        return manifest
 
     @contextmanager
     def live_refresh_lock(self):  # type: ignore[no-untyped-def]
@@ -175,6 +301,8 @@ class SnapshotStore:
         os.replace(temporary, pointer)
 
     def manifest_for(self, mode: DataMode, snapshot_id: str) -> dict[str, Any]:
+        if not _valid_snapshot_id(snapshot_id):
+            raise SnapshotValidationError("snapshot id is invalid")
         path = self.root / mode.value / snapshot_id / "manifest.json"
         if not path.exists():
             raise SnapshotValidationError(f"snapshot {snapshot_id} is missing its manifest")
@@ -261,14 +389,7 @@ class SnapshotStore:
         if not isinstance(manifest, dict) or set(manifest) != _MANIFEST_KEYS:
             raise SnapshotValidationError("snapshot manifest does not match its exact schema")
         snapshot_id = manifest["snapshot_id"]
-        if (
-            type(snapshot_id) is not str
-            or not snapshot_id
-            or len(snapshot_id) > 64
-            or "/" in snapshot_id
-            or "\\" in snapshot_id
-            or snapshot_id != expected_snapshot_id
-        ):
+        if not _valid_snapshot_id(snapshot_id) or snapshot_id != expected_snapshot_id:
             raise SnapshotValidationError("snapshot manifest identity is invalid")
         if manifest["mode"] != expected_mode.value:
             raise SnapshotValidationError("snapshot manifest mode is invalid")

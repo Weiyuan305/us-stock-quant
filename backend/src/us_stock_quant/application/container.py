@@ -10,6 +10,7 @@ from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
+from us_stock_quant.application.live_publication import LivePublicationService
 from us_stock_quant.application.monitoring import MonitoringUniverseService
 from us_stock_quant.application.news_ai import (
     AIEnrichmentService,
@@ -40,10 +41,7 @@ from us_stock_quant.application.services import (
     StockService,
     TodayDecisionService,
 )
-from us_stock_quant.application.signal_observation import (
-    LiveResearchRefreshService,
-    SignalObservationService,
-)
+from us_stock_quant.application.signal_observation import SignalObservationService
 from us_stock_quant.application.strategy_backtests import (
     DatabaseStrategyBacktestInputAuthority,
     StrategyBacktestService,
@@ -125,7 +123,7 @@ class Container:
         news_repository: NewsRepository,
         news_resources: tuple[object, ...],
         signal_observations: SignalObservationService,
-        live_research: LiveResearchRefreshService,
+        live_publication: LivePublicationService,
         holding_sync: HoldingSyncService,
         holding_repository: HoldingRepository,
     ) -> None:
@@ -155,7 +153,7 @@ class Container:
         self.news_repository = news_repository
         self.news_resources = news_resources
         self.signal_observations = signal_observations
-        self.live_research = live_research
+        self.live_publication = live_publication
         self.holding_sync = holding_sync
         self.holding_repository = holding_repository
 
@@ -208,7 +206,6 @@ class Container:
             database,
             store,
             demo_provider,
-            live_coordinator,
         )
         active_strategies = ActiveStrategyResolver(database)
         screenings = ScreeningService(
@@ -223,7 +220,6 @@ class Container:
             active_strategies=active_strategies,
             screenings=screenings,
         )
-        live_research = LiveResearchRefreshService(data, screenings, signal_observations)
         holding_repository = HoldingRepository(database)
         massive_history = (
             MassiveHistoryProvider(settings.massive_api_key)
@@ -371,6 +367,16 @@ class Container:
             database=database,
             active_strategies=active_strategies,
         )
+        live_publication = LivePublicationService(
+            database,
+            store,
+            live_coordinator,
+            screenings,
+            signal_observations,
+            portfolios,
+            today,
+            active_strategies,
+        )
         news_scheduler = NewsIncrementalScheduler(
             news_schedule,
             news_coordinator,
@@ -466,7 +472,7 @@ class Container:
             news_repository=news_repository,
             news_resources=tuple((*live_news_providers, analyzer)),
             signal_observations=signal_observations,
-            live_research=live_research,
+            live_publication=live_publication,
             holding_sync=holding_sync,
             holding_repository=holding_repository,
         )

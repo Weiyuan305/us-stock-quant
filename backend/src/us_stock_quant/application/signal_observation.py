@@ -55,13 +55,19 @@ class SignalObservationService:
             return self.active_strategies.resolve(mode)
         return None
 
-    def generate(self, mode: DataMode, *, session: Session | None = None) -> str | None:
+    def generate(
+        self,
+        mode: DataMode,
+        *,
+        session: Session | None = None,
+        force: bool = False,
+    ) -> str | None:
         if session is None:
             with self.database.session_factory.begin() as owned_session:
-                return self._generate(mode, owned_session)
-        return self._generate(mode, session)
+                return self._generate(mode, owned_session, force=force)
+        return self._generate(mode, session, force=force)
 
-    def _generate(self, mode: DataMode, session: Session) -> str | None:
+    def _generate(self, mode: DataMode, session: Session, *, force: bool) -> str | None:
         snapshot = self.data.active_snapshot(mode)
         if snapshot.state not in {DataState.FRESH, DataState.PARTIAL}:
             return None
@@ -74,7 +80,7 @@ class SignalObservationService:
             due = _month_end_session(snapshot.latest_session)
         else:
             due = rebalance_due(snapshot.latest_session, resolved.recipe.rebalance_rule)
-        if not due:
+        if not due and not force:
             return None
         market = self.data.read_frame("market", mode)
         spy = market[market["series"] == "SPY"].sort_values("session")
@@ -309,32 +315,3 @@ class SignalObservationService:
             statement.on_conflict_do_nothing(index_elements=["signal_id", "horizon"])
         )
         return max(0, result.rowcount or 0)
-
-
-class LiveResearchRefreshService:
-    def __init__(self, data: Any, screenings: Any, observations: Any) -> None:
-        self.data = data
-        self.screenings = screenings
-        self.observations = observations
-
-    def run(self, *, years: int = 10):  # type: ignore[no-untyped-def]
-        with self.data.live_refresh_lock():
-            return self._run_locked(years=years)
-
-    def _run_locked(self, *, years: int):  # type: ignore[no-untyped-def]
-        try:
-            previous = self.data.active_snapshot(DataMode.LIVE)
-            previous_manifest = self.data.manifest(DataMode.LIVE)
-        except KeyError:
-            previous = None
-            previous_manifest = None
-        try:
-            snapshot = self.data.refresh_live(years=years)
-            self.screenings.create(DataMode.LIVE)
-            with self.observations.database.session_factory.begin() as session:
-                self.observations.generate(DataMode.LIVE, session=session)
-                self.observations.settle_due(DataMode.LIVE, session=session)
-            return snapshot
-        except Exception:
-            self.data.restore_active(DataMode.LIVE, previous, previous_manifest)
-            raise

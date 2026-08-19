@@ -27,7 +27,7 @@ def test_container_wires_free_quote_layers_without_alpaca(tmp_path: Path) -> Non
         assert container.quote_hub.primary is None
         assert isinstance(container.quote_hub.secondary, FinnhubQuoteProvider)
         assert isinstance(container.quote_hub.fallback, TwelveDataProvider)
-        validator = container.data.live_coordinator.close_validator
+        validator = container.live_publication.coordinator.close_validator
         assert isinstance(validator, CloseValidatorCascade)
         assert [name for name, _provider in validator.providers] == [
             "massive",

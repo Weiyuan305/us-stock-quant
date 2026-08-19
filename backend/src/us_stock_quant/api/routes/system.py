@@ -29,7 +29,7 @@ def refresh_data(
 ) -> RunAccepted:
     def operation() -> str:
         if request.mode is DataMode.LIVE:
-            snapshot = container.live_research.run()
+            snapshot = container.live_publication.run()
         else:
             snapshot = container.data.ensure_demo()
             container.screenings.create(request.mode)

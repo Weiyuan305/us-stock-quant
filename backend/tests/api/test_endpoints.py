@@ -14,6 +14,28 @@ from us_stock_quant.api.schemas import (
 from us_stock_quant.domain.models import DataMode
 
 
+def test_live_data_refresh_routes_only_through_atomic_publication(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+    container = client.app.state.container
+
+    def publish():  # type: ignore[no-untyped-def]
+        calls.append("live_publication.run")
+        return type("Snapshot", (), {"id": "live-atomic"})()
+
+    monkeypatch.setattr(container.live_publication, "run", publish)
+
+    accepted = client.post("/api/v1/data/refresh", json={"mode": "live"})
+    run = client.get(f"/api/v1/runs/{accepted.json()['run_id']}")
+
+    assert accepted.status_code == 202
+    assert calls == ["live_publication.run"]
+    assert run.json()["state"] == "succeeded"
+    assert run.json()["result_id"] == "live-atomic"
+
+
 def test_product_write_requests_default_to_live_mode() -> None:
     assert RefreshRequest().mode is DataMode.LIVE
     assert ScreeningCreateRequest().mode is DataMode.LIVE

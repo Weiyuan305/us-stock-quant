@@ -602,10 +602,14 @@ def test_live_universe_bootstrap_is_explicit_and_runs_once(
         (),
         {
             "news": type("News", (), {"refresh": staticmethod(refresh_news)})(),
-            "live_research": type(
-                "LiveResearch",
+            "live_publication": type(
+                "LivePublication",
                 (),
-                {"run": staticmethod(lambda *, years: calls.append(f"live_research.run:{years}"))},
+                {
+                    "run": staticmethod(
+                        lambda *, years: calls.append(f"live_publication.run:{years}")
+                    )
+                },
             )(),
             "close": staticmethod(lambda: calls.append("container.close")),
         },
@@ -636,7 +640,7 @@ def test_live_universe_bootstrap_is_explicit_and_runs_once(
         assert exit_code == 0
         assert calls == [
             "news.refresh",
-            "live_research.run:2",
+            "live_publication.run:2",
             "news.refresh",
             "container.close",
         ]

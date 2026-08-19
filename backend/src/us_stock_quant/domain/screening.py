@@ -106,7 +106,8 @@ def _driver_labels(scores: dict[str, float | None]) -> tuple[tuple[str, ...], st
 def _score_resolved_strategy(
     frame: pd.DataFrame, resolved_strategy: ResolvedStrategy
 ) -> pd.DataFrame:
-    scored = score_strategy(frame, resolved_strategy)
+    feature_frame = normalize_factor_groups(frame)
+    scored = score_strategy(feature_frame, resolved_strategy)
     if "factor_coverage" not in scored:
         scored["factor_coverage"] = scored["score"].notna().astype(float)
     if resolved_strategy.version_id == "strategy-price-baseline-v2":

@@ -3,12 +3,14 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from sqlalchemy import func, select
 
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.domain.calendar import TradingCalendar
-from us_stock_quant.domain.models import DataState
+from us_stock_quant.domain.models import DataMode, DataState
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
+from us_stock_quant.infrastructure.orm import DataSnapshotORM
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
@@ -201,11 +203,14 @@ def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> N
         historical=FakeHistoricalUniverse(),
     )
 
-    snapshot = coordinator.refresh(years=2)
-    manifest = coordinator.store.active_manifest(snapshot.mode)
+    candidate = coordinator.stage(years=2)
+    snapshot = candidate.snapshot
+    assert coordinator.store.active_manifest(DataMode.LIVE) is None
+    with coordinator.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(DataSnapshotORM)) == 0
+    manifest = coordinator.store.materialize(candidate.staged)
 
     assert snapshot.state is DataState.FRESH
-    assert manifest is not None
     assert manifest["metadata"]["providers"]["fundamentals"] == "sec-edgar"
     assert manifest["metadata"]["crosscheck_status"] == "passed"
     assert manifest["metadata"]["crosscheck_coverage"] == 1.0
@@ -241,10 +246,10 @@ def test_incomplete_close_crosscheck_marks_snapshot_partial_and_records_missing(
         closes=FakeCloses(complete=False),
     )
 
-    snapshot = coordinator.refresh(years=2)
-    manifest = coordinator.store.active_manifest(snapshot.mode)
+    candidate = coordinator.stage(years=2)
+    snapshot = candidate.snapshot
+    manifest = coordinator.store.materialize(candidate.staged)
 
-    assert manifest is not None
     assert snapshot.state is DataState.PARTIAL
     assert manifest["metadata"]["crosscheck_status"] == "partial"
     assert 0 < manifest["metadata"]["crosscheck_coverage"] < 1
@@ -254,9 +259,9 @@ def test_incomplete_close_crosscheck_marks_snapshot_partial_and_records_missing(
 def test_missing_optional_credentials_create_partial_snapshot(tmp_path: Path) -> None:
     coordinator, bars = make_coordinator(tmp_path)
 
-    snapshot = coordinator.refresh(years=2)
-    manifest = coordinator.store.active_manifest(snapshot.mode)
-    assert manifest is not None
+    candidate = coordinator.stage(years=2)
+    snapshot = candidate.snapshot
+    manifest = coordinator.store.materialize(candidate.staged)
     fundamentals = coordinator.store.read_frame(manifest, "fundamentals")
 
     assert snapshot.state is DataState.PARTIAL
@@ -270,8 +275,12 @@ def test_identical_sources_reuse_snapshot_id(tmp_path: Path) -> None:
         tmp_path, fundamentals=FakeFundamentals(), closes=FakeCloses()
     )
 
-    first = coordinator.refresh(years=2)
-    second = coordinator.refresh(years=2)
+    first_candidate = coordinator.stage(years=2)
+    first = first_candidate.snapshot
+    coordinator.store.materialize(first_candidate.staged)
+    second_candidate = coordinator.stage(years=2)
+    second = second_candidate.snapshot
+    coordinator.store.materialize(second_candidate.staged)
 
     assert second.id == first.id
 
@@ -284,10 +293,9 @@ def test_coordinator_snapshots_pinned_historical_membership(tmp_path: Path) -> N
         historical=FakeHistoricalUniverse(),
     )
 
-    snapshot = coordinator.refresh(years=2)
-    manifest = coordinator.store.active_manifest(snapshot.mode)
+    candidate = coordinator.stage(years=2)
+    manifest = coordinator.store.materialize(candidate.staged)
 
-    assert manifest is not None
     history = coordinator.store.read_frame(manifest, "universe_history")
     assert history["ticker"].tolist() == ["AAPL", "MSFT", "AAPL", "NVDA"]
     assert manifest["metadata"]["historical_universe_state"] == "available"
@@ -305,10 +313,10 @@ def test_historical_membership_failure_keeps_screening_snapshot_partial(
         historical=FakeHistoricalUniverse(fail=True),
     )
 
-    snapshot = coordinator.refresh(years=2)
-    manifest = coordinator.store.active_manifest(snapshot.mode)
+    candidate = coordinator.stage(years=2)
+    snapshot = candidate.snapshot
+    manifest = coordinator.store.materialize(candidate.staged)
 
-    assert manifest is not None
     assert snapshot.state is DataState.PARTIAL
     assert "universe_history" not in manifest["files"]
     assert manifest["metadata"]["historical_universe_state"] == "unavailable"

@@ -108,7 +108,7 @@ def seed_e2e_live(runtime: Path, project_root: Path) -> None:
             "crosscheck_missing_symbols": [],
         },
     )
-    manifest = store.promote(staged)
+    manifest = store.materialize(staged)
     snapshot = SnapshotRef(
         snapshot_id,
         DataMode.LIVE,
