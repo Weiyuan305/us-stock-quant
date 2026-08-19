@@ -713,6 +713,113 @@ def test_success_retry_rejects_self_consistent_but_semantically_forged_completio
         service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
 
 
+@pytest.mark.parametrize(
+    "runner_type",
+    (None, FlatRunner, PartialRunner),
+    ids=("completed", "failed", "unavailable"),
+)
+def test_retry_rejects_self_consistent_forged_trial_reservation(
+    promotion_service,
+    runner_type: type[DeterministicRunner] | None,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    if runner_type is not None:
+        service.backtester = runner_type()
+    service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    forged_reservation_checksum = "9" * 64
+    with database.session_factory.begin() as session:
+        session.connection().exec_driver_sql(
+            "DROP TRIGGER trg_strategy_backtest_trials_update_immutable"
+        )
+        session.connection().exec_driver_sql(
+            "DROP TRIGGER trg_strategy_backtest_trial_completions_update_immutable"
+        )
+        trial = session.scalar(select(StrategyBacktestTrialORM))
+        completion = session.scalar(select(StrategyBacktestTrialCompletionORM))
+        assert trial is not None and completion is not None
+        trial.reservation_checksum = forged_reservation_checksum
+        completion.completion_checksum = canonical_checksum(
+            {
+                "authority": "northstar-strategy-backtest-trial-completion-v1",
+                "trial_id": trial.id,
+                "reservation_checksum": forged_reservation_checksum,
+                "status": completion.status,
+                "reason_code": completion.reason_code,
+                "scenario_results_checksum": completion.scenario_results_checksum,
+                "gates_checksum": completion.gates_checksum,
+                "strategy_content_checksum": completion.strategy_content_checksum,
+                "context_checksum": completion.context_checksum,
+                "input_checksum": completion.input_checksum,
+                "evidence_checksum": completion.evidence_checksum,
+                "formal_evidence_checksum": completion.formal_evidence_checksum,
+                "dsr_evidence": completion.dsr_evidence_json,
+            }
+        )
+
+    with pytest.raises(ValueError, match="immutable|reservation"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+
+@pytest.mark.parametrize("reason_code", ("abandoned", "final_authority_changed"))
+def test_retryable_terminal_trial_is_validated_before_new_attempt(
+    promotion_service,
+    reason_code: str,
+) -> None:  # type: ignore[no-untyped-def]
+    service, database, authority = promotion_service
+    original_verify = authority.verify
+    verify_calls = 0
+
+    def fail_once(value: StrategyBacktestInputs) -> None:
+        nonlocal verify_calls
+        verify_calls += 1
+        if verify_calls == 1:
+            if reason_code == "final_authority_changed":
+                raise ValueError("stale strategy backtest authority")
+            raise RuntimeError("post-holdout verification failed")
+        original_verify(value)
+
+    authority.verify = fail_once  # type: ignore[method-assign]
+    with pytest.raises((RuntimeError, ValueError)):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+
+    forged_reservation_checksum = "9" * 64
+    with database.session_factory.begin() as session:
+        session.connection().exec_driver_sql(
+            "DROP TRIGGER trg_strategy_backtest_trials_update_immutable"
+        )
+        session.connection().exec_driver_sql(
+            "DROP TRIGGER trg_strategy_backtest_trial_completions_update_immutable"
+        )
+        trial = session.scalar(select(StrategyBacktestTrialORM))
+        completion = session.scalar(select(StrategyBacktestTrialCompletionORM))
+        assert trial is not None and completion is not None
+        assert completion.reason_code == reason_code
+        trial.reservation_checksum = forged_reservation_checksum
+        completion.completion_checksum = canonical_checksum(
+            {
+                "authority": "northstar-strategy-backtest-trial-completion-v1",
+                "trial_id": trial.id,
+                "reservation_checksum": forged_reservation_checksum,
+                "status": completion.status,
+                "reason_code": completion.reason_code,
+                "scenario_results_checksum": completion.scenario_results_checksum,
+                "gates_checksum": completion.gates_checksum,
+                "strategy_content_checksum": completion.strategy_content_checksum,
+                "context_checksum": completion.context_checksum,
+                "input_checksum": completion.input_checksum,
+                "evidence_checksum": completion.evidence_checksum,
+                "formal_evidence_checksum": completion.formal_evidence_checksum,
+                "dsr_evidence": completion.dsr_evidence_json,
+            }
+        )
+
+    with pytest.raises(ValueError, match="reservation"):
+        service.run(BASELINE_ID, authority.value.context_snapshot_id, protocol="promotion")
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(StrategyBacktestTrialORM)) == 1
+
+
 def test_every_scenario_partition_has_distinct_complete_immutable_artifact(
     promotion_service,
 ) -> None:  # type: ignore[no-untyped-def]

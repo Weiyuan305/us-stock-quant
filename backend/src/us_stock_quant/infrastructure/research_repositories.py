@@ -3220,6 +3220,17 @@ def _strategy_trial_reservation_checksum(trial: StrategyBacktestTrialRecord) -> 
     )
 
 
+def _validated_strategy_trial_from_row(
+    row: StrategyBacktestTrialORM,
+) -> StrategyBacktestTrialRecord:
+    trial = _strategy_trial_from_row(row)
+    if trial.reservation_checksum != _strategy_trial_reservation_checksum(trial):
+        raise StrategyBacktestTrialReservationConflictError(
+            "strategy trial reservation authority changed"
+        )
+    return trial
+
+
 def _strategy_trial_completion_from_row(
     row: StrategyBacktestTrialCompletionORM,
 ) -> StrategyBacktestTrialCompletionRecord:
@@ -3302,12 +3313,13 @@ class BacktestRepository:
             .order_by(StrategyBacktestTrialORM.sequence.desc())
         )
         if existing is not None:
+            stored = _validated_strategy_trial_from_row(existing)
             completion = self.session.get(StrategyBacktestTrialCompletionORM, existing.id)
             if completion is None or completion.reason_code not in {
                 "abandoned",
                 "final_authority_changed",
             }:
-                return _strategy_trial_from_row(existing)
+                return stored
         sequence = int(
             (self.session.scalar(select(func.max(StrategyBacktestTrialORM.sequence))) or 0) + 1
         )
@@ -3353,40 +3365,39 @@ class BacktestRepository:
         )
         self.session.add(row)
         self.session.flush()
-        return _strategy_trial_from_row(row)
+        return _validated_strategy_trial_from_row(row)
 
     def get_strategy_trial(self, trial_id: str) -> StrategyBacktestTrialRecord | None:
         self.token.assert_active()
         row = self.session.scalar(
             select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == trial_id)
         )
-        return None if row is None else _strategy_trial_from_row(row)
+        return None if row is None else _validated_strategy_trial_from_row(row)
 
     def assert_strategy_trial_reservation(
         self,
         expected: StrategyBacktestTrialRecord,
     ) -> StrategyBacktestTrialRecord:
         self.token.assert_active()
-        stored = self.get_strategy_trial(expected.id)
-        if (
-            stored is None
-            or stored != expected
-            or stored.reservation_checksum != _strategy_trial_reservation_checksum(stored)
-        ):
+        row = self.session.scalar(
+            select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == expected.id)
+        )
+        if row is None or _validated_strategy_trial_from_row(row) != expected:
             raise StrategyBacktestTrialReservationConflictError(
                 "strategy trial reservation authority changed"
             )
-        return stored
+        return expected
 
     def complete_strategy_trial(
         self, record: StrategyBacktestTrialCompletionRecord
     ) -> StrategyBacktestTrialCompletionRecord:
         self.token.assert_active()
-        trial = self.session.scalar(
+        trial_row = self.session.scalar(
             select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == record.trial_id)
         )
-        if trial is None:
+        if trial_row is None:
             raise ValueError("strategy trial completion requires a durable reservation")
+        trial = _validated_strategy_trial_from_row(trial_row)
         if record.dsr_evidence.trial_count != trial.sequence:
             raise ValueError("strategy DSR trial count disagrees with durable reservation")
         if (
