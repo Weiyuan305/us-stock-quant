@@ -179,7 +179,10 @@ def test_portfolio_backtest_and_research_endpoints(client: TestClient) -> None:
 
     assert client.get("/api/v1/backtests").json()["items"] == []
     assert client.get("/api/v1/backtests?mode=demo").json()["items"]
-    assert client.get("/api/v1/research/factors").json()["items"] == []
+    factor_versions = client.get("/api/v1/research/factors").json()
+    assert factor_versions["items"]
+    assert set(factor_versions) == {"items", "next_cursor"}
+    assert client.get("/api/v1/research/factors?mode=live").json()["items"] == []
     assert client.get("/api/v1/research/factors?mode=demo").json()["items"]
     assert client.get("/api/v1/research/experiments").json()["items"] == []
     experiments = client.get("/api/v1/research/experiments?mode=demo").json()["items"]

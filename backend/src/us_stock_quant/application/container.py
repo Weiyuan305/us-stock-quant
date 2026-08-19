@@ -47,6 +47,7 @@ from us_stock_quant.application.strategy_backtests import (
     StrategyBacktestService,
 )
 from us_stock_quant.application.strategy_compiler import StrategyCompiler
+from us_stock_quant.application.strategy_promotion import PromotionService
 from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
@@ -107,6 +108,7 @@ class Container:
         backtests: BacktestService,
         portfolio_backtests: PortfolioBacktestApplication,
         strategy_backtests: StrategyBacktestService,
+        promotion: PromotionService,
         research: ResearchService,
         quant_research: QuantResearchService,
         factor_research: FactorResearchService,
@@ -137,6 +139,7 @@ class Container:
         self.backtests = backtests
         self.portfolio_backtests = portfolio_backtests
         self.strategy_backtests = strategy_backtests
+        self.promotion = promotion
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
@@ -445,6 +448,7 @@ class Container:
             backtest_evidence,
         )
         backtests.bind_versioned_runner(strategy_backtests)
+        promotion = PromotionService(database)
         return cls(
             database=database,
             data=data,
@@ -456,6 +460,7 @@ class Container:
             backtests=backtests,
             portfolio_backtests=PortfolioBacktestApplication(backtest_evidence),
             strategy_backtests=strategy_backtests,
+            promotion=promotion,
             research=research,
             quant_research=quant_research,
             factor_research=factor_research,

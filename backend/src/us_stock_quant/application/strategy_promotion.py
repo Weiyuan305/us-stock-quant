@@ -42,8 +42,8 @@ from us_stock_quant.infrastructure.orm import (
 )
 from us_stock_quant.infrastructure.research_repositories import (
     ActiveStrategyRecord,
+    FactorEvaluationRecord,
     FactorVersionDetail,
-    FactorVersionRecord,
     ImmutableRecordConflictError,
     ResearchUnitOfWork,
     StrategyActivationRecord,
@@ -137,6 +137,8 @@ class StrategyPromotionDetail:
     status: str
     events: tuple[StrategyVersionEventRecord, ...]
     backtest_id: str | None
+    scenarios: tuple[ScenarioOutcome, ...]
+    metrics: StrategyPromotionMetrics | None
     gates: tuple[StrategyGate, ...]
     required_warnings: tuple[str, ...]
     activation_eligible: bool
@@ -147,7 +149,7 @@ class StrategyPromotionDetail:
 class PromotionOverview:
     active_strategy: ActiveStrategyRecord
     pending_activation: StrategyActivationRecord | None
-    factors: tuple[FactorVersionRecord, ...]
+    factors: tuple[FactorVersionDetail, ...]
     strategies: tuple[StrategyPromotionDetail, ...]
 
 
@@ -157,6 +159,8 @@ class _CandidateEvidence:
     formal: StrategyVersionDetail
     backtest_id: str
     trial_id: str
+    outcomes: tuple[ScenarioOutcome, ...]
+    metrics: StrategyPromotionMetrics
     gates: tuple[StrategyGate, ...]
     required_warnings: tuple[str, ...]
     candidate_result: Mapping[str, object]
@@ -262,6 +266,36 @@ class PromotionService:
         with ResearchUnitOfWork(self.database) as unit:
             return unit.factors.get_detail(factor_version_id)
 
+    def list_factors(
+        self,
+        limit: int,
+        cursor: str | None,
+    ) -> tuple[tuple[FactorVersionDetail, ...], str | None]:
+        with ResearchUnitOfWork(self.database) as unit:
+            records, next_cursor = unit.factors.list_factor_versions(limit, cursor)
+            details = tuple(unit.factors.get_detail(record.id) for record in records)
+        if any(detail is None for detail in details):
+            raise ValueError("persisted factor version disappeared during listing")
+        return tuple(detail for detail in details if detail is not None), next_cursor
+
+    def list_factor_evaluations(
+        self,
+        factor_version_id: str,
+        limit: int,
+        cursor: str | None,
+    ) -> tuple[tuple[FactorEvaluationRecord, ...], str | None] | None:
+        with ResearchUnitOfWork(self.database) as unit:
+            return unit.factors.list_evaluations(factor_version_id, limit, cursor)
+
+    def list_strategies(
+        self,
+        limit: int,
+        cursor: str | None,
+    ) -> tuple[tuple[StrategyPromotionDetail, ...], str | None]:
+        with ResearchUnitOfWork(self.database) as unit:
+            records, next_cursor = unit.strategies.list_strategy_versions(limit, cursor)
+        return tuple(self.strategy_detail(record.id) for record in records), next_cursor
+
     def strategy_detail(self, strategy_version_id: str) -> StrategyPromotionDetail:
         with ResearchUnitOfWork(self.database) as unit:
             detail = unit.strategies.get_detail(strategy_version_id)
@@ -289,6 +323,8 @@ class PromotionService:
                 status=status,
                 events=events,
                 backtest_id=None if evidence is None else evidence.backtest_id,
+                scenarios=() if evidence is None else evidence.outcomes,
+                metrics=None if evidence is None else evidence.metrics,
                 gates=() if evidence is None else evidence.gates,
                 required_warnings=() if evidence is None else evidence.required_warnings,
                 activation_eligible=eligible,
@@ -301,10 +337,18 @@ class PromotionService:
             if active is None:
                 raise PromotionError("activation_conflict")
             pending = self._pending(unit)
-            factors, _factor_cursor = unit.factors.list_factor_versions(100, None)
+            factor_records, _factor_cursor = unit.factors.list_factor_versions(100, None)
+            factor_details = tuple(unit.factors.get_detail(record.id) for record in factor_records)
             strategies, _strategy_cursor = unit.strategies.list_strategy_versions(100, None)
+        if any(detail is None for detail in factor_details):
+            raise ValueError("persisted factor version disappeared during overview")
         details = tuple(self.strategy_detail(item.id) for item in strategies)
-        return PromotionOverview(active, pending, factors, details)
+        return PromotionOverview(
+            active,
+            pending,
+            tuple(detail for detail in factor_details if detail is not None),
+            details,
+        )
 
     def diff(self, strategy_version_id: str) -> StrategyVersionDiff:
         with ResearchUnitOfWork(self.database) as unit:
@@ -924,6 +968,8 @@ class PromotionService:
             formal=formal,
             backtest_id=backtest_id,
             trial_id=trial.id,
+            outcomes=outcomes,
+            metrics=promotion_metrics,
             gates=gates,
             required_warnings=required_warnings,
             candidate_result=base_holdout.candidate_result_json,

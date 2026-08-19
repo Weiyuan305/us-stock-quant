@@ -81,9 +81,11 @@ def test_versioned_http_route_invokes_bound_production_service(
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
     assert calls == [("strategy-1", "context-1", "promotion")]
-    assert response.json()["checksum"] == "a" * 64
+    run = client.get(f"/api/v1/runs/{response.json()['run_id']}").json()
+    assert run["state"] == "succeeded"
+    assert run["result_id"] == "backtest-1"
     assert (
         client.post(
             "/api/v1/backtests/versioned",

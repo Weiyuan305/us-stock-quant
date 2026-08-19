@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import math
+import re
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -48,10 +50,18 @@ class BacktestCreateRequest(BaseModel):
 
 
 class VersionedBacktestRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
-    strategy_version_id: str = Field(min_length=1, max_length=64)
-    context_snapshot_id: str = Field(min_length=1, max_length=64)
+    strategy_version_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+    )
+    context_snapshot_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+    )
     protocol: Literal["exploration", "promotion"]
 
 
@@ -167,12 +177,687 @@ class AiResearchRunRequest(BaseModel):
 
 
 class RunAccepted(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     run_id: str
-    state: str = "queued"
+    state: Literal["queued"] = "queued"
 
 
 class StrictApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class StrictResearchApiModel(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+        allow_inf_nan=False,
+        from_attributes=True,
+    )
+
+
+ResearchFailureCode = Literal[
+    "insufficient_history",
+    "point_in_time_invalid",
+    "lookahead_detected",
+    "provider_coverage_low",
+    "judge_gate_failed",
+    "backtest_execution_failed",
+    "stale_evidence",
+    "activation_conflict",
+    "live_refresh_failed",
+    "agent_failed",
+]
+ActivationWarningCode = Literal[
+    "short_shadow_history",
+    "optional_provider_coverage",
+    "large_holding_change",
+    "small_regime_sample",
+]
+FactorGateCode = Literal[
+    "minimum_price_market_sessions",
+    "minimum_sec_quarters",
+    "minimum_news_sessions",
+    "minimum_news_clusters",
+    "minimum_median_coverage",
+    "minimum_fold_coverage",
+    "minimum_rank_ic_20d",
+    "minimum_icir",
+    "minimum_direction_hit_rate",
+    "minimum_aligned_horizons",
+    "maximum_reverse_rank_ic",
+    "minimum_quintile_fold_ratio",
+    "minimum_neutralized_rank_ic",
+    "maximum_rank_correlation",
+    "minimum_ablation_sharpe_gain",
+    "minimum_deflated_sharpe_probability",
+    "optional_source_coverage",
+]
+StrategyGateCode = Literal[
+    "positive_holdout_sharpe",
+    "sharpe_improvement",
+    "net_return_improvement",
+    "drawdown_tolerance",
+    "walk_forward_majority",
+    "cost_30bps_ir",
+    "stress_50bps",
+    "delay_resilience",
+    "breakeven_cost",
+    "adv_capacity",
+    "portfolio_validity",
+    "deflated_sharpe",
+]
+_FACTOR_GATE_ORDER = tuple(get_args(FactorGateCode))
+_STRATEGY_GATE_ORDER = tuple(get_args(StrategyGateCode))
+_PROMOTION_SCENARIO_ORDER = (
+    "base_open",
+    "cost_30",
+    "cost_50",
+    "next_vwap",
+    "delay_one_session",
+)
+
+_RESEARCH_CREDENTIAL_TEXT = re.compile(
+    r"(?:\bbearer\s+|(?:api[_ -]?key|access[_ -]?token|password|passwd|secret)\s*[:=])",
+    re.IGNORECASE,
+)
+_EXPRESSION_OPERATORS = frozenset(
+    {
+        "column",
+        "return",
+        "rolling_mean",
+        "rolling_std",
+        "ratio",
+        "difference",
+        "negate",
+        "winsorize",
+        "zscore",
+        "weighted_sum",
+    }
+)
+
+
+def _validate_public_expression(value: object, *, depth: int = 0) -> dict[str, object]:
+    if not isinstance(value, dict) or depth > 16:
+        raise ValueError("factor expression is invalid")
+    operator = value.get("operator")
+    if operator not in _EXPRESSION_OPERATORS:
+        raise ValueError("factor expression operator is invalid")
+    exact = {
+        "column": {"operator", "name"},
+        "return": {"operator", "input", "period"},
+        "rolling_mean": {"operator", "input", "window"},
+        "rolling_std": {"operator", "input", "window"},
+        "ratio": {"operator", "left", "right"},
+        "difference": {"operator", "left", "right"},
+        "negate": {"operator", "input"},
+        "winsorize": {"operator", "input", "lower", "upper"},
+        "zscore": {"operator", "input"},
+        "weighted_sum": {"operator", "terms"},
+    }[operator]
+    if set(value) != exact:
+        raise ValueError("factor expression schema is invalid")
+    if operator == "column":
+        name = value["name"]
+        if type(name) is not str or not name.strip() or len(name) > 120:
+            raise ValueError("factor expression column is invalid")
+    elif operator == "return":
+        _validate_public_expression(value["input"], depth=depth + 1)
+        period = value["period"]
+        if type(period) is not int or not 1 <= period <= 2520:
+            raise ValueError("factor expression period is invalid")
+    elif operator in {"rolling_mean", "rolling_std"}:
+        _validate_public_expression(value["input"], depth=depth + 1)
+        window = value["window"]
+        if type(window) is not int or not 1 <= window <= 2520:
+            raise ValueError("factor expression window is invalid")
+    elif operator in {"ratio", "difference"}:
+        _validate_public_expression(value["left"], depth=depth + 1)
+        _validate_public_expression(value["right"], depth=depth + 1)
+    elif operator in {"negate", "zscore"}:
+        _validate_public_expression(value["input"], depth=depth + 1)
+    elif operator == "winsorize":
+        _validate_public_expression(value["input"], depth=depth + 1)
+        lower = value["lower"]
+        upper = value["upper"]
+        if (
+            type(lower) not in {int, float}
+            or type(upper) not in {int, float}
+            or not math.isfinite(lower)
+            or not math.isfinite(upper)
+            or not 0 <= lower < upper <= 1
+        ):
+            raise ValueError("factor expression winsorize bounds are invalid")
+    else:
+        terms = value["terms"]
+        if not isinstance(terms, list) or not 1 <= len(terms) <= 32:
+            raise ValueError("factor expression terms are invalid")
+        for term in terms:
+            if not isinstance(term, dict) or set(term) != {"weight", "input"}:
+                raise ValueError("factor expression term is invalid")
+            weight = term["weight"]
+            if (
+                type(weight) not in {int, float}
+                or not math.isfinite(weight)
+                or not -1000 <= weight <= 1000
+            ):
+                raise ValueError("factor expression weight is invalid")
+            _validate_public_expression(term["input"], depth=depth + 1)
+    return value
+
+
+class ResearchFailureRead(StrictResearchApiModel):
+    code: ResearchFailureCode
+    retryable: bool
+    message: str = Field(min_length=1, max_length=500)
+
+    @field_validator("message")
+    @classmethod
+    def reject_credential_like_failure(cls, value: str) -> str:
+        if _RESEARCH_CREDENTIAL_TEXT.search(value):
+            raise ValueError("public research failure is unsafe")
+        return value
+
+    @model_validator(mode="after")
+    def require_fixed_public_failure(self) -> ResearchFailureRead:
+        from us_stock_quant.api.errors import RESEARCH_ERROR_MESSAGES
+
+        _status, message, retryable = RESEARCH_ERROR_MESSAGES[self.code]
+        if self.message != message or self.retryable is not retryable:
+            raise ValueError("public research failure must use its fixed safe contract")
+        return self
+
+
+class FactorMetricsRead(StrictResearchApiModel):
+    minimum_price_market_sessions: int | None
+    minimum_sec_quarters: int | None
+    minimum_news_sessions: int | None
+    minimum_news_clusters: int | None
+    minimum_median_coverage: float | None
+    minimum_fold_coverage: float | None
+    minimum_rank_ic_20d: float | None
+    minimum_icir: float | None
+    minimum_direction_hit_rate: float | None
+    minimum_aligned_horizons: int | None
+    maximum_reverse_rank_ic: float | None
+    minimum_quintile_fold_ratio: float | None
+    minimum_neutralized_rank_ic: float | None
+    maximum_rank_correlation: float | None
+    minimum_ablation_sharpe_gain: float | None
+    minimum_deflated_sharpe_probability: float | None
+    optional_source_coverage: float | None
+
+
+class FactorGateRead(StrictResearchApiModel):
+    code: FactorGateCode
+    state: Literal["passed", "failed", "warning", "not_applicable"]
+    actual: float | int | None
+    threshold: float | int | None
+    hard: bool
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def reject_credential_like_reason(cls, value: str) -> str:
+        if _RESEARCH_CREDENTIAL_TEXT.search(value):
+            raise ValueError("public factor gate reason is unsafe")
+        return value
+
+
+class FactorEvaluationRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    factor_version_id: str = Field(min_length=1, max_length=64)
+    context_snapshot_id: str = Field(min_length=1, max_length=64)
+    data_manifest_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    judge_policy_version: Literal["factor-promotion-v1"]
+    metrics: FactorMetricsRead
+    gates: list[FactorGateRead]
+    verdict: Literal["qualified", "limited", "blocked", "failed"]
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: datetime
+
+    @model_validator(mode="after")
+    def require_complete_unique_gate_registry(self) -> FactorEvaluationRead:
+        codes = tuple(gate.code for gate in self.gates)
+        if codes != _FACTOR_GATE_ORDER:
+            raise ValueError("factor evaluation gates must match the fixed registry")
+        return self
+
+
+class FactorVersionSummaryRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
+    family: str = Field(min_length=1, max_length=120)
+    source_dependencies: list[Literal["price_volume", "market", "sec", "news_ai"]] = Field(
+        min_length=1, max_length=4
+    )
+    expected_direction: Literal[-1, 1]
+    primary_horizon: Literal[1, 5, 20, 60]
+    code_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    parent_factor_version_id: str | None = Field(default=None, max_length=64)
+    created_by_run_id: str | None = Field(default=None, max_length=64)
+    created_at: datetime
+    latest_evaluation: FactorEvaluationRead | None
+
+    @field_validator("source_dependencies")
+    @classmethod
+    def require_unique_sources(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("factor source dependencies must be unique")
+        return value
+
+
+class FactorObservationPolicyRead(StrictResearchApiModel):
+    as_of: Literal["session_close"]
+    lag_sessions: Literal[1]
+    missing: None
+
+
+class FactorVersionDetailRead(StrictResearchApiModel):
+    version: FactorVersionSummaryRead
+    expression: dict[str, Any]
+    observation_policy: FactorObservationPolicyRead
+    evaluations: list[FactorEvaluationRead]
+
+    @field_validator("expression")
+    @classmethod
+    def validate_expression(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _validate_public_expression(value)
+        return value
+
+    @model_validator(mode="after")
+    def validate_evaluation_history(self) -> FactorVersionDetailRead:
+        identities = [evaluation.id for evaluation in self.evaluations]
+        if len(identities) != len(set(identities)):
+            raise ValueError("factor evaluation identities must be unique")
+        latest = None if not self.evaluations else self.evaluations[-1]
+        if self.version.latest_evaluation != latest:
+            raise ValueError("factor latest evaluation does not match its history")
+        return self
+
+
+class FactorVersionListResponse(StrictResearchApiModel):
+    items: list[FactorVersionSummaryRead]
+    next_cursor: str | None = Field(default=None, max_length=512, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("items")
+    @classmethod
+    def require_unique_factors(
+        cls, value: list[FactorVersionSummaryRead]
+    ) -> list[FactorVersionSummaryRead]:
+        if len(value) != len({item.id for item in value}):
+            raise ValueError("factor version identities must be unique")
+        return value
+
+
+class LegacyFactorMetricsRead(StrictResearchApiModel):
+    ic: dict[str, float | None]
+    rank_ic: dict[str, float | None]
+    icir: dict[str, float | None]
+    quintile_returns: dict[str, dict[str, float]]
+    spread: dict[str, float | None]
+    coverage: float
+    turnover: float | None
+    stability: float | None
+
+
+class LegacyFactorStudyRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    snapshot_id: str = Field(min_length=1, max_length=64)
+    mode: Literal["demo", "live"]
+    factor: str = Field(min_length=1, max_length=80)
+    metrics: LegacyFactorMetricsRead
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: datetime
+
+
+class LegacyFactorStudyListResponse(StrictResearchApiModel):
+    items: list[LegacyFactorStudyRead]
+
+
+class FactorEvaluationListResponse(StrictResearchApiModel):
+    items: list[FactorEvaluationRead]
+    next_cursor: str | None = Field(default=None, max_length=512, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("items")
+    @classmethod
+    def require_unique_evaluations(
+        cls, value: list[FactorEvaluationRead]
+    ) -> list[FactorEvaluationRead]:
+        if len(value) != len({item.id for item in value}):
+            raise ValueError("factor evaluation identities must be unique")
+        return value
+
+
+class StrategyGateRead(StrictResearchApiModel):
+    code: StrategyGateCode
+    state: Literal["passed", "failed"]
+    actual: float | int | None
+    threshold: float | int
+    reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def reject_credential_like_reason(cls, value: str) -> str:
+        if _RESEARCH_CREDENTIAL_TEXT.search(value):
+            raise ValueError("public strategy gate reason is unsafe")
+        return value
+
+
+class StrategyPromotionMetricsRead(StrictResearchApiModel):
+    holdout_sharpe: float | None
+    holdout_sharpe_gain: float | None
+    holdout_net_return_gain: float | None
+    drawdown_degradation: float | None
+    better_fold_ratio: float | None
+    cost_30bps_ir: float | None
+    stress_holdout_return: float | None
+    delayed_excess_return: float | None
+    breakeven_cost_multiple: float | None
+    maximum_adv_participation: float | None
+    portfolio_valid: Literal[0, 1] | None
+    deflated_sharpe_probability: float | None
+
+
+class BacktestScenarioRead(StrictResearchApiModel):
+    code: Literal["base_open", "cost_30", "cost_50", "next_vwap", "delay_one_session"]
+    status: Literal["completed", "unavailable"]
+    reason_code: str | None = Field(default=None, min_length=1, max_length=80)
+    full_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    fold_checksums: list[str] = Field(min_length=5, max_length=5)
+    holdout_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    formal_full_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    formal_fold_checksums: list[str] = Field(min_length=5, max_length=5)
+    formal_holdout_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @field_validator("fold_checksums", "formal_fold_checksums")
+    @classmethod
+    def validate_checksums(cls, value: list[str]) -> list[str]:
+        if any(re.fullmatch(r"[0-9a-f]{64}", item) is None for item in value):
+            raise ValueError("scenario fold checksum is invalid")
+        return value
+
+    @model_validator(mode="after")
+    def validate_status_reason(self) -> BacktestScenarioRead:
+        if (self.status == "completed") != (self.reason_code is None):
+            raise ValueError("scenario status and reason do not agree")
+        return self
+
+
+class StrategyVersionSummaryRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    parent_version_id: str | None = Field(default=None, max_length=64)
+    target_size: int = Field(ge=5, le=40)
+    rebalance_rule: Literal["weekly", "biweekly", "monthly"]
+    hard_risk_policy_id: Literal["northstar-hard-risk-v1"]
+    created_by_run_id: str | None = Field(default=None, max_length=64)
+    content_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: datetime
+    status: Literal[
+        "formal",
+        "pending",
+        "candidate",
+        "validating",
+        "rejected",
+        "shadow",
+        "paper_ready",
+        "retired",
+        "rollback_pending",
+    ]
+    backtest_id: str | None = Field(default=None, max_length=64)
+    gates: list[StrategyGateRead]
+    required_warnings: list[ActivationWarningCode]
+    activation_eligible: bool
+    failure: ResearchFailureRead | None
+
+    @model_validator(mode="after")
+    def validate_fixed_promotion_evidence(self) -> StrategyVersionSummaryRead:
+        codes = tuple(gate.code for gate in self.gates)
+        if codes and codes != _STRATEGY_GATE_ORDER:
+            raise ValueError("strategy gates must match the fixed registry")
+        if len(self.required_warnings) != len(set(self.required_warnings)):
+            raise ValueError("strategy warnings must be unique")
+        if self.activation_eligible and (
+            not self.gates or any(gate.state != "passed" for gate in self.gates)
+        ):
+            raise ValueError("activation eligibility requires every fixed gate")
+        return self
+
+
+class StrategyFactorTransformRead(StrictResearchApiModel):
+    operator: Literal["identity"]
+
+
+class StrategyFactorMissingPolicyRead(StrictResearchApiModel):
+    missing: None
+
+
+class StrategyFactorRead(StrictResearchApiModel):
+    factor_version_id: str = Field(min_length=1, max_length=64)
+    weight: float = Field(gt=0)
+    direction: Literal[-1, 1]
+    transform: StrategyFactorTransformRead
+    missing_policy: StrategyFactorMissingPolicyRead
+
+
+class StrategyEventRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    strategy_version_id: str = Field(min_length=1, max_length=64)
+    event_type: Literal[
+        "created",
+        "validation_started",
+        "validation_failed",
+        "shadow_started",
+        "paper_ready",
+        "activation_requested",
+        "activated",
+        "superseded",
+        "rejected",
+        "rollback_requested",
+        "reactivated",
+    ]
+    actor_type: Literal["system", "agent", "user"]
+    actor_id: str | None = Field(default=None, max_length=128)
+    created_at: datetime
+
+
+class StrategyVersionDetailRead(StrictResearchApiModel):
+    version: StrategyVersionSummaryRead
+    factors: list[StrategyFactorRead]
+    events: list[StrategyEventRead]
+    scenarios: list[BacktestScenarioRead]
+    metrics: StrategyPromotionMetricsRead | None
+
+    @model_validator(mode="after")
+    def validate_fixed_scenario_evidence(self) -> StrategyVersionDetailRead:
+        codes = tuple(scenario.code for scenario in self.scenarios)
+        if codes and codes != _PROMOTION_SCENARIO_ORDER:
+            raise ValueError("strategy scenarios must match the fixed protocol")
+        has_evidence = self.version.backtest_id is not None
+        if (
+            bool(self.scenarios) is not has_evidence
+            or (self.metrics is not None) is not has_evidence
+            or bool(self.version.gates) is not has_evidence
+        ):
+            raise ValueError("strategy backtest evidence is incomplete")
+        factor_ids = [factor.factor_version_id for factor in self.factors]
+        if not factor_ids or len(factor_ids) != len(set(factor_ids)):
+            raise ValueError("strategy factors must be nonempty and unique")
+        if not math.isclose(sum(factor.weight for factor in self.factors), 1.0, abs_tol=1e-12):
+            raise ValueError("strategy factor weights must sum to one")
+        event_ids = [event.id for event in self.events]
+        if len(event_ids) != len(set(event_ids)) or any(
+            event.strategy_version_id != self.version.id for event in self.events
+        ):
+            raise ValueError("strategy events must be unique and version-bound")
+        return self
+
+
+class StrategyVersionListResponse(StrictResearchApiModel):
+    items: list[StrategyVersionSummaryRead]
+    next_cursor: str | None = Field(default=None, max_length=512, pattern=r"^[A-Za-z0-9_-]+$")
+
+    @field_validator("items")
+    @classmethod
+    def require_unique_strategies(
+        cls, value: list[StrategyVersionSummaryRead]
+    ) -> list[StrategyVersionSummaryRead]:
+        if len(value) != len({item.id for item in value}):
+            raise ValueError("strategy version identities must be unique")
+        return value
+
+
+class ValueDiffIntRead(StrictResearchApiModel):
+    formal: int
+    candidate: int
+
+
+class ValueDiffStringRead(StrictResearchApiModel):
+    formal: str
+    candidate: str
+
+
+class ValueDiffFloatRead(StrictResearchApiModel):
+    formal: float
+    candidate: float
+
+
+class FactorChangeRead(StrictResearchApiModel):
+    factor_version_id: str = Field(min_length=1, max_length=64)
+    formal_weight: float | None
+    candidate_weight: float | None
+    formal_direction: Literal[-1, 1] | None
+    candidate_direction: Literal[-1, 1] | None
+
+
+class HoldingWeightRead(StrictResearchApiModel):
+    ticker: str = Field(pattern=r"^[A-Z0-9][A-Z0-9.-]{0,15}$")
+    weight: float = Field(ge=0, le=1)
+
+
+class HoldingDiffRead(StrictResearchApiModel):
+    formal: list[HoldingWeightRead]
+    candidate: list[HoldingWeightRead]
+
+
+class StrategyVersionDiffRead(StrictResearchApiModel):
+    formal_strategy_version_id: str = Field(min_length=1, max_length=64)
+    candidate_strategy_version_id: str = Field(min_length=1, max_length=64)
+    factor_changes: list[FactorChangeRead]
+    target_size: ValueDiffIntRead
+    rebalance_rule: ValueDiffStringRead
+    holdings: HoldingDiffRead
+    cash: ValueDiffFloatRead
+    turnover: ValueDiffFloatRead
+    evidence_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ActiveStrategyRead(StrictResearchApiModel):
+    mode: Literal["live"]
+    strategy_version_id: str = Field(min_length=1, max_length=64)
+    activation_event_id: str = Field(min_length=1, max_length=64)
+    lock_version: int = Field(ge=0)
+    updated_at: datetime
+
+
+class StrategyActivationRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    mode: Literal["live"]
+    strategy_version_id: str = Field(min_length=1, max_length=64)
+    replaced_strategy_version_id: str | None = Field(default=None, max_length=64)
+    request_event_id: str | None = Field(default=None, max_length=64)
+    approved_by: str = Field(min_length=1, max_length=128)
+    approved_at: datetime
+    evidence_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    effective_snapshot_id: str | None = Field(default=None, max_length=64)
+    effective_signal_batch_id: str | None = Field(default=None, max_length=64)
+    rollback_of_activation_id: str | None = Field(default=None, max_length=64)
+    state: Literal["pending", "activated", "failed", "cancelled", "superseded"]
+    warnings: list[ActivationWarningCode]
+    note: str = Field(min_length=1, max_length=1000)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+    safe_error: ResearchFailureRead | None
+    created_at: datetime
+    activated_at: datetime | None
+
+    @field_validator("approved_by", "note")
+    @classmethod
+    def reject_credential_like_activation_text(cls, value: str) -> str:
+        if _RESEARCH_CREDENTIAL_TEXT.search(value):
+            raise ValueError("public activation text is unsafe")
+        return value
+
+    @field_validator("warnings")
+    @classmethod
+    def require_unique_warnings(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("activation warnings must be unique")
+        return value
+
+    @model_validator(mode="after")
+    def validate_state_outcome(self) -> StrategyActivationRead:
+        if self.state == "pending" and (
+            self.activated_at is not None or self.safe_error is not None
+        ):
+            raise ValueError("pending activation outcome is invalid")
+        if self.state == "activated" and (self.activated_at is None or self.safe_error is not None):
+            raise ValueError("activated activation outcome is invalid")
+        if self.state == "failed" and (self.activated_at is not None or self.safe_error is None):
+            raise ValueError("failed activation outcome is invalid")
+        if self.state in {"cancelled", "superseded"} and (
+            self.activated_at is not None or self.safe_error is not None
+        ):
+            raise ValueError("terminal activation outcome is invalid")
+        return self
+
+
+class ResearchOverviewResponse(StrictResearchApiModel):
+    active_strategy: ActiveStrategyRead
+    pending_activation: StrategyActivationRead | None
+    factors: list[FactorVersionSummaryRead]
+    strategies: list[StrategyVersionSummaryRead]
+
+    @model_validator(mode="after")
+    def require_unique_overview_versions(self) -> ResearchOverviewResponse:
+        if len(self.factors) != len({item.id for item in self.factors}):
+            raise ValueError("overview factor identities must be unique")
+        if len(self.strategies) != len({item.id for item in self.strategies}):
+            raise ValueError("overview strategy identities must be unique")
+        return self
+
+
+class StrategyActivationRequest(StrictResearchApiModel):
+    warnings: list[ActivationWarningCode] = Field(default_factory=list, max_length=4)
+    note: str = Field(min_length=1, max_length=1000)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+
+    @field_validator("warnings")
+    @classmethod
+    def require_unique_warnings(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)):
+            raise ValueError("activation warnings must be unique")
+        return value
+
+    @field_validator("note")
+    @classmethod
+    def normalize_activation_note(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or _RESEARCH_CREDENTIAL_TEXT.search(normalized):
+            raise ValueError("activation note is invalid")
+        return normalized
+
+
+class StrategyRollbackRequest(StrictResearchApiModel):
+    note: str = Field(min_length=1, max_length=1000)
+    idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
+
+    @field_validator("note")
+    @classmethod
+    def normalize_rollback_note(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized or _RESEARCH_CREDENTIAL_TEXT.search(normalized):
+            raise ValueError("rollback note is invalid")
+        return normalized
 
 
 class ErrorBody(BaseModel):

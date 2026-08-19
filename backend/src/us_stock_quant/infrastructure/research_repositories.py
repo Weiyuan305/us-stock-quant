@@ -101,7 +101,7 @@ _BUILTIN_STRATEGY_FACTORS = (
 _CURSOR_VERSION = 1
 _MAX_PAGE_SIZE = 100
 _MAX_CURSOR_LENGTH = 512
-_CURSOR_KINDS = frozenset({"factor", "strategy"})
+_CURSOR_KINDS = frozenset({"evaluation", "factor", "strategy"})
 _PROMOTION_SCENARIOS = MappingProxyType(
     {
         "base_open": ("next_open", 15.0, 0),
@@ -2987,6 +2987,60 @@ class FactorRepository:
             else None
         )
         return records, next_cursor
+
+    def list_evaluations(
+        self,
+        factor_version_id: str,
+        limit: int,
+        cursor: str | None,
+    ) -> tuple[tuple[FactorEvaluationRecord, ...], str | None] | None:
+        self.token.assert_active()
+        factor_row = self.session.get(FactorVersionORM, factor_version_id)
+        if factor_row is None:
+            return None
+        page_size = _limit(limit)
+        boundary = _decode_cursor(cursor, "evaluation")
+        if boundary is not None:
+            created_at, record_id = boundary
+            cursor_row = self.session.get(FactorEvaluationORM, record_id)
+            if (
+                cursor_row is None
+                or cursor_row.factor_version_id != factor_version_id
+                or cursor_row.created_at != created_at
+            ):
+                raise ValueError("cursor is malformed")
+        statement = select(FactorEvaluationORM).where(
+            FactorEvaluationORM.factor_version_id == factor_version_id
+        )
+        if boundary is not None:
+            created_at, record_id = boundary
+            statement = statement.where(
+                or_(
+                    FactorEvaluationORM.created_at < created_at,
+                    (FactorEvaluationORM.created_at == created_at)
+                    & (FactorEvaluationORM.id < record_id),
+                )
+            )
+        rows = self.session.scalars(
+            statement.order_by(
+                FactorEvaluationORM.created_at.desc(), FactorEvaluationORM.id.desc()
+            ).limit(page_size + 1)
+        ).all()
+        recipe = _factor_version_from_row(factor_row).to_domain().recipe
+        selected = rows[:page_size]
+        evaluations = tuple(_evaluation_from_row(row, recipe) for row in selected)
+        for evaluation in evaluations:
+            attempt = self.session.get(FactorJudgeAttemptORM, evaluation.id)
+            completion = self.session.get(FactorJudgeAttemptCompletionORM, evaluation.id)
+            if attempt is None or completion is None:
+                raise ValueError("persisted Judge evaluation lacks durable authority")
+            self._validate_completion_row(self.session, attempt, completion)
+        next_cursor = (
+            _encode_cursor("evaluation", evaluations[-1].created_at, evaluations[-1].id)
+            if len(rows) > page_size and evaluations
+            else None
+        )
+        return evaluations, next_cursor
 
 
 class StrategyRepository:

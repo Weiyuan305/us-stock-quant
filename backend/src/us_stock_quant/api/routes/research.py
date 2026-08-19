@@ -1,10 +1,15 @@
-from fastapi import APIRouter, Depends
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Query, Request
 
 from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
+from us_stock_quant.api.routes.research_promotion import factor_version_list
 from us_stock_quant.api.schemas import (
     ExperimentCreateRequest,
     FactorStudyCreateRequest,
+    FactorVersionListResponse,
+    LegacyFactorStudyListResponse,
     ResearchNoteCreateRequest,
     RunAccepted,
     SignalBatchesResponse,
@@ -21,7 +26,7 @@ router = APIRouter(prefix="/api/v1/research", tags=["research"])
 def strategy_evidence(
     mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
-) -> dict[str, object]:
+) -> dict[str, object] | FactorVersionListResponse:
     try:
         return container.research.strategy_evidence(mode)
     except KeyError:
@@ -32,12 +37,21 @@ def strategy_evidence(
         ) from None
 
 
-@router.get("/factors")
+@router.get(
+    "/factors",
+    response_model=FactorVersionListResponse | LegacyFactorStudyListResponse,
+)
 def factors(
-    mode: DataMode = DataMode.LIVE,
+    request: Request,
+    mode: DataMode | None = None,
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    cursor: Annotated[str | None, Query(min_length=1, max_length=512)] = None,
     container: Container = Depends(get_container),
-) -> dict[str, object]:
-    return {"items": container.research.factor_studies(mode)}
+) -> FactorVersionListResponse | LegacyFactorStudyListResponse:
+    if "mode" in request.query_params:
+        assert mode is not None
+        return LegacyFactorStudyListResponse(items=container.research.factor_studies(mode))
+    return factor_version_list(container, limit=limit, cursor=cursor)
 
 
 @router.post("/factors", status_code=202, response_model=RunAccepted)
