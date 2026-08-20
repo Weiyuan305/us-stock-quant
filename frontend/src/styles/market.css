@@ -4,6 +4,11 @@
 .session-stamp { align-self: flex-end; min-width: 210px; padding: 20px 0 4px 24px; border-left: 1px solid var(--color-line); }
 .session-stamp span, .session-stamp small { display: block; color: var(--color-secondary); font-size: 12px; }
 .session-stamp strong { display: block; margin: 5px 0; font-size: 22px; font-weight: 600; letter-spacing: -0.03em; }
+.today-capital-boundary { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-top: 18px; padding: 18px 22px; border: 1px solid var(--color-line); border-left: 3px solid var(--color-warning); border-radius: var(--radius-medium); background: var(--color-surface); }
+.today-capital-boundary.is-ready { border-left-color: var(--color-positive); }
+.today-capital-boundary strong { font-size: 14px; }
+.today-capital-boundary p { margin: 5px 0 0; color: var(--color-secondary); font-size: 12px; line-height: 1.55; }
+.today-capital-boundary .text-link { flex: 0 0 auto; }
 
 .priority-section { margin-top: 72px; }
 .section-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 32px; margin-bottom: 22px; }
@@ -260,6 +265,7 @@
   .monitor-heading-meta { justify-items: start; }
   .realtime-setup-card { align-items: flex-start; flex-direction: column; }
   .today-empty-action { align-items: flex-start; flex-direction: column; }
+  .today-capital-boundary { align-items: flex-start; flex-direction: column; gap: 8px; }
   .rebalance-list { grid-template-columns: 1fr; }
   .rebalance-summary > div { min-height: 96px; padding: 18px; }
   .rebalance-summary strong { font-size: 20px; }

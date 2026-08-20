@@ -11,6 +11,7 @@ import type {
   ResearchOverview as ResearchOverviewData,
   StrategyVersionSummary,
 } from "../../api/contracts";
+import { CapitalReferencePanel } from "./CapitalReferencePanel";
 
 const DEFAULT_QUESTION = "验证价格、质量与文本因子组合的样本外稳定性，并保持固定风险上限。";
 const GATE_GROUPS = [
@@ -224,6 +225,15 @@ export function ResearchOverview() {
     ...(candidate?.gates ?? []),
     ...(overview?.factors.flatMap((item) => item.latest_evaluation?.gates ?? []) ?? []),
   ];
+  const capitalRun = runs.find(
+    (run) => run.state === "succeeded" && run.formal_strategy_version_id && run.context,
+  );
+  const capitalAuthority = capitalRun?.formal_strategy_version_id && capitalRun.context
+    ? {
+        strategy_version_id: capitalRun.formal_strategy_version_id,
+        context_snapshot_id: capitalRun.context.id,
+      }
+    : null;
 
   return (
     <section className="research-domain" aria-labelledby="research-overview-title">
@@ -253,8 +263,12 @@ export function ResearchOverview() {
               <StrategyCard value={candidate} formal={false} />
             </div>
           </section>
+          <section aria-labelledby="overview-capital-title">
+            <div className="research-section-title"><span>2</span><h3 id="overview-capital-title">资本参考资格</h3></div>
+            <CapitalReferencePanel authority={capitalAuthority} />
+          </section>
           <section aria-labelledby="overview-agent-title">
-            <div className="research-section-title"><span>2</span><h3 id="overview-agent-title">Agent Run</h3></div>
+            <div className="research-section-title"><span>3</span><h3 id="overview-agent-title">Agent Run</h3></div>
             {createdRun ? <p className="research-success-note">已创建 {createdRun}，正在进入持久化运行队列。</p> : null}
             <div className="research-run-strip">
               {runs.slice(0, 3).map((run) => (
@@ -267,7 +281,7 @@ export function ResearchOverview() {
             </div>
           </section>
           <section aria-labelledby="overview-gates-title">
-            <div className="research-section-title"><span>3</span><h3 id="overview-gates-title">八组晋级门槛</h3></div>
+            <div className="research-section-title"><span>4</span><h3 id="overview-gates-title">八组晋级门槛</h3></div>
             <div className="research-gate-groups">
               {GATE_GROUPS.map((label, index) => {
                 const slice = gateStates.filter((_, gateIndex) => gateIndex % 8 === index);
@@ -283,7 +297,7 @@ export function ResearchOverview() {
             </div>
           </section>
           <section aria-labelledby="overview-experiments-title">
-            <div className="research-section-title"><span>4</span><h3 id="overview-experiments-title">最近实验</h3></div>
+            <div className="research-section-title"><span>5</span><h3 id="overview-experiments-title">最近实验</h3></div>
             <ol className="research-experiment-list">
               {runs.slice(0, 5).map((run) => (
                 <li key={run.id}><code>{run.id}</code><span>{run.current_node}</span><time>{formatTime(run.created_at)}</time></li>
@@ -291,7 +305,7 @@ export function ResearchOverview() {
             </ol>
           </section>
           <section aria-labelledby="overview-activation-title">
-            <div className="research-section-title"><span>5</span><h3 id="overview-activation-title">启用与回滚</h3></div>
+            <div className="research-section-title"><span>6</span><h3 id="overview-activation-title">启用与回滚</h3></div>
             <div className="research-activation-state">
               <div><span>Active pointer</span><strong>{overview.active_strategy.strategy_version_id}</strong></div>
               <div><span>Lock version</span><strong>{overview.active_strategy.lock_version}</strong></div>

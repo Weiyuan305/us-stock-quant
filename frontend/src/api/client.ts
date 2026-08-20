@@ -10,11 +10,22 @@ import type {
   ActivationWarning,
   BacktestScenario,
   BacktestSummary,
+  CapitalAuthorityInput,
+  CapitalGateCode,
+  CapitalReadiness,
+  CapitalReadinessGate,
+  CapitalReadinessMetrics,
+  CapitalReadinessState,
+  CapitalWarning,
   DataMode,
+  DataLicenseAttestation,
+  DataLicenseAttestationInput,
   DataStatus,
   EquityPoint,
   ErrorBody,
   Experiment,
+  ExecutionObservation,
+  ExecutionObservationInput,
   FactorEvaluation,
   FactorEvaluationPage,
   FactorGate,
@@ -33,6 +44,9 @@ import type {
   PortfolioInput,
   PortfolioImportResult,
   PriceBar,
+  QlibValidationSummary,
+  QlibValidationStatus,
+  QlibReason,
   QuantResearchAccepted,
   QuantResearchCreateInput,
   QuantResearchHistoryPage,
@@ -2764,6 +2778,458 @@ function exactRequestObject(
   return value as Record<string, unknown>;
 }
 
+const CAPITAL_READINESS_STATES = new Set<CapitalReadinessState>([
+  "blocked",
+  "historically_qualified",
+  "shadow_observing",
+  "capital_reference_ready",
+]);
+const CAPITAL_GATE_CODES = new Set<CapitalGateCode>([
+  "live_only",
+  "historical_promotion",
+  "authoritative_data",
+  "qlib_baselines",
+  "qlib_incremental_rank_ic",
+  "qlib_seed_stability",
+  "deflated_sharpe",
+  "backtest_overfitting",
+  "execution_calibration",
+  "stress_tests",
+  "shadow_observations",
+  "shadow_duration",
+  "shadow_tracking_error",
+  "unresolved_warnings",
+]);
+const CAPITAL_WARNINGS = new Set<CapitalWarning>([
+  "missing_delisted_prices",
+  "missing_corporate_actions",
+  "missing_authoritative_vwap",
+  "insufficient_shadow_history",
+  "execution_model_uncalibrated",
+  "provider_license_unverified",
+]);
+const QLIB_STATUSES = new Set<QlibValidationSummary["status"]>([
+  "completed",
+  "unavailable",
+  "failed",
+]);
+const QLIB_REASON_CODES = new Set<QlibReason>([
+  "qlib_not_installed",
+  "qlib_worker_failed",
+  "qlib_worker_timeout",
+  "qlib_result_invalid",
+  "authoritative_vwap_unavailable",
+  "corporate_action_evidence_unavailable",
+  "insufficient_qlib_history",
+]);
+const CHECKSUM_64 = /^[0-9a-f]{64}$/;
+
+function decodeCapitalGateValue(
+  value: unknown,
+  label: string,
+): CapitalReadinessGate["actual"] {
+  if (value === null || typeof value === "boolean") return value;
+  if (typeof value === "number") return requiredNumber(value, label);
+  if (typeof value === "string") return requiredBoundedString(value, label, 200);
+  if (Array.isArray(value)) {
+    if (value.length > 20) {
+      throw new ApiError(500, "invalid_response", `${label} contains too many values.`);
+    }
+    return value.map((item, index) =>
+      requiredBoundedString(item, `${label}[${index}]`, 100),
+    );
+  }
+  throw new ApiError(500, "invalid_response", `${label} has an invalid value.`);
+}
+
+function decodeCapitalGate(value: unknown, index: number): CapitalReadinessGate {
+  const label = `capital readiness.gates[${index}]`;
+  requiredExactObject(value, label, new Set(["code", "passed", "actual", "required"]));
+  return {
+    code: requiredEnum(value.code, `${label}.code`, CAPITAL_GATE_CODES),
+    passed: requiredBoolean(value.passed, `${label}.passed`),
+    actual: decodeCapitalGateValue(value.actual, `${label}.actual`),
+    required: decodeCapitalGateValue(value.required, `${label}.required`),
+  };
+}
+
+function decodeCapitalMetrics(value: unknown): CapitalReadinessMetrics {
+  requiredExactObject(
+    value,
+    "capital readiness.metrics",
+    new Set([
+      "qlib_status",
+      "qlib_reason",
+      "qlib_incremental_rank_ic",
+      "qlib_seed_runs",
+      "dsr_probability",
+      "pbo_probability",
+      "execution_status",
+      "execution_observations",
+      "execution_rmse",
+      "regime_status",
+      "shadow_observations",
+      "shadow_sessions",
+      "shadow_tracking_error",
+      "warnings",
+      "required_license_providers",
+      "missing_license_providers",
+    ]),
+  );
+  const qlibStatus = requiredEnum(
+    value.qlib_status,
+    "capital readiness.metrics.qlib_status",
+    new Set(["not_run", "completed", "unavailable", "failed"] as const),
+  );
+  const rawQlibReason = nullableString(
+    value.qlib_reason,
+    "capital readiness.metrics.qlib_reason",
+  );
+  const qlibReason = rawQlibReason === null
+    ? null
+    : requiredEnum(rawQlibReason, "capital readiness.metrics.qlib_reason", QLIB_REASON_CODES);
+  if (
+    (qlibStatus === "completed" || qlibStatus === "not_run") !== (qlibReason === null)
+  ) {
+    throw new ApiError(500, "invalid_response", "capital readiness Qlib status is invalid.");
+  }
+  const warnings = requiredArray(value.warnings, "capital readiness.metrics.warnings").map(
+    (item, index) => requiredEnum(
+      item,
+      `capital readiness.metrics.warnings[${index}]`,
+      CAPITAL_WARNINGS,
+    ),
+  );
+  requireUnique(warnings, "capital readiness.metrics.warnings");
+  if (warnings.length > CAPITAL_WARNINGS.size) {
+    throw new ApiError(500, "invalid_response", "capital readiness warnings are invalid.");
+  }
+  const requiredLicenseProviders = requiredArray(
+    value.required_license_providers,
+    "capital readiness.metrics.required_license_providers",
+  ).map((item, index) => requiredBoundedString(
+    item,
+    `capital readiness.metrics.required_license_providers[${index}]`,
+    128,
+  ));
+  const missingLicenseProviders = requiredArray(
+    value.missing_license_providers,
+    "capital readiness.metrics.missing_license_providers",
+  ).map((item, index) => requiredBoundedString(
+    item,
+    `capital readiness.metrics.missing_license_providers[${index}]`,
+    128,
+  ));
+  requireUnique(requiredLicenseProviders, "capital readiness.metrics.required_license_providers");
+  requireUnique(missingLicenseProviders, "capital readiness.metrics.missing_license_providers");
+  if (
+    requiredLicenseProviders.length > 32
+    || missingLicenseProviders.length > 32
+    || requiredLicenseProviders.some((value, index) =>
+      value !== [...requiredLicenseProviders].sort()[index])
+    || missingLicenseProviders.some((value, index) =>
+      value !== [...missingLicenseProviders].sort()[index])
+    || missingLicenseProviders.some((value) => !requiredLicenseProviders.includes(value))
+    || (missingLicenseProviders.length > 0)
+      !== warnings.includes("provider_license_unverified")
+  ) {
+    throw new ApiError(500, "invalid_response", "capital license providers are invalid.");
+  }
+  const qlibSeedRuns = requiredInteger(
+    value.qlib_seed_runs,
+    "capital readiness.metrics.qlib_seed_runs",
+  );
+  const executionObservations = requiredInteger(
+    value.execution_observations,
+    "capital readiness.metrics.execution_observations",
+  );
+  const shadowObservations = requiredInteger(
+    value.shadow_observations,
+    "capital readiness.metrics.shadow_observations",
+  );
+  const shadowSessions = requiredInteger(
+    value.shadow_sessions,
+    "capital readiness.metrics.shadow_sessions",
+  );
+  if (
+    qlibSeedRuns < 0 || qlibSeedRuns > 20
+    || executionObservations < 0 || executionObservations > 1_000_000
+    || shadowObservations < 0 || shadowObservations > 1_000_000
+    || shadowSessions < 0 || shadowSessions > 100_000
+  ) {
+    throw new ApiError(500, "invalid_response", "capital readiness counts are invalid.");
+  }
+  return {
+    qlib_status: qlibStatus,
+    qlib_reason: qlibReason,
+    qlib_incremental_rank_ic: nullableNumber(
+      value.qlib_incremental_rank_ic,
+      "capital readiness.metrics.qlib_incremental_rank_ic",
+    ),
+    qlib_seed_runs: qlibSeedRuns,
+    dsr_probability: nullableNumber(value.dsr_probability, "capital readiness.metrics.dsr_probability"),
+    pbo_probability: nullableNumber(value.pbo_probability, "capital readiness.metrics.pbo_probability"),
+    execution_status: requiredEnum(
+      value.execution_status,
+      "capital readiness.metrics.execution_status",
+      new Set(["completed", "unavailable"] as const),
+    ),
+    execution_observations: executionObservations,
+    execution_rmse: nullableNumber(value.execution_rmse, "capital readiness.metrics.execution_rmse"),
+    regime_status: requiredEnum(
+      value.regime_status,
+      "capital readiness.metrics.regime_status",
+      new Set(["completed", "unavailable"] as const),
+    ),
+    shadow_observations: shadowObservations,
+    shadow_sessions: shadowSessions,
+    shadow_tracking_error: nullableNumber(
+      value.shadow_tracking_error,
+      "capital readiness.metrics.shadow_tracking_error",
+    ),
+    warnings,
+    required_license_providers: requiredLicenseProviders,
+    missing_license_providers: missingLicenseProviders,
+  };
+}
+
+function decodeDataLicenseAttestation(value: unknown): DataLicenseAttestation {
+  requiredExactObject(value, "data license attestation", new Set([
+    "id",
+    "provider",
+    "usage_scope",
+    "terms_url",
+    "document_checksum",
+    "private_research_permitted",
+    "source",
+    "checksum",
+    "expires_at",
+    "created_at",
+  ]));
+  const checksum = requiredString(value.checksum, "data license attestation.checksum");
+  const documentChecksum = requiredString(
+    value.document_checksum,
+    "data license attestation.document_checksum",
+  );
+  if (!CHECKSUM_64.test(checksum) || !CHECKSUM_64.test(documentChecksum)) {
+    throw new ApiError(500, "invalid_response", "data license checksum is invalid.");
+  }
+  const permitted = requiredBoolean(
+    value.private_research_permitted,
+    "data license attestation.private_research_permitted",
+  );
+  if (!permitted) {
+    throw new ApiError(500, "invalid_response", "data license permission is invalid.");
+  }
+  return {
+    id: requiredNonblankString(value.id, "data license attestation.id"),
+    provider: requiredBoundedString(value.provider, "data license attestation.provider", 128),
+    usage_scope: requiredEnum(
+      value.usage_scope,
+      "data license attestation.usage_scope",
+      new Set(["private_research"] as const),
+    ),
+    terms_url: requiredBoundedString(value.terms_url, "data license attestation.terms_url", 2048),
+    document_checksum: documentChecksum,
+    private_research_permitted: true,
+    source: requiredEnum(
+      value.source,
+      "data license attestation.source",
+      new Set(["user_attested"] as const),
+    ),
+    checksum,
+    expires_at: requiredTimestamp(value.expires_at, "data license attestation.expires_at"),
+    created_at: requiredTimestamp(value.created_at, "data license attestation.created_at"),
+  };
+}
+
+function decodeCapitalReadiness(value: unknown): CapitalReadiness {
+  requiredExactObject(
+    value,
+    "capital readiness",
+    new Set([
+      "id",
+      "strategy_version_id",
+      "context_snapshot_id",
+      "qlib_run_id",
+      "policy_version",
+      "state",
+      "ready",
+      "metrics",
+      "gates",
+      "checksum",
+      "created_at",
+    ]),
+  );
+  const state = requiredEnum(value.state, "capital readiness.state", CAPITAL_READINESS_STATES);
+  const ready = requiredBoolean(value.ready, "capital readiness.ready");
+  if (ready !== (state === "capital_reference_ready")) {
+    throw new ApiError(500, "invalid_response", "capital readiness state is inconsistent.");
+  }
+  const gates = requiredArray(value.gates, "capital readiness.gates").map(decodeCapitalGate);
+  requireUnique(gates.map((gate) => gate.code), "capital readiness.gates");
+  if (gates.length !== CAPITAL_GATE_CODES.size) {
+    throw new ApiError(500, "invalid_response", "capital readiness gates are incomplete.");
+  }
+  const checksum = requiredString(value.checksum, "capital readiness.checksum");
+  if (!CHECKSUM_64.test(checksum)) {
+    throw new ApiError(500, "invalid_response", "capital readiness checksum is invalid.");
+  }
+  const policyVersion = requiredString(value.policy_version, "capital readiness.policy_version");
+  if (policyVersion !== "capital-reference-v1") {
+    throw new ApiError(500, "invalid_response", "capital readiness policy is invalid.");
+  }
+  return {
+    id: requiredNonblankString(value.id, "capital readiness.id"),
+    strategy_version_id: requiredNonblankString(
+      value.strategy_version_id,
+      "capital readiness.strategy_version_id",
+    ),
+    context_snapshot_id: requiredNonblankString(
+      value.context_snapshot_id,
+      "capital readiness.context_snapshot_id",
+    ),
+    qlib_run_id: nullableString(value.qlib_run_id, "capital readiness.qlib_run_id"),
+    policy_version: policyVersion,
+    state,
+    ready,
+    metrics: decodeCapitalMetrics(value.metrics),
+    gates,
+    checksum,
+    created_at: requiredTimestamp(value.created_at, "capital readiness.created_at"),
+  };
+}
+
+function decodeQlibSummary(value: unknown): QlibValidationSummary {
+  requiredExactObject(
+    value,
+    "Qlib validation summary",
+    new Set([
+      "id",
+      "strategy_version_id",
+      "context_snapshot_id",
+      "feature_family",
+      "status",
+      "reason_code",
+      "qlib_version",
+      "seed_count",
+      "incremental_rank_ic",
+      "median_lightgbm_rank_ic",
+      "linear_rank_ic",
+      "created_at",
+    ]),
+  );
+  const status = requiredEnum(value.status, "Qlib validation summary.status", QLIB_STATUSES);
+  const rawReason = nullableString(value.reason_code, "Qlib validation summary.reason_code");
+  const reason = rawReason === null
+    ? null
+    : requiredEnum(rawReason, "Qlib validation summary.reason_code", QLIB_REASON_CODES);
+  if ((status === "completed") !== (reason === null)) {
+    throw new ApiError(500, "invalid_response", "Qlib validation status is invalid.");
+  }
+  const featureFamily = requiredString(value.feature_family, "Qlib validation summary.feature_family");
+  if (featureFamily !== "qlib-alpha158-v1") {
+    throw new ApiError(500, "invalid_response", "Qlib feature family is invalid.");
+  }
+  const seedCount = requiredInteger(value.seed_count, "Qlib validation summary.seed_count");
+  if (seedCount < 0 || seedCount > 20 || (status === "completed" && seedCount !== 20)) {
+    throw new ApiError(500, "invalid_response", "Qlib validation seed count is invalid.");
+  }
+  return {
+    id: requiredNonblankString(value.id, "Qlib validation summary.id"),
+    strategy_version_id: requiredNonblankString(
+      value.strategy_version_id,
+      "Qlib validation summary.strategy_version_id",
+    ),
+    context_snapshot_id: requiredNonblankString(
+      value.context_snapshot_id,
+      "Qlib validation summary.context_snapshot_id",
+    ),
+    feature_family: featureFamily,
+    status,
+    reason_code: reason,
+    qlib_version: nullableString(value.qlib_version, "Qlib validation summary.qlib_version"),
+    seed_count: seedCount,
+    incremental_rank_ic: nullableNumber(
+      value.incremental_rank_ic,
+      "Qlib validation summary.incremental_rank_ic",
+    ),
+    median_lightgbm_rank_ic: nullableNumber(
+      value.median_lightgbm_rank_ic,
+      "Qlib validation summary.median_lightgbm_rank_ic",
+    ),
+    linear_rank_ic: nullableNumber(value.linear_rank_ic, "Qlib validation summary.linear_rank_ic"),
+    created_at: requiredTimestamp(value.created_at, "Qlib validation summary.created_at"),
+  };
+}
+
+function decodeQlibStatus(value: unknown): QlibValidationStatus {
+  requiredExactObject(
+    value,
+    "Qlib validation status",
+    new Set(["installed", "required_for_capital_reference", "message", "latest"]),
+  );
+  if (value.required_for_capital_reference !== true) {
+    throw new ApiError(500, "invalid_response", "Qlib requirement is invalid.");
+  }
+  return {
+    installed: requiredBoolean(value.installed, "Qlib validation status.installed"),
+    required_for_capital_reference: true,
+    message: requiredBoundedString(value.message, "Qlib validation status.message", 500),
+    latest: value.latest === null ? null : decodeQlibSummary(value.latest),
+  };
+}
+
+function decodeExecutionObservation(value: unknown): ExecutionObservation {
+  requiredExactObject(
+    value,
+    "execution observation",
+    new Set([
+      "id",
+      "strategy_version_id",
+      "signal_id",
+      "executed_at",
+      "shares",
+      "reference_price",
+      "fill_price",
+      "fees",
+      "source",
+      "checksum",
+      "created_at",
+    ]),
+  );
+  if (value.source !== "user_confirmed") {
+    throw new ApiError(500, "invalid_response", "execution observation source is invalid.");
+  }
+  const checksum = requiredString(value.checksum, "execution observation.checksum");
+  const shares = requiredNumber(value.shares, "execution observation.shares");
+  const referencePrice = requiredNumber(
+    value.reference_price,
+    "execution observation.reference_price",
+  );
+  const fillPrice = requiredNumber(value.fill_price, "execution observation.fill_price");
+  const fees = requiredNumber(value.fees, "execution observation.fees");
+  if (!CHECKSUM_64.test(checksum) || shares <= 0 || referencePrice <= 0 || fillPrice <= 0 || fees < 0) {
+    throw new ApiError(500, "invalid_response", "execution observation is invalid.");
+  }
+  return {
+    id: requiredNonblankString(value.id, "execution observation.id"),
+    strategy_version_id: requiredNonblankString(
+      value.strategy_version_id,
+      "execution observation.strategy_version_id",
+    ),
+    signal_id: requiredNonblankString(value.signal_id, "execution observation.signal_id"),
+    executed_at: requiredTimestamp(value.executed_at, "execution observation.executed_at"),
+    shares,
+    reference_price: referencePrice,
+    fill_price: fillPrice,
+    fees,
+    source: "user_confirmed",
+    checksum,
+    created_at: requiredTimestamp(value.created_at, "execution observation.created_at"),
+  };
+}
+
 export class ApiClient {
   private dataMode: DataMode = "live";
 
@@ -3037,6 +3503,176 @@ export class ApiClient {
       throw new ApiError(500, "invalid_response", "Quantitative research report is missing.");
     }
     return report;
+  }
+  async capitalReadiness(
+    strategyVersionId?: string,
+    signal?: AbortSignal,
+  ): Promise<CapitalReadiness | null> {
+    const query = strategyVersionId === undefined
+      ? ""
+      : `?strategy_version_id=${encodeURIComponent(
+        validateResearchRequestId(strategyVersionId, "Strategy version identity"),
+      )}`;
+    const value = await this.request<unknown>(
+      `/api/v1/research/capital-readiness${query}`,
+      { signal },
+    );
+    requiredExactObject(value, "capital readiness response", new Set(["assessment"]));
+    return value.assessment === null ? null : decodeCapitalReadiness(value.assessment);
+  }
+  async qlibValidationStatus(
+    strategyVersionId?: string,
+    signal?: AbortSignal,
+  ): Promise<QlibValidationStatus> {
+    const query = strategyVersionId === undefined
+      ? ""
+      : `?strategy_version_id=${encodeURIComponent(
+        validateResearchRequestId(strategyVersionId, "Strategy version identity"),
+      )}`;
+    return decodeQlibStatus(await this.request<unknown>(
+      `/api/v1/research/capital-readiness/qlib${query}`,
+      { signal },
+    ));
+  }
+  async runQlibValidation(
+    input: CapitalAuthorityInput,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    const row = exactRequestObject(
+      input,
+      "Qlib validation request",
+      new Set(["strategy_version_id", "context_snapshot_id"]),
+    );
+    return this.acceptedResearch(
+      "/api/v1/research/capital-readiness/qlib",
+      {
+        strategy_version_id: validateResearchRequestId(
+          row.strategy_version_id,
+          "Strategy version identity",
+        ),
+        context_snapshot_id: validateResearchRequestId(
+          row.context_snapshot_id,
+          "Research context identity",
+        ),
+      },
+      signal,
+    );
+  }
+  async assessCapitalReadiness(
+    input: CapitalAuthorityInput,
+    signal?: AbortSignal,
+  ): Promise<Run> {
+    const row = exactRequestObject(
+      input,
+      "Capital assessment request",
+      new Set(["strategy_version_id", "context_snapshot_id"]),
+    );
+    return this.acceptedResearch(
+      "/api/v1/research/capital-readiness/assess",
+      {
+        strategy_version_id: validateResearchRequestId(
+          row.strategy_version_id,
+          "Strategy version identity",
+        ),
+        context_snapshot_id: validateResearchRequestId(
+          row.context_snapshot_id,
+          "Research context identity",
+        ),
+      },
+      signal,
+    );
+  }
+  async recordExecutionObservation(
+    input: ExecutionObservationInput,
+    signal?: AbortSignal,
+  ): Promise<ExecutionObservation> {
+    const row = exactRequestObject(
+      input,
+      "Execution observation request",
+      new Set([
+        "strategy_version_id",
+        "signal_id",
+        "executed_at",
+        "shares",
+        "fill_price",
+        "fees",
+      ]),
+    );
+    const executedAt = typeof row.executed_at === "string" && !Number.isNaN(Date.parse(row.executed_at))
+      ? row.executed_at
+      : invalidRequest("Execution timestamp is invalid.");
+    const shares = typeof row.shares === "number" && Number.isFinite(row.shares)
+      ? row.shares
+      : invalidRequest("Execution shares are invalid.");
+    const fillPrice = typeof row.fill_price === "number" && Number.isFinite(row.fill_price)
+      ? row.fill_price
+      : invalidRequest("Execution fill price is invalid.");
+    const fees = typeof row.fees === "number" && Number.isFinite(row.fees)
+      ? row.fees
+      : invalidRequest("Execution fees are invalid.");
+    if (shares <= 0 || fillPrice <= 0 || fees < 0) {
+      return invalidRequest("Execution observation values are invalid.");
+    }
+    return decodeExecutionObservation(await this.request<unknown>(
+      "/api/v1/research/capital-readiness/execution-observations",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          strategy_version_id: validateResearchRequestId(
+            row.strategy_version_id,
+            "Strategy version identity",
+          ),
+          signal_id: validateResearchRequestId(row.signal_id, "Signal identity"),
+          executed_at: executedAt,
+          shares,
+          fill_price: fillPrice,
+          fees,
+        }),
+        signal,
+      },
+    ));
+  }
+  async recordDataLicenseAttestation(
+    input: DataLicenseAttestationInput,
+    signal?: AbortSignal,
+  ): Promise<DataLicenseAttestation> {
+    const row = exactRequestObject(
+      input,
+      "Data license attestation request",
+      new Set([
+        "provider",
+        "terms_url",
+        "document_checksum",
+        "expires_at",
+        "private_research_permitted",
+      ]),
+    );
+    const provider = requiredBoundedString(row.provider, "Data provider", 128);
+    const termsUrl = requiredBoundedString(row.terms_url, "License terms URL", 2048);
+    const documentChecksum = requiredString(row.document_checksum, "License document checksum");
+    const expiresAt = requiredString(row.expires_at, "License expiry");
+    if (
+      !/^https:\/\/[^?#]+$/.test(termsUrl)
+      || !CHECKSUM_64.test(documentChecksum)
+      || Number.isNaN(Date.parse(expiresAt))
+      || row.private_research_permitted !== true
+    ) {
+      return invalidRequest("Data license attestation is invalid.");
+    }
+    return decodeDataLicenseAttestation(await this.request<unknown>(
+      "/api/v1/research/capital-readiness/data-license-attestations",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          provider,
+          terms_url: termsUrl,
+          document_checksum: documentChecksum,
+          expires_at: expiresAt,
+          private_research_permitted: true,
+        }),
+        signal,
+      },
+    ));
   }
   async providerStatus(signal?: AbortSignal): Promise<ProviderStatusResponse> {
     const payload = await this.request<Record<string, unknown>>("/api/v1/providers/status", { signal });

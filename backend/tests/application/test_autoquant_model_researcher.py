@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -14,6 +15,7 @@ import pytest
 from us_stock_quant.application.autoquant_model_researcher import (
     ResearcherConfiguration,
     adapt_proposal_to_autoquant,
+    materialize_development_factor_values,
     run_researcher,
     with_northstar_context,
 )
@@ -95,6 +97,29 @@ def model_proposal() -> dict[str, object]:
         "target_size": 15,
         "rebalance_rule": "weekly",
         "conclusion": "Test the causal factor in development walk-forward folds.",
+    }
+
+
+def market_model_proposal() -> dict[str, object]:
+    from us_stock_quant.domain.research_protocol import FactorRecipe, canonical_factor_id
+
+    recipe = {
+        "name": "Market state",
+        "family": "macro",
+        "source_dependencies": ["market"],
+        "expression": {"operator": "column", "name": "market_spy"},
+        "observation_policy": {"as_of": "session_close", "lag_sessions": 1, "missing": None},
+        "expected_direction": -1,
+        "primary_horizon": 20,
+        "parent_factor_version_id": None,
+    }
+    factor_id = canonical_factor_id(FactorRecipe.from_json(recipe))
+    return {
+        "factor_recipes": [recipe],
+        "factor_weights": {factor_id: 1.0},
+        "target_size": 15,
+        "rebalance_rule": "weekly",
+        "conclusion": "Test the development-only market state feature.",
     }
 
 
@@ -194,6 +219,43 @@ def test_model_brief_reads_only_bounded_allowlisted_northstar_context(tmp_path: 
         "row_count",
     ):
         assert forbidden not in serialized
+
+
+def test_model_response_cannot_use_an_unavailable_source_or_feature(tmp_path: Path) -> None:
+    bounded = {
+        **brief(),
+        "northstar_context": {
+            "schema_version": 1,
+            "mode": "live",
+            "strategy": {"id": "price-baseline-v2"},
+            "development": {
+                "sources": ["price_volume"],
+                "coverage": {"median": 1.0, "minimum_fold": 1.0},
+                "features": {"price_volume": ["adjusted_close"]},
+            },
+            "trading_reports": [],
+        },
+    }
+
+    with pytest.raises(ValueError, match="^researcher_response_error$"):
+        run_researcher(
+            bounded,
+            worktree=tmp_path,
+            configuration=ResearcherConfiguration.from_environment(environment()),
+            request_model=lambda *_: json.dumps(market_model_proposal()),
+        )
+
+    wrong_price = model_proposal()
+    bounded["northstar_context"]["development"]["features"] = {  # type: ignore[index]
+        "price_volume": ["volume"]
+    }
+    with pytest.raises(ValueError, match="^researcher_response_error$"):
+        run_researcher(
+            bounded,
+            worktree=tmp_path,
+            configuration=ResearcherConfiguration.from_environment(environment()),
+            request_model=lambda *_: json.dumps(wrong_price),
+        )
 
 
 def test_tradingagents_report_is_visible_only_after_explicit_opt_in(tmp_path: Path) -> None:
@@ -383,6 +445,62 @@ def test_pinned_autoquant_adapter_preserves_multi_factor_proposal_identity(
     expected = evaluate_expression(first_recipe["expression"], features) * 0.6
     expected += evaluate_expression(second_recipe["expression"], features) * -0.4
     pd.testing.assert_series_equal(compute_factor(panel), expected, check_names=False)
+
+
+def test_multi_source_proposal_uses_only_checksum_bound_development_values(
+    tmp_path: Path,
+) -> None:
+    worktree = tmp_path / "worktree"
+    (worktree / "factors").mkdir(parents=True)
+    sessions = pd.date_range("2024-01-02", periods=4, freq="B")
+    features = pd.DataFrame(
+        {
+            "session": [item.date() for item in sessions for _ in ("AAPL", "MSFT")],
+            "ticker": [ticker for _ in sessions for ticker in ("AAPL", "MSFT")],
+            "market_spy": [100.0 + index for index in range(4) for _ in range(2)],
+        }
+    )
+
+    class Builder:
+        def build(self, factor_id, context_id, *, agent_visible):  # type: ignore[no-untyped-def]
+            assert factor_id
+            assert context_id == "context-live"
+            assert agent_visible is True
+            return SimpleNamespace(
+                features=features.copy(deep=True),
+                holdout_sessions=(),
+                manifest={"agent_visible": True},
+            )
+
+    values = materialize_development_factor_values(
+        market_model_proposal(),
+        panel_builder=Builder(),
+        context_snapshot_id="context-live",
+    )
+    adapt_proposal_to_autoquant(
+        market_model_proposal(),
+        worktree,
+        development_values=values,
+    )
+    compute_factor = runpy.run_path(str(worktree / "factors" / "candidate.py"))["compute_factor"]
+    panel = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime(values["timestamp"], utc=True),
+            "asset": values["asset"],
+            "open": 1.0,
+            "high": 1.0,
+            "low": 1.0,
+            "close": 1.0,
+            "volume": 1.0,
+        }
+    )
+    expected = -pd.Series(features["market_spy"].to_numpy(), index=panel.index)
+    pd.testing.assert_series_equal(compute_factor(panel), expected, check_names=False)
+
+    sidecar = worktree / "factors" / "candidate-values.csv"
+    sidecar.write_bytes(sidecar.read_bytes() + b"\n")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        runpy.run_path(str(worktree / "factors" / "candidate.py"))
 
 
 def test_restarted_researcher_replays_persisted_open_proposal_without_model_call(

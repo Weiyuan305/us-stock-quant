@@ -4,7 +4,11 @@ Revision ID: 20260818_0013
 Revises: 20260818_0012
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import sqlalchemy as sa
+from sqlalchemy.engine import Connection
 
 from alembic import op
 from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
@@ -158,6 +162,120 @@ def _install_active_run_insert_triggers() -> None:
         )
 
 
+@contextmanager
+def _foreign_keys_disabled(bind: Connection) -> Iterator[Connection]:
+    """Provide the transaction-free SQLite boundary required for parent rebuilds."""
+    # SQLite applies ON DELETE actions while DROP TABLE rebuilds a referenced
+    # parent.  The 0010 runtime intentionally has CASCADE children protected by
+    # immutable DELETE triggers, so a normal Alembic batch either fails on the
+    # trigger or destroys the evidence.  PRAGMA foreign_keys must be changed
+    # outside a transaction; Alembic's autocommit block provides that boundary.
+    if bind.in_transaction():
+        bind.commit()
+    with op.get_context().autocommit_block():
+        active_bind = op.get_bind()
+        active_bind.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        if int(active_bind.exec_driver_sql("PRAGMA foreign_keys").scalar_one()) != 0:
+            raise RuntimeError("0013 parent rebuild requires disabled SQLite foreign keys")
+        try:
+            yield active_bind
+            violation = active_bind.exec_driver_sql("PRAGMA foreign_key_check").first()
+            if violation is not None:
+                raise RuntimeError("0013 parent rebuild produced invalid foreign keys")
+        finally:
+            active_bind.exec_driver_sql("PRAGMA foreign_keys=ON")
+        if int(active_bind.exec_driver_sql("PRAGMA foreign_keys").scalar_one()) != 1:
+            raise RuntimeError("0013 parent rebuild did not restore SQLite foreign keys")
+
+
+def _upgrade_legacy_run_tables(bind: Connection) -> None:
+    """Rebuild parent tables without cascading away immutable child evidence."""
+    with _foreign_keys_disabled(bind):
+        with op.batch_alter_table(
+            "quant_research_runs",
+            recreate="always",
+            partial_reordering=(_RUN_COLUMNS,),
+        ) as batch:
+            batch.drop_constraint("ck_quant_research_run_state", type_="check")
+            batch.add_column(sa.Column("formal_factor_version_ids_json", sa.JSON(), nullable=True))
+            batch.add_column(sa.Column("formal_evaluation_ids_json", sa.JSON(), nullable=True))
+            batch.add_column(sa.Column("formal_strategy_version_id", sa.String(64), nullable=True))
+            batch.add_column(
+                sa.Column("runtime_round_offset", sa.Integer(), nullable=False, server_default="0")
+            )
+            batch.add_column(
+                sa.Column("formal_state", sa.String(32), nullable=False, server_default="pending")
+            )
+            batch.add_column(sa.Column("execution_owner_id", sa.String(64), nullable=True))
+            batch.add_column(
+                sa.Column("execution_fence", sa.Integer(), nullable=False, server_default="0")
+            )
+            batch.create_check_constraint(
+                "ck_quant_research_run_state",
+                "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
+                "'cancel_requested', 'stopped_early', 'succeeded', 'rejected', "
+                "'cancelled', 'failed')",
+            )
+            batch.create_check_constraint(
+                "ck_quant_research_run_runtime_offset",
+                "runtime_round_offset >= 0 AND runtime_round_offset <= max_rounds",
+            )
+            batch.create_check_constraint(
+                "ck_quant_research_run_formal_state",
+                "formal_state IN ('pending', 'agent_running', 'agent_completed', "
+                "'formalizing', 'candidate_completed', 'strategy_compiled', 'completed')",
+            )
+            batch.create_check_constraint(
+                "ck_quant_research_run_execution_fence",
+                "execution_fence >= 0",
+            )
+            batch.create_foreign_key(
+                "fk_quant_research_run_formal_strategy",
+                "strategy_versions",
+                ["formal_strategy_version_id"],
+                ["id"],
+                ondelete="RESTRICT",
+            )
+        with op.batch_alter_table("quant_research_runs", recreate="always") as batch:
+            batch.alter_column("runtime_round_offset", server_default=None)
+            batch.alter_column("formal_state", server_default=None)
+            batch.alter_column("execution_fence", server_default=None)
+        with op.batch_alter_table(
+            "runs", recreate="always", partial_reordering=(_RUNS_COLUMNS,)
+        ) as batch:
+            batch.add_column(sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True))
+
+
+def _downgrade_legacy_run_tables(bind: Connection) -> None:
+    """Remove 0013 run columns while preserving 0010 child evidence."""
+    with _foreign_keys_disabled(bind):
+        with op.batch_alter_table(
+            "quant_research_runs",
+            recreate="always",
+            partial_reordering=(_RUN_COLUMNS,),
+        ) as batch:
+            batch.drop_constraint("ck_quant_research_run_formal_state", type_="check")
+            batch.drop_constraint("ck_quant_research_run_runtime_offset", type_="check")
+            batch.drop_constraint("ck_quant_research_run_state", type_="check")
+            batch.drop_constraint("ck_quant_research_run_execution_fence", type_="check")
+            batch.drop_column("execution_fence")
+            batch.drop_column("execution_owner_id")
+            batch.drop_column("formal_strategy_version_id")
+            batch.drop_column("formal_evaluation_ids_json")
+            batch.drop_column("formal_factor_version_ids_json")
+            batch.drop_column("formal_state")
+            batch.drop_column("runtime_round_offset")
+            batch.create_check_constraint(
+                "ck_quant_research_run_state",
+                "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
+                "'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
+            )
+        with op.batch_alter_table(
+            "runs", recreate="always", partial_reordering=(_RUNS_COLUMNS,)
+        ) as batch:
+            batch.drop_column("completed_at")
+
+
 def upgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name != "sqlite":
@@ -177,58 +295,7 @@ def upgrade() -> None:
         _install_active_run_insert_triggers()
         _assert_current_schema(bind)
         return
-    with op.batch_alter_table(
-        "quant_research_runs",
-        recreate="always",
-        partial_reordering=(_RUN_COLUMNS,),
-    ) as batch:
-        batch.drop_constraint("ck_quant_research_run_state", type_="check")
-        batch.add_column(sa.Column("formal_factor_version_ids_json", sa.JSON(), nullable=True))
-        batch.add_column(sa.Column("formal_evaluation_ids_json", sa.JSON(), nullable=True))
-        batch.add_column(sa.Column("formal_strategy_version_id", sa.String(64), nullable=True))
-        batch.add_column(
-            sa.Column("runtime_round_offset", sa.Integer(), nullable=False, server_default="0")
-        )
-        batch.add_column(
-            sa.Column("formal_state", sa.String(32), nullable=False, server_default="pending")
-        )
-        batch.add_column(sa.Column("execution_owner_id", sa.String(64), nullable=True))
-        batch.add_column(
-            sa.Column("execution_fence", sa.Integer(), nullable=False, server_default="0")
-        )
-        batch.create_check_constraint(
-            "ck_quant_research_run_state",
-            "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
-            "'cancel_requested', 'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
-        )
-        batch.create_check_constraint(
-            "ck_quant_research_run_runtime_offset",
-            "runtime_round_offset >= 0 AND runtime_round_offset <= max_rounds",
-        )
-        batch.create_check_constraint(
-            "ck_quant_research_run_formal_state",
-            "formal_state IN ('pending', 'agent_running', 'agent_completed', 'formalizing', "
-            "'candidate_completed', 'strategy_compiled', 'completed')",
-        )
-        batch.create_check_constraint(
-            "ck_quant_research_run_execution_fence",
-            "execution_fence >= 0",
-        )
-        batch.create_foreign_key(
-            "fk_quant_research_run_formal_strategy",
-            "strategy_versions",
-            ["formal_strategy_version_id"],
-            ["id"],
-            ondelete="RESTRICT",
-        )
-    with op.batch_alter_table("quant_research_runs", recreate="always") as batch:
-        batch.alter_column("runtime_round_offset", server_default=None)
-        batch.alter_column("formal_state", server_default=None)
-        batch.alter_column("execution_fence", server_default=None)
-    with op.batch_alter_table(
-        "runs", recreate="always", partial_reordering=(_RUNS_COLUMNS,)
-    ) as batch:
-        batch.add_column(sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True))
+    _upgrade_legacy_run_tables(bind)
 
     op.create_table(
         "factor_judge_attempt_failures",
@@ -433,6 +500,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
     for name in _ACTIVE_RUN_INSERT_TRIGGERS:
         op.execute(sa.text(f"DROP TRIGGER IF EXISTS {name}"))
     op.drop_table("autoquant_workspace_publications")
@@ -445,28 +513,4 @@ def downgrade() -> None:
     op.drop_table("agent_trial_proposals")
     op.drop_table("agent_trial_attempts")
     op.drop_table("factor_judge_attempt_failures")
-    with op.batch_alter_table(
-        "quant_research_runs",
-        recreate="always",
-        partial_reordering=(_RUN_COLUMNS,),
-    ) as batch:
-        batch.drop_constraint("ck_quant_research_run_formal_state", type_="check")
-        batch.drop_constraint("ck_quant_research_run_runtime_offset", type_="check")
-        batch.drop_constraint("ck_quant_research_run_state", type_="check")
-        batch.drop_constraint("ck_quant_research_run_execution_fence", type_="check")
-        batch.drop_column("execution_fence")
-        batch.drop_column("execution_owner_id")
-        batch.drop_column("formal_strategy_version_id")
-        batch.drop_column("formal_evaluation_ids_json")
-        batch.drop_column("formal_factor_version_ids_json")
-        batch.drop_column("formal_state")
-        batch.drop_column("runtime_round_offset")
-        batch.create_check_constraint(
-            "ck_quant_research_run_state",
-            "state IN ('queued', 'running', 'awaiting_approval', 'paused', "
-            "'stopped_early', 'succeeded', 'rejected', 'cancelled', 'failed')",
-        )
-    with op.batch_alter_table(
-        "runs", recreate="always", partial_reordering=(_RUNS_COLUMNS,)
-    ) as batch:
-        batch.drop_column("completed_at")
+    _downgrade_legacy_run_tables(bind)

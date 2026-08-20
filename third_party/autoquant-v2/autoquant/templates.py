@@ -866,7 +866,7 @@ def _apply_ohlcv_factor_lab(
                 "judges/factor_diagnostics.py",
             ],
             [],
-            60,
+            180,
         ),
         objective=StudyObjective("validation_mean_ic", "maximize", 0.01),
         dataset=StudyDataset(
@@ -1821,7 +1821,7 @@ def _apply_ohlcv_research_desk(
                         "judges/factor_diagnostics.py",
                     ],
                     [],
-                    60,
+                    180,
                 ),
                 objective=StudyObjective(
                     "validation_mean_ic",

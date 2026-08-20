@@ -1,6 +1,7 @@
 from us_stock_quant.api.routes import (
     ai_research,
     backtests,
+    capital_reference,
     market,
     news,
     portfolio,
@@ -28,6 +29,7 @@ ROUTERS = (
     stocks.router,
     portfolio.router,
     backtests.router,
+    capital_reference.router,
     research_promotion.router,
     research.router,
 )

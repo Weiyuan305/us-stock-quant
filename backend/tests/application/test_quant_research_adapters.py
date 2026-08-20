@@ -252,8 +252,27 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "mode": "live",
         "strategy": {"id": "strategy-price-baseline-v2"},
         "development": {
-            "sources": ["price_volume"],
+            "sources": ["market", "price_volume"],
             "coverage": {"median": 1.0, "minimum_fold": 1.0},
+            "features": {
+                "market": ["market_spy"],
+                "price_volume": [
+                    "adjusted_close",
+                    "beta_252d",
+                    "beta_252d_score",
+                    "close",
+                    "high",
+                    "low",
+                    "max_drawdown_252d",
+                    "max_drawdown_252d_score",
+                    "momentum_12_1",
+                    "momentum_6_1",
+                    "open",
+                    "volatility_63d",
+                    "volatility_63d_score",
+                    "volume",
+                ],
+            },
         },
         "trading_reports": [
             {"ticker": "AAPL", "analysis_date": "2023-12-01", "signal": "Underweight"}
@@ -325,6 +344,51 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     (agent_root / "agent-context.json").write_text(json.dumps(agent_context, indent=2) + "\n")
     with pytest.raises(RuntimeError, match="publication binding"):
         exporter.verify_publication(artifact)
+
+
+def test_agent_sec_catalog_uses_only_development_available_facts(tmp_path: Path) -> None:
+    class SecData(Data):
+        def manifest(self, mode: DataMode) -> dict[str, object]:
+            value = super().manifest(mode)
+            value["files"] = {"sec_facts": {"sha256": "b" * 64}}
+            return value
+
+        def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+            if kind != "sec_facts":
+                return super().read_frame(kind, mode)
+            return pd.DataFrame(
+                [
+                    {
+                        "tag": "GrossProfit",
+                        "ticker": "AAPL",
+                        "filed_at": datetime(2020, 2, 1, tzinfo=UTC),
+                    },
+                    {
+                        "tag": "FutureOnlyMetric",
+                        "ticker": "AAPL",
+                        "filed_at": datetime(2024, 12, 1, tzinfo=UTC),
+                    },
+                ]
+            )
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=SecData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-sec-catalog",
+        question="Test one causally available SEC feature.",
+        include_trading_reports=False,
+    )
+
+    development = artifact.agent_manifest["development"]
+    assert development["sources"] == ["market", "price_volume", "sec"]
+    assert development["features"]["sec"] == ["sec_gross_profit"]
+    assert "future" not in json.dumps(artifact.agent_manifest).lower()
 
 
 def test_context_exporter_preserves_raw_ohlcv_and_available_adjusted_close() -> None:
@@ -1911,6 +1975,25 @@ class Completed:
     returncode: int = 0
 
 
+def materialize_fixed_ohlcv_study(project: Path) -> None:
+    """Write the pinned study manifest required by a complete workspace."""
+    study = project / "studies" / "ohlcv-factor-quality"
+    study.mkdir(parents=True, exist_ok=True)
+    (study / "study.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "ohlcv-factor-quality",
+                "judge": {
+                    "kind": "python",
+                    "entrypoint": "judges/ohlcv_factor.py",
+                    "timeout_seconds": 180,
+                },
+            }
+        )
+    )
+
+
 def materialize_autoquant_initialization(command: list[str]) -> bool:
     """Model the pinned CLI's durable workspace side effects in harness tests."""
     operation = command[3]
@@ -1930,6 +2013,7 @@ def materialize_autoquant_initialization(command: list[str]) -> bool:
         (project / "intake.json").write_text(
             json.dumps({"schemaVersion": 1, "projectId": "northstar"})
         )
+        materialize_fixed_ohlcv_study(project)
     return True
 
 
@@ -2593,6 +2677,7 @@ def test_autoquant_restart_resumes_exact_db_boundary_without_reinitializing_none
             (project / "intake.json").write_text(
                 json.dumps({"schemaVersion": 1, "projectId": "northstar"})
             )
+            materialize_fixed_ohlcv_study(project)
         elif operation == "session":
             session_root = target / "projects" / "northstar" / "sessions" / "session-1"
             session_root.mkdir(parents=True, exist_ok=True)
@@ -2766,6 +2851,7 @@ def test_workspace_initialization_crash_never_publishes_partial_canonical_tree(
             (project / "intake.json").write_text(
                 json.dumps({"schemaVersion": 1, "projectId": "northstar"})
             )
+            materialize_fixed_ohlcv_study(project)
         elif operation == "session":
             target = Path(command[5])
             session_root = target / "projects" / "northstar" / "sessions" / "session-1"
@@ -3002,6 +3088,7 @@ def test_continuation_recovery_validates_hostile_result_tree_before_ledger_mutat
     project = workspace / "projects" / "northstar"
     (project / "autoquant.json").write_text(json.dumps({"schemaVersion": 1, "id": "northstar"}))
     (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+    materialize_fixed_ohlcv_study(project)
     (project / "sessions" / "session-1" / "session.json").write_text(
         json.dumps({"schemaVersion": 1, "id": "session-1"})
     )
@@ -3245,6 +3332,7 @@ def test_existing_canonical_workspace_is_fsynced_before_database_publication(
     )
     (project / "autoquant.json").write_text(json.dumps({"schemaVersion": 1, "id": "northstar"}))
     (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+    materialize_fixed_ohlcv_study(project)
     events: list[str] = []
 
     class Ledger:
@@ -3294,6 +3382,7 @@ def test_workspace_restart_replays_parent_fsync_after_rename_crash_before_public
                 json.dumps({"schemaVersion": 1, "id": "northstar"})
             )
             (project / "intake.json").write_text(json.dumps({"schemaVersion": 1}))
+            materialize_fixed_ohlcv_study(project)
         return Completed(json.dumps({"data": {"id": "ok"}}))
 
     class Ledger:

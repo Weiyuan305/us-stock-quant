@@ -39,6 +39,7 @@ class InMemoryPortfolioBacktestEvidenceRepository:
         corporate_action_status: str = "complete",
         calendar: TradingCalendar | None = None,
         context_snapshot_id: str = "in-memory-context",
+        mode: str = "test",
     ) -> None:
         self.bars = bars.copy(deep=True)
         self.membership = {session: set(members) for session, members in membership.items()}
@@ -47,6 +48,7 @@ class InMemoryPortfolioBacktestEvidenceRepository:
         self.corporate_action_status = corporate_action_status
         self.calendar = calendar or TradingCalendar()
         self.context_snapshot_id = context_snapshot_id
+        self.mode = mode
 
     def load(self) -> PortfolioBacktestEvidenceBundle:
         frame = self.bars.copy(deep=True)
@@ -144,6 +146,7 @@ class InMemoryPortfolioBacktestEvidenceRepository:
             benchmarks=benchmark_inputs,
             calendar=self.calendar,
             context_snapshot_id=self.context_snapshot_id,
+            mode=self.mode,
         )
 
     @staticmethod
@@ -154,6 +157,7 @@ class InMemoryPortfolioBacktestEvidenceRepository:
         benchmarks: Mapping[str, BenchmarkInput],
         calendar: TradingCalendar | None = None,
         context_snapshot_id: str = "in-memory-context",
+        mode: str = "test",
     ) -> PortfolioBacktestEvidenceBundle:
         exchange = calendar or TradingCalendar()
         bar_frame = bars.to_frame()
@@ -183,7 +187,7 @@ class InMemoryPortfolioBacktestEvidenceRepository:
         return _repository_evidence_bundle(
             context_snapshot_id=context_snapshot_id,
             context_checksum=context_checksum,
-            mode="test",
+            mode=mode,
             bars=bars,
             membership=membership,
             benchmarks=benchmarks,

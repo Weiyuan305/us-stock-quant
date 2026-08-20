@@ -6,6 +6,9 @@ from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.schema import CreateIndex, CreateTable
 
+from us_stock_quant.infrastructure.capital_readiness_schema_v0015 import (
+    assert_capital_readiness_schema_v0015,
+)
 from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
     RUNTIME_AUTHORITY_TABLES,
     assert_current_factor_research_runtime_schema_v0013,
@@ -113,6 +116,10 @@ IMMUTABLE_TABLES = (
     "strategy_backtest_trials",
     "strategy_backtest_trial_completions",
     "backtest_scenario_partitions",
+    "qlib_validation_runs",
+    "data_license_attestations",
+    "execution_observations",
+    "capital_readiness_assessments",
 )
 
 _ACTIVE_RUN_INSERT_TRIGGERS = {
@@ -767,6 +774,10 @@ class Database:
                     drop_empty_runtime=False,
                 )
             migrate_legacy_news_universe_state(connection)
+            # Audit the older factor/runtime authorities first so tampering is
+            # attributed to the schema that owns it.  The v0015 audit includes
+            # a global foreign-key check and would otherwise mask that cause.
+            assert_capital_readiness_schema_v0015(connection, require_triggers=False)
             connection.execute(text("PRAGMA journal_mode=WAL"))
         with self.engine.begin() as connection:
             Base.metadata.create_all(connection)
@@ -783,3 +794,4 @@ class Database:
         with self.engine.connect() as connection:
             assert_current_factor_research_runtime_schema_v0013(connection)
             assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
+            assert_capital_readiness_schema_v0015(connection, require_triggers=True)

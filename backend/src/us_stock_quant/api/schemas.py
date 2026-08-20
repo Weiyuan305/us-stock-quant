@@ -1389,3 +1389,273 @@ class NewsRunRead(StrictApiModel):
 
 class NewsRunListResponse(StrictApiModel):
     items: list[NewsRunRead]
+
+
+CapitalReadinessState = Literal[
+    "blocked", "historically_qualified", "shadow_observing", "capital_reference_ready"
+]
+CapitalGateCode = Literal[
+    "live_only",
+    "historical_promotion",
+    "authoritative_data",
+    "qlib_baselines",
+    "qlib_incremental_rank_ic",
+    "qlib_seed_stability",
+    "deflated_sharpe",
+    "backtest_overfitting",
+    "execution_calibration",
+    "stress_tests",
+    "shadow_observations",
+    "shadow_duration",
+    "shadow_tracking_error",
+    "unresolved_warnings",
+]
+CapitalGateValue = bool | int | float | str | list[str] | None
+
+
+class CapitalAuthorityRequest(StrictResearchApiModel):
+    strategy_version_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+    )
+    context_snapshot_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+    )
+
+
+class ExecutionObservationRequest(StrictResearchApiModel):
+    strategy_version_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+    )
+    signal_id: str = Field(
+        min_length=1,
+        max_length=64,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$",
+    )
+    executed_at: datetime
+    shares: float = Field(gt=0, le=1_000_000_000)
+    fill_price: float = Field(gt=0, le=1_000_000_000)
+    fees: float = Field(ge=0, le=1_000_000_000)
+
+    @field_validator("executed_at", mode="before")
+    @classmethod
+    def parse_executed_at(cls, value: object) -> object:
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return value
+        return value
+
+
+class DataLicenseAttestationRequest(StrictResearchApiModel):
+    provider: str = Field(min_length=1, max_length=128)
+    terms_url: str = Field(min_length=9, max_length=2048, pattern=r"^https://[^?#]+$")
+    document_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expires_at: datetime
+    private_research_permitted: Literal[True]
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def parse_expires_at(cls, value: object) -> object:
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return value
+        return value
+
+
+class DataLicenseAttestationRead(StrictResearchApiModel):
+    id: str
+    provider: str
+    usage_scope: Literal["private_research"]
+    terms_url: str
+    document_checksum: str
+    private_research_permitted: Literal[True]
+    source: Literal["user_attested"]
+    checksum: str
+    expires_at: datetime
+    created_at: datetime
+
+
+class ExecutionObservationRead(StrictResearchApiModel):
+    id: str
+    strategy_version_id: str
+    signal_id: str
+    executed_at: datetime
+    shares: float
+    reference_price: float
+    fill_price: float
+    fees: float
+    source: Literal["user_confirmed"]
+    checksum: str
+    created_at: datetime
+
+
+class CapitalReadinessGateRead(StrictResearchApiModel):
+    code: CapitalGateCode
+    passed: bool
+    actual: CapitalGateValue
+    required: CapitalGateValue
+
+
+class CapitalReadinessMetricsRead(StrictResearchApiModel):
+    qlib_status: Literal["not_run", "completed", "unavailable", "failed"]
+    qlib_reason: (
+        Literal[
+            "qlib_not_installed",
+            "qlib_worker_failed",
+            "qlib_worker_timeout",
+            "qlib_result_invalid",
+            "authoritative_vwap_unavailable",
+            "corporate_action_evidence_unavailable",
+            "insufficient_qlib_history",
+        ]
+        | None
+    )
+    qlib_incremental_rank_ic: float | None
+    qlib_seed_runs: int
+    dsr_probability: float | None
+    pbo_probability: float | None
+    execution_status: Literal["completed", "unavailable"]
+    execution_observations: int
+    execution_rmse: float | None
+    regime_status: Literal["completed", "unavailable"]
+    shadow_observations: int
+    shadow_sessions: int
+    shadow_tracking_error: float | None
+    warnings: list[
+        Literal[
+            "missing_delisted_prices",
+            "missing_corporate_actions",
+            "missing_authoritative_vwap",
+            "insufficient_shadow_history",
+            "execution_model_uncalibrated",
+            "provider_license_unverified",
+        ]
+    ] = Field(max_length=6)
+    required_license_providers: list[str] = Field(max_length=32)
+    missing_license_providers: list[str] = Field(max_length=32)
+
+    @model_validator(mode="after")
+    def validate_metrics(self) -> CapitalReadinessMetricsRead:
+        if len(set(self.warnings)) != len(self.warnings):
+            raise ValueError("capital warnings must be unique")
+        if (
+            self.required_license_providers != sorted(set(self.required_license_providers))
+            or self.missing_license_providers != sorted(set(self.missing_license_providers))
+            or not set(self.missing_license_providers).issubset(self.required_license_providers)
+            or bool(self.missing_license_providers)
+            != ("provider_license_unverified" in self.warnings)
+        ):
+            raise ValueError("capital license providers are invalid")
+        if self.qlib_seed_runs < 0 or self.qlib_seed_runs > 20:
+            raise ValueError("Qlib seed count is invalid")
+        if self.qlib_status in {"not_run", "completed"} and self.qlib_reason is not None:
+            raise ValueError("Qlib status/reason is invalid")
+        if self.qlib_status in {"unavailable", "failed"} and self.qlib_reason is None:
+            raise ValueError("Qlib status/reason is invalid")
+        for value in (self.dsr_probability, self.pbo_probability):
+            if value is not None and not 0 <= value <= 1:
+                raise ValueError("capital probability is invalid")
+        if (
+            min(
+                self.execution_observations,
+                self.shadow_observations,
+                self.shadow_sessions,
+            )
+            < 0
+        ):
+            raise ValueError("capital observation count is invalid")
+        return self
+
+
+class CapitalReadinessRead(StrictResearchApiModel):
+    id: str
+    strategy_version_id: str
+    context_snapshot_id: str
+    qlib_run_id: str | None
+    policy_version: Literal["capital-reference-v1"]
+    state: CapitalReadinessState
+    ready: bool
+    metrics: CapitalReadinessMetricsRead
+    gates: list[CapitalReadinessGateRead]
+    checksum: str
+    created_at: datetime
+
+    @model_validator(mode="after")
+    def validate_assessment(self) -> CapitalReadinessRead:
+        codes = [gate.code for gate in self.gates]
+        expected = [
+            "live_only",
+            "historical_promotion",
+            "authoritative_data",
+            "qlib_baselines",
+            "qlib_incremental_rank_ic",
+            "qlib_seed_stability",
+            "deflated_sharpe",
+            "backtest_overfitting",
+            "execution_calibration",
+            "stress_tests",
+            "shadow_observations",
+            "shadow_duration",
+            "shadow_tracking_error",
+            "unresolved_warnings",
+        ]
+        if codes != expected:
+            raise ValueError("capital readiness gates are incomplete or out of order")
+        if self.ready != (self.state == "capital_reference_ready"):
+            raise ValueError("capital readiness state is inconsistent")
+        return self
+
+
+class CapitalReadinessLatestResponse(StrictResearchApiModel):
+    assessment: CapitalReadinessRead | None
+
+
+class QlibValidationSummaryRead(StrictResearchApiModel):
+    id: str
+    strategy_version_id: str
+    context_snapshot_id: str
+    feature_family: Literal["qlib-alpha158-v1"]
+    status: Literal["completed", "unavailable", "failed"]
+    reason_code: (
+        Literal[
+            "qlib_not_installed",
+            "qlib_worker_failed",
+            "qlib_worker_timeout",
+            "qlib_result_invalid",
+            "authoritative_vwap_unavailable",
+            "corporate_action_evidence_unavailable",
+            "insufficient_qlib_history",
+        ]
+        | None
+    )
+    qlib_version: str | None
+    seed_count: int
+    incremental_rank_ic: float | None
+    median_lightgbm_rank_ic: float | None
+    linear_rank_ic: float | None
+    created_at: datetime
+
+    @model_validator(mode="after")
+    def validate_summary(self) -> QlibValidationSummaryRead:
+        if self.status == "completed":
+            if self.reason_code is not None or self.seed_count != 20:
+                raise ValueError("completed Qlib summary is invalid")
+        elif self.reason_code is None or self.seed_count != 0:
+            raise ValueError("incomplete Qlib summary is invalid")
+        return self
+
+
+class QlibValidationStatusRead(StrictResearchApiModel):
+    installed: bool
+    required_for_capital_reference: Literal[True]
+    message: str
+    latest: QlibValidationSummaryRead | None

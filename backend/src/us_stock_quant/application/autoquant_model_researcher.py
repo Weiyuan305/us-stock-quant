@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -10,8 +12,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
+import numpy as np
+import pandas as pd
 
 from us_stock_quant.application.strategy_compiler import decode_agent_proposal
+from us_stock_quant.domain.factor_judge import evaluate_expression
 from us_stock_quant.domain.research_protocol import FactorSource, canonical_factor_id
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.research_artifacts import _reject_symlink_ancestors
@@ -20,9 +25,11 @@ MAX_NORTHSTAR_CONTEXT_BYTES = 256 * 1024
 _AGENT_CONTEXT_KEYS = {"schema_version", "mode", "strategy", "development", "trading_reports"}
 _STRATEGY_KEYS = {"id"}
 _DEVELOPMENT_KEYS = {"sources", "coverage"}
+_DEVELOPMENT_KEYS_WITH_FEATURES = {"sources", "coverage", "features"}
 _COVERAGE_KEYS = {"median", "minimum_fold"}
 _TRADING_REPORT_KEYS = {"ticker", "analysis_date", "signal"}
 _AGENT_SOURCES = {"price_volume", "market", "sec", "news_ai"}
+_FEATURE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,79}$")
 
 
 def _bounded_ratio(value: object) -> bool:
@@ -44,7 +51,7 @@ def validate_agent_context(value: object) -> dict[str, Any]:
         or not strategy["id"]
         or len(strategy["id"]) > 64
         or not isinstance(development, dict)
-        or set(development) != _DEVELOPMENT_KEYS
+        or set(development) not in (_DEVELOPMENT_KEYS, _DEVELOPMENT_KEYS_WITH_FEATURES)
     ):
         raise ValueError("researcher_input_error")
     sources = development["sources"]
@@ -63,6 +70,24 @@ def validate_agent_context(value: object) -> dict[str, Any]:
         or len(reports) > 20
     ):
         raise ValueError("researcher_input_error")
+    features = development.get("features")
+    if features is not None:
+        if (
+            not isinstance(features, dict)
+            or set(features) != set(sources)
+            or any(
+                not isinstance(values, list)
+                or not values
+                or len(values) > 256
+                or values != sorted(set(values))
+                or any(
+                    type(item) is not str or _FEATURE_NAME.fullmatch(item) is None
+                    for item in values
+                )
+                for values in features.values()
+            )
+        ):
+            raise ValueError("researcher_input_error")
     for report in reports:
         if (
             not isinstance(report, dict)
@@ -246,7 +271,10 @@ def _model_payload(
                     "or write Python. Return exactly one JSON object with only factor_recipes, "
                     "factor_weights, target_size, rebalance_rule, and conclusion. Factor recipes "
                     "must use the documented bounded expression AST and fixed null observation "
-                    "policy. Do not return actions, orders, broker fields, model fields, or code."
+                    "policy. Use only source dependencies and feature columns explicitly listed "
+                    "in northstar_context.development.features; unavailable sources are not "
+                    "imputable. Do not return actions, orders, broker fields, model fields, or "
+                    "code."
                 ),
             },
             {"role": "user", "content": bounded_brief},
@@ -281,6 +309,48 @@ def _request_openai(configuration: ResearcherConfiguration, payload: dict[str, A
     return content
 
 
+def _expression_columns(value: object) -> set[str]:
+    if not isinstance(value, Mapping):
+        return set()
+    columns = {str(value["name"])} if value.get("operator") == "column" else set()
+    for item in value.values():
+        if isinstance(item, Mapping):
+            columns.update(_expression_columns(item))
+        elif isinstance(item, (tuple, list)):
+            for child in item:
+                columns.update(_expression_columns(child))
+    return columns
+
+
+def _validate_proposal_context(proposal: object, brief: Mapping[str, Any]) -> None:
+    context = brief.get("northstar_context")
+    if not isinstance(context, Mapping):
+        return
+    development = context.get("development")
+    if not isinstance(development, Mapping):
+        raise ValueError("researcher_response_error")
+    raw_sources = development.get("sources")
+    if not isinstance(raw_sources, list):
+        raise ValueError("researcher_response_error")
+    available_sources = set(raw_sources)
+    raw_features = development.get("features")
+    feature_catalog = raw_features if isinstance(raw_features, Mapping) else None
+    for recipe in proposal.factor_recipes:  # type: ignore[attr-defined]
+        declared_sources = {item.value for item in recipe.source_dependencies}
+        if not declared_sources <= available_sources:
+            raise ValueError("researcher_response_error")
+        if feature_catalog is None:
+            continue
+        allowed_columns = {
+            item
+            for source in declared_sources
+            for item in feature_catalog.get(source, ())
+            if type(item) is str
+        }
+        if not _expression_columns(recipe.expression) <= allowed_columns:
+            raise ValueError("researcher_response_error")
+
+
 def run_researcher(
     brief: Mapping[str, Any],
     *,
@@ -298,6 +368,7 @@ def run_researcher(
         raise ValueError("researcher_response_error") from None
     try:
         proposal = decode_agent_proposal(response)
+        _validate_proposal_context(proposal, brief)
     except ValueError:
         raise ValueError("researcher_response_error") from None
     # Keep the workspace argument for the pinned AutoQuant command contract. The
@@ -307,9 +378,96 @@ def run_researcher(
     return proposal.to_json()
 
 
+def materialize_development_factor_values(
+    value: object,
+    *,
+    panel_builder: object,
+    context_snapshot_id: str,
+) -> pd.DataFrame:
+    """Materialize only PIT development values for the pinned AutoQuant Judge.
+
+    This bridge never exposes forward returns or the final holdout. The formal
+    Factor Judge rebuilds the same recipes independently before promotion.
+    """
+
+    proposal = decode_agent_proposal(value)
+    frames: list[pd.DataFrame] = []
+    expected_keys: pd.DataFrame | None = None
+    for recipe in proposal.factor_recipes:
+        factor_id = canonical_factor_id(recipe)
+        panel = panel_builder.build(factor_id, context_snapshot_id, agent_visible=True)  # type: ignore[attr-defined]
+        if panel.holdout_sessions or panel.manifest.get("agent_visible") is not True:
+            raise ValueError("researcher_workspace_error")
+        features = panel.features
+        if not {"session", "ticker"} <= set(features):
+            raise ValueError("researcher_workspace_error")
+        keys = features[["session", "ticker"]].copy()
+        if keys.duplicated(["session", "ticker"]).any():
+            raise ValueError("researcher_workspace_error")
+        keys["session"] = keys["session"].map(lambda item: item.isoformat())
+        keys["ticker"] = keys["ticker"].astype(str)
+        if expected_keys is None:
+            expected_keys = keys
+        elif not expected_keys.equals(keys):
+            raise ValueError("researcher_workspace_error")
+        values = pd.to_numeric(
+            evaluate_expression(recipe.expression, features),
+            errors="coerce",
+        )
+        nonmissing = values.notna()
+        if (nonmissing & ~np.isfinite(values)).any():
+            raise ValueError("researcher_workspace_error")
+        frames.append(
+            values.astype(float) * proposal.factor_weights[factor_id] * recipe.expected_direction
+        )
+    if expected_keys is None or not frames:
+        raise ValueError("researcher_workspace_error")
+    combined = pd.concat(frames, axis=1).sum(axis=1, min_count=len(frames))
+    result = pd.DataFrame(
+        {
+            "timestamp": expected_keys["session"],
+            "asset": expected_keys["ticker"],
+            "value": combined,
+        }
+    ).sort_values(["timestamp", "asset"], kind="stable", ignore_index=True)
+    if result.empty or len(result) > 500_000 or result.duplicated(["timestamp", "asset"]).any():
+        raise ValueError("researcher_workspace_error")
+    return result
+
+
+def _atomic_regular_file(path: Path, content: bytes) -> None:
+    if path.exists() or path.is_symlink():
+        metadata = os.lstat(path)
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+            raise ValueError("researcher_workspace_error")
+    temporary = path.with_name(f".{path.name}.creating")
+    if temporary.exists() or temporary.is_symlink():
+        raise ValueError("researcher_workspace_error")
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        written = 0
+        while written < len(content):
+            written += os.write(descriptor, content[written:])
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.replace(temporary, path)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def adapt_proposal_to_autoquant(
     value: object,
     worktree: Path,
+    *,
+    development_values: pd.DataFrame | None = None,
 ) -> dict[str, object]:
     """Translate the strict proposal into the pinned runtime's legacy envelope.
 
@@ -319,11 +477,6 @@ def adapt_proposal_to_autoquant(
 
     try:
         proposal = decode_agent_proposal(value)
-        if any(
-            recipe.source_dependencies != (FactorSource.PRICE_VOLUME,)
-            for recipe in proposal.factor_recipes
-        ):
-            raise ValueError
     except ValueError:
         raise ValueError("researcher_response_error") from None
     root = worktree.resolve()
@@ -332,47 +485,115 @@ def adapt_proposal_to_autoquant(
         raise ValueError("researcher_workspace_error")
     if candidate.parent.resolve() != root / "factors":
         raise ValueError("researcher_workspace_error")
-    expressions = json.dumps(
-        [recipe.to_json()["expression"] for recipe in proposal.factor_recipes],
-        allow_nan=False,
-        ensure_ascii=True,
-        separators=(",", ":"),
-        sort_keys=True,
+    multi_source = any(
+        recipe.source_dependencies != (FactorSource.PRICE_VOLUME,)
+        for recipe in proposal.factor_recipes
     )
+    if multi_source != (development_values is not None):
+        raise ValueError("researcher_response_error")
     factor_ids = [canonical_factor_id(recipe) for recipe in proposal.factor_recipes]
-    weights = json.dumps(
-        [
-            proposal.factor_weights[factor_id] * recipe.expected_direction
-            for factor_id, recipe in zip(factor_ids, proposal.factor_recipes, strict=True)
-        ],
-        allow_nan=False,
-        ensure_ascii=True,
-        separators=(",", ":"),
-    )
-    source = (
-        "from __future__ import annotations\n\n"
-        "import json\n\n"
-        "import pandas as pd\n\n"
-        "from us_stock_quant.domain.factor_judge import evaluate_expression\n\n\n"
-        f"_EXPRESSIONS = json.loads({expressions!r})\n"
-        f"_WEIGHTS = json.loads({weights!r})\n\n\n"
-        "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
-        "    features = panel.rename(columns={'date': 'session', 'asset': 'ticker'}).copy()\n"
-        "    features['session'] = pd.to_datetime(features['session']).dt.date\n"
-        "    if 'adjusted_close' not in features:\n"
-        "        features['adjusted_close'] = features['close']\n"
-        "    values = [\n"
-        "        evaluate_expression(expression, features).astype(float) * weight\n"
-        "        for expression, weight in zip(_EXPRESSIONS, _WEIGHTS, strict=True)\n"
-        "    ]\n"
-        "    return pd.concat(values, axis=1).sum(axis=1, min_count=len(values))\n"
-    )
+    if multi_source:
+        if development_values is None or tuple(development_values.columns) != (
+            "timestamp",
+            "asset",
+            "value",
+        ):
+            raise ValueError("researcher_response_error")
+        development_values = development_values.copy(deep=True)
+        if (
+            development_values.empty
+            or len(development_values) > 500_000
+            or development_values.duplicated(["timestamp", "asset"]).any()
+            or development_values["asset"].map(type).ne(str).any()
+            or development_values["asset"].map(lambda item: not item or len(item) > 16).any()
+        ):
+            raise ValueError("researcher_response_error")
+        try:
+            timestamps = pd.to_datetime(development_values["timestamp"], utc=True, errors="raise")
+            values = pd.to_numeric(development_values["value"], errors="raise")
+        except (TypeError, ValueError):
+            raise ValueError("researcher_response_error") from None
+        if np.isinf(values.to_numpy(dtype=float)).any():
+            raise ValueError("researcher_response_error")
+        development_values["timestamp"] = timestamps.dt.date.map(lambda item: item.isoformat())
+        development_values["value"] = values.astype(float)
+        if development_values.duplicated(["timestamp", "asset"]).any():
+            raise ValueError("researcher_response_error")
+        sidecar = candidate.with_name("candidate-values.csv")
+        encoded = development_values.to_csv(index=False, lineterminator="\n").encode()
+        if len(encoded) > 64 * 1024 * 1024:
+            raise ValueError("researcher_response_error")
+        sidecar_checksum = hashlib.sha256(encoded).hexdigest()
+        _atomic_regular_file(sidecar, encoded)
+        source = (
+            "from __future__ import annotations\n\n"
+            "import hashlib\n"
+            "import io\n"
+            "from pathlib import Path\n\n"
+            "import pandas as pd\n\n\n"
+            f"_EXPECTED_SHA256 = {sidecar_checksum!r}\n"
+            "_RAW = Path(__file__).with_name('candidate-values.csv').read_bytes()\n"
+            "if hashlib.sha256(_RAW).hexdigest() != _EXPECTED_SHA256:\n"
+            "    raise ValueError('candidate factor evidence checksum mismatch')\n"
+            "_VALUES = pd.read_csv(io.BytesIO(_RAW))\n"
+            "if tuple(_VALUES.columns) != ('timestamp', 'asset', 'value'):\n"
+            "    raise ValueError('candidate factor evidence schema mismatch')\n"
+            "_VALUES['timestamp'] = pd.to_datetime(_VALUES['timestamp'], utc=True, "
+            "errors='raise')\n"
+            "if _VALUES.duplicated(['timestamp', 'asset']).any():\n"
+            "    raise ValueError('candidate factor evidence contains duplicate keys')\n"
+            "_SERIES = _VALUES.set_index(['timestamp', 'asset'])['value'].astype(float)\n\n\n"
+            "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
+            "    keys = pd.MultiIndex.from_arrays([\n"
+            "        pd.to_datetime(panel['timestamp'], errors='raise'),\n"
+            "        panel['asset'].astype(str),\n"
+            "    ], names=['timestamp', 'asset'])\n"
+            "    result = _SERIES.reindex(keys)\n"
+            "    result.index = panel.index\n"
+            "    return result\n"
+        )
+    else:
+        expressions = json.dumps(
+            [recipe.to_json()["expression"] for recipe in proposal.factor_recipes],
+            allow_nan=False,
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        weights = json.dumps(
+            [
+                proposal.factor_weights[factor_id] * recipe.expected_direction
+                for factor_id, recipe in zip(factor_ids, proposal.factor_recipes, strict=True)
+            ],
+            allow_nan=False,
+            ensure_ascii=True,
+            separators=(",", ":"),
+        )
+        source = (
+            "from __future__ import annotations\n\n"
+            "import json\n\n"
+            "import pandas as pd\n\n"
+            "from us_stock_quant.domain.factor_judge import evaluate_expression\n\n\n"
+            f"_EXPRESSIONS = json.loads({expressions!r})\n"
+            f"_WEIGHTS = json.loads({weights!r})\n\n\n"
+            "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
+            "    features = panel.rename(columns={\n"
+            "        'date': 'session', 'timestamp': 'session', 'asset': 'ticker'\n"
+            "    }).copy()\n"
+            "    features['session'] = pd.to_datetime(features['session']).dt.date\n"
+            "    if 'adjusted_close' not in features:\n"
+            "        features['adjusted_close'] = features['close']\n"
+            "    values = [\n"
+            "        evaluate_expression(expression, features).astype(float) * weight\n"
+            "        for expression, weight in zip(_EXPRESSIONS, _WEIGHTS, strict=True)\n"
+            "    ]\n"
+            "    return pd.concat(values, axis=1).sum(axis=1, min_count=len(values))\n"
+        )
     temporary = candidate.with_name(f".{candidate.name}.tmp")
     if temporary.exists() or temporary.is_symlink():
         raise ValueError("researcher_workspace_error")
     try:
-        temporary.write_text(source, encoding="utf-8")
-        os.replace(temporary, candidate)
+        _atomic_regular_file(candidate, source.encode())
     finally:
         if temporary.exists():
             temporary.unlink()

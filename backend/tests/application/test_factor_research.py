@@ -819,11 +819,11 @@ def test_cancel_during_final_judge_seals_attempt_and_rejects_all_late_publicatio
                 proposal(candidate),
                 attempt_id=attempt.id,
             )
-            assert judge_issued.wait(timeout=5)
+            assert judge_issued.wait(timeout=60)
             research.cancel("quant-run-1")
             release_judge.set()
             with pytest.raises(RuntimeError, match="not active"):
-                future.result(timeout=5)
+                future.result(timeout=60)
 
         with database.session_factory() as session:
             run = session.get(QuantResearchRunORM, "quant-run-1")

@@ -1008,6 +1008,133 @@ class StrategyBacktestTrialCompletionORM(Base):
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class QlibValidationRunORM(Base):
+    __tablename__ = "qlib_validation_runs"
+    __table_args__ = (
+        UniqueConstraint("request_checksum", name="uq_qlib_validation_request"),
+        UniqueConstraint("result_checksum", name="uq_qlib_validation_result"),
+        CheckConstraint(
+            "status IN ('completed', 'unavailable', 'failed')",
+            name="ck_qlib_validation_status",
+        ),
+        CheckConstraint(
+            "reason_code IS NULL OR reason_code IN "
+            "('qlib_not_installed', 'qlib_worker_failed', 'qlib_worker_timeout', "
+            "'qlib_result_invalid', 'authoritative_vwap_unavailable', "
+            "'corporate_action_evidence_unavailable', 'insufficient_qlib_history')",
+            name="ck_qlib_validation_reason",
+        ),
+        CheckConstraint("seed_count >= 0", name="ck_qlib_validation_seed_count"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    feature_family: Mapped[str] = mapped_column(String(32))
+    request_checksum: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16))
+    reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    qlib_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    seed_count: Mapped[int] = mapped_column(Integer)
+    result_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    artifact_manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    result_checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DataLicenseAttestationORM(Base):
+    __tablename__ = "data_license_attestations"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_data_license_attestation_checksum"),
+        CheckConstraint(
+            "usage_scope = 'private_research'", name="ck_data_license_attestation_scope"
+        ),
+        CheckConstraint("source = 'user_attested'", name="ck_data_license_attestation_source"),
+        CheckConstraint(
+            "private_research_permitted IN (0, 1)",
+            name="ck_data_license_attestation_permitted",
+        ),
+        CheckConstraint(
+            "private_research_permitted = 1",
+            name="ck_data_license_attestation_positive_claim",
+        ),
+        CheckConstraint("expires_at > created_at", name="ck_data_license_attestation_expiry"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    usage_scope: Mapped[str] = mapped_column(String(32))
+    terms_url: Mapped[str] = mapped_column(String(2048))
+    document_checksum: Mapped[str] = mapped_column(String(64))
+    private_research_permitted: Mapped[bool] = mapped_column(Boolean)
+    source: Mapped[str] = mapped_column(String(24))
+    checksum: Mapped[str] = mapped_column(String(64))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class ExecutionObservationORM(Base):
+    __tablename__ = "execution_observations"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_execution_observation_checksum"),
+        CheckConstraint("shares > 0", name="ck_execution_observation_shares"),
+        CheckConstraint("reference_price > 0", name="ck_execution_observation_reference_price"),
+        CheckConstraint("fill_price > 0", name="ck_execution_observation_fill_price"),
+        CheckConstraint("fees >= 0", name="ck_execution_observation_fees"),
+        CheckConstraint("source = 'user_confirmed'", name="ck_execution_observation_source"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    signal_id: Mapped[str] = mapped_column(
+        ForeignKey("signals.id", ondelete="RESTRICT"), index=True
+    )
+    executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    shares: Mapped[float] = mapped_column(Float)
+    reference_price: Mapped[float] = mapped_column(Float)
+    fill_price: Mapped[float] = mapped_column(Float)
+    fees: Mapped[float] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(String(24))
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class CapitalReadinessAssessmentORM(Base):
+    __tablename__ = "capital_readiness_assessments"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_capital_readiness_checksum"),
+        CheckConstraint(
+            "state IN ('blocked', 'historically_qualified', 'shadow_observing', "
+            "'capital_reference_ready')",
+            name="ck_capital_readiness_state",
+        ),
+        CheckConstraint("ready IN (0, 1)", name="ck_capital_readiness_ready"),
+        CheckConstraint(
+            "policy_version = 'capital-reference-v1'", name="ck_capital_readiness_policy"
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    strategy_version_id: Mapped[str] = mapped_column(
+        ForeignKey("strategy_versions.id", ondelete="RESTRICT"), index=True
+    )
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    qlib_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("qlib_validation_runs.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    policy_version: Mapped[str] = mapped_column(String(32))
+    state: Mapped[str] = mapped_column(String(32))
+    ready: Mapped[bool] = mapped_column(Boolean)
+    inputs_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    gates_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class StrategyVersionEventORM(Base):
     __tablename__ = "strategy_version_events"
     __table_args__ = (

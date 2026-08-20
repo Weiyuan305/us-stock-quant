@@ -177,6 +177,156 @@ export interface QuantResearchTimelineItem {
   occurred_at: string;
 }
 
+export type CapitalReadinessState =
+  | "blocked"
+  | "historically_qualified"
+  | "shadow_observing"
+  | "capital_reference_ready";
+
+export type CapitalGateCode =
+  | "live_only"
+  | "historical_promotion"
+  | "authoritative_data"
+  | "qlib_baselines"
+  | "qlib_incremental_rank_ic"
+  | "qlib_seed_stability"
+  | "deflated_sharpe"
+  | "backtest_overfitting"
+  | "execution_calibration"
+  | "stress_tests"
+  | "shadow_observations"
+  | "shadow_duration"
+  | "shadow_tracking_error"
+  | "unresolved_warnings";
+
+export type CapitalWarning =
+  | "missing_delisted_prices"
+  | "missing_corporate_actions"
+  | "missing_authoritative_vwap"
+  | "insufficient_shadow_history"
+  | "execution_model_uncalibrated"
+  | "provider_license_unverified";
+
+export type QlibReason =
+  | "qlib_not_installed"
+  | "qlib_worker_failed"
+  | "qlib_worker_timeout"
+  | "qlib_result_invalid"
+  | "authoritative_vwap_unavailable"
+  | "corporate_action_evidence_unavailable"
+  | "insufficient_qlib_history";
+
+export interface CapitalReadinessGate {
+  code: CapitalGateCode;
+  passed: boolean;
+  actual: boolean | number | string | string[] | null;
+  required: boolean | number | string | string[] | null;
+}
+
+export interface CapitalReadinessMetrics {
+  qlib_status: "not_run" | "completed" | "unavailable" | "failed";
+  qlib_reason: QlibReason | null;
+  qlib_incremental_rank_ic: number | null;
+  qlib_seed_runs: number;
+  dsr_probability: number | null;
+  pbo_probability: number | null;
+  execution_status: "completed" | "unavailable";
+  execution_observations: number;
+  execution_rmse: number | null;
+  regime_status: "completed" | "unavailable";
+  shadow_observations: number;
+  shadow_sessions: number;
+  shadow_tracking_error: number | null;
+  warnings: CapitalWarning[];
+  required_license_providers: string[];
+  missing_license_providers: string[];
+}
+
+export interface CapitalReadiness {
+  id: string;
+  strategy_version_id: string;
+  context_snapshot_id: string;
+  qlib_run_id: string | null;
+  policy_version: "capital-reference-v1";
+  state: CapitalReadinessState;
+  ready: boolean;
+  metrics: CapitalReadinessMetrics;
+  gates: CapitalReadinessGate[];
+  checksum: string;
+  created_at: string;
+}
+
+export interface CapitalAuthorityInput {
+  strategy_version_id: string;
+  context_snapshot_id: string;
+}
+
+export interface ExecutionObservationInput {
+  strategy_version_id: string;
+  signal_id: string;
+  executed_at: string;
+  shares: number;
+  fill_price: number;
+  fees: number;
+}
+
+export interface ExecutionObservation {
+  id: string;
+  strategy_version_id: string;
+  signal_id: string;
+  executed_at: string;
+  shares: number;
+  reference_price: number;
+  fill_price: number;
+  fees: number;
+  source: "user_confirmed";
+  checksum: string;
+  created_at: string;
+}
+
+export interface DataLicenseAttestationInput {
+  provider: string;
+  terms_url: string;
+  document_checksum: string;
+  expires_at: string;
+  private_research_permitted: true;
+}
+
+export interface DataLicenseAttestation {
+  id: string;
+  provider: string;
+  usage_scope: "private_research";
+  terms_url: string;
+  document_checksum: string;
+  private_research_permitted: true;
+  source: "user_attested";
+  checksum: string;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface QlibValidationSummary {
+  id: string;
+  strategy_version_id: string;
+  context_snapshot_id: string;
+  feature_family: "qlib-alpha158-v1";
+  status: "completed" | "unavailable" | "failed";
+  reason_code: QlibReason | null;
+  qlib_version: string | null;
+  seed_count: number;
+  incremental_rank_ic: number | null;
+  median_lightgbm_rank_ic: number | null;
+  linear_rank_ic: number | null;
+  created_at: string;
+}
+
+export interface QlibValidationStatus {
+  installed: boolean;
+  required_for_capital_reference: true;
+  message: string;
+  latest: QlibValidationSummary | null;
+}
+
 export interface AiResearchStatus {
   source_installed: boolean;
   environment_ready: boolean;
@@ -731,6 +881,7 @@ export interface TodayRebalance {
 
 export interface TodayDecision {
   snapshot_id: string;
+  strategy_version_id: string | null;
   mode: DataMode;
   session: string;
   generated_at: string;

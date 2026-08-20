@@ -24,7 +24,7 @@ from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260814_0010"
-HEAD_REVISION = "20260819_0014"
+HEAD_REVISION = "20260820_0015"
 
 NEW_TABLES = {
     "factor_versions",
@@ -676,6 +676,18 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
                 "updated_at": "2026-08-17 00:00:00.000000",
             },
         )
+        connection.execute(
+            text(
+                "INSERT INTO quant_research_timeline "
+                "(id,run_id,sequence,node,state,title,detail,evidence_json,occurred_at) VALUES "
+                "('legacy-timeline','legacy-quant-report',1,'agent','completed',"
+                "'Legacy evidence','Must survive the parent-table rebuild',:evidence,:occurred_at)"
+            ),
+            {
+                "evidence": json.dumps({"source": "persisted-0010"}),
+                "occurred_at": "2026-08-17 00:00:00.000000",
+            },
+        )
     engine.dispose()
 
     command.upgrade(_config(path), HEAD_REVISION)
@@ -711,6 +723,18 @@ def test_0013_upgrades_true_0012_runtime_schema_and_installs_immutable_authority
             "conclusion": "Legacy bounded conclusion.",
             "shadow_strategy_id": "shadow-legacy",
         }
+        assert connection.exec_driver_sql(
+            "SELECT run_id,sequence,node,state,title,detail,evidence_json "
+            "FROM quant_research_timeline WHERE id='legacy-timeline'"
+        ).one() == (
+            "legacy-quant-report",
+            1,
+            "agent",
+            "completed",
+            "Legacy evidence",
+            "Must survive the parent-table rebuild",
+            json.dumps({"source": "persisted-0010"}),
+        )
     for table in runtime_tables:
         assert f"trg_{table}_update_immutable" in triggers
         assert f"trg_{table}_delete_immutable" in triggers

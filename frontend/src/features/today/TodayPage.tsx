@@ -101,6 +101,14 @@ export function TodayPage() {
   const api = useApi();
   const load = useCallback((signal: AbortSignal) => api.todayDecision(signal), [api]);
   const remote = useRemote(load, [load]);
+  const strategyVersionId = remote.data?.strategy_version_id ?? null;
+  const loadCapital = useCallback(
+    (signal: AbortSignal) => strategyVersionId
+      ? api.capitalReadiness(strategyVersionId, signal)
+      : Promise.resolve(null),
+    [api, strategyVersionId],
+  );
+  const capital = useRemote(loadCapital, [loadCapital]);
   const monitoringRows = remote.data?.screening.rows.filter(
     (row) => row.status === "candidate",
   ) ?? [];
@@ -124,6 +132,31 @@ export function TodayPage() {
       </header>
 
       <DataStatusBanner status={status} />
+
+      {strategyVersionId ? (
+        <section
+          className={`today-capital-boundary ${capital.data?.ready ? "is-ready" : "is-blocked"}`}
+          aria-label="资本参考边界"
+        >
+          <div>
+            <strong>
+              {capital.loading
+                ? "正在核对资本参考证据"
+                : capital.error
+                  ? "资本参考证据暂时无法读取"
+                  : capital.data?.ready
+                    ? "资本参考证据已通过"
+                    : "尚未达到资本参考就绪"}
+            </strong>
+            <p>
+              {capital.data?.ready
+                ? "今日股数与金额可作为人工决策参考，但仍不是收益保证或下单授权。"
+                : "下方股数与金额只是基于当前真实持仓和正式研究策略的计划草案，不应直接照单交易。"}
+            </p>
+          </div>
+          <AppLink className="text-link" to="/research">查看 Qlib、DSR/PBO、成交校准与影子观察 →</AppLink>
+        </section>
+      ) : null}
 
       <section className="priority-section regime-section" aria-labelledby="market-heading">
         <div className="section-heading"><div><p className="section-kicker">01 · MARKET</p><h2 id="market-heading">市场环境</h2></div><p>{regimeCopy}</p></div>

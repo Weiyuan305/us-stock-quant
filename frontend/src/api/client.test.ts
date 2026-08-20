@@ -1974,4 +1974,175 @@ describe("research promotion client", () => {
     } as never)).rejects.toMatchObject({ code: "invalid_request" });
     expect(fetcher).not.toHaveBeenCalled();
   });
+
+  it("decodes the fixed capital-readiness contract without preserving raw extras", async () => {
+    const gateCodes = [
+      "live_only",
+      "historical_promotion",
+      "authoritative_data",
+      "qlib_baselines",
+      "qlib_incremental_rank_ic",
+      "qlib_seed_stability",
+      "deflated_sharpe",
+      "backtest_overfitting",
+      "execution_calibration",
+      "stress_tests",
+      "shadow_observations",
+      "shadow_duration",
+      "shadow_tracking_error",
+      "unresolved_warnings",
+    ];
+    const payload = {
+      assessment: {
+        id: "assessment-1",
+        strategy_version_id: "strategy-1",
+        context_snapshot_id: "context-1",
+        qlib_run_id: "qlib-1",
+        policy_version: "capital-reference-v1",
+        state: "shadow_observing",
+        ready: false,
+        metrics: {
+          qlib_status: "completed",
+          qlib_reason: null,
+          qlib_incremental_rank_ic: 0.012,
+          qlib_seed_runs: 20,
+          dsr_probability: 0.96,
+          pbo_probability: 0.18,
+          execution_status: "unavailable",
+          execution_observations: 7,
+          execution_rmse: null,
+          regime_status: "completed",
+          shadow_observations: 31,
+          shadow_sessions: 120,
+          shadow_tracking_error: 0.002,
+          warnings: ["execution_model_uncalibrated"],
+          required_license_providers: ["market-data"],
+          missing_license_providers: [],
+        },
+        gates: gateCodes.map((code) => ({ code, passed: code !== "execution_calibration", actual: true, required: true })),
+        checksum: "a".repeat(64),
+        created_at: "2026-08-20T08:00:00Z",
+      },
+    };
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse(payload)));
+
+    const result = await client.capitalReadiness("strategy-1");
+
+    expect(result?.state).toBe("shadow_observing");
+    expect(result?.metrics.qlib_seed_runs).toBe(20);
+    expect(JSON.stringify(result)).not.toMatch(/raw_payload|api_key/i);
+  });
+
+  it("rejects incomplete capital gates and self-asserted Qlib reasons", async () => {
+    const capitalFetcher = vi.fn().mockResolvedValue(jsonResponse({
+      assessment: {
+        id: "assessment-1",
+        strategy_version_id: "strategy-1",
+        context_snapshot_id: "context-1",
+        qlib_run_id: null,
+        policy_version: "capital-reference-v1",
+        state: "blocked",
+        ready: false,
+        metrics: {
+          qlib_status: "unavailable",
+          qlib_reason: "provider said okay",
+          qlib_incremental_rank_ic: null,
+          qlib_seed_runs: 0,
+          dsr_probability: null,
+          pbo_probability: null,
+          execution_status: "unavailable",
+          execution_observations: 0,
+          execution_rmse: null,
+          regime_status: "unavailable",
+          shadow_observations: 0,
+          shadow_sessions: 0,
+          shadow_tracking_error: null,
+          warnings: [],
+          required_license_providers: [],
+          missing_license_providers: [],
+        },
+        gates: [],
+        checksum: "a".repeat(64),
+        created_at: "2026-08-20T08:00:00Z",
+      },
+    }));
+
+    await expect(new ApiClient("", capitalFetcher).capitalReadiness()).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it("records only user-confirmed execution observations with strict numeric input", async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({
+      id: "execution-1",
+      strategy_version_id: "strategy-1",
+      signal_id: "signal-1",
+      executed_at: "2026-08-20T14:31:00Z",
+      shares: 12,
+      reference_price: 101.5,
+      fill_price: 101.6,
+      fees: 1.25,
+      source: "user_confirmed",
+      checksum: "b".repeat(64),
+      created_at: "2026-08-20T14:32:00Z",
+    }, 201));
+    const client = new ApiClient("", fetcher);
+
+    const result = await client.recordExecutionObservation({
+      strategy_version_id: "strategy-1",
+      signal_id: "signal-1",
+      executed_at: "2026-08-20T14:31:00Z",
+      shares: 12,
+      fill_price: 101.6,
+      fees: 1.25,
+    });
+
+    expect(result.source).toBe("user_confirmed");
+    expect(JSON.stringify(result)).not.toContain("internal_model");
+    await expect(client.recordExecutionObservation({
+      strategy_version_id: "strategy-1",
+      signal_id: "signal-1",
+      executed_at: "2026-08-20T14:31:00Z",
+      shares: Number.NaN,
+      fill_price: 101.6,
+      fees: 0,
+    })).rejects.toMatchObject({ code: "invalid_request" });
+  });
+
+  it("records only explicit private-research data license attestations", async () => {
+    const fetcher = vi.fn().mockResolvedValue(jsonResponse({
+      id: "a".repeat(64),
+      provider: "market-data",
+      usage_scope: "private_research",
+      terms_url: "https://licenses.example/market-data",
+      document_checksum: "b".repeat(64),
+      private_research_permitted: true,
+      source: "user_attested",
+      checksum: "a".repeat(64),
+      expires_at: "2027-08-20T00:00:00Z",
+      created_at: "2026-08-20T00:00:00Z",
+    }, 201));
+    const client = new ApiClient("", fetcher);
+
+    const result = await client.recordDataLicenseAttestation({
+      provider: "market-data",
+      terms_url: "https://licenses.example/market-data",
+      document_checksum: "b".repeat(64),
+      expires_at: "2027-08-20T00:00:00Z",
+      private_research_permitted: true,
+    });
+
+    expect(result.usage_scope).toBe("private_research");
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual(expect.objectContaining({
+      provider: "market-data",
+      private_research_permitted: true,
+    }));
+    await expect(client.recordDataLicenseAttestation({
+      provider: "market-data",
+      terms_url: "https://licenses.example/market-data?api_key=secret",
+      document_checksum: "b".repeat(64),
+      expires_at: "2027-08-20T00:00:00Z",
+      private_research_permitted: true,
+    })).rejects.toMatchObject({ code: "invalid_request" });
+  });
 });

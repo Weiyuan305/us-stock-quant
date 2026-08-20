@@ -8,6 +8,7 @@ from sqlalchemy import select
 from us_stock_quant.application.active_strategy import ActiveStrategyResolver
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
+from us_stock_quant.application.capital_reference import CapitalReferenceService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
@@ -82,6 +83,7 @@ from us_stock_quant.infrastructure.orm import (
     ScreeningORM,
     TodayDecisionORM,
 )
+from us_stock_quant.infrastructure.qlib_adapter import QlibAdapter
 from us_stock_quant.infrastructure.repositories import (
     LatestQuoteRepository,
     MarketAlertRepository,
@@ -121,6 +123,7 @@ class Container:
         research: ResearchService,
         quant_research: QuantResearchService,
         factor_research: FactorResearchService,
+        capital_reference: CapitalReferenceService,
         ai_research: TradingAgentsService,
         runs: RunManager,
         settings: ProviderSettings,
@@ -152,6 +155,7 @@ class Container:
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
+        self.capital_reference = capital_reference
         self.ai_research = ai_research
         self.runs = runs
         self.settings = settings
@@ -457,6 +461,12 @@ class Container:
             ),
             backtest_evidence,
         )
+        capital_reference = CapitalReferenceService(
+            database,
+            backtest_evidence,
+            runtime_path / "capital-reference",
+            qlib=QlibAdapter(),
+        )
         backtests.bind_versioned_runner(strategy_backtests)
         promotion = PromotionService(database)
         return cls(
@@ -474,6 +484,7 @@ class Container:
             research=research,
             quant_research=quant_research,
             factor_research=factor_research,
+            capital_reference=capital_reference,
             ai_research=ai_research,
             runs=runs,
             settings=settings,

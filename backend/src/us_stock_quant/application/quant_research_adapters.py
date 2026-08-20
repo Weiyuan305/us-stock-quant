@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -73,6 +74,14 @@ def _file_checksum(path: Path) -> str:
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _feature_name(value: object) -> str:
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(value).strip())
+    text = re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower()
+    if not text or len(text) > 72:
+        raise ValueError("research feature identity is invalid")
+    return text
 
 
 def _write_json(path: Path, value: object) -> None:
@@ -749,6 +758,8 @@ class NorthstarResearchContextExporter:
         )
         if recovered is not None:
             return recovered
+        sec_facts: pd.DataFrame | None = None
+        news_evidence: dict[str, object] | None = None
         lock_method = getattr(self.data, "live_refresh_lock", None)
         guard = lock_method() if callable(lock_method) else nullcontext()
         with guard:
@@ -774,18 +785,25 @@ class NorthstarResearchContextExporter:
             portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
             trading_reports: list[dict[str, object]] = []
             exact_frame = getattr(self.data, "read_frame_for_snapshot", None)
+            manifest_files = manifest.get("files")
             if callable(exact_frame):
                 frame = exact_frame("bars", snapshot.id, DataMode.LIVE).copy()
                 market = exact_frame("market", snapshot.id, DataMode.LIVE).copy()
                 universe_history = exact_frame(
                     "universe_history", snapshot.id, DataMode.LIVE
                 ).copy()
+                if isinstance(manifest_files, dict) and "sec_facts" in manifest_files:
+                    sec_facts = exact_frame("sec_facts", snapshot.id, DataMode.LIVE).copy()
             else:
                 frame = self.data.read_frame("bars", DataMode.LIVE).copy()  # type: ignore[attr-defined]
                 market = self.data.read_frame("market", DataMode.LIVE).copy()  # type: ignore[attr-defined]
                 universe_history = self.data.read_frame(  # type: ignore[attr-defined]
                     "universe_history", DataMode.LIVE
                 ).copy()
+                if isinstance(manifest_files, dict) and "sec_facts" in manifest_files:
+                    sec_facts = self.data.read_frame(  # type: ignore[attr-defined]
+                        "sec_facts", DataMode.LIVE
+                    ).copy()
 
         frame["ticker"] = frame["ticker"].astype(str).str.upper()
         required_market = {"session", "series", "value"}
@@ -1023,8 +1041,8 @@ class NorthstarResearchContextExporter:
             },
             "horizon": "one to four weeks",
             "hypotheses": [
-                "A causal price or volume factor may add information not captured by the "
-                "current formal price strategy."
+                "A causal factor drawn only from frozen development price, market, SEC, or "
+                "news evidence may add information not captured by the formal strategy."
             ],
             "constraints": [
                 "Use only the frozen LIVE context.",
@@ -1069,16 +1087,88 @@ class NorthstarResearchContextExporter:
             expected = sum(symbol in item["symbols"] for item in membership_rows)  # type: ignore[operator]
             observed = frame.loc[frame["ticker"] == symbol, "session"].nunique()
             coverage_by_symbol.append(float(observed) / float(expected))
+        feature_catalog: dict[str, list[str]] = {
+            "price_volume": sorted(
+                {
+                    "adjusted_close",
+                    "beta_252d",
+                    "beta_252d_score",
+                    "close",
+                    "high",
+                    "low",
+                    "max_drawdown_252d",
+                    "max_drawdown_252d_score",
+                    "momentum_12_1",
+                    "momentum_6_1",
+                    "open",
+                    "volatility_63d",
+                    "volatility_63d_score",
+                    "volume",
+                }
+            )
+        }
+        development_market = market.loc[
+            pd.to_datetime(market["session"], errors="raise").dt.date.le(expected_sessions[-1])
+        ].copy()
+        market_identity = pd.DataFrame(
+            {
+                "series": development_market["series"].astype(str),
+                "feature": development_market["series"].map(
+                    lambda series: f"market_{_feature_name(series)}"
+                ),
+            }
+        ).drop_duplicates()
+        unambiguous_market = market_identity.groupby("feature")["series"].nunique().eq(1)
+        market_features = sorted(
+            feature for feature, is_unambiguous in unambiguous_market.items() if is_unambiguous
+        )
+        if market_features:
+            feature_catalog["market"] = market_features
+        if sec_facts is not None:
+            if not {"tag", "ticker", "filed_at"} <= set(sec_facts):
+                raise ValueError("LIVE SEC facts are missing their causal identity")
+            development_close = calendar.session_close(pd.Timestamp(expected_sessions[-1]))
+            causal_facts = sec_facts.loc[
+                pd.to_datetime(sec_facts["filed_at"], utc=True, errors="raise").le(
+                    development_close
+                )
+            ].copy()
+            causal_facts["feature"] = causal_facts["tag"].map(
+                lambda tag: f"sec_{_feature_name(tag)}"
+            )
+            tag_counts = causal_facts.groupby("feature")["tag"].nunique()
+            causal_facts = causal_facts.loc[
+                causal_facts["feature"].isin(tag_counts.loc[tag_counts.eq(1)].index)
+            ]
+            ranked = (
+                causal_facts.groupby("feature")
+                .agg(tickers=("ticker", "nunique"), observations=("feature", "size"))
+                .reset_index()
+                .sort_values(
+                    ["tickers", "observations", "feature"],
+                    ascending=[False, False, True],
+                    kind="stable",
+                )
+            )
+            sec_features = sorted(ranked["feature"].head(256).tolist())
+            if sec_features:
+                feature_catalog["sec"] = sec_features
+        if news_evidence is not None and news_evidence.get("provider_runs"):
+            feature_catalog["news_ai"] = [
+                "news_ai_impact",
+                "news_event_count",
+            ]
         agent_manifest = {
             "schema_version": 1,
             "mode": "live",
             "strategy": {"id": strategy_id},
             "development": {
-                "sources": ["price_volume"],
+                "sources": sorted(feature_catalog),
                 "coverage": {
                     "median": float(median(coverage_by_symbol)),
                     "minimum_fold": min(coverage_by_symbol),
                 },
+                "features": feature_catalog,
             },
             "trading_reports": trading_reports,
         }
@@ -1888,6 +1978,10 @@ class AutoQuantHarness:
                     context.id,
                     "--round-offset",
                     str(round_offset),
+                    "--quant-research-root",
+                    str(self.runtime_root),
+                    "--snapshot-root",
+                    str(self.runtime_root.parent / "snapshots"),
                     *(
                         [
                             "--execution-owner-id",
@@ -2099,16 +2193,32 @@ class AutoQuantHarness:
             raise RuntimeError("AutoQuant project cache is invalid")
         project_manifest = cls._validated_json_file(project / "autoquant.json")
         intake = cls._validated_json_file(project / "intake.json")
+        study = cls._validated_json_file(
+            project / "studies" / "ohlcv-factor-quality" / "study.json"
+        )
         project_schema = project_manifest.get(
             "schemaVersion", project_manifest.get("schema_version")
         )
         intake_schema = intake.get("schemaVersion", intake.get("schema_version"))
         if project_schema != 1 or project_manifest.get("id") != "northstar" or intake_schema != 1:
             raise RuntimeError("AutoQuant project cache is invalid")
+        judge = study.get("judge")
+        if (
+            study.get("schema_version") != 1
+            or study.get("id") != "ohlcv-factor-quality"
+            or not isinstance(judge, dict)
+            or judge.get("kind") != "python"
+            or judge.get("entrypoint") != "judges/ohlcv_factor.py"
+            or judge.get("timeout_seconds") != 180
+        ):
+            raise RuntimeError("AutoQuant fixed Judge authority is invalid")
         identity = {
             "workspace_manifest": _file_checksum(workspace / "autoquant-workspace.json"),
             "project_manifest": _file_checksum(project / "autoquant.json"),
             "intake_manifest": _file_checksum(project / "intake.json"),
+            "factor_study_manifest": _file_checksum(
+                project / "studies" / "ohlcv-factor-quality" / "study.json"
+            ),
         }
         return _checksum(identity)
 

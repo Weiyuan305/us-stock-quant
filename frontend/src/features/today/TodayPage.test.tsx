@@ -36,6 +36,7 @@ const screening = {
 
 const decision: TodayDecision = {
   snapshot_id: "live-1",
+  strategy_version_id: "strategy-1",
   mode: "live" as const,
   session: "2026-08-12",
   generated_at: "2026-08-13T00:00:00Z",
@@ -185,6 +186,7 @@ const decision: TodayDecision = {
 function makeClient(payload: TodayDecision = decision): ApiClient {
   return {
     todayDecision: async () => payload,
+    capitalReadiness: async () => null,
     providerStatus: async () => ({
       usage_tier: "personal_research",
       generated_at: "now",
@@ -209,6 +211,9 @@ it("renders real personalized actions in decision priority order", async () => {
   render(<ApiProvider client={makeClient()}><TodayPage /></ApiProvider>);
 
   await screen.findByText("市场环境");
+  expect(await screen.findByRole("region", { name: "资本参考边界" })).toHaveTextContent(
+    "尚未达到资本参考就绪",
+  );
   const content = document.body.textContent ?? "";
   const labels = [
     "数据已就绪",

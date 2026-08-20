@@ -27,6 +27,7 @@ from us_stock_quant.infrastructure.news_provider_base import (
 from us_stock_quant.infrastructure.repositories import UnitOfWork
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
+from us_stock_quant.testing.e2e_holding_provider import E2EHoldingDataProvider
 
 E2E_NOW = datetime(2026, 8, 11, 16, 0, tzinfo=UTC)
 
@@ -127,6 +128,11 @@ def seed_e2e_live(runtime: Path, project_root: Path) -> None:
         provider_settings=settings,
     )
     try:
+        # The acceptance seed deliberately contains a holding outside the
+        # fixed screening universe.  Inject its deterministic offline provider
+        # explicitly so the seed exercises the real holding-sync persistence
+        # path without depending on process-global environment state.
+        container.holding_sync.provider = E2EHoldingDataProvider(container.data)
         container.screenings.create(DataMode.LIVE)
         portfolio = container.portfolios.import_portfolio(
             "E2E live holdings",
