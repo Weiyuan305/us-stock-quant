@@ -487,7 +487,16 @@ def _panel_from_frame(
 def golden_frame() -> pd.DataFrame:
     assert hashlib.sha256(FIXTURE.read_bytes()).hexdigest() == FIXTURE_SHA256
     frame = pd.read_parquet(FIXTURE)
-    pd.testing.assert_frame_equal(frame, _generate_golden_fixture(), check_exact=True)
+    # libm may differ by a few ULPs across arm64 macOS and x86_64 Linux.
+    # The fixture bytes remain pinned above; this independently recomputes the
+    # economic path with a tolerance far below any stored/accepted signal unit.
+    pd.testing.assert_frame_equal(
+        frame,
+        _generate_golden_fixture(),
+        check_exact=False,
+        rtol=1e-12,
+        atol=1e-12,
+    )
     _assert_fixture_derived_from_adjusted_prices(frame)
     return frame
 
