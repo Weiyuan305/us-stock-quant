@@ -354,6 +354,8 @@ class YahooNewsProvider:
                     )
                     continue
                 assert item.provider_item_id is not None
+                if not request.since <= item.published_at <= request.until:
+                    continue
                 if item.provider_item_id in seen_ids:
                     continue
                 seen_ids.add(item.provider_item_id)
