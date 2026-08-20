@@ -11,9 +11,7 @@ from types import MappingProxyType
 from typing import Literal
 
 type JsonScalar = str | int | float | bool | None
-type JsonValue = JsonScalar | list[JsonValue] | tuple[JsonValue, ...] | Mapping[
-    str, "JsonValue"
-]
+type JsonValue = JsonScalar | list[JsonValue] | tuple[JsonValue, ...] | Mapping[str, "JsonValue"]
 
 _SENSITIVE_METADATA_KEY = re.compile(r"key|secret|token|authorization", re.IGNORECASE)
 ALLOWED_METADATA_KEYS = {
@@ -193,9 +191,7 @@ def _validated_json_value(value: object, field_name: str, allowed_keys: set[str]
             validated_key = _validate_json_key(key, field_name, allowed_keys)
             if validated_key in validated:
                 raise ValueError(f"{field_name} keys must not duplicate after normalization")
-            validated[validated_key] = _validated_json_value(
-                nested_value, field_name, allowed_keys
-            )
+            validated[validated_key] = _validated_json_value(nested_value, field_name, allowed_keys)
         return validated
     if isinstance(value, list):
         return [_validated_json_value(item, field_name, allowed_keys) for item in value]

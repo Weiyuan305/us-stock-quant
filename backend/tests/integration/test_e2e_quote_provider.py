@@ -7,9 +7,7 @@ from us_stock_quant.application.container import Container
 from us_stock_quant.infrastructure.e2e_quote_provider import E2EQuoteProvider
 
 
-def test_default_container_never_selects_e2e_provider(
-    tmp_path: Path, monkeypatch
-) -> None:  # type: ignore[no-untyped-def]
+def test_default_container_never_selects_e2e_provider(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     monkeypatch.delenv("NORTHSTAR_E2E_QUOTES", raising=False)
     container = Container.for_demo(tmp_path / "default", inline_runs=True)
     try:

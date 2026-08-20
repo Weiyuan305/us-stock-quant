@@ -137,9 +137,7 @@ def test_sp500_mapping_handles_wikipedia_and_historical_shapes() -> None:
 def test_project_sp500_manifest_targets_the_pinned_date_tickers_history() -> None:
     project_root = Path(__file__).resolve().parents[3]
     manifest = json.loads(
-        (project_root / "data" / "reference" / "sp500-source.json").read_text(
-            encoding="utf-8"
-        )
+        (project_root / "data" / "reference" / "sp500-source.json").read_text(encoding="utf-8")
     )
 
     assert manifest["file"] == "S&P 500 Historical Components & Changes (Updated).csv"

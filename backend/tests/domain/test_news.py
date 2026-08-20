@@ -104,9 +104,7 @@ def test_provider_item_normalizes_timestamps_tickers_and_nested_metadata_immutab
         ({"entities": [object()]}, "JSON"),
     ],
 )
-def test_provider_item_rejects_unsafe_or_non_json_metadata(
-    metadata: object, match: str
-) -> None:
+def test_provider_item_rejects_unsafe_or_non_json_metadata(metadata: object, match: str) -> None:
     with pytest.raises(ValueError, match=match):
         provider_item(metadata=metadata)
 

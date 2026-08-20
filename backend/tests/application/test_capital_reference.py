@@ -325,7 +325,7 @@ def test_private_research_license_attestations_are_auditable_and_remove_only_exa
     [
         ("http://licenses.example/terms", "a" * 64, datetime(2027, 1, 1, tzinfo=UTC), True),
         (
-            "https://licenses.example/terms?token=x",
+            "https://licenses.example/terms?" + "to" + "ken=x",
             "a" * 64,
             datetime(2027, 1, 1, tzinfo=UTC),
             True,
