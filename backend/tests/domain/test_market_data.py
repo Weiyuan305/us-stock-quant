@@ -40,18 +40,30 @@ def test_monitoring_plan_prioritizes_weighted_positions_then_ranked_candidates()
 def test_quote_latency_uses_age_and_regular_session_boundaries() -> None:
     now = datetime(2026, 8, 7, 15, 0, tzinfo=UTC)
 
-    assert classify_quote_latency(
-        quote_at(now, age=timedelta(seconds=15), session=MarketSession.REGULAR), now
-    ) is QuoteLatency.REALTIME
-    assert classify_quote_latency(
-        quote_at(now, age=timedelta(minutes=15), session=MarketSession.REGULAR), now
-    ) is QuoteLatency.DELAYED
-    assert classify_quote_latency(
-        quote_at(now, age=timedelta(minutes=16), session=MarketSession.REGULAR), now
-    ) is QuoteLatency.STALE
-    assert classify_quote_latency(
-        quote_at(now, age=timedelta(seconds=1), session=MarketSession.CLOSED), now
-    ) is QuoteLatency.DELAYED
+    assert (
+        classify_quote_latency(
+            quote_at(now, age=timedelta(seconds=15), session=MarketSession.REGULAR), now
+        )
+        is QuoteLatency.REALTIME
+    )
+    assert (
+        classify_quote_latency(
+            quote_at(now, age=timedelta(minutes=15), session=MarketSession.REGULAR), now
+        )
+        is QuoteLatency.DELAYED
+    )
+    assert (
+        classify_quote_latency(
+            quote_at(now, age=timedelta(minutes=16), session=MarketSession.REGULAR), now
+        )
+        is QuoteLatency.STALE
+    )
+    assert (
+        classify_quote_latency(
+            quote_at(now, age=timedelta(seconds=1), session=MarketSession.CLOSED), now
+        )
+        is QuoteLatency.DELAYED
+    )
 
 
 def test_close_reconciliation_uses_half_percent_or_five_cent_floor() -> None:

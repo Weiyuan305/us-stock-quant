@@ -131,8 +131,13 @@ def seed_e2e_live(runtime: Path, project_root: Path) -> None:
         # The acceptance seed deliberately contains a holding outside the
         # fixed screening universe.  Inject its deterministic offline provider
         # explicitly so the seed exercises the real holding-sync persistence
-        # path without depending on process-global environment state.
+        # path without depending on process-global environment state.  The
+        # product callback intentionally refreshes live holding news, but this
+        # offline seed supplies its own fixed news page below; disable only the
+        # seed container's callback so a network-capable test runner cannot
+        # contaminate the deterministic acceptance database.
         container.holding_sync.provider = E2EHoldingDataProvider(container.data)
+        container.holding_sync.on_portfolio_ready = None
         container.screenings.create(DataMode.LIVE)
         portfolio = container.portfolios.import_portfolio(
             "E2E live holdings",

@@ -153,9 +153,7 @@ class AlpacaQuoteProvider:
         )
 
     async def stream(self, tickers: tuple[str, ...]) -> AsyncIterator[NormalizedQuote]:
-        normalized = tuple(
-            dict.fromkeys(ticker.upper().replace(".", "-") for ticker in tickers)
-        )
+        normalized = tuple(dict.fromkeys(ticker.upper().replace(".", "-") for ticker in tickers))
         if len(normalized) > self.SYMBOL_LIMIT:
             raise ValueError("Alpaca IEX streaming is limited to 30 unique symbols")
         if not normalized:

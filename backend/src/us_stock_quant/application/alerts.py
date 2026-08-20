@@ -86,25 +86,17 @@ class RiskAlertService:
             )
 
         active = (
-            [
-                item
-                for item in self.repository.list(active_only=True)
-                if item.ticker == quote.ticker
-            ]
+            [item for item in self.repository.list(active_only=True) if item.ticker == quote.ticker]
             if self.repository is not None
             else []
         )
-        active_keys = {
-            (item[0], tuple(sorted(item[3].items()))) for item in definitions
-        }
+        active_keys = {(item[0], tuple(sorted(item[3].items()))) for item in definitions}
         for existing in active:
             key = (existing.kind, tuple(sorted(existing.threshold.items())))
             if key not in active_keys:
                 self.repository.resolve(existing.id, self.clock())
 
-        existing_keys = {
-            (item.kind, tuple(sorted(item.threshold.items()))) for item in active
-        }
+        existing_keys = {(item.kind, tuple(sorted(item.threshold.items()))) for item in active}
         created: list[MarketAlertRecord] = []
         for kind, severity, message, threshold in definitions:
             if (kind, tuple(sorted(threshold.items()))) in existing_keys:
