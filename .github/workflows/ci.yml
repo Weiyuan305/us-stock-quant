@@ -80,6 +80,27 @@ jobs:
       - name: Compile backend
         run: python -m compileall -q backend/src
 
+  backend_operational:
+    name: Fresh runtime migration smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Install production backend
+        run: python -m pip install -e backend
+      - name: Upgrade a fresh runtime twice
+        run: |
+          set -euo pipefail
+          python -m us_stock_quant.cli --runtime "$RUNNER_TEMP/northstar-fresh-runtime" db-upgrade
+          python -m us_stock_quant.cli --runtime "$RUNNER_TEMP/northstar-fresh-runtime" db-upgrade
+
   backend_tests:
     name: Backend tests (${{ matrix.name }})
     runs-on: ubuntu-latest
@@ -192,6 +213,7 @@ jobs:
     needs:
       - policy
       - backend_quality
+      - backend_operational
       - backend_tests
       - frontend
       - e2e
@@ -203,11 +225,12 @@ jobs:
         env:
           POLICY: ${{ needs.policy.result }}
           BACKEND_QUALITY: ${{ needs.backend_quality.result }}
+          BACKEND_OPERATIONAL: ${{ needs.backend_operational.result }}
           BACKEND_TESTS: ${{ needs.backend_tests.result }}
           FRONTEND: ${{ needs.frontend.result }}
           E2E: ${{ needs.e2e.result }}
         run: |
           set -euo pipefail
-          for result in "$POLICY" "$BACKEND_QUALITY" "$BACKEND_TESTS" "$FRONTEND" "$E2E"; do
+          for result in "$POLICY" "$BACKEND_QUALITY" "$BACKEND_OPERATIONAL" "$BACKEND_TESTS" "$FRONTEND" "$E2E"; do
             [[ "$result" == "success" ]]
           done
