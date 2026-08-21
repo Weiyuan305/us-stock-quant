@@ -191,6 +191,7 @@ def test_company_detail_uses_the_exact_persisted_official_action(company) -> Non
     assert result["official_decision"] == expected
     assert result["portfolio_impact"]["portfolio_summary"]["portfolio_id"] == ("portfolio-company")
     assert result["strategy_evidence"]["capital_evidence_checksum"] == CAPITAL
+    assert result["strategy_evidence"]["capital_evidence_state"] == "unavailable"
     assert result["news_evidence"] == {"state": "available"}
     assert result["ai_research_evidence"] == {"state": "partial"}
 

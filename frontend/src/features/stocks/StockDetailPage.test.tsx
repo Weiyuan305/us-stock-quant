@@ -1,6 +1,6 @@
 import { render, screen } from "@testing-library/react";
 import { ApiProvider } from "../../app/ApiProvider";
-import type { ApiClient } from "../../api/client";
+import { ApiClient, ApiError } from "../../api/client";
 import type { CompanyDecision } from "../../api/contracts";
 import { StockDetailPage } from "./StockDetailPage";
 
@@ -19,7 +19,7 @@ const companyDecision = {
   authority: {
     decision_id: "decision-live-1", schema_version: 2, snapshot_id: "live-1",
     strategy_version_id: "strategy-1", portfolio_id: "portfolio-1",
-    portfolio_checksum: "p".repeat(64), capital_evidence_checksum: "c".repeat(64),
+    portfolio_checksum: "a".repeat(64), capital_evidence_checksum: "c".repeat(64),
     mode: "live", session: "2026-08-20", generated_at: "2026-08-21T00:30:00Z",
     checksum: "d".repeat(64),
   },
@@ -62,7 +62,8 @@ const companyDecision = {
     risk_driver: "持仓集中度偏高",
   },
   strategy_evidence: {
-    strategy_version_id: "strategy-1", capital_evidence_checksum: "c".repeat(64), state: "bound",
+    strategy_version_id: "strategy-1", capital_evidence_checksum: "c".repeat(64),
+    capital_evidence_state: "capital_reference_ready", state: "bound",
   },
   news_evidence: { state: "partial" },
   ai_research_evidence: { state: "available" },
@@ -133,13 +134,97 @@ it("keeps the existing price, factor, and data-integrity evidence below the deci
   expect(screen.getByText("数据质量")).toBeInTheDocument();
 });
 
+it("strictly decodes and renders review history with no fabricated target", async () => {
+  const payload: CompanyDecision = {
+    ...companyDecision,
+    history: [{
+      ...companyDecision.history[0],
+      action: "review",
+      reason_code: "holding_review",
+      target_weight: null,
+      target_shares: null,
+      dollar_delta: null,
+    }],
+  };
+  const fetcher = async () => new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+  const client = new ApiClient("", fetcher);
+
+  await expect(client.companyDecision("decision-live-1", "AAPL")).resolves.toMatchObject({
+    history: [{ action: "review", target_weight: null, target_shares: null }],
+  });
+
+  render(<ApiProvider client={makeClient(payload)}><StockDetailPage ticker="AAPL" decisionId="decision-live-1" /></ApiProvider>);
+  expect(await screen.findByText("目标权重 待定")).toBeInTheDocument();
+});
+
+it("keeps a portfolio-only company decision usable outside the screening universe", async () => {
+  const holdingDecision: CompanyDecision = {
+    ...companyDecision,
+    company: { ticker: "INTC", name: "Intel", sector: "Technology", current_holding: true },
+    official_decision: {
+      ...companyDecision.official_decision!,
+      ticker: "INTC",
+      company_name: "Intel",
+      action: "review",
+      side: "hold",
+      reason_code: "holding_review",
+      target_shares: null,
+      share_delta: null,
+      target_value: null,
+      dollar_delta: null,
+      target_weight: null,
+      weight_delta: null,
+    },
+    price_and_factors: {
+      ...companyDecision.price_and_factors,
+      price: 35.66,
+      rank: 29,
+      score: 52.88,
+      coverage: 1,
+    },
+  };
+  const client = {
+    ...makeClient(holdingDecision),
+    stock: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockBars: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockFactors: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><StockDetailPage ticker="INTC" decisionId="decision-live-1" /></ApiProvider>);
+
+  expect(await screen.findByRole("heading", { name: /Intel/ })).toBeInTheDocument();
+  expect(screen.getByText("唯一正式动作 · 专项复核")).toBeInTheDocument();
+  expect(screen.getByText("价格历史暂不可用")).toBeInTheDocument();
+  expect(screen.getByText("因子明细暂不可用")).toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "暂时无法完成" })).not.toBeInTheDocument();
+});
+
+it("does not disguise a supplemental server failure as an outside-universe boundary", async () => {
+  const client = {
+    ...makeClient(),
+    stock: async () => { throw new ApiError(503, "service_unavailable", "price service failed"); },
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><StockDetailPage ticker="AAPL" decisionId="decision-live-1" /></ApiProvider>);
+
+  expect(await screen.findByRole("heading", { name: "暂时无法完成" })).toBeInTheDocument();
+  expect(screen.getByText("price service failed")).toBeInTheDocument();
+  expect(screen.queryByText("价格历史暂不可用")).not.toBeInTheDocument();
+});
+
 it("shows a truthful no-action state when no current personalized decision is valid", async () => {
   const unavailable: CompanyDecision = {
     ...companyDecision,
     authority: null,
     official_decision: null,
     portfolio_impact: null,
-    strategy_evidence: { strategy_version_id: null, capital_evidence_checksum: null, state: "unavailable" },
+    strategy_evidence: {
+      strategy_version_id: null, capital_evidence_checksum: null,
+      capital_evidence_state: "unavailable", state: "unavailable",
+    },
     history: [],
     data_health: { state: "decision_unavailable", limitations: ["current_personalized_decision_unavailable"] },
   };

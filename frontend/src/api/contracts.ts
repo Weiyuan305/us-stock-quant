@@ -87,6 +87,10 @@ export interface DataStatus {
   latest_session: string;
   created_at: string;
   provider: string;
+  providers: Record<string, string>;
+  crosscheck_status: string | null;
+  fundamental_coverage: number | null;
+  macro_latest_date: string | null;
   symbol_count: number;
   partial_count: number;
   exclusions: Array<{ ticker?: string; code: string; message: string }>;
@@ -656,6 +660,7 @@ export interface Screening {
   mode: DataMode;
   session: string;
   strategy: string;
+  strategy_version_id: string | null;
   eligible_count: number;
   excluded_count: number;
   rows: ScreeningRow[];
@@ -923,7 +928,7 @@ export interface CompanyDecisionHistory {
   generated_at: string;
   action: TodayAction["action"];
   reason_code: TodayAction["reason_code"] | "cash_reserve";
-  target_weight: number;
+  target_weight: number | null;
   target_shares: number | null;
   dollar_delta: number | null;
   portfolio_id: string | null;
@@ -973,6 +978,7 @@ export interface CompanyDecision {
   strategy_evidence: {
     strategy_version_id: string | null;
     capital_evidence_checksum: string | null;
+    capital_evidence_state: "unavailable" | "blocked" | "historically_qualified" | "shadow_observing" | "capital_reference_ready";
     state: "bound" | "unavailable";
   };
   news_evidence: { state: "available" | "partial" | "unavailable" };

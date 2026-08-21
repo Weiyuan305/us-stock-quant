@@ -14,7 +14,10 @@ const current = {
     session: "2026-08-20", source: "latest_adjusted_close", price: 220,
     rank: 1, score: 92, coverage: 0.75, positive_drivers: ["盈利质量"], risk_driver: "估值",
   },
-  strategy_evidence: { strategy_version_id: null, capital_evidence_checksum: null, state: "unavailable" },
+  strategy_evidence: {
+    strategy_version_id: null, capital_evidence_checksum: null,
+    capital_evidence_state: "unavailable", state: "unavailable",
+  },
   news_evidence: { state: "unavailable" },
   ai_research_evidence: { state: "unavailable" },
   history: [],

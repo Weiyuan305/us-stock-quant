@@ -8,7 +8,11 @@ from sqlalchemy import select
 
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.orm import ActiveStrategyORM, DataSnapshotORM
+from us_stock_quant.infrastructure.orm import (
+    ActiveStrategyORM,
+    CapitalReadinessAssessmentORM,
+    DataSnapshotORM,
+)
 from us_stock_quant.infrastructure.repositories import ResearchUnitOfWork
 from us_stock_quant.infrastructure.research_repositories import TodayDecisionRecord
 
@@ -93,6 +97,15 @@ class CompanyDecisionService:
                 break
         return result
 
+    def _capital_evidence_state(self, checksum: str) -> str:
+        with self.database.session_factory() as session:
+            state = session.scalar(
+                select(CapitalReadinessAssessmentORM.state).where(
+                    CapitalReadinessAssessmentORM.checksum == checksum
+                )
+            )
+        return "unavailable" if state is None else str(state)
+
     def _read_model(
         self,
         record: TodayDecisionRecord,
@@ -157,6 +170,9 @@ class CompanyDecisionService:
             "strategy_evidence": {
                 "strategy_version_id": record.strategy_version_id,
                 "capital_evidence_checksum": record.capital_evidence_checksum,
+                "capital_evidence_state": self._capital_evidence_state(
+                    record.capital_evidence_checksum
+                ),
                 "state": "bound",
             },
             "news_evidence": {"state": evidence["news_state"]},
@@ -239,6 +255,7 @@ class CompanyDecisionService:
             "strategy_evidence": {
                 "strategy_version_id": None,
                 "capital_evidence_checksum": None,
+                "capital_evidence_state": "unavailable",
                 "state": "unavailable",
             },
             "news_evidence": {"state": "unavailable"},

@@ -115,9 +115,9 @@ export function TodayPage() {
         <>
           <section className="today-company-summary" aria-label="调仓计算摘要">
             <div><span>今日调整</span><strong>{actions.filter((item) => item.side !== "hold").length} 笔 · {actions.filter((item) => item.side === "hold").length} 项复核</strong><small>不会自动提交订单</small></div>
-            <div><span>建议卖出</span><strong className="negative-value">{currency.format(rebalance.recommended_sell_value)}</strong></div>
-            <div><span>建议买入</span><strong className="positive-value">{currency.format(rebalance.recommended_buy_value)}</strong></div>
-            <div><span>执行后现金</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
+            <div><span>{capitalReady ? "建议卖出" : "卖出计划"}</span><strong className={capitalReady ? "negative-value" : undefined}>{capitalReady ? currency.format(rebalance.recommended_sell_value) : "资本证据通过后计算"}</strong></div>
+            <div><span>{capitalReady ? "建议买入" : "买入计划"}</span><strong className={capitalReady ? "positive-value" : undefined}>{capitalReady ? currency.format(rebalance.recommended_buy_value) : "资本证据通过后计算"}</strong></div>
+            <div><span>执行后现金</span><strong>{capitalReady ? currency.format(rebalance.projected_cash_after) : "资本证据通过后计算"}</strong></div>
             <div><span>账户总资产</span><strong>{currency.format(rebalance.account_value)}</strong></div>
           </section>
 

@@ -58,7 +58,7 @@ const decision = {
   decision_id: "decision-live-1",
   snapshot_id: "live-1",
   strategy_version_id: "strategy-1",
-  portfolio_checksum: "p".repeat(64),
+  portfolio_checksum: "a".repeat(64),
   capital_evidence: { state: "capital_reference_ready", checksum: "c".repeat(64), limitations: [] },
   mode: "live",
   session: "2026-08-20",
@@ -66,6 +66,8 @@ const decision = {
   status: {
     snapshot_id: "live-1", mode: "live", state: "fresh", latest_session: "2026-08-20",
     created_at: "2026-08-21T00:00:00Z", provider: "multi-source-free", symbol_count: 60,
+    providers: { prices: "twelve-data", fundamentals: "sec-edgar" },
+    crosscheck_status: "passed", fundamental_coverage: 1, macro_latest_date: "2026-08-20",
     partial_count: 0, exclusions: [], can_generate: true,
   },
   market: {
@@ -75,7 +77,8 @@ const decision = {
   },
   screening: {
     id: "screening-1", snapshot_id: "live-1", mode: "live", session: "2026-08-20",
-    strategy: "current-multifactor-v1", eligible_count: 59, excluded_count: 1,
+    strategy: "current-multifactor-v1", strategy_version_id: "strategy-1",
+    eligible_count: 59, excluded_count: 1,
     created_at: "2026-08-21T00:00:00Z",
     rows: [{
       ticker: "NVDA", sector: "Technology", reference_price: 200, eligible: true, rank: 3,
@@ -121,6 +124,22 @@ function makeClient(payload: TodayDecision = decision): ApiClient {
   } as unknown as ApiClient;
 }
 
+it("strictly decodes the complete persisted data-health contract", async () => {
+  const fetcher = async () => new Response(JSON.stringify(decision), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+
+  await expect(new ApiClient("", fetcher).todayDecision()).resolves.toMatchObject({
+    status: {
+      providers: { prices: "twelve-data", fundamentals: "sec-edgar" },
+      crosscheck_status: "passed",
+      fundamental_coverage: 1,
+      macro_latest_date: "2026-08-20",
+    },
+  });
+});
+
 it("puts every action and review company before market context and links the exact decision", async () => {
   render(<ApiProvider client={makeClient()}><TodayPage /></ApiProvider>);
 
@@ -146,6 +165,24 @@ it("uses persisted capital evidence and exact portfolio amounts", async () => {
   expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("建议买入$600.00");
   expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("建议卖出$400.00");
   expect(screen.getByText("买入 3 股 · 约 $600.00")).toBeInTheDocument();
+});
+
+it("does not present draft rebalance amounts as recommendations before capital evidence passes", async () => {
+  const payload = {
+    ...decision,
+    capital_evidence: {
+      state: "capital_reference_unavailable",
+      checksum: "c".repeat(64),
+      limitations: ["qlib evidence unavailable"],
+    },
+    actions: [action("INTC", "review")],
+    rebalance: { ...decision.rebalance!, recommended_buy_value: 949.63 },
+  } as unknown as TodayDecision;
+  render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
+
+  const summary = await screen.findByRole("region", { name: "调仓计算摘要" });
+  expect(summary).not.toHaveTextContent("$949.63");
+  expect(summary).toHaveTextContent("资本证据通过后计算");
 });
 
 it("keeps stable holdings collapsed until the user asks to inspect them", async () => {

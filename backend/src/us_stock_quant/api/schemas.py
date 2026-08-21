@@ -306,6 +306,13 @@ class CompanyPriceFactorsResponse(CompanyDecisionStrictModel):
 class CompanyStrategyEvidenceResponse(CompanyDecisionStrictModel):
     strategy_version_id: str | None
     capital_evidence_checksum: str | None
+    capital_evidence_state: Literal[
+        "unavailable",
+        "blocked",
+        "historically_qualified",
+        "shadow_observing",
+        "capital_reference_ready",
+    ]
     state: Literal["bound", "unavailable"]
 
 
@@ -320,7 +327,7 @@ class CompanyDecisionHistoryResponse(CompanyDecisionStrictModel):
     generated_at: str
     action: Literal["exit", "reduce", "review", "increase", "initiate", "hold"]
     reason_code: Literal["candidate_rank", "holding_review", "target_rebalance", "cash_reserve"]
-    target_weight: float
+    target_weight: float | None
     target_shares: float | None
     dollar_delta: float | None
     portfolio_id: str | None

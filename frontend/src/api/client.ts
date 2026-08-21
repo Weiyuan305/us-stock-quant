@@ -329,7 +329,7 @@ const TODAY_REASONS = new Set<TodayDecision["actions"][number]["reason_code"]>([
   "candidate_rank", "holding_review", "target_rebalance",
 ]);
 const EVIDENCE_STATES = new Set(["available", "partial", "unavailable"] as const);
-const CAPITAL_EVIDENCE_STATES = new Set([
+const CAPITAL_EVIDENCE_STATES = new Set<CompanyDecision["strategy_evidence"]["capital_evidence_state"]>([
   "unavailable", "blocked", "historically_qualified", "shadow_observing",
   "capital_reference_ready",
 ]);
@@ -491,7 +491,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
     "session", "source", "price", "rank", "score", "coverage", "positive_drivers", "risk_driver",
   ]));
   requiredExactObject(value.strategy_evidence, "company decision.strategy_evidence", new Set([
-    "strategy_version_id", "capital_evidence_checksum", "state",
+    "strategy_version_id", "capital_evidence_checksum", "capital_evidence_state", "state",
   ]));
   requiredExactObject(value.news_evidence, "company decision.news_evidence", new Set(["state"]));
   requiredExactObject(value.ai_research_evidence, "company decision.ai_research_evidence", new Set(["state"]));
@@ -530,7 +530,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
       generated_at: requiredString(item.generated_at, `${label}.generated_at`),
       action: requiredEnum(item.action, `${label}.action`, historyActions),
       reason_code: requiredEnum(item.reason_code, `${label}.reason_code`, historyReasons),
-      target_weight: requiredNumber(item.target_weight, `${label}.target_weight`),
+      target_weight: nullableNumber(item.target_weight, `${label}.target_weight`),
       target_shares: nullableNumber(item.target_shares, `${label}.target_shares`),
       dollar_delta: nullableNumber(item.dollar_delta, `${label}.dollar_delta`),
       portfolio_id: nullableString(item.portfolio_id, `${label}.portfolio_id`),
@@ -559,6 +559,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
     strategy_evidence: {
       strategy_version_id: nullableString(value.strategy_evidence.strategy_version_id, "company decision.strategy_evidence.strategy_version_id"),
       capital_evidence_checksum: value.strategy_evidence.capital_evidence_checksum === null ? null : checksum(value.strategy_evidence.capital_evidence_checksum, "company decision.strategy_evidence.capital_evidence_checksum"),
+      capital_evidence_state: requiredEnum(value.strategy_evidence.capital_evidence_state, "company decision.strategy_evidence.capital_evidence_state", CAPITAL_EVIDENCE_STATES),
       state: requiredEnum(value.strategy_evidence.state, "company decision.strategy_evidence.state", new Set(["bound", "unavailable"] as const)),
     },
     news_evidence: { state: requiredEnum(value.news_evidence.state, "company decision.news_evidence.state", EVIDENCE_STATES) },
@@ -579,6 +580,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
   ]));
   requiredExactObject(value.status, "today decision.status", new Set([
     "snapshot_id", "mode", "state", "latest_session", "created_at", "provider", "symbol_count",
+    "providers", "crosscheck_status", "fundamental_coverage", "macro_latest_date",
     "partial_count", "exclusions", "can_generate",
   ]));
   requiredExactObject(value.market, "today decision.market", new Set([
@@ -589,7 +591,8 @@ function decodeTodayDecision(value: unknown): TodayDecision {
   ]));
   requiredExactObject(value.market.indices, "today decision.market.indices", new Set(["SPY", "QQQ", "VIX", "TNX"]));
   requiredExactObject(value.screening, "today decision.screening", new Set([
-    "id", "snapshot_id", "mode", "session", "strategy", "eligible_count", "excluded_count", "rows", "created_at",
+    "id", "snapshot_id", "mode", "session", "strategy", "strategy_version_id",
+    "eligible_count", "excluded_count", "rows", "created_at",
   ]));
   const screeningRows = requiredArray(value.screening.rows, "today decision.screening.rows").map((row, index) => {
     const label = `today decision.screening.rows[${index}]`;
@@ -721,6 +724,10 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       latest_session: requiredString(value.status.latest_session, "today decision.status.latest_session"),
       created_at: requiredString(value.status.created_at, "today decision.status.created_at"),
       provider: requiredString(value.status.provider, "today decision.status.provider"),
+      providers: stringRecord(value.status.providers, "today decision.status.providers"),
+      crosscheck_status: nullableString(value.status.crosscheck_status, "today decision.status.crosscheck_status"),
+      fundamental_coverage: nullableNumber(value.status.fundamental_coverage, "today decision.status.fundamental_coverage"),
+      macro_latest_date: nullableString(value.status.macro_latest_date, "today decision.status.macro_latest_date"),
       symbol_count: requiredInteger(value.status.symbol_count, "today decision.status.symbol_count"),
       partial_count: requiredInteger(value.status.partial_count, "today decision.status.partial_count"),
       exclusions,
@@ -750,6 +757,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       mode: decodeDataMode(value.screening.mode, "today decision.screening.mode"),
       session: requiredString(value.screening.session, "today decision.screening.session"),
       strategy: requiredString(value.screening.strategy, "today decision.screening.strategy"),
+      strategy_version_id: nullableString(value.screening.strategy_version_id, "today decision.screening.strategy_version_id"),
       eligible_count: requiredInteger(value.screening.eligible_count, "today decision.screening.eligible_count"),
       excluded_count: requiredInteger(value.screening.excluded_count, "today decision.screening.excluded_count"),
       rows: screeningRows,

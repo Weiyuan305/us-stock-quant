@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import { ApiError } from "../../api/client";
 import type { CompanyDecision, TodayAction } from "../../api/contracts";
 import { useRemote } from "../../api/useRemote";
 import { useQuotes } from "../../api/useQuotes";
@@ -29,6 +30,22 @@ function officialCommand(action: TodayAction): string {
 
 function evidenceLabel(state: string): string {
   return state === "available" || state === "bound" ? "已绑定" : state === "partial" ? "部分可用" : "不可用";
+}
+
+function capitalEvidenceLabel(state: CompanyDecision["strategy_evidence"]["capital_evidence_state"]): string {
+  if (state === "capital_reference_ready") return "已通过";
+  if (state === "historically_qualified") return "历史验证通过";
+  if (state === "shadow_observing") return "影子观察中";
+  return state === "blocked" ? "未通过" : "不可用";
+}
+
+async function optionalOutsideUniverse<T>(request: Promise<T>): Promise<T | null> {
+  try {
+    return await request;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404 && error.code === "not_found") return null;
+    throw error;
+  }
 }
 
 function OfficialDecision({ decision }: { decision: CompanyDecision }) {
@@ -74,7 +91,7 @@ function OfficialDecision({ decision }: { decision: CompanyDecision }) {
 
       <section className="company-evidence-health" aria-label="证据状态">
         <div><span>正式策略</span><strong>{evidenceLabel(decision.strategy_evidence.state)}</strong></div>
-        <div><span>资本证据</span><strong>{decision.strategy_evidence.capital_evidence_checksum ? "已绑定" : "不可用"}</strong></div>
+        <div><span>资本证据</span><strong>{capitalEvidenceLabel(decision.strategy_evidence.capital_evidence_state)}</strong></div>
         <div><span>新闻</span><strong>{evidenceLabel(decision.news_evidence.state)}</strong></div>
         <div><span>AI 投研</span><strong>{evidenceLabel(decision.ai_research_evidence.state)}</strong></div>
       </section>
@@ -106,13 +123,23 @@ export function StockDetailPage({ ticker, decisionId = null }: { ticker: string;
   const api = useApi();
   const [range, setRange] = useState("1y");
   const load = useCallback(async (signal: AbortSignal) => {
-    const [detail, barsResult, factors, companyDecision] = await Promise.all([
-      api.stock(ticker, signal),
-      api.stockBars(ticker, range, signal),
-      api.stockFactors(ticker, signal),
-      decisionId ? api.companyDecision(decisionId, ticker, signal) : api.currentCompanyDecision(ticker, signal),
+    const companyDecision = decisionId
+      ? await api.companyDecision(decisionId, ticker, signal)
+      : await api.currentCompanyDecision(ticker, signal);
+    if (!decisionId) {
+      const [detail, barsResult, factors] = await Promise.all([
+        api.stock(ticker, signal),
+        api.stockBars(ticker, range, signal),
+        api.stockFactors(ticker, signal),
+      ]);
+      return { detail, bars: barsResult.bars, factors, companyDecision };
+    }
+    const [detail, barsResult, factors] = await Promise.all([
+      optionalOutsideUniverse(api.stock(ticker, signal)),
+      optionalOutsideUniverse(api.stockBars(ticker, range, signal)),
+      optionalOutsideUniverse(api.stockFactors(ticker, signal)),
     ]);
-    return { detail, bars: barsResult.bars, factors, companyDecision };
+    return { detail, bars: barsResult?.bars ?? [], factors, companyDecision };
   }, [api, decisionId, range, ticker]);
   const remote = useRemote(load, [load]);
   const realtime = useQuotes([ticker]);
@@ -120,28 +147,36 @@ export function StockDetailPage({ ticker, decisionId = null }: { ticker: string;
   if (remote.loading) return <main className="page-shell"><LoadingState label={`正在读取 ${ticker}`} /></main>;
   if (remote.error || !remote.data) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
   const { detail, bars, factors, companyDecision } = remote.data;
+  const companyName = detail?.name ?? companyDecision.company.name;
+  const companySector = detail?.sector ?? companyDecision.company.sector ?? "行业待确认";
+  const evidenceSession = detail?.session ?? companyDecision.price_and_factors.session;
+  const evidencePrice = detail?.price ?? companyDecision.price_and_factors.price;
+  const factorEvidence = factors ?? companyDecision.price_and_factors;
+  const factorCoverage = factors ? factors.factor_coverage : companyDecision.price_and_factors.coverage;
+  const positiveDrivers = factorEvidence.positive_drivers;
+  const riskDriver = factorEvidence.risk_driver;
 
   return (
     <main className="page-shell stock-detail-page company-decision-page" id="main-content">
       <AppLink className="back-link" to={decisionId ? "/today" : "/screening"}>{decisionId ? "← 返回今日决策" : "← 返回筛选股票"}</AppLink>
       <header className="stock-hero">
-        <div><p className="eyebrow">{detail.sector} · UNIFIED DECISION</p><h1>{detail.name}<span>{detail.ticker}</span></h1><p className="stock-meta">排名截至 {detail.session} 收盘 · 数据覆盖 {Math.round(factors.factor_coverage * 100)}%</p></div>
-        <div className="stock-quote-stack"><div className="stock-quote"><strong>${detail.price.toFixed(2)}</strong><span className={detail.change >= 0 ? "positive" : "negative"}>{detail.change >= 0 ? "+" : ""}{(detail.change * 100).toFixed(2)}%</span><small>日线调整后收盘价</small></div><LiveQuote quote={realtime.quotes[ticker] ?? null} referencePrice={detail.price} /></div>
+        <div><p className="eyebrow">{companySector} · UNIFIED DECISION</p><h1>{companyName}<span>{companyDecision.company.ticker}</span></h1><p className="stock-meta">排名截至 {evidenceSession} 收盘 · 数据覆盖 {factorCoverage === null ? "待确认" : `${Math.round(factorCoverage * 100)}%`}</p></div>
+        <div className="stock-quote-stack"><div className="stock-quote"><strong>{evidencePrice === null ? "待确认" : `$${evidencePrice.toFixed(2)}`}</strong>{detail ? <span className={detail.change >= 0 ? "positive" : "negative"}>{detail.change >= 0 ? "+" : ""}{(detail.change * 100).toFixed(2)}%</span> : null}<small>日线调整后收盘价</small></div>{evidencePrice === null ? null : <LiveQuote quote={realtime.quotes[ticker] ?? null} referencePrice={evidencePrice} />}</div>
       </header>
 
       <OfficialDecision decision={companyDecision} />
 
-      <section className="chart-panel" aria-labelledby="chart-heading">
+      {bars.length ? <section className="chart-panel" aria-labelledby="chart-heading">
         <div className="section-heading"><div><p className="section-kicker">PRICE ACTION</p><h2 id="chart-heading">K 线与成交量</h2></div><div className="segmented-control range-control" aria-label="图表范围">{["6m", "1y", "5y"].map((value) => <button type="button" key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{value.toUpperCase()}</button>)}</div></div>
         <CandlestickChart bars={bars} ticker={ticker} />
-      </section>
+      </section> : <section className="chart-panel company-supporting-unavailable" aria-labelledby="chart-heading"><p className="section-kicker">PRICE ACTION</p><h2 id="chart-heading">价格历史暂不可用</h2><p>该持仓不在当前前 60 筛选股票池内，因此保留正式个人决策，但不补造 K 线历史。</p></section>}
 
       <div className="stock-analysis-grid">
-        <section className="factor-panel"><div className="section-heading"><div><p className="section-kicker">FACTOR PROFILE</p><h2>因子画像</h2></div><div className="hero-score"><strong>{Math.round(factors.total_score)}</strong><span>综合排名 #{factors.rank}</span></div></div><div className="factor-bars"><ScoreBar label="动量" value={factors.momentum_score} weight="35%" /><ScoreBar label="质量" value={factors.quality_score} weight="25%" /><ScoreBar label="估值" value={factors.value_score} weight="15%" /><ScoreBar label="风险" value={factors.risk_score} weight="25%" /></div></section>
-        <section className="driver-panel"><p className="section-kicker">WHY IT RANKS</p><h2>排名解释</h2><div className="driver-list">{factors.positive_drivers.map((driver) => <div key={driver}><span className="driver-plus">+</span><p><strong>{driver}</strong><small>对当前横截面排名形成正贡献</small></p></div>)}<div><span className="driver-minus">!</span><p><strong>{factors.risk_driver}</strong><small>当前最需要继续观察的维度</small></p></div></div></section>
+        {factors ? <section className="factor-panel"><div className="section-heading"><div><p className="section-kicker">FACTOR PROFILE</p><h2>因子画像</h2></div><div className="hero-score"><strong>{Math.round(factors.total_score)}</strong><span>综合排名 #{factors.rank}</span></div></div><div className="factor-bars"><ScoreBar label="动量" value={factors.momentum_score} weight="35%" /><ScoreBar label="质量" value={factors.quality_score} weight="25%" /><ScoreBar label="估值" value={factors.value_score} weight="15%" /><ScoreBar label="风险" value={factors.risk_score} weight="25%" /></div></section> : <section className="factor-panel company-supporting-unavailable"><p className="section-kicker">FACTOR PROFILE</p><h2>因子明细暂不可用</h2><p>当前仅保留已写入个人决策的正式排名与覆盖摘要；未进入前 60 股票池的因子分项不会被补造。</p></section>}
+        <section className="driver-panel"><p className="section-kicker">WHY IT RANKS</p><h2>排名解释</h2><div className="driver-list">{positiveDrivers.map((driver) => <div key={driver}><span className="driver-plus">+</span><p><strong>{driver}</strong><small>对当前横截面排名形成正贡献</small></p></div>)}{riskDriver ? <div><span className="driver-minus">!</span><p><strong>{riskDriver}</strong><small>当前最需要继续观察的维度</small></p></div> : <div><span className="driver-minus">!</span><p><strong>暂无单项风险驱动</strong><small>保持专项复核，不补写风险结论。</small></p></div>}</div></section>
       </div>
 
-      <section className="quality-panel"><div><p className="section-kicker">DATA INTEGRITY</p><h2>数据质量</h2></div><div className="quality-items"><div><span>资格状态</span><strong>{factors.eligible ? "通过" : "已排除"}</strong></div><div><span>因子覆盖</span><strong>{Math.round(factors.factor_coverage * 100)}%</strong></div><div><span>筛选状态</span><strong>{factors.status === "candidate" ? "候选" : factors.status === "watch" ? "观察" : "名单外"}</strong></div><div><span>基本面边界</span><strong>仅当前筛选</strong></div></div><p>当前基本面不会被回填进历史回测；价格基线回测只使用当时可见的历史价格和成分股信息。</p></section>
+      <section className="quality-panel"><div><p className="section-kicker">DATA INTEGRITY</p><h2>数据质量</h2></div><div className="quality-items"><div><span>资格状态</span><strong>{factors ? (factors.eligible ? "通过" : "已排除") : "持仓专项复核"}</strong></div><div><span>因子覆盖</span><strong>{factorCoverage === null ? "待确认" : `${Math.round(factorCoverage * 100)}%`}</strong></div><div><span>筛选状态</span><strong>{factors ? (factors.status === "candidate" ? "候选" : factors.status === "watch" ? "观察" : "名单外") : "前 60 外"}</strong></div><div><span>基本面边界</span><strong>仅当前筛选</strong></div></div><p>当前基本面不会被回填进历史回测；价格基线回测只使用当时可见的历史价格和成分股信息。</p></section>
 
       <section className="company-decision-history" aria-labelledby="decision-history-heading">
         <div className="section-heading"><div><p className="section-kicker">DECISION HISTORY</p><h2 id="decision-history-heading">决策历史</h2></div><p>结论变化绑定快照、正式策略与组合身份，旧记录不会被覆盖。</p></div>

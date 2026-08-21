@@ -335,6 +335,7 @@ def _company_decision_payload() -> dict[str, object]:
         "strategy_evidence": {
             "strategy_version_id": "strategy-company",
             "capital_evidence_checksum": "c" * 64,
+            "capital_evidence_state": "capital_reference_ready",
             "state": "bound",
         },
         "news_evidence": {"state": "available"},
@@ -359,6 +360,34 @@ def test_company_decision_routes_return_the_same_strict_record(
     assert historical.status_code == current.status_code == 200
     assert historical.json() == current.json() == payload
     assert client.get("/api/v1/stocks/AAPL/decision?mode=demo").status_code == 409
+
+
+def test_company_decision_route_preserves_a_review_history_without_a_target(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _company_decision_payload()
+    payload["history"] = [
+        {
+            "decision_id": "decision-review",
+            "schema_version": 2,
+            "session": "2026-08-20",
+            "generated_at": "2026-08-20T20:00:00+00:00",
+            "action": "review",
+            "reason_code": "holding_review",
+            "target_weight": None,
+            "target_shares": None,
+            "dollar_delta": None,
+            "portfolio_id": "portfolio-company",
+        }
+    ]
+    company = client.app.state.container.company_decisions
+    monkeypatch.setattr(company, "get", lambda decision_id, ticker: payload)
+
+    response = client.get("/api/v1/today/decisions/decision-company/companies/AAPL")
+
+    assert response.status_code == 200
+    assert response.json()["history"][0]["target_weight"] is None
 
 
 def test_openapi_exposes_every_required_route(client: TestClient) -> None:
