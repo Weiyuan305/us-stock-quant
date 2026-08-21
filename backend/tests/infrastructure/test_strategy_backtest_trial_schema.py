@@ -103,7 +103,7 @@ def test_0014_upgrade_downgrade_reupgrade_runtime_audit_and_immutability(
     runtime.initialize()
     with runtime.engine.connect() as connection:
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "20260820_0015"
+            "20260821_0016"
         )
         assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
 

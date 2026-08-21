@@ -1232,14 +1232,20 @@ class TodayDecisionService:
             raise ValueError("target portfolio weights exceed 100%")
         model = analysis["target_model"]
         recommended_buy_value = sum(
-            max(float(action["dollar_delta"]), 0.0)
-            for action in actions
-            if action["dollar_delta"] is not None and action["side"] == "buy"
+            (
+                max(float(action["dollar_delta"]), 0.0)
+                for action in actions
+                if action["dollar_delta"] is not None and action["side"] == "buy"
+            ),
+            0.0,
         )
         recommended_sell_value = sum(
-            max(-float(action["dollar_delta"]), 0.0)
-            for action in actions
-            if action["dollar_delta"] is not None and action["side"] == "sell"
+            (
+                max(-float(action["dollar_delta"]), 0.0)
+                for action in actions
+                if action["dollar_delta"] is not None and action["side"] == "sell"
+            ),
+            0.0,
         )
         target_cash_value = account_value * cash_weight
         projected_cash_after = planning_cash + recommended_sell_value - recommended_buy_value

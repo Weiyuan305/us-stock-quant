@@ -93,7 +93,7 @@ def test_intc_overlay_preserves_screening_and_reaches_news_today_and_public_priv
 
         today = container.today.get(DataMode.LIVE)
         decision = _action(today, "INTC")
-        assert decision["analysis_origin"] == "holding_overlay"
+        assert decision["overlay_state"] == "holding_overlay"
         assert decision["action"] != "exit"
         if decision["action"] == "review":
             assert decision["target_weight"] is None

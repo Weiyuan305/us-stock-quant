@@ -9,7 +9,7 @@ from alembic import command
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260813_0008"
-HEAD_REVISION = "20260820_0015"
+HEAD_REVISION = "20260821_0016"
 TABLES = {
     "holding_instruments",
     "holding_data_snapshots",

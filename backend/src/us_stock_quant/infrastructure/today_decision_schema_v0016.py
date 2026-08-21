@@ -166,7 +166,10 @@ def today_decision_trigger_sql() -> dict[str, str]:
             )
         )
         BEGIN
-            SELECT RAISE(ABORT, 'today decision requires active strategy and live portfolio');
+            SELECT RAISE(
+                ABORT,
+                'today decision requires live snapshot, active strategy, and live portfolio'
+            );
         END
     """
     return result
@@ -314,7 +317,7 @@ def assert_today_decision_schema_v0016(connection: Connection, *, require_trigge
         raise RuntimeError("unified company decision schema mismatch: triggers")
     if not require_triggers and actual_triggers and actual_triggers != expected_triggers:
         raise RuntimeError("unified company decision schema mismatch: triggers")
-    if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+    if connection.exec_driver_sql(f"PRAGMA foreign_key_check('{TABLE}')").first() is not None:
         raise RuntimeError("unified company decision schema mismatch: foreign keys invalid")
     return "current"
 
