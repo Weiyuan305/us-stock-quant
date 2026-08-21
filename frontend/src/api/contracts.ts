@@ -800,22 +800,37 @@ export interface TodayPortfolio {
 }
 
 export interface TodayPortfolioSummary {
+  portfolio_id: string;
   position_count: number;
-  volatility: number;
-  beta: number;
-  maximum_drawdown: number;
-  position_concentration: number;
-  turnover: number;
-  cash_weight: number;
+  cash_balance_usd: number | null;
+  holdings_value: number | null;
+  account_value: number | null;
+  cash_weight: number | null;
+  volatility: number | null;
+  beta: number | null;
+  maximum_drawdown: number | null;
+  position_concentration: number | null;
+  turnover: number | null;
+}
+
+export interface TodayActionEvidence {
+  snapshot_id: string;
+  strategy_version_id: string;
+  capital_evidence_checksum: string;
+  news_state: "available" | "partial" | "unavailable";
+  ai_state: "available" | "partial" | "unavailable";
 }
 
 export interface TodayAction {
   ticker: string;
-  action: "exit" | "reduce" | "increase" | "hold" | "initiate" | "review" | "cash";
-  side: "buy" | "sell" | "hold" | "cash";
+  company_name: string;
+  action: "exit" | "reduce" | "increase" | "hold" | "initiate" | "review";
+  side: "buy" | "sell" | "hold";
+  reason_code: "candidate_rank" | "holding_review" | "target_rebalance";
   reason: string;
   rank: number | null;
   score: number | null;
+  coverage: number | null;
   current_holding: boolean;
   sector: string | null;
   current_shares: number | null;
@@ -831,32 +846,12 @@ export interface TodayAction {
   cost_basis: number | null;
   unrealized_return: number | null;
   risk_share: number | null;
+  price_session: string;
+  price_source: "latest_adjusted_close";
   positive_drivers: string[];
   risk_driver: string | null;
-  analysis_origin?: "holding_overlay";
-  data_status?: HoldingSyncState;
-  factor_coverage?: number | null;
-  shadow_score?: number | null;
-  shadow_rank?: number | null;
-  reason_codes?: string[];
-  data_coverage?: {
-    sessions?: number;
-    first_session?: string;
-    last_session?: string;
-  } | null;
-  reference_session?: string | null;
-  price_source?: "holding_overlay_adjusted_close";
-  news_evidence?: Array<{
-    id: string;
-    title: string;
-    event_type: string;
-    importance: NewsImportance;
-    published_at: string;
-    match_basis: string;
-    sources: string[];
-    source_count: number;
-  }>;
-  news_evidence_state?: "available" | "unavailable";
+  overlay_state: "base" | "holding_overlay" | "syncing" | "unavailable";
+  evidence: TodayActionEvidence;
 }
 
 export interface TodayRebalance {
@@ -880,8 +875,15 @@ export interface TodayRebalance {
 }
 
 export interface TodayDecision {
+  decision_id: string | null;
   snapshot_id: string;
   strategy_version_id: string | null;
+  portfolio_checksum: string | null;
+  capital_evidence: {
+    state: string;
+    checksum: string;
+    limitations: string[];
+  } | null;
   mode: DataMode;
   session: string;
   generated_at: string;
@@ -892,11 +894,94 @@ export interface TodayDecision {
   portfolio_summary: TodayPortfolioSummary | null;
   rebalance: TodayRebalance | null;
   actions: TodayAction[];
-  unavailable_positions?: Array<{
+  holds: TodayAction[];
+  unavailable_positions: Array<{
     ticker: string;
     sync_state: string;
     reason_code: string;
   }>;
+}
+
+export interface CompanyDecisionAuthority {
+  decision_id: string;
+  schema_version: 2;
+  snapshot_id: string;
+  strategy_version_id: string;
+  portfolio_id: string;
+  portfolio_checksum: string;
+  capital_evidence_checksum: string;
+  mode: "live";
+  session: string;
+  generated_at: string;
+  checksum: string;
+}
+
+export interface CompanyDecisionHistory {
+  decision_id: string;
+  schema_version: 1 | 2;
+  session: string;
+  generated_at: string;
+  action: TodayAction["action"];
+  reason_code: TodayAction["reason_code"] | "cash_reserve";
+  target_weight: number;
+  target_shares: number | null;
+  dollar_delta: number | null;
+  portfolio_id: string | null;
+}
+
+export interface CompanyDecision {
+  authority: CompanyDecisionAuthority | null;
+  company: {
+    ticker: string;
+    name: string;
+    sector: string | null;
+    current_holding: boolean;
+  };
+  official_decision: TodayAction | null;
+  portfolio_impact: {
+    portfolio_summary: TodayPortfolioSummary;
+    rebalance: {
+      price_session: string;
+      price_basis: "latest_adjusted_close";
+      fractional_shares: boolean;
+      weight_tolerance: number;
+      target_position_count: number;
+      target_position_weight: number;
+      sector_position_limit: number;
+      recommended_buy_value: number | null;
+      recommended_sell_value: number | null;
+      target_cash_value: number | null;
+      projected_cash_after: number | null;
+      balance_basis: "holdings_only" | "provided_cash";
+    };
+    current_value: number | null;
+    target_value: number | null;
+    dollar_delta: number | null;
+    current_weight: number | null;
+    target_weight: number | null;
+  } | null;
+  price_and_factors: {
+    session: string;
+    source: "latest_adjusted_close";
+    price: number | null;
+    rank: number | null;
+    score: number | null;
+    coverage: number | null;
+    positive_drivers: string[];
+    risk_driver: string | null;
+  };
+  strategy_evidence: {
+    strategy_version_id: string | null;
+    capital_evidence_checksum: string | null;
+    state: "bound" | "unavailable";
+  };
+  news_evidence: { state: "available" | "partial" | "unavailable" };
+  ai_research_evidence: { state: "available" | "partial" | "unavailable" };
+  history: CompanyDecisionHistory[];
+  data_health: {
+    state: "available" | "partial" | "decision_unavailable";
+    limitations: string[];
+  };
 }
 
 export interface PositionDetail {

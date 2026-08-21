@@ -122,6 +122,9 @@ export function App() {
   api.setMode("live");
   const page = validRoutes.has(pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
   const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
+  const stockDecisionId = stockTicker
+    ? new URLSearchParams(window.location.search).get("decision")
+    : null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -182,7 +185,7 @@ export function App() {
       {page === "/news" && <NewsPage />}
       {page === "/ai-research" && <AiResearchPage />}
       {page === "/more" && <MorePage />}
-      {stockTicker && <StockDetailPage key={stockTicker} ticker={stockTicker} />}
+      {stockTicker && <StockDetailPage key={`${stockTicker}-${stockDecisionId ?? "current"}`} ticker={stockTicker} decisionId={stockDecisionId} />}
 
       <Navigation mobile />
     </div>
