@@ -72,4 +72,38 @@ describe("company decision client boundary", () => {
       code: "invalid_response",
     });
   });
+
+  it("rejects out-of-range persisted factor evidence", async () => {
+    const fetcher = vi.fn().mockResolvedValue(response({
+      ...current,
+      price_and_factors: {
+        ...current.price_and_factors,
+        factor_details: {
+          group_scores: { momentum: 101, quality: null, value: 50, risk: 60 },
+          reason_codes: [],
+        },
+      },
+    }));
+
+    await expect(new ApiClient("", fetcher).currentCompanyDecision("AAPL")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it("rejects duplicate factor limitation codes", async () => {
+    const fetcher = vi.fn().mockResolvedValue(response({
+      ...current,
+      price_and_factors: {
+        ...current.price_and_factors,
+        factor_details: {
+          group_scores: { momentum: 70, quality: null, value: 50, risk: 60 },
+          reason_codes: ["low_factor_coverage", "low_factor_coverage"],
+        },
+      },
+    }));
+
+    await expect(new ApiClient("", fetcher).currentCompanyDecision("AAPL")).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
 });

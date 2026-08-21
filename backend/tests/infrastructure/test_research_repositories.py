@@ -1363,6 +1363,85 @@ def test_v2_today_decision_rejects_unknown_sensitive_and_noncanonical_content() 
         dataclasses.replace(valid, checksum=SHA_B)
 
 
+def test_v2_today_decision_accepts_strict_factor_details_without_breaking_legacy_rows() -> None:
+    legacy = _personalized_decision_record()
+    assert "factor_details" not in legacy.decision_json["actions"][0]
+
+    decision = _thaw_test_json(legacy.decision_json)
+    assert isinstance(decision, dict)
+    decision["actions"][0]["factor_details"] = {
+        "group_scores": {
+            "momentum": 61.2,
+            "quality": 82.4,
+            "value": None,
+            "risk": 70.0,
+        },
+        "reason_codes": ["low_factor_coverage"],
+    }
+    checksum = canonical_checksum(
+        {
+            "schema_version": 2,
+            "snapshot_id": legacy.snapshot_id,
+            "strategy_version_id": legacy.strategy_version_id,
+            "portfolio_id": legacy.portfolio_id,
+            "portfolio_checksum": legacy.portfolio_checksum,
+            "capital_evidence_checksum": legacy.capital_evidence_checksum,
+            "session": legacy.session,
+            "decision_json": decision,
+        }
+    )
+    enriched = dataclasses.replace(legacy, decision_json=decision, checksum=checksum)
+
+    assert enriched.decision_json["actions"][0]["factor_details"] == {
+        "group_scores": {
+            "momentum": 61.2,
+            "quality": 82.4,
+            "value": None,
+            "risk": 70.0,
+        },
+        "reason_codes": ("low_factor_coverage",),
+    }
+
+
+@pytest.mark.parametrize(
+    "factor_details",
+    (
+        {"group_scores": {"momentum": 60.0}, "reason_codes": []},
+        {
+            "group_scores": {
+                "momentum": 60.0,
+                "quality": 70.0,
+                "value": 50.0,
+                "risk": 80.0,
+            },
+            "reason_codes": ["api_key=secret"],
+        },
+    ),
+)
+def test_v2_today_decision_rejects_malformed_factor_details(
+    factor_details: dict[str, object],
+) -> None:
+    valid = _personalized_decision_record()
+    decision = _thaw_test_json(valid.decision_json)
+    assert isinstance(decision, dict)
+    decision["actions"][0]["factor_details"] = factor_details
+    checksum = canonical_checksum(
+        {
+            "schema_version": 2,
+            "snapshot_id": valid.snapshot_id,
+            "strategy_version_id": valid.strategy_version_id,
+            "portfolio_id": valid.portfolio_id,
+            "portfolio_checksum": valid.portfolio_checksum,
+            "capital_evidence_checksum": valid.capital_evidence_checksum,
+            "session": valid.session,
+            "decision_json": decision,
+        }
+    )
+
+    with pytest.raises(ValueError, match="factor|schema|reason"):
+        dataclasses.replace(valid, decision_json=decision, checksum=checksum)
+
+
 @pytest.mark.parametrize(
     "changes",
     (

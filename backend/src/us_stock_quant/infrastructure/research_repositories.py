@@ -148,6 +148,17 @@ _V2_ACTION_TYPES = frozenset({"review", "hold", "initiate", "increase", "reduce"
 _V2_ACTION_SIDES = frozenset({"buy", "sell", "hold"})
 _EVIDENCE_STATES = frozenset({"available", "partial", "unavailable"})
 _OVERLAY_STATES = frozenset({"base", "holding_overlay", "syncing", "unavailable"})
+_FACTOR_GROUPS = ("momentum", "quality", "value", "risk")
+_HOLDING_FACTOR_REASONS = frozenset(
+    {
+        "price_below_minimum",
+        "liquidity_below_minimum",
+        "insufficient_history",
+        "low_coverage",
+        "blocked_price_data",
+        "low_factor_coverage",
+    }
+)
 _TICKER = re.compile(r"[A-Z][A-Z0-9-]{0,15}\Z")
 _ACTOR_TYPES = frozenset({"system", "user", "agent"})
 _ACTION_REASONS = frozenset(
@@ -826,6 +837,45 @@ def _validate_v2_evidence(
     return MappingProxyType(dict(evidence))
 
 
+def _validate_factor_details(value: object) -> Mapping[str, object]:
+    details = _freeze_mapping(value, "today decision factor details")
+    _validate_exact_keys(
+        details,
+        frozenset({"group_scores", "reason_codes"}),
+        "today decision factor details",
+    )
+    groups = _freeze_mapping(details["group_scores"], "today decision factor groups")
+    _validate_exact_keys(
+        groups,
+        frozenset(_FACTOR_GROUPS),
+        "today decision factor groups",
+    )
+    reasons = details["reason_codes"]
+    if (
+        not isinstance(reasons, tuple)
+        or len(reasons) > len(_HOLDING_FACTOR_REASONS)
+        or len(reasons) != len(set(reasons))
+        or any(reason not in _HOLDING_FACTOR_REASONS for reason in reasons)
+    ):
+        raise ValueError("today decision factor reason codes are invalid")
+    return MappingProxyType(
+        {
+            "group_scores": MappingProxyType(
+                {
+                    group: _nullable_finite(
+                        groups[group],
+                        f"today decision {group} factor score",
+                        minimum=0,
+                        maximum=100,
+                    )
+                    for group in _FACTOR_GROUPS
+                }
+            ),
+            "reason_codes": reasons,
+        }
+    )
+
+
 def _validate_v2_action(
     value: object,
     *,
@@ -869,7 +919,12 @@ def _validate_v2_action(
             "evidence",
         }
     )
-    _validate_exact_keys(action, keys, "today decision v2 action")
+    has_factor_details = "factor_details" in action
+    _validate_exact_keys(
+        action,
+        keys | ({"factor_details"} if has_factor_details else set()),
+        "today decision v2 action",
+    )
     action_type = action["action"]
     side = action["side"]
     if action_type not in _V2_ACTION_TYPES or side not in _V2_ACTION_SIDES:
@@ -972,6 +1027,11 @@ def _validate_v2_action(
         "positive_drivers": normalized_drivers,
         "risk_driver": _nullable_safe_text(
             action["risk_driver"], "today decision risk driver", 240
+        ),
+        **(
+            {"factor_details": _validate_factor_details(action["factor_details"])}
+            if has_factor_details
+            else {}
         ),
         "overlay_state": action["overlay_state"],
         "evidence": _validate_v2_evidence(

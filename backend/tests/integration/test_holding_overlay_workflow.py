@@ -4,6 +4,7 @@ import gzip
 import json
 from pathlib import Path
 
+import pytest
 from sqlalchemy import inspect
 
 from us_stock_quant.application.container import Container
@@ -71,6 +72,16 @@ def test_intc_overlay_preserves_screening_and_reaches_news_today_and_public_priv
         }
         assert container.screenings.latest(DataMode.LIVE) == before
 
+        synced_snapshot = container.holding_repository.latest_ticker_snapshot("INTC")
+        assert synced_snapshot is not None
+        holding_bars = container.stocks.bars("INTC", "1m", DataMode.LIVE)
+        assert holding_bars["ticker"] == "INTC"
+        assert holding_bars["range"] == "1m"
+        assert len(holding_bars["bars"]) == 21  # type: ignore[arg-type]
+        assert holding_bars["bars"][-1]["adjusted_close"] == (  # type: ignore[index]
+            synced_snapshot.bars[-1].adjusted_close
+        )
+
         analysis = container.portfolios.analysis(portfolio_id, mode=DataMode.LIVE)
         assert analysis is not None
         intc = _position(analysis, "INTC")
@@ -103,6 +114,14 @@ def test_intc_overlay_preserves_screening_and_reaches_news_today_and_public_priv
         assert decision["target_weight"] == 0.05
         assert 0 < decision["target_shares"] < 10
         assert decision["share_delta"] < 0
+        assert (
+            decision["factor_details"]["group_scores"]
+            == intc["factor_evidence"][  # type: ignore[index]
+                "group_scores"
+            ]
+        )
+        assert decision["positive_drivers"]
+        assert decision["risk_driver"]
 
         container.news.export_state(archive, public=True)
         with gzip.open(archive, "rt", encoding="utf-8") as stream:
@@ -180,6 +199,8 @@ def test_last_good_holding_data_survives_provider_failure_and_removal_clears_sco
         identities = {item.ticker: item for item in universe.identities}
         assert identities["AAPL"].is_holding is True
         assert "INTC" not in identities
+        with pytest.raises(KeyError, match="INTC"):
+            container.stocks.bars("INTC", "1m", DataMode.LIVE)
         assert container.screenings.latest(DataMode.LIVE)["rows"]
         assert len(container.screenings.latest(DataMode.LIVE)["rows"]) == 60
     finally:

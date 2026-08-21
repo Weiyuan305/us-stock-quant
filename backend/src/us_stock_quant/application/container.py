@@ -268,7 +268,12 @@ class Container:
             active_strategies=active_strategies,
         )
         market = MarketService(data)
-        stocks = StockService(data, screenings)
+        stocks = StockService(
+            data,
+            screenings,
+            portfolios=portfolios,
+            holding_repository=holding_repository,
+        )
         holding_sync = HoldingSyncService(
             holding_repository,
             holding_provider,

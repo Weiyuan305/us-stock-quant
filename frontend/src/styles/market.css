@@ -268,6 +268,10 @@
 .company-authority-strip > div, .company-evidence-health > div { display: grid; padding: 16px 18px; background: var(--color-surface); }
 .company-authority-strip span, .company-evidence-health span { color: var(--color-secondary); font-size: 10px; }
 .company-authority-strip strong, .company-authority-strip time, .company-evidence-health strong { margin-top: 5px; overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.company-history-notice { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-top: 18px; padding: 16px 18px; border: 1px solid color-mix(in srgb, var(--color-warning) 35%, var(--color-line)); border-radius: var(--radius-large); background: color-mix(in srgb, var(--color-warning) 6%, var(--color-surface)); }
+.company-history-notice strong { font-size: 13px; }
+.company-history-notice p { margin: 4px 0 0; color: var(--color-secondary); font-size: 11px; line-height: 1.5; }
+.company-history-notice a { flex: 0 0 auto; color: var(--color-accent); font-size: 12px; font-weight: 600; text-decoration: none; }
 .company-official-decision { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(270px, .75fr); margin-top: 18px; border: 1px solid var(--color-line); border-radius: var(--radius-large); overflow: hidden; background: var(--color-surface); }
 .company-decision-main { padding: 36px; }
 .company-decision-kicker { display: flex; align-items: center; gap: 14px; }
@@ -298,8 +302,9 @@
 .company-reason-grid p { margin: 0; color: var(--color-secondary); font-size: 12px; line-height: 1.6; }
 .company-impact-grid { grid-template-columns: repeat(4, 1fr); margin-top: 0; border-radius: var(--radius-large); overflow: hidden; }
 .company-history-list { border: 1px solid var(--color-line); border-radius: var(--radius-large); overflow: hidden; }
-.company-history-list article { display: grid; grid-template-columns: 70px 140px 1fr 120px; gap: 18px; align-items: center; padding: 18px 22px; border-top: 1px solid var(--color-line); }
-.company-history-list article:first-child { border-top: 0; }
+.company-history-list article, .company-history-link { display: grid; grid-template-columns: 70px 140px 1fr 120px; gap: 18px; align-items: center; padding: 18px 22px; border-top: 1px solid var(--color-line); color: inherit; text-decoration: none; }
+.company-history-list article:first-child, .company-history-link:first-child { border-top: 0; }
+.company-history-link:hover { background: color-mix(in srgb, var(--color-accent) 4%, var(--color-surface)); }
 .company-history-list span, .company-history-list p, .company-history-list time, .company-history-empty { color: var(--color-secondary); font-size: 11px; }
 .company-history-list p { margin: 0; }
 .company-history-list time { text-align: right; }
@@ -407,7 +412,8 @@
   .company-decision-side > div { border-top: 1px solid var(--color-line); border-left: 0; }
   .company-decision-side > div:first-child { border-top: 0; }
   .company-reason-grid { grid-template-columns: 1fr; }
-  .company-history-list article { grid-template-columns: 55px 1fr auto; }
+  .company-history-notice { align-items: flex-start; flex-direction: column; gap: 12px; }
+  .company-history-list article, .company-history-link { grid-template-columns: 55px 1fr auto; }
   .company-history-list p { grid-column: 2 / -1; }
   .company-history-list time { grid-column: 3; grid-row: 1; }
 }

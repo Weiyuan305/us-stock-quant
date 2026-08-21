@@ -55,9 +55,10 @@ def _action(
     action: str = "reduce",
     target_weight: float = 0.228,
     capital_checksum: str = CAPITAL,
+    include_factor_details: bool = True,
 ) -> dict[str, object]:
     side = "sell" if action in {"reduce", "exit"} else "hold"
-    return {
+    result = {
         "ticker": "AAPL",
         "company_name": "Apple Inc.",
         "action": action,
@@ -95,6 +96,17 @@ def _action(
             "ai_state": "partial",
         },
     }
+    if include_factor_details:
+        result["factor_details"] = {
+            "group_scores": {
+                "momentum": 80.0,
+                "quality": 85.0,
+                "value": 55.0,
+                "risk": 70.0,
+            },
+            "reason_codes": [],
+        }
+    return result
 
 
 def _record(
@@ -103,6 +115,7 @@ def _record(
     offset: int = 0,
     action: str = "reduce",
     capital_checksum: str = CAPITAL,
+    include_factor_details: bool = True,
 ):
     portfolio_checksum = TodayDecisionService._portfolio_checksum(portfolios.portfolio)
     return TodayDecisionService.build_personalized_decision_record(
@@ -138,7 +151,13 @@ def _record(
             "projected_cash_after": 2_520.0,
             "balance_basis": "provided_cash",
         },
-        [_action(action=action, capital_checksum=capital_checksum)],
+        [
+            _action(
+                action=action,
+                capital_checksum=capital_checksum,
+                include_factor_details=include_factor_details,
+            )
+        ],
         [],
         created_at=datetime(2026, 8, 20, 20, tzinfo=UTC) + timedelta(minutes=offset),
     )
@@ -188,12 +207,46 @@ def test_company_detail_uses_the_exact_persisted_official_action(company) -> Non
     assert result["authority"]["checksum"] == record.checksum
     expected = dict(record.decision_json["actions"][0])
     expected["positive_drivers"] = list(expected["positive_drivers"])
+    expected_details = expected["factor_details"]
+    expected["factor_details"] = {
+        "group_scores": dict(expected_details["group_scores"]),
+        "reason_codes": list(expected_details["reason_codes"]),
+    }
     assert result["official_decision"] == expected
     assert result["portfolio_impact"]["portfolio_summary"]["portfolio_id"] == ("portfolio-company")
     assert result["strategy_evidence"]["capital_evidence_checksum"] == CAPITAL
     assert result["strategy_evidence"]["capital_evidence_state"] == "unavailable"
     assert result["news_evidence"] == {"state": "available"}
     assert result["ai_research_evidence"] == {"state": "partial"}
+    assert result["price_and_factors"]["factor_details"] == {
+        "group_scores": {
+            "momentum": 80.0,
+            "quality": 85.0,
+            "value": 55.0,
+            "risk": 70.0,
+        },
+        "reason_codes": [],
+    }
+
+
+def test_company_detail_keeps_a_legacy_decision_immutable_and_marks_missing_details(
+    company,
+) -> None:  # type: ignore[no-untyped-def]
+    service, portfolios, _ = company
+    legacy = _record(
+        portfolios,
+        offset=1,
+        capital_checksum="d" * 64,
+        include_factor_details=False,
+    )
+    with ResearchUnitOfWork(service.database) as unit:
+        unit.today_decisions.add(legacy)
+        unit.commit()
+
+    result = service.get(legacy.id, "AAPL")
+
+    assert "factor_details" not in result["official_decision"]
+    assert result["price_and_factors"]["factor_details"] is None
 
 
 def test_current_company_decision_rejects_a_changed_portfolio_identity(company) -> None:  # type: ignore[no-untyped-def]

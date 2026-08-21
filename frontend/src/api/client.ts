@@ -333,6 +333,40 @@ const CAPITAL_EVIDENCE_STATES = new Set<CompanyDecision["strategy_evidence"]["ca
   "unavailable", "blocked", "historically_qualified", "shadow_observing",
   "capital_reference_ready",
 ]);
+const HOLDING_FACTOR_REASONS = new Set([
+  "price_below_minimum", "liquidity_below_minimum", "insufficient_history",
+  "low_coverage", "blocked_price_data", "low_factor_coverage",
+] as const);
+
+function decodeFactorDetails(value: unknown, label: string): TodayDecision["actions"][number]["factor_details"] {
+  if (value === null || value === undefined) return null;
+  requiredExactObject(value, label, new Set(["group_scores", "reason_codes"]));
+  requiredExactObject(value.group_scores, `${label}.group_scores`, new Set([
+    "momentum", "quality", "value", "risk",
+  ]));
+  const score = (item: unknown, scoreLabel: string): number | null => {
+    const result = nullableNumber(item, scoreLabel);
+    if (result !== null && (result < 0 || result > 100)) {
+      throw new ApiError(500, "invalid_response", `${scoreLabel} is outside 0-100.`);
+    }
+    return result;
+  };
+  const reasonCodes = requiredArray(value.reason_codes, `${label}.reason_codes`).map((item, index) => (
+    requiredEnum(item, `${label}.reason_codes[${index}]`, HOLDING_FACTOR_REASONS)
+  ));
+  if (reasonCodes.length !== new Set(reasonCodes).size) {
+    throw new ApiError(500, "invalid_response", `${label}.reason_codes contains duplicates.`);
+  }
+  return {
+    group_scores: {
+      momentum: score(value.group_scores.momentum, `${label}.group_scores.momentum`),
+      quality: score(value.group_scores.quality, `${label}.group_scores.quality`),
+      value: score(value.group_scores.value, `${label}.group_scores.value`),
+      risk: score(value.group_scores.risk, `${label}.group_scores.risk`),
+    },
+    reason_codes: reasonCodes,
+  };
+}
 
 function checksum(value: unknown, label: string): string {
   const result = requiredString(value, label);
@@ -362,7 +396,7 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
     "coverage", "current_holding", "sector", "current_shares", "target_shares", "share_delta",
     "current_price", "current_value", "target_value", "dollar_delta", "current_weight",
     "target_weight", "weight_delta", "cost_basis", "unrealized_return", "risk_share",
-    "price_session", "price_source", "positive_drivers", "risk_driver", "overlay_state", "evidence",
+    "price_session", "price_source", "positive_drivers", "risk_driver", "factor_details", "overlay_state", "evidence",
   ]));
   const action = requiredEnum(value.action, `${label}.action`, TODAY_ACTIONS);
   const side = requiredEnum(value.side, `${label}.side`, TODAY_SIDES);
@@ -406,6 +440,7 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
     price_source: requiredEnum(value.price_source, `${label}.price_source`, new Set(["latest_adjusted_close"] as const)),
     positive_drivers: stringArray(value.positive_drivers, `${label}.positive_drivers`),
     risk_driver: nullableString(value.risk_driver, `${label}.risk_driver`),
+    factor_details: decodeFactorDetails(value.factor_details, `${label}.factor_details`),
     overlay_state: requiredEnum(value.overlay_state, `${label}.overlay_state`, overlayStates),
     evidence: {
       snapshot_id: requiredString(value.evidence.snapshot_id, `${label}.evidence.snapshot_id`),
@@ -488,7 +523,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
   })();
   requiredExactObject(value.company, "company decision.company", new Set(["ticker", "name", "sector", "current_holding"]));
   requiredExactObject(value.price_and_factors, "company decision.price_and_factors", new Set([
-    "session", "source", "price", "rank", "score", "coverage", "positive_drivers", "risk_driver",
+    "session", "source", "price", "rank", "score", "coverage", "positive_drivers", "risk_driver", "factor_details",
   ]));
   requiredExactObject(value.strategy_evidence, "company decision.strategy_evidence", new Set([
     "strategy_version_id", "capital_evidence_checksum", "capital_evidence_state", "state",
@@ -555,6 +590,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
       coverage: nullableNumber(value.price_and_factors.coverage, "company decision.price_and_factors.coverage"),
       positive_drivers: stringArray(value.price_and_factors.positive_drivers, "company decision.price_and_factors.positive_drivers"),
       risk_driver: nullableString(value.price_and_factors.risk_driver, "company decision.price_and_factors.risk_driver"),
+      factor_details: decodeFactorDetails(value.price_and_factors.factor_details, "company decision.price_and_factors.factor_details"),
     },
     strategy_evidence: {
       strategy_version_id: nullableString(value.strategy_evidence.strategy_version_id, "company decision.strategy_evidence.strategy_version_id"),

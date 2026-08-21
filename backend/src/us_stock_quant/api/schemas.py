@@ -220,6 +220,27 @@ class CompanyDecisionEvidenceResponse(CompanyDecisionStrictModel):
     ai_state: Literal["available", "partial", "unavailable"]
 
 
+class CompanyFactorGroupsResponse(CompanyDecisionStrictModel):
+    momentum: float | None
+    quality: float | None
+    value: float | None
+    risk: float | None
+
+
+class CompanyFactorDetailsResponse(CompanyDecisionStrictModel):
+    group_scores: CompanyFactorGroupsResponse
+    reason_codes: list[
+        Literal[
+            "price_below_minimum",
+            "liquidity_below_minimum",
+            "insufficient_history",
+            "low_coverage",
+            "blocked_price_data",
+            "low_factor_coverage",
+        ]
+    ]
+
+
 class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     ticker: str
     company_name: str
@@ -249,6 +270,7 @@ class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     price_source: Literal["latest_adjusted_close"]
     positive_drivers: list[str]
     risk_driver: str | None
+    factor_details: CompanyFactorDetailsResponse | None = None
     overlay_state: Literal["base", "holding_overlay", "syncing", "unavailable"]
     evidence: CompanyDecisionEvidenceResponse
 
@@ -301,6 +323,7 @@ class CompanyPriceFactorsResponse(CompanyDecisionStrictModel):
     coverage: float | None
     positive_drivers: list[str]
     risk_driver: str | None
+    factor_details: CompanyFactorDetailsResponse | None = None
 
 
 class CompanyStrategyEvidenceResponse(CompanyDecisionStrictModel):

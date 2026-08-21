@@ -258,6 +258,15 @@ def _company_decision_payload() -> dict[str, object]:
         "price_source": "latest_adjusted_close",
         "positive_drivers": ["盈利质量"],
         "risk_driver": "集中度",
+        "factor_details": {
+            "group_scores": {
+                "momentum": 80.0,
+                "quality": 85.0,
+                "value": 55.0,
+                "risk": 70.0,
+            },
+            "reason_codes": [],
+        },
         "overlay_state": "base",
         "evidence": {
             "snapshot_id": "snapshot-company",
@@ -331,6 +340,7 @@ def _company_decision_payload() -> dict[str, object]:
             "coverage": 0.95,
             "positive_drivers": ["盈利质量"],
             "risk_driver": "集中度",
+            "factor_details": action["factor_details"],
         },
         "strategy_evidence": {
             "strategy_version_id": "strategy-company",

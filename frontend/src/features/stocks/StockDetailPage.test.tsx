@@ -34,6 +34,10 @@ const companyDecision = {
     unrealized_return: 0.222, risk_share: 0.17, price_session: "2026-08-20",
     price_source: "latest_adjusted_close", positive_drivers: ["盈利质量", "价格动量"],
     risk_driver: "持仓集中度偏高", overlay_state: "base",
+    factor_details: {
+      group_scores: { momentum: 95, quality: 91, value: 72, risk: 88 },
+      reason_codes: [],
+    },
     evidence: {
       snapshot_id: "live-1", strategy_version_id: "strategy-1",
       capital_evidence_checksum: "c".repeat(64), news_state: "partial", ai_state: "available",
@@ -60,6 +64,10 @@ const companyDecision = {
     session: "2026-08-20", source: "latest_adjusted_close", price: 220, rank: 1,
     score: 92, coverage: 0.75, positive_drivers: ["盈利质量", "价格动量"],
     risk_driver: "持仓集中度偏高",
+    factor_details: {
+      group_scores: { momentum: 95, quality: 91, value: 72, risk: 88 },
+      reason_codes: [],
+    },
   },
   strategy_evidence: {
     strategy_version_id: "strategy-1", capital_evidence_checksum: "c".repeat(64),
@@ -177,19 +185,34 @@ it("keeps a portfolio-only company decision usable outside the screening univers
       dollar_delta: null,
       target_weight: null,
       weight_delta: null,
+      rank: null,
+      score: null,
+      positive_drivers: ["风险 71", "动量 62"],
+      risk_driver: "估值 48",
+      overlay_state: "holding_overlay",
+      factor_details: {
+        group_scores: { momentum: 62, quality: null, value: 48, risk: 71 },
+        reason_codes: ["low_factor_coverage"],
+      },
     },
     price_and_factors: {
       ...companyDecision.price_and_factors,
       price: 35.66,
-      rank: 29,
-      score: 52.88,
+      rank: null,
+      score: null,
       coverage: 1,
+      positive_drivers: ["风险 71", "动量 62"],
+      risk_driver: "估值 48",
+      factor_details: {
+        group_scores: { momentum: 62, quality: null, value: 48, risk: 71 },
+        reason_codes: ["low_factor_coverage"],
+      },
     },
   };
   const client = {
     ...makeClient(holdingDecision),
     stock: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
-    stockBars: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockBars: async () => ({ ticker: "INTC", range: "1y", bars }),
     stockFactors: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
   } as unknown as ApiClient;
 
@@ -197,8 +220,12 @@ it("keeps a portfolio-only company decision usable outside the screening univers
 
   expect(await screen.findByRole("heading", { name: /Intel/ })).toBeInTheDocument();
   expect(screen.getByText("唯一正式动作 · 专项复核")).toBeInTheDocument();
-  expect(screen.getByText("价格历史暂不可用")).toBeInTheDocument();
-  expect(screen.getByText("因子明细暂不可用")).toBeInTheDocument();
+  expect(screen.getByText("K 线与成交量")).toBeInTheDocument();
+  expect(screen.getByText("MA20")).toBeInTheDocument();
+  expect(screen.getByText("持仓扩展因子画像")).toBeInTheDocument();
+  expect(screen.getAllByText(/持仓扩展相对排名.*—/).length).toBeGreaterThan(0);
+  expect(screen.getAllByText("因子覆盖不足").length).toBeGreaterThan(0);
+  expect(screen.getByText("质量").parentElement).toHaveTextContent("—");
   expect(screen.queryByRole("heading", { name: "暂时无法完成" })).not.toBeInTheDocument();
 });
 
@@ -222,7 +249,14 @@ it("does not relabel an eligible portfolio-only action as pending review", async
       current_weight: 0.25,
       target_weight: 0.05,
       weight_delta: -0.2,
-      risk_driver: null,
+      rank: 29,
+      positive_drivers: ["质量 82", "风险 70"],
+      risk_driver: "估值 45",
+      overlay_state: "holding_overlay",
+      factor_details: {
+        group_scores: { momentum: 61.2, quality: 82.4, value: 45.1, risk: 70 },
+        reason_codes: [],
+      },
     },
     price_and_factors: {
       ...companyDecision.price_and_factors,
@@ -230,7 +264,12 @@ it("does not relabel an eligible portfolio-only action as pending review", async
       rank: 29,
       score: 52.88,
       coverage: 1,
-      risk_driver: null,
+      positive_drivers: ["质量 82", "风险 70"],
+      risk_driver: "估值 45",
+      factor_details: {
+        group_scores: { momentum: 61.2, quality: 82.4, value: 45.1, risk: 70 },
+        reason_codes: [],
+      },
     },
   };
   const client = {
@@ -244,9 +283,101 @@ it("does not relabel an eligible portfolio-only action as pending review", async
 
   expect(await screen.findByText("唯一正式动作 · 降低仓位")).toBeInTheDocument();
   expect(screen.getByText("持仓扩展通过")).toBeInTheDocument();
-  expect(screen.getByText("当前无额外风险项，不改变上方正式动作。")).toBeInTheDocument();
+  expect(screen.getByText("持仓扩展相对排名 #29")).toBeInTheDocument();
+  expect(screen.getByText("质量 82 · 风险 70")).toBeInTheDocument();
+  expect(screen.getAllByText("估值 45").length).toBeGreaterThan(0);
   expect(screen.queryByText("持仓专项复核")).not.toBeInTheDocument();
   expect(screen.queryByText("保持专项复核，不补写风险结论。")).not.toBeInTheDocument();
+});
+
+it("labels a base-universe decision as a formal rank", async () => {
+  render(<ApiProvider client={makeClient()}><StockDetailPage ticker="AAPL" decisionId="decision-live-1" /></ApiProvider>);
+
+  expect(await screen.findByText("正式排名 #1")).toBeInTheDocument();
+  expect(screen.queryByText(/持仓扩展相对排名/)).not.toBeInTheDocument();
+});
+
+it("states the immutable historical evidence boundary instead of inventing empty factors", async () => {
+  const oldDecision: CompanyDecision = {
+    ...companyDecision,
+    official_decision: {
+      ...companyDecision.official_decision!, factor_details: null,
+      positive_drivers: [], risk_driver: null,
+    },
+    price_and_factors: {
+      ...companyDecision.price_and_factors, factor_details: null,
+      positive_drivers: [], risk_driver: null,
+    },
+  };
+  const client = {
+    ...makeClient(oldDecision),
+    stock: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockBars: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockFactors: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><StockDetailPage ticker="AAPL" decisionId="decision-live-1" /></ApiProvider>);
+
+  expect((await screen.findAllByText("该历史决策未保存因子分项")).length).toBeGreaterThan(0);
+  expect(screen.getByText("该记录生成时未保存因子分项；下一次实时数据快照会生成含完整证据的新决策，这里不会用新数据回填旧记录。")).toBeInTheDocument();
+  expect(screen.queryByText("暂无可用正向因子")).not.toBeInTheDocument();
+  expect(screen.queryByText("当前未记录单项风险驱动")).not.toBeInTheDocument();
+});
+
+it("keeps persisted decision evidence authoritative when current stock data has changed", async () => {
+  const futureBar = {
+    session: "2026-08-21", open: 998, high: 1_001, low: 997, close: 999,
+    adjusted_close: 999, volume: 9_999,
+  };
+  const client = {
+    ...makeClient(),
+    stock: async () => ({
+      ticker: "AAPL", name: "Changed current name", sector: "Changed sector",
+      session: "2026-08-21", price: 999, change: 0.5, screening: factor,
+    }),
+    stockBars: async () => ({ ticker: "AAPL", range: "1y", bars: [...bars, futureBar] }),
+    stockFactors: async () => ({ ...factor, factor_coverage: 0.1, total_score: 5, rank: 60 }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><StockDetailPage ticker="AAPL" decisionId="decision-live-1" /></ApiProvider>);
+
+  expect(await screen.findByRole("heading", { name: /Apple/ })).toBeInTheDocument();
+  expect(screen.queryByText("Changed current name")).not.toBeInTheDocument();
+  expect(screen.getByText("证据截至 2026-08-20 收盘 · 数据覆盖 75%")).toBeInTheDocument();
+  expect(screen.getAllByText("$220.00").length).toBeGreaterThan(0);
+  expect(screen.queryByText("$999.00")).not.toBeInTheDocument();
+  expect(screen.getAllByTestId("candle")).toHaveLength(
+    new Set(bars.map((bar) => bar.session)).size,
+  );
+  expect(screen.queryByText("2026-08-21")).not.toBeInTheDocument();
+});
+
+it("marks an old decision as historical and links the latest immutable record", async () => {
+  const oldDecision: CompanyDecision = {
+    ...companyDecision,
+    authority: { ...companyDecision.authority!, decision_id: "decision-live-old" },
+    history: [
+      {
+        ...companyDecision.history[0],
+        decision_id: "decision-live-new",
+        session: "2026-08-21",
+        generated_at: "2026-08-22T00:30:00Z",
+      },
+      {
+        ...companyDecision.history[1],
+        decision_id: "decision-live-old",
+        session: "2026-08-20",
+      },
+    ],
+  };
+
+  render(<ApiProvider client={makeClient(oldDecision)}><StockDetailPage ticker="AAPL" decisionId="decision-live-old" /></ApiProvider>);
+
+  const latest = await screen.findByRole("link", { name: "查看 2026-08-21 最新决策" });
+  expect(latest).toHaveAttribute("href", "/stocks/AAPL?decision=decision-live-new");
+  expect(screen.getByText("你正在查看历史决策")).toBeInTheDocument();
+  expect(screen.getByText("本次")).toBeInTheDocument();
+  expect(screen.getByText("最新")).toBeInTheDocument();
 });
 
 it("does not disguise a supplemental server failure as an outside-universe boundary", async () => {
