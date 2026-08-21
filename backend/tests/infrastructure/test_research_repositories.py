@@ -41,6 +41,7 @@ from us_stock_quant.infrastructure.orm import (
     BacktestORM,
     DataSnapshotORM,
     FactorEvaluationORM,
+    PortfolioORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
 )
@@ -63,6 +64,14 @@ from us_stock_quant.infrastructure.research_repositories import (
 NOW = datetime(2026, 8, 17, 12, tzinfo=UTC)
 SHA_A = "a" * 64
 SHA_B = "b" * 64
+
+
+def _thaw_test_json(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {key: _thaw_test_json(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_test_json(item) for item in value]
+    return value
 
 
 @pytest.fixture
@@ -508,6 +517,112 @@ def _decision_record(*, decision_id: str = "decision-1") -> TodayDecisionRecord:
     )
 
 
+def _v2_action(*, ticker: str = "AAPL", action: str = "reduce") -> dict[str, object]:
+    return {
+        "ticker": ticker,
+        "company_name": "Apple Inc.",
+        "action": action,
+        "side": "sell",
+        "reason_code": "target_rebalance",
+        "reason": "当前权重高于正式策略目标，建议降低仓位。",
+        "rank": 3,
+        "score": 0.72,
+        "coverage": 0.95,
+        "current_holding": True,
+        "sector": "Technology",
+        "current_shares": 20.0,
+        "target_shares": 12.0,
+        "share_delta": -8.0,
+        "current_price": 190.0,
+        "current_value": 3800.0,
+        "target_value": 2280.0,
+        "dollar_delta": -1520.0,
+        "current_weight": 0.38,
+        "target_weight": 0.228,
+        "weight_delta": -0.152,
+        "cost_basis": 150.0,
+        "unrealized_return": 0.2666666667,
+        "risk_share": 0.31,
+        "price_session": "2026-08-17",
+        "price_source": "latest_adjusted_close",
+        "positive_drivers": ["盈利质量", "价格动量"],
+        "risk_driver": "持仓集中度偏高",
+        "overlay_state": "base",
+        "evidence": {
+            "snapshot_id": "snapshot-decision",
+            "strategy_version_id": BASELINE_ID,
+            "capital_evidence_checksum": SHA_B,
+            "news_state": "available",
+            "ai_state": "unavailable",
+        },
+    }
+
+
+def _personalized_decision_record(
+    *,
+    decision_id: str = "decision-v2",
+    ticker: str = "AAPL",
+    action: str = "reduce",
+    created_at: datetime = NOW + timedelta(seconds=1),
+) -> TodayDecisionRecord:
+    decision = {
+        "schema_version": 2,
+        "portfolio_summary": {
+            "portfolio_id": "portfolio-live",
+            "position_count": 2,
+            "cash_balance_usd": 1000.0,
+            "holdings_value": 9000.0,
+            "account_value": 10000.0,
+            "cash_weight": 0.1,
+            "volatility": 0.2,
+            "beta": 1.1,
+            "maximum_drawdown": -0.15,
+            "position_concentration": 0.38,
+            "turnover": 0.18,
+        },
+        "rebalance": {
+            "price_session": "2026-08-17",
+            "price_basis": "latest_adjusted_close",
+            "fractional_shares": True,
+            "weight_tolerance": 0.005,
+            "target_position_count": 20,
+            "target_position_weight": 0.045,
+            "sector_position_limit": 5,
+            "recommended_buy_value": 0.0,
+            "recommended_sell_value": 1520.0,
+            "target_cash_value": 1000.0,
+            "projected_cash_after": 2520.0,
+            "balance_basis": "provided_cash",
+        },
+        "actions": [_v2_action(ticker=ticker, action=action)],
+        "manual_execution": True,
+    }
+    payload = {
+        "schema_version": 2,
+        "snapshot_id": "snapshot-decision",
+        "strategy_version_id": BASELINE_ID,
+        "portfolio_id": "portfolio-live",
+        "portfolio_checksum": SHA_A,
+        "capital_evidence_checksum": SHA_B,
+        "session": date(2026, 8, 17),
+        "decision_json": decision,
+    }
+    return TodayDecisionRecord(
+        id=decision_id,
+        snapshot_id="snapshot-decision",
+        strategy_version_id=BASELINE_ID,
+        mode=DataMode.LIVE,
+        session=date(2026, 8, 17),
+        decision_json=decision,
+        checksum=canonical_checksum(payload),
+        created_at=created_at,
+        schema_version=2,
+        portfolio_id="portfolio-live",
+        portfolio_checksum=SHA_A,
+        capital_evidence_checksum=SHA_B,
+    )
+
+
 def _add_decision_snapshot(database: Database) -> None:
     with database.session_factory() as session:
         session.add(
@@ -520,6 +635,21 @@ def _add_decision_snapshot(database: Database) -> None:
                 checksum="snapshot-decision-checksum",
                 active=False,
                 created_at=NOW,
+            )
+        )
+        session.commit()
+
+
+def _add_live_portfolio(database: Database) -> None:
+    with database.session_factory() as session:
+        session.add(
+            PortfolioORM(
+                id="portfolio-live",
+                name="Live portfolio",
+                mode="live",
+                cash_balance_cents=100_000,
+                created_at=NOW,
+                updated_at=NOW,
             )
         )
         session.commit()
@@ -1207,6 +1337,116 @@ def test_activation_event_activation_and_today_decision_round_trip(database: Dat
         assert unit.activations.get_activation(activation.id) == activation
         assert unit.today_decisions.get(decision.id) == decision
         assert unit.today_decisions.list(limit=10) == (decision,)
+
+
+def test_v2_today_decision_round_trips_and_queries_exact_portfolio(database: Database) -> None:
+    _add_decision_snapshot(database)
+    _add_live_portfolio(database)
+    decision = _personalized_decision_record()
+    with ResearchUnitOfWork(database) as unit:
+        unit.today_decisions.add(decision)
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        assert unit.today_decisions.get(decision.id) == decision
+        assert unit.today_decisions.latest_v2() == decision
+        assert unit.today_decisions.latest_v2(portfolio_id="portfolio-live") == decision
+        assert unit.today_decisions.list_for_ticker("aapl", limit=5) == (decision,)
+
+
+def test_v2_today_decision_rejects_unknown_sensitive_and_noncanonical_content() -> None:
+    valid = _personalized_decision_record()
+    bad_action = {**dict(valid.decision_json["actions"][0]), "raw_payload": {"api_key": "x"}}
+    bad_decision = {**dict(valid.decision_json), "actions": [bad_action]}
+    with pytest.raises(ValueError, match="strict schema"):
+        dataclasses.replace(valid, decision_json=bad_decision)
+    with pytest.raises(ValueError, match="canonical"):
+        dataclasses.replace(valid, checksum=SHA_B)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"action": "review", "side": "hold"},
+        {"target_value": 2_281.0},
+        {"dollar_delta": 1_520.0},
+    ),
+)
+def test_v2_today_decision_rejects_executable_review_and_inconsistent_amounts(
+    changes: dict[str, object],
+) -> None:
+    valid = _personalized_decision_record()
+    decision = _thaw_test_json(valid.decision_json)
+    assert isinstance(decision, dict)
+    action = {**decision["actions"][0], **changes}
+    decision["actions"] = [action]
+    checksum = canonical_checksum(
+        {
+            "schema_version": 2,
+            "snapshot_id": valid.snapshot_id,
+            "strategy_version_id": valid.strategy_version_id,
+            "portfolio_id": valid.portfolio_id,
+            "portfolio_checksum": valid.portfolio_checksum,
+            "capital_evidence_checksum": valid.capital_evidence_checksum,
+            "session": valid.session,
+            "decision_json": decision,
+        }
+    )
+    with pytest.raises(ValueError, match="review|amount|direction|value"):
+        dataclasses.replace(valid, decision_json=decision, checksum=checksum)
+
+
+def test_ticker_history_returns_v2_then_safe_v1_without_amounts(database: Database) -> None:
+    _add_decision_snapshot(database)
+    _add_live_portfolio(database)
+    legacy_json = {
+        "actions": [
+            {
+                "ticker": "AAPL",
+                "action": "hold",
+                "rank": 1,
+                "score": 0.8,
+                "current_holding": True,
+                "target_weight": 0.2,
+                "reason_code": "holding_review",
+            }
+        ],
+        "manual_execution": True,
+    }
+    legacy = TodayDecisionRecord(
+        id="decision-v1-aapl",
+        snapshot_id="snapshot-decision",
+        strategy_version_id=BASELINE_ID,
+        mode=DataMode.LIVE,
+        session=date(2026, 8, 17),
+        decision_json=legacy_json,
+        checksum=canonical_checksum(
+            {
+                "snapshot_id": "snapshot-decision",
+                "strategy_version_id": BASELINE_ID,
+                "session": date(2026, 8, 17),
+                "decision_json": legacy_json,
+            }
+        ),
+        created_at=NOW,
+    )
+    current = _personalized_decision_record()
+    with ResearchUnitOfWork(database) as unit:
+        unit.today_decisions.add(legacy)
+        unit.today_decisions.add(current)
+        unit.commit()
+    with ResearchUnitOfWork(database) as unit:
+        history = unit.today_decisions.list_for_ticker("AAPL", limit=5)
+    assert [record.id for record in history] == [current.id, legacy.id]
+    assert history[1].schema_version == 1
+    assert set(history[1].decision_json["actions"][0]) == {
+        "ticker",
+        "action",
+        "rank",
+        "score",
+        "current_holding",
+        "target_weight",
+        "reason_code",
+    }
 
 
 def test_content_writes_are_idempotent_and_same_id_different_content_conflicts(
