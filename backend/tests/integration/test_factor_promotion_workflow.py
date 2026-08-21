@@ -16,6 +16,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from tests.application.test_live_refresh import _active_state, _install_live_coordinator
 from tests.application.test_strategy_promotion import _build_promotion_fixture, _QualifiedRunner
 from us_stock_quant.application.container import Container
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
 
 
@@ -59,12 +60,22 @@ def test_complete_manual_promotion_and_rollback_preserves_history(tmp_path: Path
         assert stored_activation.state == "activated"
         assert stored_activation.effective_snapshot_id == first_snapshot.id
 
+        container.holding_sync.on_portfolio_ready = None
+        portfolio = container.portfolios.import_portfolio(
+            "Promotion workflow holdings",
+            [{"ticker": "AAPL", "shares": 10, "cost_basis": 100}],
+            mode=DataMode.LIVE,
+            cash_balance_usd=1_000,
+        )
+        assert portfolio["invalid_tickers"] == []
+
         candidate_today = container.today.get()
         assert candidate_today["snapshot_id"] == first_snapshot.id
         assert candidate_today["strategy_version_id"] == candidate_id
         candidate_decision_id = str(candidate_today["decision_id"])
         candidate_history = container.today.historical(candidate_decision_id)
         assert candidate_history is not None
+        promoted_with_decision = _active_state(container)
 
         rollback = container.promotion.request_rollback(
             activation.id,
@@ -72,7 +83,7 @@ def test_complete_manual_promotion_and_rollback_preserves_history(tmp_path: Path
             idempotency_key="integration-rollback-1",
         )
         assert rollback.state == "pending"
-        assert _active_state(container) == promoted
+        assert _active_state(container) == promoted_with_decision
 
         container.live_publication.coordinator.bars_provider.shift = 1.0
         second_snapshot = container.live_publication.run(years=2)

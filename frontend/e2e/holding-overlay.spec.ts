@@ -19,8 +19,14 @@ function stableScreening(page: Page) {
 
 test("@desktop INTC holding retries, reaches news and Today, and leaves fixed screening unchanged", async ({ page }) => {
   const consoleErrors: string[] = [];
+  const failedResponses: Array<{ path: string; status: number }> = [];
   page.on("console", (message) => {
     if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      failedResponses.push({ path: new URL(response.url()).pathname, status: response.status() });
+    }
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/screening");
@@ -46,20 +52,31 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   await expect(intcNews).toContainText("Intel announces product roadmap update");
 
   await page.getByRole("link", { name: "今日决策" }).first().click();
-  const decision = page.locator(".rebalance-action").filter({ hasText: "INTC" });
+  const decision = page.getByRole("link", { name: "查看 INTC 完整决策" });
   await expect(decision).toBeVisible();
-  await expect(decision).toContainText("持仓专项分析");
-  await expect(decision).not.toContainText("退出持仓");
-  if (await decision.getByText("专项复核").count()) {
-    await expect(decision).toContainText("不生成买卖金额");
-    await expect(decision).not.toContainText("$0.00");
-  }
-  await expect(decision.getByRole("button", { name: /买入|卖出/ })).toHaveCount(0);
+  await expect(decision).toContainText("降低仓位");
+  await expect(decision).toContainText(/卖出 [\d,.]+ 股 · 约 \$[\d,.]+/);
+  await expect(decision).not.toContainText("专项复核");
+
+  await decision.click();
+  await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
+  await expect(page.getByText("唯一正式动作 · 降低仓位")).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2, name: /卖出 [\d,.]+ 股 · 约 \$[\d,.]+/ })).toBeVisible();
+  await expect(page.getByText("持仓扩展通过")).toBeVisible();
+  await expect(page.getByText("当前无额外风险项，不改变上方正式动作。")).toBeVisible();
+  await expect(page.getByText("持仓专项复核")).toHaveCount(0);
 
   await page.getByRole("link", { name: "筛选股票" }).first().click();
   await expect(rows).toHaveCount(60);
   expect(await stableScreening(page)).toEqual(before);
-  expect(consoleErrors).toEqual([]);
+  expect(failedResponses.sort((left, right) => left.path.localeCompare(right.path))).toEqual([
+    { path: "/api/v1/stocks/INTC", status: 404 },
+    { path: "/api/v1/stocks/INTC/bars", status: 404 },
+    { path: "/api/v1/stocks/INTC/factors", status: 404 },
+  ]);
+  expect(consoleErrors).toEqual(Array(3).fill(
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+  ));
 });
 
 test("@iphone holding overlay stays usable without horizontal overflow", async ({ page }) => {
@@ -85,8 +102,14 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   )).toBe(false);
 
   await mobileNavigation.getByRole("link", { name: "决策" }).click();
-  const decision = page.locator(".rebalance-action").filter({ hasText: "INTC" });
-  await expect(decision).toContainText("持仓专项分析");
+  const decision = page.getByRole("link", { name: "查看 INTC 完整决策" });
+  await expect(decision).toContainText("降低仓位");
+  await expect(decision).toContainText(/卖出 [\d,.]+ 股 · 约 \$[\d,.]+/);
+  await expect(decision).not.toContainText("专项复核");
+  await decision.click();
+  await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
+  await expect(page.getByText("持仓扩展通过")).toBeVisible();
+  await expect(page.getByText("持仓专项复核")).toHaveCount(0);
   expect(await page.evaluate(
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
   )).toBe(false);

@@ -17,6 +17,7 @@ import type {
   CapitalReadinessMetrics,
   CapitalReadinessState,
   CapitalWarning,
+  CompanyDecision,
   DataMode,
   DataLicenseAttestation,
   DataLicenseAttestationInput,
@@ -316,6 +317,459 @@ const NEWS_SAFE_ERROR_RETRYABLE: Readonly<Record<NewsSafeErrorCode, boolean>> = 
 
 function decodeDataMode(value: unknown, label: string): DataMode {
   return requiredEnum(value, label, DATA_MODES);
+}
+
+const TODAY_ACTIONS = new Set<TodayDecision["actions"][number]["action"]>([
+  "exit", "reduce", "review", "increase", "initiate", "hold",
+]);
+const TODAY_SIDES = new Set<TodayDecision["actions"][number]["side"]>([
+  "sell", "hold", "buy",
+]);
+const TODAY_REASONS = new Set<TodayDecision["actions"][number]["reason_code"]>([
+  "candidate_rank", "holding_review", "target_rebalance",
+]);
+const EVIDENCE_STATES = new Set(["available", "partial", "unavailable"] as const);
+const CAPITAL_EVIDENCE_STATES = new Set<CompanyDecision["strategy_evidence"]["capital_evidence_state"]>([
+  "unavailable", "blocked", "historically_qualified", "shadow_observing",
+  "capital_reference_ready",
+]);
+
+function checksum(value: unknown, label: string): string {
+  const result = requiredString(value, label);
+  if (!/^[0-9a-f]{64}$/.test(result)) {
+    throw new ApiError(500, "invalid_response", `${label} is not a checksum.`);
+  }
+  return result;
+}
+
+function stringArray(value: unknown, label: string): string[] {
+  return requiredArray(value, label).map((item, index) => requiredString(item, `${label}[${index}]`));
+}
+
+function numberRecord(value: unknown, label: string): Record<string, number> {
+  requiredObject(value, label);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, requiredNumber(item, `${label}.${key}`)]));
+}
+
+function stringRecord(value: unknown, label: string): Record<string, string> {
+  requiredObject(value, label);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, requiredString(item, `${label}.${key}`)]));
+}
+
+function decodeTodayAction(value: unknown, label: string): TodayDecision["actions"][number] {
+  requiredExactObject(value, label, new Set([
+    "ticker", "company_name", "action", "side", "reason_code", "reason", "rank", "score",
+    "coverage", "current_holding", "sector", "current_shares", "target_shares", "share_delta",
+    "current_price", "current_value", "target_value", "dollar_delta", "current_weight",
+    "target_weight", "weight_delta", "cost_basis", "unrealized_return", "risk_share",
+    "price_session", "price_source", "positive_drivers", "risk_driver", "overlay_state", "evidence",
+  ]));
+  const action = requiredEnum(value.action, `${label}.action`, TODAY_ACTIONS);
+  const side = requiredEnum(value.side, `${label}.side`, TODAY_SIDES);
+  if (
+    ((action === "exit" || action === "reduce") && side !== "sell")
+    || ((action === "increase" || action === "initiate") && side !== "buy")
+    || ((action === "review" || action === "hold") && side !== "hold")
+  ) {
+    throw new ApiError(500, "invalid_response", `${label} action and side conflict.`);
+  }
+  requiredExactObject(value.evidence, `${label}.evidence`, new Set([
+    "snapshot_id", "strategy_version_id", "capital_evidence_checksum", "news_state", "ai_state",
+  ]));
+  const overlayStates = new Set(["base", "holding_overlay", "syncing", "unavailable"] as const);
+  return {
+    ticker: requiredString(value.ticker, `${label}.ticker`),
+    company_name: requiredString(value.company_name, `${label}.company_name`),
+    action,
+    side,
+    reason_code: requiredEnum(value.reason_code, `${label}.reason_code`, TODAY_REASONS),
+    reason: requiredString(value.reason, `${label}.reason`),
+    rank: value.rank === null ? null : requiredInteger(value.rank, `${label}.rank`),
+    score: nullableNumber(value.score, `${label}.score`),
+    coverage: nullableNumber(value.coverage, `${label}.coverage`),
+    current_holding: requiredBoolean(value.current_holding, `${label}.current_holding`),
+    sector: nullableString(value.sector, `${label}.sector`),
+    current_shares: nullableNumber(value.current_shares, `${label}.current_shares`),
+    target_shares: nullableNumber(value.target_shares, `${label}.target_shares`),
+    share_delta: nullableNumber(value.share_delta, `${label}.share_delta`),
+    current_price: nullableNumber(value.current_price, `${label}.current_price`),
+    current_value: nullableNumber(value.current_value, `${label}.current_value`),
+    target_value: nullableNumber(value.target_value, `${label}.target_value`),
+    dollar_delta: nullableNumber(value.dollar_delta, `${label}.dollar_delta`),
+    current_weight: nullableNumber(value.current_weight, `${label}.current_weight`),
+    target_weight: nullableNumber(value.target_weight, `${label}.target_weight`),
+    weight_delta: nullableNumber(value.weight_delta, `${label}.weight_delta`),
+    cost_basis: nullableNumber(value.cost_basis, `${label}.cost_basis`),
+    unrealized_return: nullableNumber(value.unrealized_return, `${label}.unrealized_return`),
+    risk_share: nullableNumber(value.risk_share, `${label}.risk_share`),
+    price_session: requiredString(value.price_session, `${label}.price_session`),
+    price_source: requiredEnum(value.price_source, `${label}.price_source`, new Set(["latest_adjusted_close"] as const)),
+    positive_drivers: stringArray(value.positive_drivers, `${label}.positive_drivers`),
+    risk_driver: nullableString(value.risk_driver, `${label}.risk_driver`),
+    overlay_state: requiredEnum(value.overlay_state, `${label}.overlay_state`, overlayStates),
+    evidence: {
+      snapshot_id: requiredString(value.evidence.snapshot_id, `${label}.evidence.snapshot_id`),
+      strategy_version_id: requiredString(value.evidence.strategy_version_id, `${label}.evidence.strategy_version_id`),
+      capital_evidence_checksum: checksum(value.evidence.capital_evidence_checksum, `${label}.evidence.capital_evidence_checksum`),
+      news_state: requiredEnum(value.evidence.news_state, `${label}.evidence.news_state`, EVIDENCE_STATES),
+      ai_state: requiredEnum(value.evidence.ai_state, `${label}.evidence.ai_state`, EVIDENCE_STATES),
+    },
+  };
+}
+
+function decodeTodayPortfolioSummary(value: unknown, label: string): TodayDecision["portfolio_summary"] {
+  requiredExactObject(value, label, new Set([
+    "portfolio_id", "position_count", "cash_balance_usd", "holdings_value", "account_value",
+    "cash_weight", "volatility", "beta", "maximum_drawdown", "position_concentration", "turnover",
+  ]));
+  return {
+    portfolio_id: requiredString(value.portfolio_id, `${label}.portfolio_id`),
+    position_count: requiredInteger(value.position_count, `${label}.position_count`),
+    cash_balance_usd: nullableNumber(value.cash_balance_usd, `${label}.cash_balance_usd`),
+    holdings_value: nullableNumber(value.holdings_value, `${label}.holdings_value`),
+    account_value: nullableNumber(value.account_value, `${label}.account_value`),
+    cash_weight: nullableNumber(value.cash_weight, `${label}.cash_weight`),
+    volatility: nullableNumber(value.volatility, `${label}.volatility`),
+    beta: nullableNumber(value.beta, `${label}.beta`),
+    maximum_drawdown: nullableNumber(value.maximum_drawdown, `${label}.maximum_drawdown`),
+    position_concentration: nullableNumber(value.position_concentration, `${label}.position_concentration`),
+    turnover: nullableNumber(value.turnover, `${label}.turnover`),
+  };
+}
+
+function decodeCompanyRebalance(value: unknown, label: string): NonNullable<CompanyDecision["portfolio_impact"]>["rebalance"] {
+  requiredExactObject(value, label, new Set([
+    "price_session", "price_basis", "fractional_shares", "weight_tolerance", "target_position_count",
+    "target_position_weight", "sector_position_limit", "recommended_buy_value", "recommended_sell_value",
+    "target_cash_value", "projected_cash_after", "balance_basis",
+  ]));
+  return {
+    price_session: requiredString(value.price_session, `${label}.price_session`),
+    price_basis: requiredEnum(value.price_basis, `${label}.price_basis`, new Set(["latest_adjusted_close"] as const)),
+    fractional_shares: requiredBoolean(value.fractional_shares, `${label}.fractional_shares`),
+    weight_tolerance: requiredNumber(value.weight_tolerance, `${label}.weight_tolerance`),
+    target_position_count: requiredInteger(value.target_position_count, `${label}.target_position_count`),
+    target_position_weight: requiredNumber(value.target_position_weight, `${label}.target_position_weight`),
+    sector_position_limit: requiredInteger(value.sector_position_limit, `${label}.sector_position_limit`),
+    recommended_buy_value: nullableNumber(value.recommended_buy_value, `${label}.recommended_buy_value`),
+    recommended_sell_value: nullableNumber(value.recommended_sell_value, `${label}.recommended_sell_value`),
+    target_cash_value: nullableNumber(value.target_cash_value, `${label}.target_cash_value`),
+    projected_cash_after: nullableNumber(value.projected_cash_after, `${label}.projected_cash_after`),
+    balance_basis: requiredEnum(value.balance_basis, `${label}.balance_basis`, new Set(["holdings_only", "provided_cash"] as const)),
+  };
+}
+
+function decodeCompanyDecision(value: unknown): CompanyDecision {
+  requiredExactObject(value, "company decision", new Set([
+    "authority", "company", "official_decision", "portfolio_impact", "price_and_factors",
+    "strategy_evidence", "news_evidence", "ai_research_evidence", "history", "data_health",
+  ]));
+  const authority = value.authority === null ? null : (() => {
+    requiredExactObject(value.authority, "company decision.authority", new Set([
+      "decision_id", "schema_version", "snapshot_id", "strategy_version_id", "portfolio_id",
+      "portfolio_checksum", "capital_evidence_checksum", "mode", "session", "generated_at", "checksum",
+    ]));
+    if (requiredInteger(value.authority.schema_version, "company decision.authority.schema_version") !== 2) {
+      throw new ApiError(500, "invalid_response", "company decision authority is not v2.");
+    }
+    return {
+      decision_id: requiredString(value.authority.decision_id, "company decision.authority.decision_id"),
+      schema_version: 2 as const,
+      snapshot_id: requiredString(value.authority.snapshot_id, "company decision.authority.snapshot_id"),
+      strategy_version_id: requiredString(value.authority.strategy_version_id, "company decision.authority.strategy_version_id"),
+      portfolio_id: requiredString(value.authority.portfolio_id, "company decision.authority.portfolio_id"),
+      portfolio_checksum: checksum(value.authority.portfolio_checksum, "company decision.authority.portfolio_checksum"),
+      capital_evidence_checksum: checksum(value.authority.capital_evidence_checksum, "company decision.authority.capital_evidence_checksum"),
+      mode: requiredEnum(value.authority.mode, "company decision.authority.mode", new Set(["live"] as const)),
+      session: requiredString(value.authority.session, "company decision.authority.session"),
+      generated_at: requiredString(value.authority.generated_at, "company decision.authority.generated_at"),
+      checksum: checksum(value.authority.checksum, "company decision.authority.checksum"),
+    };
+  })();
+  requiredExactObject(value.company, "company decision.company", new Set(["ticker", "name", "sector", "current_holding"]));
+  requiredExactObject(value.price_and_factors, "company decision.price_and_factors", new Set([
+    "session", "source", "price", "rank", "score", "coverage", "positive_drivers", "risk_driver",
+  ]));
+  requiredExactObject(value.strategy_evidence, "company decision.strategy_evidence", new Set([
+    "strategy_version_id", "capital_evidence_checksum", "capital_evidence_state", "state",
+  ]));
+  requiredExactObject(value.news_evidence, "company decision.news_evidence", new Set(["state"]));
+  requiredExactObject(value.ai_research_evidence, "company decision.ai_research_evidence", new Set(["state"]));
+  requiredExactObject(value.data_health, "company decision.data_health", new Set(["state", "limitations"]));
+  const official = value.official_decision === null ? null : decodeTodayAction(value.official_decision, "company decision.official_decision");
+  const portfolioImpact = value.portfolio_impact === null ? null : (() => {
+    requiredExactObject(value.portfolio_impact, "company decision.portfolio_impact", new Set([
+      "portfolio_summary", "rebalance", "current_value", "target_value", "dollar_delta", "current_weight", "target_weight",
+    ]));
+    const summary = decodeTodayPortfolioSummary(value.portfolio_impact.portfolio_summary, "company decision.portfolio_impact.portfolio_summary");
+    if (summary === null) throw new ApiError(500, "invalid_response", "company decision portfolio summary is missing.");
+    return {
+      portfolio_summary: summary,
+      rebalance: decodeCompanyRebalance(value.portfolio_impact.rebalance, "company decision.portfolio_impact.rebalance"),
+      current_value: nullableNumber(value.portfolio_impact.current_value, "company decision.portfolio_impact.current_value"),
+      target_value: nullableNumber(value.portfolio_impact.target_value, "company decision.portfolio_impact.target_value"),
+      dollar_delta: nullableNumber(value.portfolio_impact.dollar_delta, "company decision.portfolio_impact.dollar_delta"),
+      current_weight: nullableNumber(value.portfolio_impact.current_weight, "company decision.portfolio_impact.current_weight"),
+      target_weight: nullableNumber(value.portfolio_impact.target_weight, "company decision.portfolio_impact.target_weight"),
+    };
+  })();
+  const historyActions = new Set([...TODAY_ACTIONS]);
+  const historyReasons = new Set([...TODAY_REASONS, "cash_reserve"] as const);
+  const history = requiredArray(value.history, "company decision.history").map((item, index) => {
+    const label = `company decision.history[${index}]`;
+    requiredExactObject(item, label, new Set([
+      "decision_id", "schema_version", "session", "generated_at", "action", "reason_code",
+      "target_weight", "target_shares", "dollar_delta", "portfolio_id",
+    ]));
+    const schemaVersion = requiredInteger(item.schema_version, `${label}.schema_version`);
+    if (schemaVersion !== 1 && schemaVersion !== 2) throw new ApiError(500, "invalid_response", `${label} schema is invalid.`);
+    return {
+      decision_id: requiredString(item.decision_id, `${label}.decision_id`),
+      schema_version: schemaVersion as 1 | 2,
+      session: requiredString(item.session, `${label}.session`),
+      generated_at: requiredString(item.generated_at, `${label}.generated_at`),
+      action: requiredEnum(item.action, `${label}.action`, historyActions),
+      reason_code: requiredEnum(item.reason_code, `${label}.reason_code`, historyReasons),
+      target_weight: nullableNumber(item.target_weight, `${label}.target_weight`),
+      target_shares: nullableNumber(item.target_shares, `${label}.target_shares`),
+      dollar_delta: nullableNumber(item.dollar_delta, `${label}.dollar_delta`),
+      portfolio_id: nullableString(item.portfolio_id, `${label}.portfolio_id`),
+    };
+  });
+  return {
+    authority,
+    company: {
+      ticker: requiredString(value.company.ticker, "company decision.company.ticker"),
+      name: requiredString(value.company.name, "company decision.company.name"),
+      sector: nullableString(value.company.sector, "company decision.company.sector"),
+      current_holding: requiredBoolean(value.company.current_holding, "company decision.company.current_holding"),
+    },
+    official_decision: official,
+    portfolio_impact: portfolioImpact,
+    price_and_factors: {
+      session: requiredString(value.price_and_factors.session, "company decision.price_and_factors.session"),
+      source: requiredEnum(value.price_and_factors.source, "company decision.price_and_factors.source", new Set(["latest_adjusted_close"] as const)),
+      price: nullableNumber(value.price_and_factors.price, "company decision.price_and_factors.price"),
+      rank: value.price_and_factors.rank === null ? null : requiredInteger(value.price_and_factors.rank, "company decision.price_and_factors.rank"),
+      score: nullableNumber(value.price_and_factors.score, "company decision.price_and_factors.score"),
+      coverage: nullableNumber(value.price_and_factors.coverage, "company decision.price_and_factors.coverage"),
+      positive_drivers: stringArray(value.price_and_factors.positive_drivers, "company decision.price_and_factors.positive_drivers"),
+      risk_driver: nullableString(value.price_and_factors.risk_driver, "company decision.price_and_factors.risk_driver"),
+    },
+    strategy_evidence: {
+      strategy_version_id: nullableString(value.strategy_evidence.strategy_version_id, "company decision.strategy_evidence.strategy_version_id"),
+      capital_evidence_checksum: value.strategy_evidence.capital_evidence_checksum === null ? null : checksum(value.strategy_evidence.capital_evidence_checksum, "company decision.strategy_evidence.capital_evidence_checksum"),
+      capital_evidence_state: requiredEnum(value.strategy_evidence.capital_evidence_state, "company decision.strategy_evidence.capital_evidence_state", CAPITAL_EVIDENCE_STATES),
+      state: requiredEnum(value.strategy_evidence.state, "company decision.strategy_evidence.state", new Set(["bound", "unavailable"] as const)),
+    },
+    news_evidence: { state: requiredEnum(value.news_evidence.state, "company decision.news_evidence.state", EVIDENCE_STATES) },
+    ai_research_evidence: { state: requiredEnum(value.ai_research_evidence.state, "company decision.ai_research_evidence.state", EVIDENCE_STATES) },
+    history,
+    data_health: {
+      state: requiredEnum(value.data_health.state, "company decision.data_health.state", new Set(["available", "partial", "decision_unavailable"] as const)),
+      limitations: stringArray(value.data_health.limitations, "company decision.data_health.limitations"),
+    },
+  };
+}
+
+function decodeTodayDecision(value: unknown): TodayDecision {
+  requiredExactObject(value, "today decision", new Set([
+    "decision_id", "snapshot_id", "strategy_version_id", "portfolio_checksum", "capital_evidence",
+    "mode", "session", "generated_at", "status", "market", "screening", "portfolio",
+    "portfolio_summary", "rebalance", "actions", "holds", "unavailable_positions",
+  ]));
+  requiredExactObject(value.status, "today decision.status", new Set([
+    "snapshot_id", "mode", "state", "latest_session", "created_at", "provider", "symbol_count",
+    "providers", "crosscheck_status", "fundamental_coverage", "macro_latest_date",
+    "partial_count", "exclusions", "can_generate",
+  ]));
+  requiredExactObject(value.market, "today decision.market", new Set([
+    "snapshot_id", "session", "regime", "indices", "breadth",
+  ]));
+  requiredExactObject(value.market.regime, "today decision.market.regime", new Set([
+    "score", "label", "components", "explanations", "ten_year_yield",
+  ]));
+  requiredExactObject(value.market.indices, "today decision.market.indices", new Set(["SPY", "QQQ", "VIX", "TNX"]));
+  requiredExactObject(value.screening, "today decision.screening", new Set([
+    "id", "snapshot_id", "mode", "session", "strategy", "strategy_version_id",
+    "eligible_count", "excluded_count", "rows", "created_at",
+  ]));
+  const screeningRows = requiredArray(value.screening.rows, "today decision.screening.rows").map((row, index) => {
+    const label = `today decision.screening.rows[${index}]`;
+    requiredExactObject(row, label, new Set([
+      "ticker", "sector", "reference_price", "eligible", "rank", "status", "total_score",
+      "momentum_score", "quality_score", "value_score", "risk_score", "factor_coverage",
+      "positive_drivers", "risk_driver", "exclusion_reasons",
+    ]));
+    const exclusionReasons = requiredArray(row.exclusion_reasons, `${label}.exclusion_reasons`).map((reason, reasonIndex) => {
+      const reasonLabel = `${label}.exclusion_reasons[${reasonIndex}]`;
+      requiredExactObject(reason, reasonLabel, new Set(["code", "message", "observed", "threshold"]));
+      const scalar = (item: unknown, itemLabel: string): string | number | null | undefined => {
+        if (item === undefined) return undefined;
+        if (item === null || typeof item === "string") return item;
+        return requiredNumber(item, itemLabel);
+      };
+      return {
+        code: requiredString(reason.code, `${reasonLabel}.code`),
+        message: requiredString(reason.message, `${reasonLabel}.message`),
+        ...(reason.observed === undefined ? {} : { observed: scalar(reason.observed, `${reasonLabel}.observed`) }),
+        ...(reason.threshold === undefined ? {} : { threshold: scalar(reason.threshold, `${reasonLabel}.threshold`) }),
+      };
+    });
+    return {
+      ticker: requiredString(row.ticker, `${label}.ticker`),
+      sector: requiredString(row.sector, `${label}.sector`),
+      reference_price: requiredNumber(row.reference_price, `${label}.reference_price`),
+      eligible: requiredBoolean(row.eligible, `${label}.eligible`),
+      rank: row.rank === null ? null : requiredInteger(row.rank, `${label}.rank`),
+      status: requiredEnum(row.status, `${label}.status`, new Set(["candidate", "watch", "outside", "excluded"] as const)),
+      total_score: requiredNumber(row.total_score, `${label}.total_score`),
+      momentum_score: nullableNumber(row.momentum_score, `${label}.momentum_score`),
+      quality_score: nullableNumber(row.quality_score, `${label}.quality_score`),
+      value_score: nullableNumber(row.value_score, `${label}.value_score`),
+      risk_score: nullableNumber(row.risk_score, `${label}.risk_score`),
+      factor_coverage: requiredNumber(row.factor_coverage, `${label}.factor_coverage`),
+      positive_drivers: stringArray(row.positive_drivers, `${label}.positive_drivers`),
+      risk_driver: requiredString(row.risk_driver, `${label}.risk_driver`),
+      exclusion_reasons: exclusionReasons,
+    };
+  });
+  const portfolio = value.portfolio === null ? null : (() => {
+    requiredExactObject(value.portfolio, "today decision.portfolio", new Set([
+      "id", "name", "mode", "cash_balance_usd", "positions",
+    ]));
+    return {
+      id: requiredString(value.portfolio.id, "today decision.portfolio.id"),
+      name: requiredString(value.portfolio.name, "today decision.portfolio.name"),
+      mode: decodeDataMode(value.portfolio.mode, "today decision.portfolio.mode"),
+      cash_balance_usd: nullableNumber(value.portfolio.cash_balance_usd, "today decision.portfolio.cash_balance_usd"),
+      positions: requiredArray(value.portfolio.positions, "today decision.portfolio.positions").map((position, index) => {
+        const label = `today decision.portfolio.positions[${index}]`;
+        requiredExactObject(position, label, new Set(["ticker", "shares", "cost_basis"]));
+        return {
+          ticker: requiredString(position.ticker, `${label}.ticker`),
+          shares: requiredNumber(position.shares, `${label}.shares`),
+          ...(position.cost_basis === undefined ? {} : { cost_basis: nullableNumber(position.cost_basis, `${label}.cost_basis`) }),
+        };
+      }),
+    };
+  })();
+  const summary = value.portfolio_summary === null ? null : decodeTodayPortfolioSummary(value.portfolio_summary, "today decision.portfolio_summary");
+  const rebalance = value.rebalance === null ? null : (() => {
+    requiredExactObject(value.rebalance, "today decision.rebalance", new Set([
+      "portfolio_value", "holdings_value", "cash_balance_usd", "cash_used_for_planning",
+      "account_value", "target_cash_value", "projected_cash_after", "balance_basis", "price_session",
+      "price_basis", "fractional_shares", "weight_tolerance", "target_position_count",
+      "target_position_weight", "sector_position_limit", "recommended_buy_value", "recommended_sell_value",
+    ]));
+    return {
+      portfolio_value: requiredNumber(value.rebalance.portfolio_value, "today decision.rebalance.portfolio_value"),
+      holdings_value: requiredNumber(value.rebalance.holdings_value, "today decision.rebalance.holdings_value"),
+      cash_balance_usd: nullableNumber(value.rebalance.cash_balance_usd, "today decision.rebalance.cash_balance_usd"),
+      cash_used_for_planning: requiredNumber(value.rebalance.cash_used_for_planning, "today decision.rebalance.cash_used_for_planning"),
+      account_value: requiredNumber(value.rebalance.account_value, "today decision.rebalance.account_value"),
+      target_cash_value: requiredNumber(value.rebalance.target_cash_value, "today decision.rebalance.target_cash_value"),
+      projected_cash_after: requiredNumber(value.rebalance.projected_cash_after, "today decision.rebalance.projected_cash_after"),
+      balance_basis: requiredEnum(value.rebalance.balance_basis, "today decision.rebalance.balance_basis", new Set(["holdings_only", "provided_cash"] as const)),
+      price_session: requiredString(value.rebalance.price_session, "today decision.rebalance.price_session"),
+      price_basis: requiredEnum(value.rebalance.price_basis, "today decision.rebalance.price_basis", new Set(["latest_adjusted_close"] as const)),
+      fractional_shares: requiredBoolean(value.rebalance.fractional_shares, "today decision.rebalance.fractional_shares"),
+      weight_tolerance: requiredNumber(value.rebalance.weight_tolerance, "today decision.rebalance.weight_tolerance"),
+      target_position_count: requiredInteger(value.rebalance.target_position_count, "today decision.rebalance.target_position_count"),
+      target_position_weight: requiredNumber(value.rebalance.target_position_weight, "today decision.rebalance.target_position_weight"),
+      sector_position_limit: requiredInteger(value.rebalance.sector_position_limit, "today decision.rebalance.sector_position_limit"),
+      recommended_buy_value: requiredNumber(value.rebalance.recommended_buy_value, "today decision.rebalance.recommended_buy_value"),
+      recommended_sell_value: requiredNumber(value.rebalance.recommended_sell_value, "today decision.rebalance.recommended_sell_value"),
+    };
+  })();
+  const capitalEvidence = value.capital_evidence === null ? null : (() => {
+    requiredExactObject(value.capital_evidence, "today decision.capital_evidence", new Set(["state", "checksum", "limitations"]));
+    return {
+      state: requiredEnum(value.capital_evidence.state, "today decision.capital_evidence.state", CAPITAL_EVIDENCE_STATES),
+      checksum: checksum(value.capital_evidence.checksum, "today decision.capital_evidence.checksum"),
+      limitations: stringArray(value.capital_evidence.limitations, "today decision.capital_evidence.limitations"),
+    };
+  })();
+  const unavailable = requiredArray(value.unavailable_positions, "today decision.unavailable_positions").map((item, index) => {
+    const label = `today decision.unavailable_positions[${index}]`;
+    requiredExactObject(item, label, new Set(["ticker", "sync_state", "reason_code"]));
+    return {
+      ticker: requiredString(item.ticker, `${label}.ticker`),
+      sync_state: requiredString(item.sync_state, `${label}.sync_state`),
+      reason_code: requiredString(item.reason_code, `${label}.reason_code`),
+    };
+  });
+  const exclusions = requiredArray(value.status.exclusions, "today decision.status.exclusions").map((item, index) => {
+    const label = `today decision.status.exclusions[${index}]`;
+    requiredExactObject(item, label, new Set(["ticker", "code", "message"]));
+    return {
+      ...(item.ticker === undefined ? {} : { ticker: requiredString(item.ticker, `${label}.ticker`) }),
+      code: requiredString(item.code, `${label}.code`),
+      message: requiredString(item.message, `${label}.message`),
+    };
+  });
+  return {
+    decision_id: nullableString(value.decision_id, "today decision.decision_id"),
+    snapshot_id: requiredString(value.snapshot_id, "today decision.snapshot_id"),
+    strategy_version_id: nullableString(value.strategy_version_id, "today decision.strategy_version_id"),
+    portfolio_checksum: value.portfolio_checksum === null ? null : checksum(value.portfolio_checksum, "today decision.portfolio_checksum"),
+    capital_evidence: capitalEvidence,
+    mode: decodeDataMode(value.mode, "today decision.mode"),
+    session: requiredString(value.session, "today decision.session"),
+    generated_at: requiredString(value.generated_at, "today decision.generated_at"),
+    status: {
+      snapshot_id: requiredString(value.status.snapshot_id, "today decision.status.snapshot_id"),
+      mode: decodeDataMode(value.status.mode, "today decision.status.mode"),
+      state: requiredEnum(value.status.state, "today decision.status.state", new Set(["fresh", "stale", "blocked", "partial"] as const)),
+      latest_session: requiredString(value.status.latest_session, "today decision.status.latest_session"),
+      created_at: requiredString(value.status.created_at, "today decision.status.created_at"),
+      provider: requiredString(value.status.provider, "today decision.status.provider"),
+      providers: stringRecord(value.status.providers, "today decision.status.providers"),
+      crosscheck_status: nullableString(value.status.crosscheck_status, "today decision.status.crosscheck_status"),
+      fundamental_coverage: nullableNumber(value.status.fundamental_coverage, "today decision.status.fundamental_coverage"),
+      macro_latest_date: nullableString(value.status.macro_latest_date, "today decision.status.macro_latest_date"),
+      symbol_count: requiredInteger(value.status.symbol_count, "today decision.status.symbol_count"),
+      partial_count: requiredInteger(value.status.partial_count, "today decision.status.partial_count"),
+      exclusions,
+      can_generate: requiredBoolean(value.status.can_generate, "today decision.status.can_generate"),
+    },
+    market: {
+      snapshot_id: requiredString(value.market.snapshot_id, "today decision.market.snapshot_id"),
+      session: requiredString(value.market.session, "today decision.market.session"),
+      regime: {
+        score: requiredNumber(value.market.regime.score, "today decision.market.regime.score"),
+        label: requiredEnum(value.market.regime.label, "today decision.market.regime.label", new Set(["risk_off", "neutral", "risk_on"] as const)),
+        components: numberRecord(value.market.regime.components, "today decision.market.regime.components"),
+        explanations: stringRecord(value.market.regime.explanations, "today decision.market.regime.explanations"),
+        ten_year_yield: requiredNumber(value.market.regime.ten_year_yield, "today decision.market.regime.ten_year_yield"),
+      },
+      indices: {
+        SPY: requiredNumber(value.market.indices.SPY, "today decision.market.indices.SPY"),
+        QQQ: requiredNumber(value.market.indices.QQQ, "today decision.market.indices.QQQ"),
+        VIX: requiredNumber(value.market.indices.VIX, "today decision.market.indices.VIX"),
+        TNX: requiredNumber(value.market.indices.TNX, "today decision.market.indices.TNX"),
+      },
+      breadth: requiredNumber(value.market.breadth, "today decision.market.breadth"),
+    },
+    screening: {
+      id: requiredString(value.screening.id, "today decision.screening.id"),
+      snapshot_id: requiredString(value.screening.snapshot_id, "today decision.screening.snapshot_id"),
+      mode: decodeDataMode(value.screening.mode, "today decision.screening.mode"),
+      session: requiredString(value.screening.session, "today decision.screening.session"),
+      strategy: requiredString(value.screening.strategy, "today decision.screening.strategy"),
+      strategy_version_id: nullableString(value.screening.strategy_version_id, "today decision.screening.strategy_version_id"),
+      eligible_count: requiredInteger(value.screening.eligible_count, "today decision.screening.eligible_count"),
+      excluded_count: requiredInteger(value.screening.excluded_count, "today decision.screening.excluded_count"),
+      rows: screeningRows,
+      created_at: requiredString(value.screening.created_at, "today decision.screening.created_at"),
+    },
+    portfolio,
+    portfolio_summary: summary,
+    rebalance,
+    actions: requiredArray(value.actions, "today decision.actions").map((item, index) => decodeTodayAction(item, `today decision.actions[${index}]`)),
+    holds: requiredArray(value.holds, "today decision.holds").map((item, index) => decodeTodayAction(item, `today decision.holds[${index}]`)),
+    unavailable_positions: unavailable,
+  };
 }
 
 function decodeNewsImportance(value: unknown, label: string): NewsImportance {
@@ -3773,7 +4227,9 @@ export class ApiClient {
   dataStatus(signal?: AbortSignal) { return this.request<DataStatus>(this.modePath("/api/v1/data/status"), { signal }); }
   refreshData(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/data/refresh", { mode }); }
   marketOverview(signal?: AbortSignal) { return this.request<MarketOverview>(this.modePath("/api/v1/market/overview"), { signal }); }
-  todayDecision(signal?: AbortSignal) { return this.request<TodayDecision>(this.modePath("/api/v1/today/decision"), { signal }); }
+  async todayDecision(signal?: AbortSignal): Promise<TodayDecision> {
+    return decodeTodayDecision(await this.request<unknown>(this.modePath("/api/v1/today/decision"), { signal }));
+  }
   latestScreening(signal?: AbortSignal) { return this.request<Screening>(this.modePath("/api/v1/screenings/latest"), { signal }); }
   screening(id: string, signal?: AbortSignal) { return this.request<Screening>(`/api/v1/screenings/${id}`, { signal }); }
   createScreening(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/screenings", { mode }); }
@@ -3785,6 +4241,18 @@ export class ApiClient {
     );
   }
   stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(this.modePath(`/api/v1/stocks/${ticker}/factors`), { signal }); }
+  async companyDecision(decisionId: string, ticker: string, signal?: AbortSignal): Promise<CompanyDecision> {
+    return decodeCompanyDecision(await this.request<unknown>(
+      `/api/v1/today/decisions/${encodeURIComponent(decisionId)}/companies/${encodeURIComponent(ticker)}`,
+      { signal },
+    ));
+  }
+  async currentCompanyDecision(ticker: string, signal?: AbortSignal): Promise<CompanyDecision> {
+    return decodeCompanyDecision(await this.request<unknown>(
+      `/api/v1/stocks/${encodeURIComponent(ticker)}/decision?mode=live`,
+      { signal },
+    ));
+  }
   defaultPortfolio(signal?: AbortSignal) { return this.request<{ portfolio: PortfolioInput | null }>(this.modePath("/api/v1/portfolio/default"), { signal }); }
   async importPortfolio(input: PortfolioInput): Promise<PortfolioImportResult> {
     return decodePortfolioImport(

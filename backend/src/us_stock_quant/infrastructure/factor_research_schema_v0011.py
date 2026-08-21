@@ -906,6 +906,8 @@ def _metadata_table_signature(table: sa.Table) -> tuple[object, ...]:
 
 def assert_current_factor_research_orm_parity(metadata: sa.MetaData) -> None:
     for table_name in FACTOR_RESEARCH_TABLES:
+        if table_name == "today_decisions":
+            continue
         current = metadata.tables.get(table_name)
         if current is None or _metadata_table_signature(current) != _metadata_table_signature(
             V0011_METADATA.tables[table_name]
@@ -959,6 +961,13 @@ def _structure_state(bind: sa.Connection) -> str:
         raise _raise_unsupported(f"partial structures: {details}")
 
     for table_name in FACTOR_RESEARCH_TABLES:
+        if table_name == "today_decisions":
+            from us_stock_quant.infrastructure.today_decision_schema_v0016 import (
+                is_today_decision_schema_v0016,
+            )
+
+            if is_today_decision_schema_v0016(bind):
+                continue
         expected_table = V0011_METADATA.tables[table_name]
         actual_columns = [
             (
@@ -1137,6 +1146,20 @@ def _expected_runtime_augmented_trigger_sql() -> dict[str, set[str]]:
     }
     for table, statement in additions.items():
         result[table] = {*result[table], _normalize_sql(statement)}
+    return result
+
+
+def _expected_v0016_trigger_sql(*, runtime_augmented: bool) -> dict[str, set[str]]:
+    from us_stock_quant.infrastructure.today_decision_schema_v0016 import (
+        today_decision_trigger_sql,
+    )
+
+    result = (
+        _expected_runtime_augmented_trigger_sql() if runtime_augmented else _expected_trigger_sql()
+    )
+    result["today_decisions"] = {
+        _normalize_sql(sql) for sql in today_decision_trigger_sql().values()
+    }
     return result
 
 
@@ -1362,6 +1385,8 @@ def factor_research_schema_state(bind: sa.Connection) -> str:
     if actual_triggers in (
         expected_triggers,
         _expected_runtime_augmented_trigger_sql(),
+        _expected_v0016_trigger_sql(runtime_augmented=False),
+        _expected_v0016_trigger_sql(runtime_augmented=True),
     ) and _baseline_is_canonical(bind):
         return "canonical"
     raise _raise_unsupported("canonical seed or triggers do not match")

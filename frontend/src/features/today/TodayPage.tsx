@@ -1,11 +1,11 @@
 import { useCallback, useState } from "react";
-import type { TodayAction } from "../../api/contracts";
-import { useApi } from "../../app/ApiProvider";
-import { AppLink } from "../../app/App";
+import type { TodayAction, TodayDecision } from "../../api/contracts";
 import { useRemote } from "../../api/useRemote";
 import { useQuotes } from "../../api/useQuotes";
-import { DataStatusBanner } from "../../components/DataStatusBanner";
+import { AppLink } from "../../app/App";
+import { useApi } from "../../app/ApiProvider";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
+import { DataStatusBanner } from "../../components/DataStatusBanner";
 import { MetricTile } from "../../components/MetricTile";
 import { RegimeGauge } from "../../components/RegimeGauge";
 import { RealtimeMonitor } from "./RealtimeMonitor";
@@ -17,15 +17,7 @@ const actionLabel: Record<TodayAction["action"], string> = {
   hold: "保持仓位",
   initiate: "新建仓位",
   review: "专项复核",
-  cash: "保留现金",
 };
-
-function selectedActions(actions: TodayAction[], expanded: boolean): TodayAction[] {
-  if (expanded) return actions;
-  const existing = actions.filter((item) => item.current_holding || item.action === "cash");
-  const newPositions = actions.filter((item) => item.action === "initiate").slice(0, 2);
-  return [...existing, ...newPositions];
-}
 
 const currency = new Intl.NumberFormat("en-US", {
   style: "currency",
@@ -33,240 +25,147 @@ const currency = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 });
-
-const shares = new Intl.NumberFormat("zh-CN", {
-  maximumFractionDigits: 4,
-});
-
-function tradeInstruction(action: TodayAction): string {
-  if (action.side === "cash") return "保留现金";
-  if (action.side === "hold") return "无需调整";
-  return `${action.side === "buy" ? "买入" : "卖出"} ${shares.format(Math.abs(action.share_delta ?? 0))} 股`;
-}
-
-function percentage(value: number): string {
-  return `${Math.round(value * 100)}%`;
-}
+const shares = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 4 });
 
 function precisePercentage(value: number): string {
   return `${(value * 100).toFixed(1)}%`;
 }
 
-function overlayReason(code: string): string {
-  return {
-    low_factor_coverage: "因子覆盖不足",
-    value_data_missing: "估值证据不足",
-    history_insufficient: "历史行情不足",
-  }[code] ?? code;
+function tradeCommand(action: TodayAction): string {
+  if (action.side === "hold" || action.share_delta === null || action.dollar_delta === null) {
+    return action.action === "review" ? "保持当前仓位 · 不生成金额" : "无需调整";
+  }
+  return `${action.side === "buy" ? "买入" : "卖出"} ${shares.format(Math.abs(action.share_delta))} 股 · 约 ${currency.format(Math.abs(action.dollar_delta))}`;
 }
 
-function OverlayEvidence({ action }: { action: TodayAction }) {
-  if (action.analysis_origin !== "holding_overlay") return null;
-  const rank = action.shadow_rank === null || action.shadow_rank === undefined
-    ? "专项排名待定"
-    : `专项排名 #${action.shadow_rank}`;
+function decisionHref(decisionId: string, ticker: string): string {
+  return `/stocks/${encodeURIComponent(ticker)}?decision=${encodeURIComponent(decisionId)}`;
+}
+
+function capitalMaturity(state: NonNullable<TodayDecision["capital_evidence"]>["state"]): string {
+  if (state === "capital_reference_ready") return "资本验证完成";
+  if (state === "shadow_observing") return "影子观察中";
+  if (state === "historically_qualified") return "历史验证通过，等待后续观察";
+  return state === "blocked" ? "资本验证未通过" : "资本验证暂不可用";
+}
+
+function ActionCard({ action, decisionId }: { action: TodayAction; decisionId: string }) {
+  const coverage = action.coverage === null ? "覆盖待确认" : `因子覆盖 ${precisePercentage(action.coverage)}`;
   return (
-    <div className="overlay-action-evidence">
-      <strong>持仓专项分析</strong>
-      <span>
-        因子覆盖 {action.factor_coverage == null ? "待定" : precisePercentage(action.factor_coverage)} · {rank}
-        {action.shadow_score == null ? "" : ` · 专项分 ${action.shadow_score.toFixed(1)}`}
-      </span>
-      {action.reference_session ? (
-        <time dateTime={action.reference_session}>数据截至 {action.reference_session}</time>
-      ) : null}
-      {(action.reason_codes ?? []).length ? (
-        <span>复核原因：{(action.reason_codes ?? []).map(overlayReason).join(" · ")}</span>
-      ) : null}
-      {action.news_evidence_state === "unavailable" ? (
-        <span>新闻证据暂不可用</span>
-      ) : (action.news_evidence ?? []).length ? (
-        <div className="overlay-news-evidence">
-          {(action.news_evidence ?? []).map((item) => (
-            <span key={item.id}>{item.title}</span>
-          ))}
-          <AppLink className="text-link" to={`/news?symbol=${encodeURIComponent(action.ticker)}`}>
-            查看 {action.ticker} 持仓新闻 →
-          </AppLink>
-        </div>
-      ) : (
-        <span>暂未发现近期相关事件</span>
-      )}
-    </div>
+    <AppLink
+      className={`today-company-action action-${action.action}`}
+      to={decisionHref(decisionId, action.ticker)}
+      label={`查看 ${action.ticker} 完整决策`}
+    >
+      <div className="today-action-kind"><strong>{actionLabel[action.action]}</strong><small>{action.side === "hold" ? "先复核" : "下一交易日"}</small></div>
+      <div className="today-action-identity"><strong>{action.ticker}</strong><span>{action.company_name} · {action.current_holding ? "当前持仓" : "候选公司"}</span></div>
+      <div className="today-action-command"><strong>{tradeCommand(action)}</strong><p>{action.reason}</p></div>
+      <div className="today-action-weights"><span>当前 → 目标</span><strong>{precisePercentage(action.current_weight ?? 0)} → {action.target_weight === null ? "待定" : precisePercentage(action.target_weight)}</strong><small>{coverage}</small></div>
+      <span className="today-action-open">查看完整决策 →</span>
+      <div className="today-action-evidence">
+        <span><i />正式策略 已绑定</span>
+        <span><i />LIVE {action.price_session}</span>
+        <span className={action.evidence.news_state === "available" ? "" : "is-limited"}>新闻 {action.evidence.news_state === "available" ? "可用" : "需复核"}</span>
+        <span>AI 仅解释</span>
+      </div>
+    </AppLink>
   );
 }
 
 export function TodayPage() {
-  const [expandedActions, setExpandedActions] = useState(false);
+  const [holdsOpen, setHoldsOpen] = useState(false);
   const api = useApi();
   const load = useCallback((signal: AbortSignal) => api.todayDecision(signal), [api]);
   const remote = useRemote(load, [load]);
-  const strategyVersionId = remote.data?.strategy_version_id ?? null;
-  const loadCapital = useCallback(
-    (signal: AbortSignal) => strategyVersionId
-      ? api.capitalReadiness(strategyVersionId, signal)
-      : Promise.resolve(null),
-    [api, strategyVersionId],
-  );
-  const capital = useRemote(loadCapital, [loadCapital]);
-  const monitoringRows = remote.data?.screening.rows.filter(
-    (row) => row.status === "candidate",
-  ) ?? [];
+  const monitoringRows = remote.data?.screening.rows.filter((row) => row.status === "candidate") ?? [];
   const realtime = useQuotes(monitoringRows.map((row) => row.ticker));
 
   if (remote.loading) return <main className="page-shell"><LoadingState label="正在准备今日决策" /></main>;
   if (remote.error || !remote.data) return <main className="page-shell"><ErrorState error={remote.error} retry={remote.reload} /></main>;
 
   const { status, market, screening, portfolio, portfolio_summary: portfolioSummary } = remote.data;
+  const { decision_id: decisionId, capital_evidence: capitalEvidence, rebalance } = remote.data;
   const candidates = screening.rows.filter((row) => row.status === "candidate").slice(0, 5);
-  const actions = selectedActions(remote.data.actions, expandedActions);
-  const hiddenActionCount = remote.data.actions.length - actions.length;
-  const rebalance = remote.data.rebalance;
-  const regimeCopy = market.regime.label === "risk_on" ? "环境支持承担经过约束的股票风险" : market.regime.label === "risk_off" ? "优先保护资金，降低新增风险" : "保持均衡，等待更清晰的方向";
+  const actions = remote.data.actions;
+  const holds = remote.data.holds;
+  const regimeCopy = market.regime.label === "risk_on"
+    ? "环境支持承担经过约束的股票风险"
+    : market.regime.label === "risk_off"
+      ? "优先保护资金，降低新增风险"
+      : "保持均衡，等待更清晰的方向";
+  const capitalReady = capitalEvidence?.state === "capital_reference_ready";
 
   return (
     <main className="page-shell today-page" id="main-content">
-      <header className="page-heading decision-heading">
-        <div><p className="eyebrow">TODAY · {screening.session}</p><h1>先看结论，<br />再看证据。</h1><p className="lede">把市场状态、候选股票和持仓风险压缩成今天真正需要处理的几件事。</p></div>
-        <div className="session-stamp"><span>决策快照</span><strong>{status.latest_session}</strong><small>{status.mode === "demo" ? "离线演示 · 可完整操作" : "免费网络数据"}</small></div>
+      <header className="page-heading decision-heading today-company-heading">
+        <div>
+          <p className="eyebrow">TODAY · {screening.session}</p>
+          <h1>今天优先处理<br />{actions.length} 家公司。</h1>
+          <p className="lede">需要买卖和专项复核的公司置顶。稳定持有折叠在下方，不让真正的动作被“无需处理”淹没。</p>
+        </div>
+        <div className="session-stamp"><span>决策快照</span><strong>{status.latest_session}</strong><small>仅真实数据 · 不自动下单</small></div>
       </header>
 
       <DataStatusBanner status={status} />
 
-      {strategyVersionId ? (
-        <section
-          className={`today-capital-boundary ${capital.data?.ready ? "is-ready" : "is-blocked"}`}
-          aria-label="资本参考边界"
-        >
+      {capitalEvidence ? (
+        <section className={`today-capital-boundary ${capitalReady ? "is-ready" : "is-blocked"}`} aria-label="资本参考边界">
           <div>
-            <strong>
-              {capital.loading
-                ? "正在核对资本参考证据"
-                : capital.error
-                  ? "资本参考证据暂时无法读取"
-                  : capital.data?.ready
-                    ? "资本参考证据已通过"
-                    : "尚未达到资本参考就绪"}
-            </strong>
-            <p>
-              {capital.data?.ready
-                ? "今日股数与金额可作为人工决策参考，但仍不是收益保证或下单授权。"
-                : "下方股数与金额只是基于当前真实持仓和正式研究策略的计划草案，不应直接照单交易。"}
-            </p>
+            <strong>{capitalMaturity(capitalEvidence.state)}</strong>
+            <p>{capitalReady ? "股数、金额与目标权重来自已持久化的正式策略、真实持仓、现金和硬风控。" : "唯一手动研究建议仍由正式策略、真实持仓、现金和硬风控计算；资本成熟度单独展示，不会生成第二套结论。"}</p>
           </div>
-          <AppLink className="text-link" to="/research">查看 Qlib、DSR/PBO、成交校准与影子观察 →</AppLink>
+          <AppLink className="text-link" to="/research">查看固定 Judge 与资本证据 →</AppLink>
+        </section>
+      ) : null}
+
+      {decisionId && portfolio && rebalance ? (
+        <>
+          <section className="today-company-summary" aria-label="调仓计算摘要">
+            <div><span>今日调整</span><strong>{actions.filter((item) => item.side !== "hold").length} 笔 · {actions.filter((item) => item.side === "hold").length} 项复核</strong><small>手动研究建议 · 不会自动提交订单</small></div>
+            <div><span>建议卖出</span><strong className="negative-value">{currency.format(rebalance.recommended_sell_value)}</strong></div>
+            <div><span>建议买入</span><strong className="positive-value">{currency.format(rebalance.recommended_buy_value)}</strong></div>
+            <div><span>执行后现金</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
+            <div><span>账户总资产</span><strong>{currency.format(rebalance.account_value)}</strong></div>
+          </section>
+
+          <section className="priority-section today-actions-first" aria-labelledby="actions-heading">
+            <div className="section-heading"><div><p className="section-kicker">ACTION REQUIRED</p><h2 id="actions-heading">需要动作与复核</h2></div><p>由风险紧急度、动作时效和证据状态排序</p></div>
+            <div className="today-company-actions">{actions.map((item) => <ActionCard action={item} decisionId={decisionId} key={item.ticker} />)}</div>
+            <div className="rebalance-model"><span>组合约束</span><strong>{rebalance.target_position_count} 只目标组合 · 每只上限 {precisePercentage(rebalance.target_position_weight)}</strong><small>单行业最多 {rebalance.sector_position_limit} 只 · {rebalance.fractional_shares ? "允许碎股" : "仅整股"} · 调仓容差 {precisePercentage(rebalance.weight_tolerance)}</small></div>
+          </section>
+        </>
+      ) : (
+        <section className="priority-section" aria-labelledby="actions-heading">
+          <div className="section-heading"><div><p className="section-kicker">ACTION REQUIRED</p><h2 id="actions-heading">需要动作与复核</h2></div></div>
+          <div className="today-empty-action"><div><strong>尚未生成个人正式决策</strong><p>系统不会用通用模板或演示数据冒充个性化结论。导入真实持仓并完成正式策略计算后才会显示股数和金额。</p></div><AppLink className="secondary-button" to="/portfolio" label="导入我的持仓">导入我的持仓</AppLink></div>
+        </section>
+      )}
+
+      {decisionId && holds.length ? (
+        <section className="today-holds-section" aria-labelledby="holds-heading">
+          <div className="section-heading"><div><p className="section-kicker">NO ACTION</p><h2 id="holds-heading">继续持有</h2></div><p>默认折叠，仍可追溯同一条正式决策</p></div>
+          <button className="today-holds-toggle" type="button" aria-expanded={holdsOpen} onClick={() => setHoldsOpen((value) => !value)} aria-label={holdsOpen ? "收起继续持有公司" : "展开继续持有公司"}>
+            <strong>{holds.length} 家公司今天无需调整</strong><span>{holdsOpen ? "收起" : "展开查看"}</span>
+          </button>
+          {holdsOpen ? <div className="today-hold-list">{holds.map((item) => <AppLink className="today-hold-row" to={decisionHref(decisionId, item.ticker)} label={`查看 ${item.ticker} 完整决策`} key={item.ticker}><strong>{item.ticker}</strong><p>{item.reason}</p><span>{shares.format(item.current_shares ?? 0)} 股</span><em>查看详情 →</em></AppLink>)}</div> : null}
         </section>
       ) : null}
 
       <section className="priority-section regime-section" aria-labelledby="market-heading">
-        <div className="section-heading"><div><p className="section-kicker">01 · MARKET</p><h2 id="market-heading">市场环境</h2></div><p>{regimeCopy}</p></div>
-        <div className="regime-card">
-          <RegimeGauge score={market.regime.score} label={market.regime.label} />
-          <div className="metric-grid market-metrics">
-            <MetricTile label="SPY" value={market.indices.SPY.toFixed(2)} detail="标普 500" />
-            <MetricTile label="QQQ" value={market.indices.QQQ.toFixed(2)} detail="纳斯达克 100" />
-            <MetricTile label="VIX" value={market.indices.VIX.toFixed(1)} detail="波动率指数" tone={market.indices.VIX < 20 ? "positive" : "negative"} />
-            <MetricTile label="市场宽度" value={`${Math.round(market.breadth * 100)}%`} detail="站上 MA200" />
-          </div>
-        </div>
-      </section>
-
-      <section className="priority-section" aria-labelledby="actions-heading">
-        <div className="section-heading"><div><p className="section-kicker">02 · ACTIONS</p><h2 id="actions-heading">今日动作</h2></div><p>系统给出股数与金额，但不会自动提交订单；最终操作由你确认。</p></div>
-        {portfolio && rebalance ? (
-          <div className="rebalance-plan">
-            <div className="rebalance-summary" aria-label="调仓计算摘要">
-              <div><span>账户总资产</span><strong>{currency.format(rebalance.account_value)}</strong></div>
-              <div><span>持仓市值</span><strong>{currency.format(rebalance.holdings_value)}</strong></div>
-              <div><span>可用现金</span><strong>{rebalance.cash_balance_usd === null ? "未填写" : currency.format(rebalance.cash_balance_usd)}</strong></div>
-              <div><span>建议卖出</span><strong className="negative-value">{currency.format(rebalance.recommended_sell_value)}</strong></div>
-              <div><span>建议买入</span><strong className="positive-value">{currency.format(rebalance.recommended_buy_value)}</strong></div>
-              <div><span>调仓后预计现金</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
-            </div>
-            <div className="rebalance-model"><span>目标模型</span><strong>{rebalance.target_position_count} 只等权 · 每只 {precisePercentage(rebalance.target_position_weight)}</strong><small>单行业最多 {rebalance.sector_position_limit} 只 · {rebalance.fractional_shares ? "按碎股计算" : "仅整股"} · 误差不超过 {precisePercentage(rebalance.weight_tolerance).replace("%", " 个百分点")}不调整</small></div>
-            <p className="rebalance-basis">{rebalance.balance_basis === "provided_cash" ? "已计入你填写的可用现金；账户总资产等于持仓市值加可用现金。" : "现金未填写，当前按持仓市值计算。"} 基于 {rebalance.price_session} 最新有效复权收盘价计算；金额未计佣金与滑点，下单前请按实时价格复核。</p>
-            <div className="rebalance-list">
-              {actions.map((item) => (
-                <article className={`rebalance-action action-${item.action}`} key={`${item.action}-${item.ticker}`}>
-                  <div className="rebalance-action-heading">
-                    <div><span className="action-tag">{actionLabel[item.action]}</span><strong>{item.ticker}</strong><small>{item.sector ?? "现金"}</small></div>
-                    {item.rank !== null ? <div className="action-rank"><span>排名</span><strong>#{item.rank}</strong><small>总分 {Math.round(item.score ?? 0)}</small></div> : null}
-                  </div>
-                  {item.side === "cash" ? (
-                    <div className="trade-command"><strong>保留现金</strong><span>{currency.format(item.target_value ?? 0)}</span></div>
-                  ) : item.action === "review" || item.target_weight === null ? (
-                    <>
-                      <div className="trade-command review-command"><strong>保留当前仓位，专项复核</strong><span>不生成买卖金额</span></div>
-                      <div className="action-metrics">
-                        <span>现有 {shares.format(item.current_shares ?? 0)} 股 · {currency.format(item.current_value ?? 0)}</span>
-                        {item.unrealized_return !== null ? <span className={item.unrealized_return >= 0 ? "positive-value" : "negative-value"}>{item.unrealized_return >= 0 ? "浮盈" : "浮亏"} {precisePercentage(Math.abs(item.unrealized_return))}</span> : null}
-                        {item.risk_share !== null ? <span>风险贡献 {precisePercentage(item.risk_share)}</span> : null}
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="trade-command"><strong>{tradeInstruction(item)}</strong><span>{currency.format(Math.abs(item.dollar_delta ?? 0))}</span></div>
-                      <div className="weight-transition"><span>当前 {precisePercentage(item.current_weight ?? 0)}</span><strong>{precisePercentage(item.current_weight ?? 0)} → {precisePercentage(item.target_weight)}</strong><span>目标权重 {precisePercentage(item.target_weight)}</span></div>
-                      <div className="action-metrics">
-                        <span>现有 {shares.format(item.current_shares ?? 0)} 股 · {currency.format(item.current_value ?? 0)}</span>
-                        <span>目标 {shares.format(item.target_shares ?? 0)} 股 · {currency.format(item.target_value ?? 0)}</span>
-                        {item.unrealized_return !== null ? <span className={item.unrealized_return >= 0 ? "positive-value" : "negative-value"}>{item.unrealized_return >= 0 ? "浮盈" : "浮亏"} {precisePercentage(Math.abs(item.unrealized_return))}</span> : null}
-                        {item.risk_share !== null ? <span>风险贡献 {precisePercentage(item.risk_share)}</span> : null}
-                      </div>
-                    </>
-                  )}
-                  <p>{item.reason}</p>
-                  <OverlayEvidence action={item} />
-                  {item.positive_drivers.length > 0 || item.risk_driver ? <div className="action-drivers"><span>{item.positive_drivers.join(" · ")}</span>{item.risk_driver ? <span>主要风险：{item.risk_driver}</span> : null}</div> : null}
-                </article>
-              ))}
-            </div>
-            {(remote.data.unavailable_positions ?? []).length ? (
-              <div className="today-holding-pending" aria-label="等待持仓数据">
-                {(remote.data.unavailable_positions ?? []).map((item) => (
-                  <article key={item.ticker}>
-                    <strong>{item.ticker} 正在准备持仓专项分析</strong>
-                    <span>{item.sync_state} · {item.reason_code}</span>
-                    <AppLink className="text-link" to="/portfolio">查看同步状态 →</AppLink>
-                  </article>
-                ))}
-              </div>
-            ) : null}
-            {hiddenActionCount > 0 || expandedActions ? <button className="monitor-expand" type="button" onClick={() => setExpandedActions((value) => !value)}>{expandedActions ? "收起新增候选" : `查看完整调仓清单（另有 ${hiddenActionCount} 项）`}</button> : null}
-          </div>
-        ) : (
-          <div className="today-empty-action">
-            <div><strong>尚未导入真实持仓</strong><p>系统不会用通用模板冒充个性化建议。导入持仓后，这里会显示真实的保留、复核和新增候选。</p></div>
-            <AppLink className="secondary-button" to="/portfolio" label="导入我的持仓">导入我的持仓</AppLink>
-          </div>
-        )}
+        <div className="section-heading"><div><p className="section-kicker">MARKET CONTEXT</p><h2 id="market-heading">市场环境</h2></div><p>{regimeCopy}</p></div>
+        <div className="regime-card"><RegimeGauge score={market.regime.score} label={market.regime.label} /><div className="metric-grid market-metrics"><MetricTile label="SPY" value={market.indices.SPY.toFixed(2)} detail="标普 500" /><MetricTile label="QQQ" value={market.indices.QQQ.toFixed(2)} detail="纳斯达克 100" /><MetricTile label="VIX" value={market.indices.VIX.toFixed(1)} detail="波动率指数" tone={market.indices.VIX < 20 ? "positive" : "negative"} /><MetricTile label="市场宽度" value={`${Math.round(market.breadth * 100)}%`} detail="站上 MA200" /></div></div>
       </section>
 
       <section className="priority-section" aria-labelledby="candidates-heading">
-        <div className="section-heading"><div><p className="section-kicker">03 · SCREEN</p><h2 id="candidates-heading">优先候选</h2></div><AppLink className="text-link" to="/screening">查看完整筛选 <span aria-hidden="true">→</span></AppLink></div>
-        <div className="candidate-list">
-          {candidates.map((row) => (
-            <AppLink className="candidate-row" to={`/stocks/${row.ticker}`} key={row.ticker} label={`${row.ticker} 股票详情`}>
-              <span className="rank-number">{String(row.rank).padStart(2, "0")}</span>
-              <span className="candidate-identity"><strong>{row.ticker}</strong><small>{row.sector}</small></span>
-              <span className="candidate-reasons">{row.positive_drivers.join(" · ")}</span>
-              <span className="candidate-score">{Math.round(row.total_score)}<small>总分</small></span>
-            </AppLink>
-          ))}
-        </div>
+        <div className="section-heading"><div><p className="section-kicker">SCREENING CONTEXT</p><h2 id="candidates-heading">优先候选</h2></div><AppLink className="text-link" to="/screening">查看完整筛选 <span aria-hidden="true">→</span></AppLink></div>
+        <div className="candidate-list">{candidates.map((row) => <AppLink className="candidate-row" to={`/stocks/${row.ticker}`} key={row.ticker} label={`${row.ticker} 股票详情`}><span className="rank-number">{String(row.rank).padStart(2, "0")}</span><span className="candidate-identity"><strong>{row.ticker}</strong><small>{row.sector}</small></span><span className="candidate-reasons">{row.positive_drivers.join(" · ")}</span><span className="candidate-score">{Math.round(row.total_score)}<small>总分</small></span></AppLink>)}</div>
       </section>
 
-      <RealtimeMonitor
-        rows={monitoringRows}
-        quotes={realtime.quotes}
-        alerts={realtime.alerts}
-        connectionState={realtime.connectionState}
-        session={screening.session}
-      />
+      <RealtimeMonitor rows={monitoringRows} quotes={realtime.quotes} alerts={realtime.alerts} connectionState={realtime.connectionState} session={screening.session} />
 
       <section className="priority-section compact-decision-grid">
-        <article className="editorial-card"><p className="section-kicker">05 · PORTFOLIO</p><h2>组合风险</h2>{portfolioSummary ? <p>当前 {portfolioSummary.position_count} 只持仓 · 集中度 {percentage(portfolioSummary.position_concentration)} · Beta {portfolioSummary.beta.toFixed(2)} · 年化波动 {percentage(portfolioSummary.volatility)} · 最大回撤 {percentage(portfolioSummary.maximum_drawdown)}。</p> : <p>尚无真实持仓，因此不生成虚构风险指标。</p>}<AppLink className="text-link" to="/portfolio">分析我的持仓 →</AppLink></article>
-        <article className="editorial-card"><p className="section-kicker">06 · RESEARCH</p><h2>最近研究</h2><p>价格基线回测采用月末信号、下一交易日开盘成交和单边 15 bps 成本，研究记录不可篡改。</p><AppLink className="text-link" to="/research">打开研究工作台 →</AppLink></article>
+        <article className="editorial-card"><p className="section-kicker">PORTFOLIO</p><h2>组合风险</h2>{portfolioSummary ? <p>当前 {portfolioSummary.position_count} 只持仓{portfolioSummary.position_concentration === null ? "" : ` · 集中度 ${precisePercentage(portfolioSummary.position_concentration)}`}{portfolioSummary.beta === null ? "" : ` · Beta ${portfolioSummary.beta.toFixed(2)}`}{portfolioSummary.maximum_drawdown === null ? "" : ` · 最大回撤 ${precisePercentage(portfolioSummary.maximum_drawdown)}`}。</p> : <p>尚无真实持仓，因此不生成虚构风险指标。</p>}<AppLink className="text-link" to="/portfolio">分析我的持仓 →</AppLink></article>
+        <article className="editorial-card"><p className="section-kicker">SINGLE SOURCE OF TRUTH</p><h2>总览与详情不分别计算</h2><p>公司卡片与详情页读取同一个决策 ID、同一个 LIVE 快照和同一组组合约束。AI 与新闻不能产生第二套动作。</p><AppLink className="text-link" to="/research">查看研究证据 →</AppLink></article>
       </section>
     </main>
   );

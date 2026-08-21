@@ -1238,13 +1238,33 @@ class ActiveStrategyORM(Base):
 class TodayDecisionORM(Base):
     __tablename__ = "today_decisions"
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_today_decision_v1_identity",
             "snapshot_id",
             "strategy_version_id",
-            name="uq_today_decision_identity",
+            unique=True,
+            sqlite_where=text("schema_version = 1"),
+        ),
+        Index(
+            "uq_today_decision_v2_identity",
+            "snapshot_id",
+            "strategy_version_id",
+            "portfolio_id",
+            "portfolio_checksum",
+            "capital_evidence_checksum",
+            unique=True,
+            sqlite_where=text("schema_version = 2"),
         ),
         UniqueConstraint("checksum", name="uq_today_decision_checksum"),
         CheckConstraint("mode = 'live'", name="ck_today_decision_live"),
+        CheckConstraint(
+            "(schema_version = 1 AND portfolio_id IS NULL "
+            "AND portfolio_checksum IS NULL AND capital_evidence_checksum IS NULL) OR "
+            "(schema_version = 2 AND portfolio_id IS NOT NULL "
+            "AND length(portfolio_checksum) = 64 "
+            "AND length(capital_evidence_checksum) = 64)",
+            name="ck_today_decision_version_identity",
+        ),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     snapshot_id: Mapped[str] = mapped_column(
@@ -1258,6 +1278,12 @@ class TodayDecisionORM(Base):
     decision_json: Mapped[dict[str, Any]] = mapped_column(JSON)
     checksum: Mapped[str] = mapped_column(String(64))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    schema_version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+    portfolio_id: Mapped[str | None] = mapped_column(
+        ForeignKey("portfolios.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
+    portfolio_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    capital_evidence_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class FactorStudyORM(Base):

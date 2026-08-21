@@ -12,7 +12,7 @@ from us_stock_quant.domain.errors import StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
-from us_stock_quant.infrastructure.orm import DataSnapshotORM
+from us_stock_quant.infrastructure.orm import DataSnapshotORM, PortfolioORM
 
 SNAPSHOT = SnapshotRef("live-2026-08-12", DataMode.LIVE, date(2026, 8, 12), DataState.FRESH)
 
@@ -165,6 +165,21 @@ class Portfolios:
         }
 
 
+class Capital:
+    def __init__(self, *, ready: bool = True, checksum: str = "c" * 64) -> None:
+        self.ready = ready
+        self.checksum = checksum
+
+    def latest(self, strategy_version_id: str | None = None) -> dict[str, object]:
+        assert strategy_version_id == BASELINE_ID
+        return {
+            "state": "capital_reference_ready" if self.ready else "shadow_observing",
+            "ready": self.ready,
+            "checksum": self.checksum,
+            "gates": [],
+        }
+
+
 def service(data: Data, portfolio: dict[str, object] | None) -> TodayDecisionService:
     return TodayDecisionService(data, Market(), Screenings(), Portfolios(portfolio))  # type: ignore[arg-type]
 
@@ -188,7 +203,11 @@ def test_today_decision_uses_one_snapshot_and_real_portfolio_actions() -> None:
     assert result["snapshot_id"] == result["screening"]["snapshot_id"]
     assert result["portfolio"] == portfolio
     assert result["portfolio_summary"] == {
+        "portfolio_id": "portfolio-1",
         "position_count": 2,
+        "cash_balance_usd": None,
+        "holdings_value": pytest.approx(569.53),
+        "account_value": pytest.approx(569.53),
         "volatility": 0.18,
         "beta": 1.12,
         "maximum_drawdown": 0.13,
@@ -269,7 +288,7 @@ def test_today_decision_uses_provided_cash_for_account_allocation() -> None:
     assert actions["AAPL"]["dollar_delta"] == pytest.approx(50.0 - 302.25)
     assert actions["AMZN"]["current_weight"] == pytest.approx(0.26728)
     assert actions["JNJ"]["target_value"] == pytest.approx(50.0)
-    assert actions["CASH"]["target_value"] == pytest.approx(900.0)
+    assert "CASH" not in actions
     assert result["rebalance"] == {
         "portfolio_value": pytest.approx(569.53),
         "holdings_value": pytest.approx(569.53),
@@ -462,7 +481,7 @@ def test_today_decision_defaults_to_live_mode() -> None:
     assert data.calls == 2
 
 
-def test_today_decision_persists_and_reads_exact_strategy_bound_history(tmp_path: Path) -> None:
+def test_today_without_portfolio_does_not_publish_a_personalized_decision(tmp_path: Path) -> None:
     database = Database.from_path(tmp_path / "today.sqlite3")
     database.initialize()
     with database.session_factory.begin() as session:
@@ -496,14 +515,127 @@ def test_today_decision_persists_and_reads_exact_strategy_bound_history(tmp_path
 
     first = today.get(DataMode.LIVE)
     second = today.get(DataMode.LIVE)
-    historical = today.historical(first["decision_id"])
-
     assert first["strategy_version_id"] == BASELINE_ID
-    assert second["decision_id"] == first["decision_id"]
+    assert first["decision_id"] is None
+    assert second["decision_id"] is None
+    assert first["actions"] == []
+    assert first["holds"] == []
+
+
+def _personalized_today(tmp_path: Path, *, capital_ready: bool = True):  # type: ignore[no-untyped-def]
+    database = Database.from_path(tmp_path / "personalized-today.sqlite3")
+    database.initialize()
+    portfolio = {
+        "id": "portfolio-1",
+        "name": "我的组合",
+        "mode": "live",
+        "cash_balance_usd": 430.47,
+        "positions": [
+            {"ticker": "AAPL", "shares": 1, "cost_basis": 333.37},
+            {"ticker": "AMZN", "shares": 1, "cost_basis": 247.54},
+        ],
+    }
+    with database.session_factory.begin() as session:
+        session.add_all(
+            [
+                DataSnapshotORM(
+                    id=SNAPSHOT.id,
+                    mode="live",
+                    state="fresh",
+                    latest_session=SNAPSHOT.latest_session,
+                    manifest_json={},
+                    checksum="today-snapshot-checksum",
+                    active=True,
+                    created_at=datetime(2026, 8, 12, tzinfo=UTC),
+                ),
+                PortfolioORM(
+                    id="portfolio-1",
+                    name="我的组合",
+                    mode="live",
+                    cash_balance_cents=43_047,
+                    created_at=datetime(2026, 8, 12, tzinfo=UTC),
+                    updated_at=datetime(2026, 8, 12, tzinfo=UTC),
+                ),
+            ]
+        )
+
+    class VersionedScreenings(Screenings):
+        def latest(self, mode: DataMode) -> dict[str, object]:
+            result = super().latest(mode)
+            result["strategy_version_id"] = BASELINE_ID
+            return result
+
+    class VersionedPortfolios(Portfolios):
+        def analysis(self, portfolio_id: str, *, mode: DataMode) -> dict[str, object]:
+            result = super().analysis(portfolio_id, mode=mode)
+            result["strategy_version_id"] = BASELINE_ID
+            return result
+
+    portfolios = VersionedPortfolios(portfolio)
+    today = TodayDecisionService(
+        Data(),
+        Market(),
+        VersionedScreenings(),
+        portfolios,
+        database=database,
+        active_strategies=ActiveStrategyResolver(database),
+        capital_reference=Capital(ready=capital_ready),
+    )  # type: ignore[arg-type]
+    return today, database, portfolios
+
+
+def test_today_persists_the_same_full_personalized_actions_it_returns(tmp_path: Path) -> None:
+    today, _, _ = _personalized_today(tmp_path)
+
+    result = today.get(DataMode.LIVE)
+    historical = today.historical(result["decision_id"])
+
+    assert result["portfolio_checksum"]
+    assert result["capital_evidence"] == {
+        "state": "capital_reference_ready",
+        "checksum": "c" * 64,
+        "limitations": [],
+    }
     assert historical is not None
-    assert historical["strategy_version_id"] == BASELINE_ID
-    assert historical["snapshot_id"] == SNAPSHOT.id
-    assert historical["decision"] == {"actions": [], "manual_execution": True}
+    assert historical["schema_version"] == 2
+    assert historical["portfolio_checksum"] == result["portfolio_checksum"]
+    assert historical["decision"]["actions"] == result["actions"] + result["holds"]
+
+
+def test_changed_cash_creates_a_new_decision_on_the_same_snapshot(tmp_path: Path) -> None:
+    today, database, portfolios = _personalized_today(tmp_path)
+    first = today.get(DataMode.LIVE)
+    assert portfolios.portfolio is not None
+    portfolios.portfolio["cash_balance_usd"] = 1_000.0
+    with database.session_factory.begin() as session:
+        row = session.get(PortfolioORM, "portfolio-1")
+        assert row is not None
+        row.cash_balance_cents = 100_000
+        row.updated_at = datetime(2026, 8, 12, 1, tzinfo=UTC)
+
+    second = today.get(DataMode.LIVE)
+
+    assert second["snapshot_id"] == first["snapshot_id"]
+    assert second["decision_id"] != first["decision_id"]
+    assert second["portfolio_checksum"] != first["portfolio_checksum"]
+    assert today.historical(first["decision_id"])["decision_id"] == first["decision_id"]
+
+
+def test_shadow_observation_preserves_the_single_manual_research_recommendation(
+    tmp_path: Path,
+) -> None:
+    today, _, _ = _personalized_today(tmp_path, capital_ready=False)
+
+    result = today.get(DataMode.LIVE)
+
+    assert result["capital_evidence"]["state"] == "shadow_observing"
+    assert {action["ticker"]: action["action"] for action in result["actions"]} == {
+        "AMZN": "exit",
+        "AAPL": "reduce",
+        "JNJ": "initiate",
+    }
+    assert all(action["side"] in {"buy", "sell"} for action in result["actions"])
+    assert all(action["target_shares"] is not None for action in result["actions"])
 
 
 def test_today_decision_holds_the_live_refresh_lock_for_the_complete_read() -> None:

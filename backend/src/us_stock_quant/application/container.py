@@ -10,6 +10,7 @@ from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.capital_reference import CapitalReferenceService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
+from us_stock_quant.application.company_decisions import CompanyDecisionService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
@@ -113,6 +114,7 @@ class Container:
         data: DataService,
         market: MarketService,
         today: TodayDecisionService,
+        company_decisions: CompanyDecisionService,
         screenings: ScreeningService,
         stocks: StockService,
         portfolios: PortfolioService,
@@ -145,6 +147,7 @@ class Container:
         self.data = data
         self.market = market
         self.today = today
+        self.company_decisions = company_decisions
         self.screenings = screenings
         self.stocks = stocks
         self.portfolios = portfolios
@@ -265,6 +268,7 @@ class Container:
             active_strategies=active_strategies,
         )
         market = MarketService(data)
+        stocks = StockService(data, screenings)
         holding_sync = HoldingSyncService(
             holding_repository,
             holding_provider,
@@ -467,6 +471,8 @@ class Container:
             runtime_path / "capital-reference",
             qlib=QlibAdapter(),
         )
+        today.bind_capital_reference(capital_reference)
+        company_decisions = CompanyDecisionService(database, portfolios, stocks)
         backtests.bind_versioned_runner(strategy_backtests)
         promotion = PromotionService(database)
         return cls(
@@ -474,8 +480,9 @@ class Container:
             data=data,
             market=market,
             today=today,
+            company_decisions=company_decisions,
             screenings=screenings,
-            stocks=StockService(data, screenings),
+            stocks=stocks,
             portfolios=portfolios,
             backtests=backtests,
             portfolio_backtests=PortfolioBacktestApplication(backtest_evidence),

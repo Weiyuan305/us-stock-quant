@@ -401,10 +401,22 @@ class HoldingSyncService:
     def _holding_row(self, bundle: HoldingDataBundle) -> dict[str, object]:
         bars = bundle.bars.sort_values("session").reset_index(drop=True)
         market = self.data.read_frame("market", DataMode.LIVE)
-        spy = market.loc[market["series"] == "SPY"].sort_values("session")["value"]
+        bar_sessions = pd.to_datetime(bars["session"], errors="coerce").dt.normalize()
+        if bar_sessions.isna().any() or bar_sessions.duplicated().any():
+            raise ValueError("holding bar sessions are invalid")
+        spy = market.loc[market["series"] == "SPY", ["session", "value"]].copy()
+        spy["session"] = pd.to_datetime(spy["session"], errors="coerce").dt.normalize()
+        if spy["session"].isna().any() or spy["session"].duplicated().any():
+            raise ValueError("holding benchmark sessions are invalid")
+        spy = spy.loc[
+            (spy["session"] >= bar_sessions.iloc[0]) & (spy["session"] <= bar_sessions.iloc[-1])
+        ].sort_values("session")
+        aligned_spy = spy.set_index("session")["value"].reindex(pd.Index(bar_sessions))
+        if spy.empty or aligned_spy.isna().any():
+            raise ValueError("holding benchmark coverage is incomplete")
         factors = compute_price_factors(
             bars["adjusted_close"].astype(float),
-            spy.iloc[-len(bars) :].reset_index(drop=True).astype(float),
+            aligned_spy.reset_index(drop=True).astype(float),
             observed_at=_aware(self.clock()),
         )
         fundamental = bundle.fundamentals or {}
@@ -416,7 +428,7 @@ class HoldingSyncService:
                 (bars["close"].astype(float) * bars["volume"].astype(float)).iloc[-20:].median()
             ),
             "valid_sessions": len(bars),
-            "price_coverage": min(1.0, len(bars) / max(1, len(spy))),
+            "price_coverage": min(1.0, len(bars) / len(spy)),
             "price_state": "fresh",
             "momentum_12_1": factors.momentum_12_1,
             "momentum_6_1": factors.momentum_6_1,

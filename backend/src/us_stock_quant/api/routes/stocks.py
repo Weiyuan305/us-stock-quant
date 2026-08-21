@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query
 
 from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
+from us_stock_quant.api.schemas import CompanyDecisionResponse
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode
 
@@ -53,5 +54,24 @@ def factors(
 ) -> dict[str, object]:
     try:
         return container.stocks.factors(ticker, mode)
+    except KeyError as error:
+        raise not_found(ticker) from error
+
+
+@router.get("/{ticker}/decision", response_model=CompanyDecisionResponse)
+def current_decision(
+    ticker: str,
+    mode: DataMode = DataMode.LIVE,
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    if mode is not DataMode.LIVE:
+        raise ApiError(
+            409,
+            "mode_mismatch",
+            "Company decisions are available only in LIVE mode.",
+            details={"mode": mode.value},
+        )
+    try:
+        return container.company_decisions.current(ticker)
     except KeyError as error:
         raise not_found(ticker) from error

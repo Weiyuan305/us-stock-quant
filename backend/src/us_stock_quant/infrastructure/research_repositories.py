@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from types import MappingProxyType, TracebackType
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -143,7 +143,12 @@ _PROMOTION_METRIC_BOUNDS = MappingProxyType(
         "deflated_sharpe_probability": (0.0, 1.0),
     }
 )
-_ACTION_TYPES = frozenset({"review", "hold", "initiate", "reduce", "exit", "cash"})
+_ACTION_TYPES = frozenset({"review", "hold", "initiate", "increase", "reduce", "exit", "cash"})
+_V2_ACTION_TYPES = frozenset({"review", "hold", "initiate", "increase", "reduce", "exit"})
+_V2_ACTION_SIDES = frozenset({"buy", "sell", "hold"})
+_EVIDENCE_STATES = frozenset({"available", "partial", "unavailable"})
+_OVERLAY_STATES = frozenset({"base", "holding_overlay", "syncing", "unavailable"})
+_TICKER = re.compile(r"[A-Z][A-Z0-9-]{0,15}\Z")
 _ACTOR_TYPES = frozenset({"system", "user", "agent"})
 _ACTION_REASONS = frozenset(
     {"candidate_rank", "holding_review", "target_rebalance", "cash_reserve"}
@@ -567,12 +572,24 @@ def _validate_backtest_metrics(metrics: Mapping[str, object]) -> None:
 
 
 def _decision_payload(record: TodayDecisionRecord) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "snapshot_id": record.snapshot_id,
         "strategy_version_id": record.strategy_version_id,
         "session": record.session,
         "decision_json": _thaw_json(record.decision_json),
     }
+    if record.schema_version == 2:
+        payload = {
+            "schema_version": 2,
+            "snapshot_id": record.snapshot_id,
+            "strategy_version_id": record.strategy_version_id,
+            "portfolio_id": record.portfolio_id,
+            "portfolio_checksum": record.portfolio_checksum,
+            "capital_evidence_checksum": record.capital_evidence_checksum,
+            "session": record.session,
+            "decision_json": _thaw_json(record.decision_json),
+        }
+    return payload
 
 
 def _validate_today_action(value: object) -> Mapping[str, object]:
@@ -584,7 +601,7 @@ def _validate_today_action(value: object) -> Mapping[str, object]:
         ),
         "today decision action",
     )
-    ticker = _nonblank(action["ticker"], "action ticker", 16).upper().replace(".", "-")  # type: ignore[arg-type]
+    ticker = _ticker(action["ticker"])
     if action["action"] not in _ACTION_TYPES:
         raise ValueError("today decision action is invalid")
     rank = _integer(action["rank"], "action rank", minimum=0)  # type: ignore[arg-type]
@@ -609,6 +626,416 @@ def _validate_today_action(value: object) -> Mapping[str, object]:
             "reason_code": action["reason_code"],
         }
     )
+
+
+def _nullable_safe_text(value: object, field: str, maximum: int) -> str | None:
+    return None if value is None else _safe_text(value, field, maximum)  # type: ignore[arg-type]
+
+
+def _nullable_finite(
+    value: object,
+    field: str,
+    *,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> float | None:
+    if value is None:
+        return None
+    result = _finite(value, field)  # type: ignore[arg-type]
+    if minimum is not None and result < minimum:
+        raise ValueError(f"{field} is out of bounds")
+    if maximum is not None and result > maximum:
+        raise ValueError(f"{field} is out of bounds")
+    return result
+
+
+def _ticker(value: object) -> str:
+    ticker = _nonblank(value, "ticker", 16).upper().replace(".", "-")  # type: ignore[arg-type]
+    if _TICKER.fullmatch(ticker) is None:
+        raise ValueError("ticker is invalid")
+    return ticker
+
+
+def _validate_v2_portfolio_summary(value: object, *, portfolio_id: str) -> Mapping[str, object]:
+    summary = _freeze_mapping(value, "today decision portfolio summary")
+    keys = frozenset(
+        {
+            "portfolio_id",
+            "position_count",
+            "cash_balance_usd",
+            "holdings_value",
+            "account_value",
+            "cash_weight",
+            "volatility",
+            "beta",
+            "maximum_drawdown",
+            "position_concentration",
+            "turnover",
+        }
+    )
+    _validate_exact_keys(summary, keys, "today decision portfolio summary")
+    if summary["portfolio_id"] != portfolio_id:
+        raise ValueError("today decision portfolio summary identity changed")
+    position_count = _integer(summary["position_count"], "portfolio position count", minimum=0)  # type: ignore[arg-type]
+    if position_count > 10_000:
+        raise ValueError("portfolio position count is out of bounds")
+    normalized = {
+        "portfolio_id": portfolio_id,
+        "position_count": position_count,
+        "cash_balance_usd": _nullable_finite(
+            summary["cash_balance_usd"], "portfolio cash balance", minimum=0
+        ),
+        "holdings_value": _nullable_finite(
+            summary["holdings_value"], "portfolio holdings value", minimum=0
+        ),
+        "account_value": _nullable_finite(
+            summary["account_value"], "portfolio account value", minimum=0
+        ),
+        "cash_weight": _nullable_finite(
+            summary["cash_weight"], "portfolio cash weight", minimum=0, maximum=1
+        ),
+        "volatility": _nullable_finite(
+            summary["volatility"], "portfolio volatility", minimum=0, maximum=100
+        ),
+        "beta": _nullable_finite(summary["beta"], "portfolio beta", minimum=-100, maximum=100),
+        "maximum_drawdown": _nullable_finite(
+            summary["maximum_drawdown"],
+            "portfolio maximum drawdown",
+            minimum=0,
+            maximum=1,
+        ),
+        "position_concentration": _nullable_finite(
+            summary["position_concentration"],
+            "portfolio position concentration",
+            minimum=0,
+            maximum=1,
+        ),
+        "turnover": _nullable_finite(
+            summary["turnover"], "portfolio turnover", minimum=0, maximum=100
+        ),
+    }
+    holdings_value = normalized["holdings_value"]
+    cash_balance = normalized["cash_balance_usd"]
+    account_value = normalized["account_value"]
+    if holdings_value is not None and cash_balance is not None and account_value is not None:
+        if not math.isclose(
+            holdings_value + cash_balance, account_value, rel_tol=1e-9, abs_tol=0.01
+        ):
+            raise ValueError("portfolio account value is inconsistent")
+    return MappingProxyType(normalized)
+
+
+def _validate_v2_rebalance(value: object, *, session: date) -> Mapping[str, object]:
+    rebalance = _freeze_mapping(value, "today decision rebalance")
+    keys = frozenset(
+        {
+            "price_session",
+            "price_basis",
+            "fractional_shares",
+            "weight_tolerance",
+            "target_position_count",
+            "target_position_weight",
+            "sector_position_limit",
+            "recommended_buy_value",
+            "recommended_sell_value",
+            "target_cash_value",
+            "projected_cash_after",
+            "balance_basis",
+        }
+    )
+    _validate_exact_keys(rebalance, keys, "today decision rebalance")
+    if rebalance["price_session"] != session.isoformat():
+        raise ValueError("today decision price session changed")
+    if rebalance["price_basis"] != "latest_adjusted_close":
+        raise ValueError("today decision price basis is invalid")
+    if type(rebalance["fractional_shares"]) is not bool:
+        raise ValueError("today decision fractional shares must be boolean")
+    if rebalance["balance_basis"] not in {"holdings_only", "provided_cash"}:
+        raise ValueError("today decision balance basis is invalid")
+    target_count = _integer(
+        rebalance["target_position_count"],
+        "target position count",
+        minimum=5,  # type: ignore[arg-type]
+    )
+    sector_limit = _integer(
+        rebalance["sector_position_limit"],
+        "sector position limit",
+        minimum=1,  # type: ignore[arg-type]
+    )
+    if target_count > 40 or sector_limit > target_count:
+        raise ValueError("today decision target limits are invalid")
+    return MappingProxyType(
+        {
+            "price_session": session.isoformat(),
+            "price_basis": "latest_adjusted_close",
+            "fractional_shares": rebalance["fractional_shares"],
+            "weight_tolerance": _bounded_ratio(rebalance["weight_tolerance"], "weight tolerance"),
+            "target_position_count": target_count,
+            "target_position_weight": _bounded_ratio(
+                rebalance["target_position_weight"], "target position weight"
+            ),
+            "sector_position_limit": sector_limit,
+            "recommended_buy_value": _nullable_finite(
+                rebalance["recommended_buy_value"], "recommended buy value", minimum=0
+            ),
+            "recommended_sell_value": _nullable_finite(
+                rebalance["recommended_sell_value"], "recommended sell value", minimum=0
+            ),
+            "target_cash_value": _nullable_finite(
+                rebalance["target_cash_value"], "target cash value", minimum=0
+            ),
+            "projected_cash_after": _nullable_finite(
+                rebalance["projected_cash_after"], "projected cash after", minimum=0
+            ),
+            "balance_basis": rebalance["balance_basis"],
+        }
+    )
+
+
+def _validate_v2_evidence(
+    value: object,
+    *,
+    snapshot_id: str,
+    strategy_version_id: str,
+    capital_evidence_checksum: str,
+) -> Mapping[str, object]:
+    evidence = _freeze_mapping(value, "today decision action evidence")
+    _validate_exact_keys(
+        evidence,
+        frozenset(
+            {
+                "snapshot_id",
+                "strategy_version_id",
+                "capital_evidence_checksum",
+                "news_state",
+                "ai_state",
+            }
+        ),
+        "today decision action evidence",
+    )
+    if (
+        evidence["snapshot_id"] != snapshot_id
+        or evidence["strategy_version_id"] != strategy_version_id
+        or evidence["capital_evidence_checksum"] != capital_evidence_checksum
+    ):
+        raise ValueError("today decision action evidence identity changed")
+    if evidence["news_state"] not in _EVIDENCE_STATES or evidence["ai_state"] not in (
+        _EVIDENCE_STATES
+    ):
+        raise ValueError("today decision action evidence state is invalid")
+    return MappingProxyType(dict(evidence))
+
+
+def _validate_v2_action(
+    value: object,
+    *,
+    snapshot_id: str,
+    strategy_version_id: str,
+    capital_evidence_checksum: str,
+    session: date,
+) -> Mapping[str, object]:
+    action = _freeze_mapping(value, "today decision v2 action")
+    keys = frozenset(
+        {
+            "ticker",
+            "company_name",
+            "action",
+            "side",
+            "reason_code",
+            "reason",
+            "rank",
+            "score",
+            "coverage",
+            "current_holding",
+            "sector",
+            "current_shares",
+            "target_shares",
+            "share_delta",
+            "current_price",
+            "current_value",
+            "target_value",
+            "dollar_delta",
+            "current_weight",
+            "target_weight",
+            "weight_delta",
+            "cost_basis",
+            "unrealized_return",
+            "risk_share",
+            "price_session",
+            "price_source",
+            "positive_drivers",
+            "risk_driver",
+            "overlay_state",
+            "evidence",
+        }
+    )
+    _validate_exact_keys(action, keys, "today decision v2 action")
+    action_type = action["action"]
+    side = action["side"]
+    if action_type not in _V2_ACTION_TYPES or side not in _V2_ACTION_SIDES:
+        raise ValueError("today decision v2 action is invalid")
+    expected_side = (
+        "buy"
+        if action_type in {"initiate", "increase"}
+        else "sell"
+        if action_type in {"reduce", "exit"}
+        else "hold"
+    )
+    if side != expected_side or action["reason_code"] not in _ACTION_REASONS:
+        raise ValueError("today decision v2 action direction is invalid")
+    if type(action["current_holding"]) is not bool:
+        raise ValueError("today decision current holding must be boolean")
+    rank = None
+    if action["rank"] is not None:
+        rank = _integer(action["rank"], "today decision action rank", minimum=0)  # type: ignore[arg-type]
+        if rank > 10_000:
+            raise ValueError("today decision action rank is out of bounds")
+    drivers = action["positive_drivers"]
+    if not isinstance(drivers, tuple) or len(drivers) > 8:
+        raise ValueError("today decision positive drivers are invalid")
+    normalized_drivers = tuple(
+        _safe_text(item, "today decision positive driver", 160)  # type: ignore[arg-type]
+        for item in drivers
+    )
+    target_fields = (
+        "target_shares",
+        "share_delta",
+        "target_value",
+        "dollar_delta",
+        "target_weight",
+        "weight_delta",
+    )
+    if action_type == "review" and any(action[field] is not None for field in target_fields):
+        raise ValueError("review action cannot contain executable amounts")
+    if action["price_session"] != session.isoformat() or action["price_source"] != (
+        "latest_adjusted_close"
+    ):
+        raise ValueError("today decision action price authority is invalid")
+    if action["overlay_state"] not in _OVERLAY_STATES:
+        raise ValueError("today decision overlay state is invalid")
+    normalized = {
+        "ticker": _ticker(action["ticker"]),
+        "company_name": _safe_text(action["company_name"], "company name", 200),  # type: ignore[arg-type]
+        "action": action_type,
+        "side": side,
+        "reason_code": action["reason_code"],
+        "reason": _safe_text(action["reason"], "today decision reason", 500),  # type: ignore[arg-type]
+        "rank": rank,
+        "score": _nullable_finite(
+            action["score"], "today decision score", minimum=-1_000_000, maximum=1_000_000
+        ),
+        "coverage": _nullable_finite(
+            action["coverage"], "today decision coverage", minimum=0, maximum=1
+        ),
+        "current_holding": action["current_holding"],
+        "sector": _nullable_safe_text(action["sector"], "today decision sector", 120),
+        "current_shares": _nullable_finite(
+            action["current_shares"], "today decision current shares", minimum=0
+        ),
+        "target_shares": _nullable_finite(
+            action["target_shares"], "today decision target shares", minimum=0
+        ),
+        "share_delta": _nullable_finite(action["share_delta"], "today decision share delta"),
+        "current_price": _nullable_finite(
+            action["current_price"], "today decision current price", minimum=0
+        ),
+        "current_value": _nullable_finite(
+            action["current_value"], "today decision current value", minimum=0
+        ),
+        "target_value": _nullable_finite(
+            action["target_value"], "today decision target value", minimum=0
+        ),
+        "dollar_delta": _nullable_finite(action["dollar_delta"], "today decision dollar delta"),
+        "current_weight": _nullable_finite(
+            action["current_weight"], "today decision current weight", minimum=0, maximum=1
+        ),
+        "target_weight": _nullable_finite(
+            action["target_weight"], "today decision target weight", minimum=0, maximum=1
+        ),
+        "weight_delta": _nullable_finite(
+            action["weight_delta"], "today decision weight delta", minimum=-1, maximum=1
+        ),
+        "cost_basis": _nullable_finite(
+            action["cost_basis"], "today decision cost basis", minimum=0
+        ),
+        "unrealized_return": _nullable_finite(
+            action["unrealized_return"],
+            "today decision unrealized return",
+            minimum=-1,
+            maximum=1000,
+        ),
+        "risk_share": _nullable_finite(
+            action["risk_share"], "today decision risk share", minimum=-100, maximum=100
+        ),
+        "price_session": session.isoformat(),
+        "price_source": "latest_adjusted_close",
+        "positive_drivers": normalized_drivers,
+        "risk_driver": _nullable_safe_text(
+            action["risk_driver"], "today decision risk driver", 240
+        ),
+        "overlay_state": action["overlay_state"],
+        "evidence": _validate_v2_evidence(
+            action["evidence"],
+            snapshot_id=snapshot_id,
+            strategy_version_id=strategy_version_id,
+            capital_evidence_checksum=capital_evidence_checksum,
+        ),
+    }
+    if action_type != "review" and any(normalized[field] is None for field in target_fields):
+        raise ValueError("official action amounts are incomplete")
+    current_price = normalized["current_price"]
+    current_shares = normalized["current_shares"]
+    target_shares = normalized["target_shares"]
+    current_value = normalized["current_value"]
+    target_value = normalized["target_value"]
+    share_delta = normalized["share_delta"]
+    dollar_delta = normalized["dollar_delta"]
+    current_weight = normalized["current_weight"]
+    target_weight = normalized["target_weight"]
+    weight_delta = normalized["weight_delta"]
+    if action_type != "review":
+        if current_price is None or current_price <= 0:
+            raise ValueError("official action price is unavailable")
+        if None in (
+            current_shares,
+            target_shares,
+            current_value,
+            target_value,
+            share_delta,
+            dollar_delta,
+            current_weight,
+            target_weight,
+            weight_delta,
+        ):
+            raise ValueError("official action amounts are incomplete")
+        assert current_shares is not None
+        assert target_shares is not None
+        assert current_value is not None
+        assert target_value is not None
+        assert share_delta is not None
+        assert dollar_delta is not None
+        assert current_weight is not None
+        assert target_weight is not None
+        assert weight_delta is not None
+        if not math.isclose(current_value, current_shares * current_price, abs_tol=0.01):
+            raise ValueError("official action current value is inconsistent")
+        if not math.isclose(target_value, target_shares * current_price, abs_tol=0.01):
+            raise ValueError("official action target value is inconsistent")
+        if not math.isclose(share_delta, target_shares - current_shares, abs_tol=1e-9):
+            raise ValueError("official action share amount is inconsistent")
+        if not math.isclose(dollar_delta, target_value - current_value, abs_tol=0.01):
+            raise ValueError("official action dollar amount is inconsistent")
+        if not math.isclose(weight_delta, target_weight - current_weight, abs_tol=1e-9):
+            raise ValueError("official action weight amount is inconsistent")
+        if action_type in {"initiate", "increase"} and (
+            share_delta <= 0 or dollar_delta <= 0 or weight_delta <= 0
+        ):
+            raise ValueError("official action direction is inconsistent")
+        if action_type in {"reduce", "exit"} and (
+            share_delta >= 0 or dollar_delta >= 0 or weight_delta >= 0
+        ):
+            raise ValueError("official action direction is inconsistent")
+    return MappingProxyType(normalized)
 
 
 def _factor_recipe_from_record(record: FactorVersionRecord) -> FactorRecipe:
@@ -1292,6 +1719,10 @@ class TodayDecisionRecord:
     decision_json: Mapping[str, object]
     checksum: str
     created_at: datetime
+    schema_version: int = 1
+    portfolio_id: str | None = None
+    portfolio_checksum: str | None = None
+    capital_evidence_checksum: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "id", _nonblank(self.id, "decision id", 64))
@@ -1303,19 +1734,94 @@ class TodayDecisionRecord:
         )
         object.__setattr__(self, "mode", _live(self.mode))
         _date_only(self.session, "decision session")
+        schema_version = _integer(self.schema_version, "decision schema version", minimum=1)
+        if schema_version not in {1, 2}:
+            raise ValueError("decision schema version is invalid")
+        object.__setattr__(self, "schema_version", schema_version)
         decision = _freeze_mapping(self.decision_json, "today decision")
-        _validate_exact_keys(decision, frozenset({"actions", "manual_execution"}), "today decision")
-        if decision["manual_execution"] is not True:
-            raise ValueError("today decision manual_execution must be true")
-        actions = decision["actions"]
-        if not isinstance(actions, tuple) or len(actions) > 1000:
-            raise ValueError("today decision actions must be a list")
-        normalized = MappingProxyType(
-            {
-                "actions": tuple(_validate_today_action(item) for item in actions),
-                "manual_execution": True,
-            }
-        )
+        if schema_version == 1:
+            if any(
+                value is not None
+                for value in (
+                    self.portfolio_id,
+                    self.portfolio_checksum,
+                    self.capital_evidence_checksum,
+                )
+            ):
+                raise ValueError("v1 today decision cannot contain v2 identity")
+            _validate_exact_keys(
+                decision, frozenset({"actions", "manual_execution"}), "today decision"
+            )
+            if decision["manual_execution"] is not True:
+                raise ValueError("today decision manual_execution must be true")
+            actions = decision["actions"]
+            if not isinstance(actions, tuple) or len(actions) > 1000:
+                raise ValueError("today decision actions must be a list")
+            normalized = MappingProxyType(
+                {
+                    "actions": tuple(_validate_today_action(item) for item in actions),
+                    "manual_execution": True,
+                }
+            )
+        else:
+            portfolio_id = _nonblank(self.portfolio_id, "portfolio id", 64)  # type: ignore[arg-type]
+            portfolio_checksum = _checksum(
+                self.portfolio_checksum,
+                "portfolio checksum",  # type: ignore[arg-type]
+            )
+            capital_checksum = _checksum(
+                self.capital_evidence_checksum,
+                "capital evidence checksum",  # type: ignore[arg-type]
+            )
+            object.__setattr__(self, "portfolio_id", portfolio_id)
+            object.__setattr__(self, "portfolio_checksum", portfolio_checksum)
+            object.__setattr__(self, "capital_evidence_checksum", capital_checksum)
+            _validate_exact_keys(
+                decision,
+                frozenset(
+                    {
+                        "schema_version",
+                        "portfolio_summary",
+                        "rebalance",
+                        "actions",
+                        "manual_execution",
+                    }
+                ),
+                "today decision v2",
+            )
+            if decision["schema_version"] != 2 or isinstance(decision["schema_version"], bool):
+                raise ValueError("today decision v2 schema marker is invalid")
+            if decision["manual_execution"] is not True:
+                raise ValueError("today decision manual_execution must be true")
+            actions = decision["actions"]
+            if not isinstance(actions, tuple) or len(actions) > 1000:
+                raise ValueError("today decision actions must be a list")
+            normalized_actions = tuple(
+                _validate_v2_action(
+                    item,
+                    snapshot_id=self.snapshot_id,
+                    strategy_version_id=self.strategy_version_id,
+                    capital_evidence_checksum=capital_checksum,
+                    session=self.session,
+                )
+                for item in actions
+            )
+            tickers = [str(action["ticker"]) for action in normalized_actions]
+            if len(tickers) != len(set(tickers)):
+                raise ValueError("today decision action tickers must be unique")
+            normalized = MappingProxyType(
+                {
+                    "schema_version": 2,
+                    "portfolio_summary": _validate_v2_portfolio_summary(
+                        decision["portfolio_summary"], portfolio_id=portfolio_id
+                    ),
+                    "rebalance": _validate_v2_rebalance(
+                        decision["rebalance"], session=self.session
+                    ),
+                    "actions": normalized_actions,
+                    "manual_execution": True,
+                }
+            )
         object.__setattr__(self, "decision_json", normalized)
         checksum = _checksum(self.checksum, "decision checksum")
         if checksum != canonical_checksum(_decision_payload(self)):
@@ -3926,6 +4432,10 @@ def _decision_from_row(row: TodayDecisionORM) -> TodayDecisionRecord:
         decision_json=row.decision_json,
         checksum=row.checksum,
         created_at=_from_db_time(row.created_at),
+        schema_version=row.schema_version,
+        portfolio_id=row.portfolio_id,
+        portfolio_checksum=row.portfolio_checksum,
+        capital_evidence_checksum=row.capital_evidence_checksum,
     )
 
 
@@ -3951,6 +4461,10 @@ class TodayDecisionRepository:
                 decision_json=_thaw_json(record.decision_json),
                 checksum=record.checksum,
                 created_at=record.created_at,
+                schema_version=record.schema_version,
+                portfolio_id=record.portfolio_id,
+                portfolio_checksum=record.portfolio_checksum,
+                capital_evidence_checksum=record.capital_evidence_checksum,
             )
         )
 
@@ -3970,6 +4484,39 @@ class TodayDecisionRepository:
                 .limit(page_size)
             ).all()
         )
+
+    def latest_v2(self, *, portfolio_id: str | None = None) -> TodayDecisionRecord | None:
+        self.token.assert_active()
+        statement = select(TodayDecisionORM).where(TodayDecisionORM.schema_version == 2)
+        if portfolio_id is not None:
+            statement = statement.where(
+                TodayDecisionORM.portfolio_id == _nonblank(portfolio_id, "portfolio id", maximum=64)
+            )
+        row = self.session.scalar(
+            statement.order_by(
+                TodayDecisionORM.created_at.desc(), TodayDecisionORM.id.desc()
+            ).limit(1)
+        )
+        return None if row is None else _decision_from_row(row)
+
+    def list_for_ticker(self, ticker: str, *, limit: int) -> tuple[TodayDecisionRecord, ...]:
+        self.token.assert_active()
+        normalized = _ticker(ticker)
+        statement = (
+            select(TodayDecisionORM)
+            .where(
+                text(
+                    "EXISTS (SELECT 1 FROM json_each(today_decisions.decision_json, "
+                    "'$.actions') AS action "
+                    "WHERE upper(replace(json_extract(action.value, '$.ticker'), '.', '-')) "
+                    "= :ticker)"
+                )
+            )
+            .params(ticker=normalized)
+            .order_by(TodayDecisionORM.created_at.desc(), TodayDecisionORM.id.desc())
+            .limit(_limit(limit))
+        )
+        return tuple(_decision_from_row(row) for row in self.session.scalars(statement).all())
 
 
 class ResearchUnitOfWork:

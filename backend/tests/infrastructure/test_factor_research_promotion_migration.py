@@ -24,7 +24,7 @@ from us_stock_quant.infrastructure.orm import Base
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260814_0010"
-HEAD_REVISION = "20260820_0015"
+HEAD_REVISION = "20260821_0016"
 
 NEW_TABLES = {
     "factor_versions",
@@ -81,6 +81,7 @@ EXPECTED_FOREIGN_KEYS = {
     "today_decisions": {
         (("snapshot_id",), "data_snapshots", ("id",), "RESTRICT"),
         (("strategy_version_id",), "strategy_versions", ("id",), "RESTRICT"),
+        (("portfolio_id",), "portfolios", ("id",), "RESTRICT"),
     },
     "backtests": {
         (("strategy_version_id",), "strategy_versions", ("id",), "RESTRICT"),
@@ -100,7 +101,7 @@ EXPECTED_UNIQUES = {
     "backtest_scenarios": {"uq_backtest_scenario_checksum"},
     "strategy_version_events": {"uq_strategy_version_event_idempotency"},
     "strategy_activations": {"uq_strategy_activation_idempotency"},
-    "today_decisions": {"uq_today_decision_identity", "uq_today_decision_checksum"},
+    "today_decisions": {"uq_today_decision_checksum"},
 }
 
 EXPECTED_CHECKS = {
@@ -135,7 +136,7 @@ EXPECTED_CHECKS = {
         "ck_strategy_activation_state",
     },
     "active_strategy": {"ck_active_strategy_live", "ck_active_strategy_lock_version"},
-    "today_decisions": {"ck_today_decision_live"},
+    "today_decisions": {"ck_today_decision_live", "ck_today_decision_version_identity"},
 }
 
 EXPECTED_INDEXES = {
@@ -177,6 +178,9 @@ EXPECTED_INDEXES = {
         "ix_today_decisions_snapshot_id",
         "ix_today_decisions_strategy_version_id",
         "ix_today_decisions_created_at",
+        "ix_today_decisions_portfolio_id",
+        "uq_today_decision_v1_identity",
+        "uq_today_decision_v2_identity",
     },
     "backtests": {"ix_backtests_strategy_version_id"},
     "screenings": {"ix_screenings_strategy_version_id"},

@@ -126,6 +126,7 @@ describe("App navigation", () => {
     ["/ai-research", ["AI 投研"], ["更多"]],
     ["/more", [], ["更多"]],
     ["/stocks/aapl", ["筛选股票"], ["筛选"]],
+    ["/stocks/aapl?decision=decision-1", ["今日决策"], ["决策"]],
   ])(
     "applies desktop and mobile active rules for %s",
     (pathname, desktopExpected, mobileExpected) => {

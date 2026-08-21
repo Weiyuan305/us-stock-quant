@@ -18,7 +18,7 @@ import "../styles/ai-research.css";
 import "../styles/news.css";
 
 const desktopDestinations = [
-  { to: "/today", label: "今日决策" },
+  { to: "/today", label: "今日决策", decisionGroup: true },
   { to: "/screening", label: "筛选股票", stockGroup: true },
   { to: "/portfolio", label: "我的持仓" },
   { to: "/research", label: "策略研究" },
@@ -27,7 +27,7 @@ const desktopDestinations = [
 ] as const;
 
 const mobileDestinations = [
-  { to: "/today", label: "决策" },
+  { to: "/today", label: "决策", decisionGroup: true },
   { to: "/screening", label: "筛选", stockGroup: true },
   { to: "/portfolio", label: "持仓" },
   { to: "/research", label: "研究" },
@@ -61,17 +61,20 @@ export function usePathname() {
   return useSyncExternalStore(subscribeToLocation, () => window.location.pathname, () => "/today");
 }
 
-export function AppLink({ to, className, children, label, activePaths, stockGroup = false }: {
+export function AppLink({ to, className, children, label, activePaths, stockGroup = false, decisionGroup = false }: {
   to: string;
   className?: string;
   children: React.ReactNode;
   label?: string;
   activePaths?: readonly string[];
   stockGroup?: boolean;
+  decisionGroup?: boolean;
 }) {
   const pathname = usePathname();
+  const decisionDetail = pathname.startsWith("/stocks/") && new URLSearchParams(window.location.search).has("decision");
   const active = (activePaths?.includes(pathname) ?? pathname === to) ||
-    (stockGroup && pathname.startsWith("/stocks/"));
+    (stockGroup && pathname.startsWith("/stocks/") && !decisionDetail) ||
+    (decisionGroup && decisionDetail);
   const navigate = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
@@ -105,6 +108,7 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
           to={destination.to}
           activePaths={"activePaths" in destination ? destination.activePaths : undefined}
           stockGroup={"stockGroup" in destination && destination.stockGroup}
+          decisionGroup={"decisionGroup" in destination && destination.decisionGroup}
         >
           {destination.label}
         </AppLink>
@@ -122,6 +126,9 @@ export function App() {
   api.setMode("live");
   const page = validRoutes.has(pathname) || pathname.startsWith("/stocks/") ? pathname : "/today";
   const stockTicker = pathname.startsWith("/stocks/") ? decodeURIComponent(pathname.slice(8)).toUpperCase() : null;
+  const stockDecisionId = stockTicker
+    ? new URLSearchParams(window.location.search).get("decision")
+    : null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -182,7 +189,7 @@ export function App() {
       {page === "/news" && <NewsPage />}
       {page === "/ai-research" && <AiResearchPage />}
       {page === "/more" && <MorePage />}
-      {stockTicker && <StockDetailPage key={stockTicker} ticker={stockTicker} />}
+      {stockTicker && <StockDetailPage key={`${stockTicker}-${stockDecisionId ?? "current"}`} ticker={stockTicker} decisionId={stockDecisionId} />}
 
       <Navigation mobile />
     </div>

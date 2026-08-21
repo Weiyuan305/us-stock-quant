@@ -228,6 +228,168 @@ def test_today_decision_returns_snapshot_consistent_portfolio_evidence(
     assert all("current_holding" in item for item in payload["actions"])
 
 
+def _company_decision_payload() -> dict[str, object]:
+    action = {
+        "ticker": "AAPL",
+        "company_name": "Apple Inc.",
+        "action": "reduce",
+        "side": "sell",
+        "reason_code": "target_rebalance",
+        "reason": "当前权重高于正式策略目标。",
+        "rank": 3,
+        "score": 0.72,
+        "coverage": 0.95,
+        "current_holding": True,
+        "sector": "Technology",
+        "current_shares": 20.0,
+        "target_shares": 12.0,
+        "share_delta": -8.0,
+        "current_price": 190.0,
+        "current_value": 3_800.0,
+        "target_value": 2_280.0,
+        "dollar_delta": -1_520.0,
+        "current_weight": 0.38,
+        "target_weight": 0.228,
+        "weight_delta": -0.152,
+        "cost_basis": 150.0,
+        "unrealized_return": 0.266,
+        "risk_share": 0.31,
+        "price_session": "2026-08-20",
+        "price_source": "latest_adjusted_close",
+        "positive_drivers": ["盈利质量"],
+        "risk_driver": "集中度",
+        "overlay_state": "base",
+        "evidence": {
+            "snapshot_id": "snapshot-company",
+            "strategy_version_id": "strategy-company",
+            "capital_evidence_checksum": "c" * 64,
+            "news_state": "available",
+            "ai_state": "partial",
+        },
+    }
+    return {
+        "authority": {
+            "decision_id": "decision-company",
+            "schema_version": 2,
+            "snapshot_id": "snapshot-company",
+            "strategy_version_id": "strategy-company",
+            "portfolio_id": "portfolio-company",
+            "portfolio_checksum": "p" * 64,
+            "capital_evidence_checksum": "c" * 64,
+            "mode": "live",
+            "session": "2026-08-20",
+            "generated_at": "2026-08-20T20:00:00+00:00",
+            "checksum": "d" * 64,
+        },
+        "company": {
+            "ticker": "AAPL",
+            "name": "Apple Inc.",
+            "sector": "Technology",
+            "current_holding": True,
+        },
+        "official_decision": action,
+        "portfolio_impact": {
+            "portfolio_summary": {
+                "portfolio_id": "portfolio-company",
+                "position_count": 1,
+                "cash_balance_usd": 1_000.0,
+                "holdings_value": 3_800.0,
+                "account_value": 4_800.0,
+                "cash_weight": 0.525,
+                "volatility": 0.2,
+                "beta": 1.1,
+                "maximum_drawdown": 0.15,
+                "position_concentration": 0.38,
+                "turnover": 0.18,
+            },
+            "rebalance": {
+                "price_session": "2026-08-20",
+                "price_basis": "latest_adjusted_close",
+                "fractional_shares": True,
+                "weight_tolerance": 0.005,
+                "target_position_count": 20,
+                "target_position_weight": 0.045,
+                "sector_position_limit": 5,
+                "recommended_buy_value": 0.0,
+                "recommended_sell_value": 1_520.0,
+                "target_cash_value": 2_520.0,
+                "projected_cash_after": 2_520.0,
+                "balance_basis": "provided_cash",
+            },
+            "current_value": 3_800.0,
+            "target_value": 2_280.0,
+            "dollar_delta": -1_520.0,
+            "current_weight": 0.38,
+            "target_weight": 0.228,
+        },
+        "price_and_factors": {
+            "session": "2026-08-20",
+            "source": "latest_adjusted_close",
+            "price": 190.0,
+            "rank": 3,
+            "score": 0.72,
+            "coverage": 0.95,
+            "positive_drivers": ["盈利质量"],
+            "risk_driver": "集中度",
+        },
+        "strategy_evidence": {
+            "strategy_version_id": "strategy-company",
+            "capital_evidence_checksum": "c" * 64,
+            "capital_evidence_state": "capital_reference_ready",
+            "state": "bound",
+        },
+        "news_evidence": {"state": "available"},
+        "ai_research_evidence": {"state": "partial"},
+        "history": [],
+        "data_health": {"state": "partial", "limitations": []},
+    }
+
+
+def test_company_decision_routes_return_the_same_strict_record(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _company_decision_payload()
+    company = client.app.state.container.company_decisions
+    monkeypatch.setattr(company, "get", lambda decision_id, ticker: payload)
+    monkeypatch.setattr(company, "current", lambda ticker: payload)
+
+    historical = client.get("/api/v1/today/decisions/decision-company/companies/AAPL")
+    current = client.get("/api/v1/stocks/AAPL/decision")
+
+    assert historical.status_code == current.status_code == 200
+    assert historical.json() == current.json() == payload
+    assert client.get("/api/v1/stocks/AAPL/decision?mode=demo").status_code == 409
+
+
+def test_company_decision_route_preserves_a_review_history_without_a_target(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _company_decision_payload()
+    payload["history"] = [
+        {
+            "decision_id": "decision-review",
+            "schema_version": 2,
+            "session": "2026-08-20",
+            "generated_at": "2026-08-20T20:00:00+00:00",
+            "action": "review",
+            "reason_code": "holding_review",
+            "target_weight": None,
+            "target_shares": None,
+            "dollar_delta": None,
+            "portfolio_id": "portfolio-company",
+        }
+    ]
+    company = client.app.state.container.company_decisions
+    monkeypatch.setattr(company, "get", lambda decision_id, ticker: payload)
+
+    response = client.get("/api/v1/today/decisions/decision-company/companies/AAPL")
+
+    assert response.status_code == 200
+    assert response.json()["history"][0]["target_weight"] is None
+
+
 def test_openapi_exposes_every_required_route(client: TestClient) -> None:
     paths = set(client.get("/openapi.json").json()["paths"])
     assert paths >= {
@@ -240,6 +402,7 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/ai-research/results/{result_id}",
         "/api/v1/market/overview",
         "/api/v1/today/decision",
+        "/api/v1/today/decisions/{decision_id}/companies/{ticker}",
         "/api/v1/providers/status",
         "/api/v1/quotes",
         "/api/v1/alerts",
@@ -249,6 +412,7 @@ def test_openapi_exposes_every_required_route(client: TestClient) -> None:
         "/api/v1/stocks/{ticker}",
         "/api/v1/stocks/{ticker}/bars",
         "/api/v1/stocks/{ticker}/factors",
+        "/api/v1/stocks/{ticker}/decision",
         "/api/v1/portfolio/default",
         "/api/v1/portfolio/import",
         "/api/v1/portfolio/{portfolio_id}/analysis",
@@ -275,6 +439,7 @@ def test_public_product_read_modes_default_to_live(client: TestClient) -> None:
         ("/api/v1/stocks/{ticker}", "get"),
         ("/api/v1/stocks/{ticker}/bars", "get"),
         ("/api/v1/stocks/{ticker}/factors", "get"),
+        ("/api/v1/stocks/{ticker}/decision", "get"),
         ("/api/v1/portfolio/{portfolio_id}/analysis", "get"),
     )
 
