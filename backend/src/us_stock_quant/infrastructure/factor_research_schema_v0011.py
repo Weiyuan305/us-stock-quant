@@ -1155,9 +1155,7 @@ def _expected_v0016_trigger_sql(*, runtime_augmented: bool) -> dict[str, set[str
     )
 
     result = (
-        _expected_runtime_augmented_trigger_sql()
-        if runtime_augmented
-        else _expected_trigger_sql()
+        _expected_runtime_augmented_trigger_sql() if runtime_augmented else _expected_trigger_sql()
     )
     result["today_decisions"] = {
         _normalize_sql(sql) for sql in today_decision_trigger_sql().values()
