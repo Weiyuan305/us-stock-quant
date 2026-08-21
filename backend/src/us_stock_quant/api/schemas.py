@@ -187,6 +187,163 @@ class StrictApiModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CompanyDecisionStrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class CompanyDecisionAuthorityResponse(CompanyDecisionStrictModel):
+    decision_id: str
+    schema_version: Literal[2]
+    snapshot_id: str
+    strategy_version_id: str
+    portfolio_id: str
+    portfolio_checksum: str
+    capital_evidence_checksum: str
+    mode: Literal["live"]
+    session: str
+    generated_at: str
+    checksum: str
+
+
+class CompanyIdentityResponse(CompanyDecisionStrictModel):
+    ticker: str
+    name: str
+    sector: str | None
+    current_holding: bool
+
+
+class CompanyDecisionEvidenceResponse(CompanyDecisionStrictModel):
+    snapshot_id: str
+    strategy_version_id: str
+    capital_evidence_checksum: str
+    news_state: Literal["available", "partial", "unavailable"]
+    ai_state: Literal["available", "partial", "unavailable"]
+
+
+class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
+    ticker: str
+    company_name: str
+    action: Literal["exit", "reduce", "review", "increase", "initiate", "hold"]
+    side: Literal["sell", "hold", "buy"]
+    reason_code: Literal["candidate_rank", "holding_review", "target_rebalance"]
+    reason: str
+    rank: int | None
+    score: float | None
+    coverage: float | None
+    current_holding: bool
+    sector: str | None
+    current_shares: float | None
+    target_shares: float | None
+    share_delta: float | None
+    current_price: float | None
+    current_value: float | None
+    target_value: float | None
+    dollar_delta: float | None
+    current_weight: float | None
+    target_weight: float | None
+    weight_delta: float | None
+    cost_basis: float | None
+    unrealized_return: float | None
+    risk_share: float | None
+    price_session: str
+    price_source: Literal["latest_adjusted_close"]
+    positive_drivers: list[str]
+    risk_driver: str | None
+    overlay_state: Literal["base", "holding_overlay", "syncing", "unavailable"]
+    evidence: CompanyDecisionEvidenceResponse
+
+
+class CompanyPortfolioSummaryResponse(CompanyDecisionStrictModel):
+    portfolio_id: str
+    position_count: int
+    cash_balance_usd: float | None
+    holdings_value: float | None
+    account_value: float | None
+    cash_weight: float | None
+    volatility: float | None
+    beta: float | None
+    maximum_drawdown: float | None
+    position_concentration: float | None
+    turnover: float | None
+
+
+class CompanyRebalanceResponse(CompanyDecisionStrictModel):
+    price_session: str
+    price_basis: Literal["latest_adjusted_close"]
+    fractional_shares: bool
+    weight_tolerance: float
+    target_position_count: int
+    target_position_weight: float
+    sector_position_limit: int
+    recommended_buy_value: float | None
+    recommended_sell_value: float | None
+    target_cash_value: float | None
+    projected_cash_after: float | None
+    balance_basis: Literal["holdings_only", "provided_cash"]
+
+
+class CompanyPortfolioImpactResponse(CompanyDecisionStrictModel):
+    portfolio_summary: CompanyPortfolioSummaryResponse
+    rebalance: CompanyRebalanceResponse
+    current_value: float | None
+    target_value: float | None
+    dollar_delta: float | None
+    current_weight: float | None
+    target_weight: float | None
+
+
+class CompanyPriceFactorsResponse(CompanyDecisionStrictModel):
+    session: str
+    source: Literal["latest_adjusted_close"]
+    price: float | None
+    rank: int | None
+    score: float | None
+    coverage: float | None
+    positive_drivers: list[str]
+    risk_driver: str | None
+
+
+class CompanyStrategyEvidenceResponse(CompanyDecisionStrictModel):
+    strategy_version_id: str | None
+    capital_evidence_checksum: str | None
+    state: Literal["bound", "unavailable"]
+
+
+class CompanyEvidenceStateResponse(CompanyDecisionStrictModel):
+    state: Literal["available", "partial", "unavailable"]
+
+
+class CompanyDecisionHistoryResponse(CompanyDecisionStrictModel):
+    decision_id: str
+    schema_version: Literal[1, 2]
+    session: str
+    generated_at: str
+    action: Literal["exit", "reduce", "review", "increase", "initiate", "hold"]
+    reason_code: Literal["candidate_rank", "holding_review", "target_rebalance", "cash_reserve"]
+    target_weight: float
+    target_shares: float | None
+    dollar_delta: float | None
+    portfolio_id: str | None
+
+
+class CompanyDecisionHealthResponse(CompanyDecisionStrictModel):
+    state: Literal["available", "partial", "decision_unavailable"]
+    limitations: list[str]
+
+
+class CompanyDecisionResponse(CompanyDecisionStrictModel):
+    authority: CompanyDecisionAuthorityResponse | None
+    company: CompanyIdentityResponse
+    official_decision: CompanyOfficialDecisionResponse | None
+    portfolio_impact: CompanyPortfolioImpactResponse | None
+    price_and_factors: CompanyPriceFactorsResponse
+    strategy_evidence: CompanyStrategyEvidenceResponse
+    news_evidence: CompanyEvidenceStateResponse
+    ai_research_evidence: CompanyEvidenceStateResponse
+    history: list[CompanyDecisionHistoryResponse]
+    data_health: CompanyDecisionHealthResponse
+
+
 class StrictResearchApiModel(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
