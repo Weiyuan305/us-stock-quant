@@ -67,8 +67,8 @@ class E2EHoldingDataProvider:
             .dropna()
             .dt.date
         )
-        sessions = sorted({session for session in sessions if start <= session <= end})[-253:]
-        if len(sessions) != 253:
+        sessions = sorted({session for session in sessions if start <= session <= end})
+        if len(sessions) < 253:
             raise ProviderError(
                 "Holding history is shorter than the E2E acceptance window",
                 category="history_insufficient",

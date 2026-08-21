@@ -1,5 +1,5 @@
 import { useCallback, useState } from "react";
-import type { TodayAction } from "../../api/contracts";
+import type { TodayAction, TodayDecision } from "../../api/contracts";
 import { useRemote } from "../../api/useRemote";
 import { useQuotes } from "../../api/useQuotes";
 import { AppLink } from "../../app/App";
@@ -40,6 +40,13 @@ function tradeCommand(action: TodayAction): string {
 
 function decisionHref(decisionId: string, ticker: string): string {
   return `/stocks/${encodeURIComponent(ticker)}?decision=${encodeURIComponent(decisionId)}`;
+}
+
+function capitalMaturity(state: NonNullable<TodayDecision["capital_evidence"]>["state"]): string {
+  if (state === "capital_reference_ready") return "资本验证完成";
+  if (state === "shadow_observing") return "影子观察中";
+  if (state === "historically_qualified") return "历史验证通过，等待后续观察";
+  return state === "blocked" ? "资本验证未通过" : "资本验证暂不可用";
 }
 
 function ActionCard({ action, decisionId }: { action: TodayAction; decisionId: string }) {
@@ -104,8 +111,8 @@ export function TodayPage() {
       {capitalEvidence ? (
         <section className={`today-capital-boundary ${capitalReady ? "is-ready" : "is-blocked"}`} aria-label="资本参考边界">
           <div>
-            <strong>{capitalReady ? "资本参考证据已通过" : "资本参考证据尚未通过"}</strong>
-            <p>{capitalReady ? "股数、金额与目标权重来自已持久化的正式策略、真实持仓、现金和硬风控。" : "系统保留复核结论，不会在资本证据不足时伪造买卖股数或金额。"}</p>
+            <strong>{capitalMaturity(capitalEvidence.state)}</strong>
+            <p>{capitalReady ? "股数、金额与目标权重来自已持久化的正式策略、真实持仓、现金和硬风控。" : "唯一手动研究建议仍由正式策略、真实持仓、现金和硬风控计算；资本成熟度单独展示，不会生成第二套结论。"}</p>
           </div>
           <AppLink className="text-link" to="/research">查看固定 Judge 与资本证据 →</AppLink>
         </section>
@@ -114,10 +121,10 @@ export function TodayPage() {
       {decisionId && portfolio && rebalance ? (
         <>
           <section className="today-company-summary" aria-label="调仓计算摘要">
-            <div><span>今日调整</span><strong>{actions.filter((item) => item.side !== "hold").length} 笔 · {actions.filter((item) => item.side === "hold").length} 项复核</strong><small>不会自动提交订单</small></div>
-            <div><span>{capitalReady ? "建议卖出" : "卖出计划"}</span><strong className={capitalReady ? "negative-value" : undefined}>{capitalReady ? currency.format(rebalance.recommended_sell_value) : "资本证据通过后计算"}</strong></div>
-            <div><span>{capitalReady ? "建议买入" : "买入计划"}</span><strong className={capitalReady ? "positive-value" : undefined}>{capitalReady ? currency.format(rebalance.recommended_buy_value) : "资本证据通过后计算"}</strong></div>
-            <div><span>执行后现金</span><strong>{capitalReady ? currency.format(rebalance.projected_cash_after) : "资本证据通过后计算"}</strong></div>
+            <div><span>今日调整</span><strong>{actions.filter((item) => item.side !== "hold").length} 笔 · {actions.filter((item) => item.side === "hold").length} 项复核</strong><small>手动研究建议 · 不会自动提交订单</small></div>
+            <div><span>建议卖出</span><strong className="negative-value">{currency.format(rebalance.recommended_sell_value)}</strong></div>
+            <div><span>建议买入</span><strong className="positive-value">{currency.format(rebalance.recommended_buy_value)}</strong></div>
+            <div><span>执行后现金</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
             <div><span>账户总资产</span><strong>{currency.format(rebalance.account_value)}</strong></div>
           </section>
 

@@ -75,6 +75,25 @@ def test_ineligible_overlay_review_has_null_target_fields() -> None:
         assert result[key] is None
 
 
+def test_eligible_overlay_outside_target_gets_an_explicit_exit() -> None:
+    result = HoldingDecisionBuilder().build(
+        _holding(eligible=True),
+        target=None,
+        account_value=10_000,
+        volatility=0.2,
+        risk_contribution=0.03,
+    )
+
+    assert result["action"] == "exit"
+    assert result["side"] == "sell"
+    assert result["target_weight"] == 0
+    assert result["target_value"] == 0
+    assert result["target_shares"] == 0
+    assert result["share_delta"] == -10
+    assert result["dollar_delta"] == -200
+    assert result["weight_delta"] == pytest.approx(-0.02)
+
+
 def test_news_evidence_never_changes_overlay_target_weight() -> None:
     builder = HoldingDecisionBuilder()
     target = {"ticker": "INTC", "sector": "Technology", "rank": 18, "score": 70, "weight": 0.05}

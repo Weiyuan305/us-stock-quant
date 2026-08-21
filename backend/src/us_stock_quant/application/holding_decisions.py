@@ -81,6 +81,7 @@ class HoldingDecisionBuilder:
         )
         common: dict[str, object] = {
             "ticker": ticker,
+            "company_name": position.get("company_name", ticker),
             "rank": factor.get("shadow_rank"),
             "score": factor.get("shadow_score"),
             "current_holding": True,
@@ -110,7 +111,7 @@ class HoldingDecisionBuilder:
             "news_evidence": self._news_evidence(news),
             "news_evidence_state": "unavailable" if news is None else "available",
         }
-        if target is None:
+        if target is None and factor.get("eligible") is not True:
             return {
                 **common,
                 "action": "review",
@@ -122,6 +123,20 @@ class HoldingDecisionBuilder:
                 "dollar_delta": None,
                 "target_weight": None,
                 "weight_delta": None,
+            }
+
+        if target is None:
+            return {
+                **common,
+                "action": "exit",
+                "side": "sell",
+                "reason": "持仓证据完整但未进入受约束目标组合，模型目标权重为 0%。",
+                "target_shares": 0.0,
+                "share_delta": -shares,
+                "target_value": 0.0,
+                "dollar_delta": -current_value,
+                "target_weight": 0.0,
+                "weight_delta": -current_weight,
             }
 
         target_weight = float(target["weight"])

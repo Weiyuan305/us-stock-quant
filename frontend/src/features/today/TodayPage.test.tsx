@@ -161,28 +161,29 @@ it("puts every action and review company before market context and links the exa
 it("uses persisted capital evidence and exact portfolio amounts", async () => {
   render(<ApiProvider client={makeClient()}><TodayPage /></ApiProvider>);
 
-  expect(await screen.findByRole("region", { name: "资本参考边界" })).toHaveTextContent("资本参考证据已通过");
+  expect(await screen.findByRole("region", { name: "资本参考边界" })).toHaveTextContent("资本验证完成");
   expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("建议买入$600.00");
   expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("建议卖出$400.00");
   expect(screen.getByText("买入 3 股 · 约 $600.00")).toBeInTheDocument();
 });
 
-it("does not present draft rebalance amounts as recommendations before capital evidence passes", async () => {
+it("keeps one manual recommendation while capital evidence is still maturing", async () => {
   const payload = {
     ...decision,
     capital_evidence: {
-      state: "capital_reference_unavailable",
+      state: "shadow_observing",
       checksum: "c".repeat(64),
-      limitations: ["qlib evidence unavailable"],
+      limitations: ["capital_reference_not_ready"],
     },
-    actions: [action("INTC", "review")],
-    rebalance: { ...decision.rebalance!, recommended_buy_value: 949.63 },
+    rebalance: { ...decision.rebalance!, recommended_buy_value: 949.63, projected_cash_after: 50.37 },
   } as unknown as TodayDecision;
   render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
 
+  expect(await screen.findByRole("region", { name: "资本参考边界" })).toHaveTextContent("影子观察中");
   const summary = await screen.findByRole("region", { name: "调仓计算摘要" });
-  expect(summary).not.toHaveTextContent("$949.63");
-  expect(summary).toHaveTextContent("资本证据通过后计算");
+  expect(summary).toHaveTextContent("建议买入$949.63");
+  expect(summary).toHaveTextContent("执行后现金$50.37");
+  expect(summary).toHaveTextContent("手动研究建议");
 });
 
 it("keeps stable holdings collapsed until the user asks to inspect them", async () => {

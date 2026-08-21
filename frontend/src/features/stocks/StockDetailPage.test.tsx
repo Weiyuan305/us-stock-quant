@@ -202,6 +202,53 @@ it("keeps a portfolio-only company decision usable outside the screening univers
   expect(screen.queryByRole("heading", { name: "暂时无法完成" })).not.toBeInTheDocument();
 });
 
+it("does not relabel an eligible portfolio-only action as pending review", async () => {
+  const holdingDecision: CompanyDecision = {
+    ...companyDecision,
+    company: { ticker: "INTC", name: "Intel", sector: "Technology", current_holding: true },
+    official_decision: {
+      ...companyDecision.official_decision!,
+      ticker: "INTC",
+      company_name: "Intel",
+      action: "reduce",
+      side: "sell",
+      reason_code: "target_rebalance",
+      current_shares: 10,
+      target_shares: 2,
+      share_delta: -8,
+      current_value: 400,
+      target_value: 80,
+      dollar_delta: -320,
+      current_weight: 0.25,
+      target_weight: 0.05,
+      weight_delta: -0.2,
+      risk_driver: null,
+    },
+    price_and_factors: {
+      ...companyDecision.price_and_factors,
+      price: 40,
+      rank: 29,
+      score: 52.88,
+      coverage: 1,
+      risk_driver: null,
+    },
+  };
+  const client = {
+    ...makeClient(holdingDecision),
+    stock: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockBars: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+    stockFactors: async () => { throw new ApiError(404, "not_found", "outside screening universe"); },
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><StockDetailPage ticker="INTC" decisionId="decision-live-1" /></ApiProvider>);
+
+  expect(await screen.findByText("唯一正式动作 · 降低仓位")).toBeInTheDocument();
+  expect(screen.getByText("持仓扩展通过")).toBeInTheDocument();
+  expect(screen.getByText("当前无额外风险项，不改变上方正式动作。")).toBeInTheDocument();
+  expect(screen.queryByText("持仓专项复核")).not.toBeInTheDocument();
+  expect(screen.queryByText("保持专项复核，不补写风险结论。")).not.toBeInTheDocument();
+});
+
 it("does not disguise a supplemental server failure as an outside-universe boundary", async () => {
   const client = {
     ...makeClient(),

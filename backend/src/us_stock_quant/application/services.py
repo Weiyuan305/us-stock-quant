@@ -815,6 +815,7 @@ class PortfolioService:
             "positions": [
                 {
                     "ticker": position.ticker,
+                    "company_name": inputs.names[position.ticker],
                     "shares": position.shares,
                     "cost_basis": position.cost_basis,
                     "reference_price": float(histories[position.ticker].iloc[-1]["adjusted_close"]),
@@ -1339,20 +1340,6 @@ class TodayDecisionService:
             action_type = str(item["action"])
             if action_type not in {"review", "hold", "initiate", "increase", "reduce", "exit"}:
                 action_type = "review"
-            if not bool(capital_evidence["ready"]) and action_type not in {"review", "hold"}:
-                action_type = "review"
-                item.update(
-                    {
-                        "side": "hold",
-                        "reason": ("资本参考证据尚未通过，保留当前状态并等待完整验证后重新计算。"),
-                        "target_shares": None,
-                        "share_delta": None,
-                        "target_value": None,
-                        "dollar_delta": None,
-                        "target_weight": None,
-                        "weight_delta": None,
-                    }
-                )
             row = rows.get(str(item["ticker"]), {})
             reason_code = (
                 "holding_review"
@@ -1365,7 +1352,10 @@ class TodayDecisionService:
                 {
                     "ticker": str(item["ticker"]),
                     "company_name": str(
-                        row.get("company_name") or row.get("name") or item["ticker"]
+                        row.get("company_name")
+                        or row.get("name")
+                        or item.get("company_name")
+                        or item["ticker"]
                     ),
                     "action": action_type,
                     "side": str(item["side"]),

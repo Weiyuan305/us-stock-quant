@@ -621,7 +621,7 @@ def test_changed_cash_creates_a_new_decision_on_the_same_snapshot(tmp_path: Path
     assert today.historical(first["decision_id"])["decision_id"] == first["decision_id"]
 
 
-def test_capital_not_ready_downgrades_trade_actions_to_non_executable_review(
+def test_shadow_observation_preserves_the_single_manual_research_recommendation(
     tmp_path: Path,
 ) -> None:
     today, _, _ = _personalized_today(tmp_path, capital_ready=False)
@@ -629,19 +629,13 @@ def test_capital_not_ready_downgrades_trade_actions_to_non_executable_review(
     result = today.get(DataMode.LIVE)
 
     assert result["capital_evidence"]["state"] == "shadow_observing"
-    assert result["actions"]
-    for action in result["actions"]:
-        assert action["action"] == "review"
-        assert action["side"] == "hold"
-        for field in (
-            "target_shares",
-            "share_delta",
-            "target_value",
-            "dollar_delta",
-            "target_weight",
-            "weight_delta",
-        ):
-            assert action[field] is None
+    assert {action["ticker"]: action["action"] for action in result["actions"]} == {
+        "AMZN": "exit",
+        "AAPL": "reduce",
+        "JNJ": "initiate",
+    }
+    assert all(action["side"] in {"buy", "sell"} for action in result["actions"])
+    assert all(action["target_shares"] is not None for action in result["actions"])
 
 
 def test_today_decision_holds_the_live_refresh_lock_for_the_complete_read() -> None:

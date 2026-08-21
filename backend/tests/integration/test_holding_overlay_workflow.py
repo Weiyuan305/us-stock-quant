@@ -74,9 +74,12 @@ def test_intc_overlay_preserves_screening_and_reaches_news_today_and_public_priv
         analysis = container.portfolios.analysis(portfolio_id, mode=DataMode.LIVE)
         assert analysis is not None
         intc = _position(analysis, "INTC")
+        assert intc["company_name"] == "Intel Corporation"
         assert intc["analysis_origin"] == "holding_overlay"
         assert intc["sync_state"] == "ready"
         assert intc["data_coverage"]["sessions"] >= 253  # type: ignore[index]
+        assert intc["factor_evidence"]["eligible"] is True  # type: ignore[index]
+        assert intc["factor_evidence"]["reason_codes"] == []  # type: ignore[index]
         assert "demo" not in str(intc).lower()
         json.dumps(analysis, allow_nan=False)
 
@@ -93,12 +96,13 @@ def test_intc_overlay_preserves_screening_and_reaches_news_today_and_public_priv
 
         today = container.today.get(DataMode.LIVE)
         decision = _action(today, "INTC")
+        assert decision["company_name"] == "Intel Corporation"
         assert decision["overlay_state"] == "holding_overlay"
-        assert decision["action"] != "exit"
-        if decision["action"] == "review":
-            assert decision["target_weight"] is None
-            assert decision["target_value"] is None
-            assert decision["target_shares"] is None
+        assert decision["action"] == "reduce"
+        assert decision["side"] == "sell"
+        assert decision["target_weight"] == 0.05
+        assert 0 < decision["target_shares"] < 10
+        assert decision["share_delta"] < 0
 
         container.news.export_state(archive, public=True)
         with gzip.open(archive, "rt", encoding="utf-8") as stream:
