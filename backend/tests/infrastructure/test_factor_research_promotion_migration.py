@@ -1207,6 +1207,38 @@ def test_historical_0011_uses_frozen_schema_when_current_orm_has_future_column(
     assert "infrastructure.orm import Base" not in migration_source
 
 
+def test_0011_accepts_an_exact_canonical_schema_precreated_before_revision_marker(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "canonical-before-0011.sqlite3"
+    command.upgrade(_config(path), PREVIOUS_REVISION)
+    engine = _engine(path)
+    with engine.begin() as connection:
+        schema_v0011.bootstrap_factor_research_schema_v0011(
+            connection,
+            allow_unseeded=True,
+        )
+        assert schema_v0011.factor_research_schema_state(connection) == "canonical"
+    engine.dispose()
+
+    command.upgrade(_config(path), "head")
+
+    engine = _engine(path)
+    with engine.connect() as connection:
+        assert (
+            connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one()
+            == HEAD_REVISION
+        )
+        assert (
+            connection.exec_driver_sql(
+                "SELECT strategy_version_id FROM active_strategy WHERE mode='live'"
+            ).scalar_one()
+            == "strategy-price-baseline-v2"
+        )
+        assert connection.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    engine.dispose()
+
+
 def test_historical_0013_schema_has_no_live_orm_metadata_dependency() -> None:
     schema_source = (
         BACKEND_ROOT / "src/us_stock_quant/infrastructure/factor_research_runtime_schema_v0013.py"

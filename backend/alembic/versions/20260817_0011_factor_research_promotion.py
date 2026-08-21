@@ -119,6 +119,11 @@ def upgrade() -> None:
     if bind.dialect.name != "sqlite":
         raise RuntimeError("factor research persistence requires SQLite")
     schema_state = factor_research_schema_state(bind)
+    # The initial revision historically creates the current ORM metadata.  A
+    # fresh database can therefore already contain the exact seeded 0011
+    # schema before Alembic advances its revision marker.
+    if schema_state == "canonical":
+        return
     if schema_state == "unseeded":
         bootstrap_factor_research_schema_v0011(
             bind,

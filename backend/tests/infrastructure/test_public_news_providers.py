@@ -375,6 +375,27 @@ def test_yahoo_maps_current_and_legacy_schemas_and_rotates_exact_groups() -> Non
 
 
 @pytest.mark.parametrize(
+    "published_at",
+    ["2026-07-31T23:59:59Z", "2026-08-08T04:05:07Z"],
+)
+def test_yahoo_discards_news_outside_the_requested_time_window(published_at: str) -> None:
+    stale = _json_fixture("yahoo_news.json")
+    assert isinstance(stale, list)
+    assert isinstance(stale[0], dict)
+    assert isinstance(stale[0]["content"], dict)
+    stale[0]["content"]["pubDate"] = published_at
+    factory = _YahooFactory({"AAPL": stale})
+
+    page = YahooNewsProvider(ticker_factory=factory, clock=lambda: NOW).fetch(
+        _request(universe=(NewsUniverseIdentity("AAPL", "Apple"),))
+    )
+
+    assert page.items == ()
+    assert page.rejected == ()
+    assert page.request_count == 1
+
+
+@pytest.mark.parametrize(
     "cursor",
     ["group:-1", "group:1x", "batch:1", "group:", "group:00", "group:01", "group:" + "9" * 5000],
 )
