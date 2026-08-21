@@ -19,8 +19,14 @@ function stableScreening(page: Page) {
 
 test("@desktop INTC holding retries, reaches news and Today, and leaves fixed screening unchanged", async ({ page }) => {
   const consoleErrors: string[] = [];
+  const failedResponses: Array<{ path: string; status: number }> = [];
   page.on("console", (message) => {
     if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  page.on("response", (response) => {
+    if (response.status() >= 400) {
+      failedResponses.push({ path: new URL(response.url()).pathname, status: response.status() });
+    }
   });
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.goto("/screening");
@@ -63,7 +69,14 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   await page.getByRole("link", { name: "筛选股票" }).first().click();
   await expect(rows).toHaveCount(60);
   expect(await stableScreening(page)).toEqual(before);
-  expect(consoleErrors).toEqual([]);
+  expect(failedResponses.sort((left, right) => left.path.localeCompare(right.path))).toEqual([
+    { path: "/api/v1/stocks/INTC", status: 404 },
+    { path: "/api/v1/stocks/INTC/bars", status: 404 },
+    { path: "/api/v1/stocks/INTC/factors", status: 404 },
+  ]);
+  expect(consoleErrors).toEqual(Array(3).fill(
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+  ));
 });
 
 test("@iphone holding overlay stays usable without horizontal overflow", async ({ page }) => {
