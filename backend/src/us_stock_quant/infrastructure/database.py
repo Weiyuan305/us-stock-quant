@@ -27,6 +27,11 @@ from us_stock_quant.infrastructure.strategy_backtest_schema_v0014 import (
     assert_strategy_backtest_schema_v0014,
     strategy_backtest_trigger_sql,
 )
+from us_stock_quant.infrastructure.today_decision_schema_v0016 import (
+    assert_today_decision_orm_parity_v0016,
+    assert_today_decision_schema_v0016,
+    upgrade_today_decision_schema_v0016,
+)
 
 _EMPTY_LEGACY_RUNTIME_TABLES = frozenset(RUNTIME_AUTHORITY_TABLES) - {
     "autoquant_workspace_publications"
@@ -747,6 +752,7 @@ class Database:
 
     def initialize(self) -> None:
         assert_current_factor_research_orm_parity(Base.metadata)
+        assert_today_decision_orm_parity_v0016(Base.metadata)
         with self.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             existing_tables = set(inspect(connection).get_table_names())
             assert_strategy_backtest_schema_v0014(connection, require_triggers=False)
@@ -756,6 +762,7 @@ class Database:
                     connection,
                     allow_unseeded=False,
                 )
+            upgrade_today_decision_schema_v0016(connection)
             runtime_tables = set(RUNTIME_AUTHORITY_TABLES).intersection(existing_tables)
             if runtime_tables:
                 if runtime_tables == set(RUNTIME_AUTHORITY_TABLES):
@@ -787,6 +794,7 @@ class Database:
                 connection,
                 allow_unseeded=factor_schema_state == "absent",
             )
+            upgrade_today_decision_schema_v0016(connection)
         install_immutable_triggers(self.engine, include_strategy_backtests=True)
         install_active_run_insert_triggers(self.engine)
         install_market_alert_triggers(self.engine)
@@ -795,3 +803,4 @@ class Database:
             assert_current_factor_research_runtime_schema_v0013(connection)
             assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
             assert_capital_readiness_schema_v0015(connection, require_triggers=True)
+            assert_today_decision_schema_v0016(connection, require_triggers=True)
