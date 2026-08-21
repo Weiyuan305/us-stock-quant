@@ -570,9 +570,10 @@ def test_concurrent_initialize_serializes_legacy_schema_decision(
     database.engine.dispose()
 
     real_audit = database_module._news_universe_schema_state
+    real_migrate = database_module.migrate_legacy_news_universe_state
     start = threading.Barrier(3)
+    migration_entry = threading.Barrier(2)
     audit_lock = threading.Lock()
-    both_begin_attempted = threading.Event()
     begin_attempt_count = 0
     legacy_audit_count = 0
     errors: list[BaseException] = []
@@ -590,20 +591,21 @@ def test_concurrent_initialize_serializes_legacy_schema_decision(
             return
         with audit_lock:
             begin_attempt_count += 1
-            if begin_attempt_count == 2:
-                both_begin_attempted.set()
 
-    def synchronized_audit(connection):  # type: ignore[no-untyped-def]
+    def counting_audit(connection):  # type: ignore[no-untyped-def]
         nonlocal legacy_audit_count
         state = real_audit(connection)
         if state == "legacy":
             with audit_lock:
                 legacy_audit_count += 1
-            if not both_begin_attempted.wait(timeout=5):
-                raise TimeoutError("both initializers did not attempt the serialized write lock")
         return state
 
-    monkeypatch.setattr(database_module, "_news_universe_schema_state", synchronized_audit)
+    def synchronized_migrate(connection):  # type: ignore[no-untyped-def]
+        migration_entry.wait(timeout=10)
+        return real_migrate(connection)
+
+    monkeypatch.setattr(database_module, "_news_universe_schema_state", counting_audit)
+    monkeypatch.setattr(database_module, "migrate_legacy_news_universe_state", synchronized_migrate)
 
     def initialize() -> None:
         worker_database = Database.from_path(path)
