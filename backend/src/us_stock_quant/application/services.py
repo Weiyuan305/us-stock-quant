@@ -72,6 +72,10 @@ from .holding_decisions import HoldingDecisionBuilder
 
 
 def jsonable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        value = {str(key): jsonable(item) for key, item in value.items()}
+    elif isinstance(value, (list, tuple)):
+        value = [jsonable(item) for item in value]
     return json.loads(canonical_json(value))
 
 
@@ -860,6 +864,13 @@ class PortfolioService:
 
 class TodayDecisionService:
     WEIGHT_TOLERANCE = 0.005
+    ACTION_PRIORITY = {
+        "exit": 0,
+        "reduce": 1,
+        "review": 2,
+        "increase": 3,
+        "initiate": 4,
+    }
 
     def __init__(
         self,
@@ -871,6 +882,7 @@ class TodayDecisionService:
         news_repository=None,  # type: ignore[no-untyped-def]
         database: Database | None = None,
         active_strategies: ActiveStrategyResolver | None = None,
+        capital_reference=None,  # type: ignore[no-untyped-def]
     ) -> None:
         self.data = data
         self.market = market
@@ -879,6 +891,112 @@ class TodayDecisionService:
         self.holding_decisions = HoldingDecisionBuilder(news_repository)
         self.database = database
         self.active_strategies = active_strategies
+        self.capital_reference = capital_reference
+
+    def bind_capital_reference(self, capital_reference) -> None:  # type: ignore[no-untyped-def]
+        if self.capital_reference is not None and self.capital_reference is not capital_reference:
+            raise ValueError("capital reference service is already bound")
+        self.capital_reference = capital_reference
+
+    @staticmethod
+    def _portfolio_checksum(portfolio: Mapping[str, object]) -> str:
+        positions = portfolio.get("positions")
+        if not isinstance(positions, list):
+            raise ValueError("portfolio positions are unavailable")
+        normalized_positions: list[dict[str, object]] = []
+        for position in positions:
+            if not isinstance(position, Mapping):
+                raise ValueError("portfolio position is invalid")
+            ticker = str(position.get("ticker", "")).strip().upper().replace(".", "-")
+            shares = position.get("shares")
+            cost_basis = position.get("cost_basis")
+            if (
+                not ticker
+                or isinstance(shares, bool)
+                or type(shares) not in {int, float}
+                or not np.isfinite(float(shares))
+                or float(shares) <= 0
+            ):
+                raise ValueError("portfolio position is invalid")
+            if cost_basis is not None and (
+                isinstance(cost_basis, bool)
+                or type(cost_basis) not in {int, float}
+                or not np.isfinite(float(cost_basis))
+                or float(cost_basis) <= 0
+            ):
+                raise ValueError("portfolio cost basis is invalid")
+            normalized_positions.append(
+                {
+                    "ticker": ticker,
+                    "shares": float(shares),
+                    "cost_basis": None if cost_basis is None else float(cost_basis),
+                }
+            )
+        normalized_positions.sort(key=lambda item: str(item["ticker"]))
+        if len({item["ticker"] for item in normalized_positions}) != len(normalized_positions):
+            raise ValueError("portfolio position tickers must be unique")
+        cash = portfolio.get("cash_balance_usd")
+        if cash is not None and (
+            isinstance(cash, bool)
+            or type(cash) not in {int, float}
+            or not np.isfinite(float(cash))
+            or float(cash) < 0
+        ):
+            raise ValueError("portfolio cash balance is invalid")
+        return canonical_checksum(
+            {
+                "authority": "portfolio-decision-input-v1",
+                "id": str(portfolio["id"]),
+                "mode": str(portfolio["mode"]),
+                "cash_balance_usd": None if cash is None else float(cash),
+                "positions": normalized_positions,
+            }
+        )
+
+    def _capital_evidence(self, strategy_version_id: str) -> dict[str, object]:
+        assessment = (
+            None
+            if self.capital_reference is None
+            else self.capital_reference.latest(strategy_version_id)
+        )
+        if assessment is None:
+            checksum = canonical_checksum(
+                {
+                    "authority": "missing-capital-reference-v1",
+                    "strategy_version_id": strategy_version_id,
+                }
+            )
+            return {
+                "state": "unavailable",
+                "ready": False,
+                "checksum": checksum,
+                "limitations": ["capital_evidence_missing"],
+            }
+        state = assessment.get("state")
+        checksum = assessment.get("checksum")
+        ready = assessment.get("ready")
+        if (
+            state
+            not in {
+                "blocked",
+                "historically_qualified",
+                "shadow_observing",
+                "capital_reference_ready",
+            }
+            or type(ready) is not bool
+            or type(checksum) is not str
+            or len(checksum) != 64
+            or any(character not in "0123456789abcdef" for character in checksum)
+        ):
+            raise ValueError("capital reference evidence is invalid")
+        if ready is not (state == "capital_reference_ready"):
+            raise ValueError("capital reference state is inconsistent")
+        return {
+            "state": state,
+            "ready": ready,
+            "checksum": checksum,
+            "limitations": [] if ready else ["capital_reference_not_ready"],
+        }
 
     @staticmethod
     def _is_consistent(
@@ -1153,8 +1271,17 @@ class TodayDecisionService:
 
     @staticmethod
     def _portfolio_summary(analysis: dict[str, Any]) -> dict[str, Any]:
+        holdings_value, _, account_value = TodayDecisionService._allocation_basis(analysis)
         return {
+            "portfolio_id": str(analysis["portfolio_id"]),
             "position_count": len(analysis["positions"]),
+            "cash_balance_usd": (
+                None
+                if analysis.get("cash_balance_usd") is None
+                else float(analysis["cash_balance_usd"])
+            ),
+            "holdings_value": holdings_value,
+            "account_value": account_value,
             "volatility": analysis["volatility"],
             "beta": analysis["beta"],
             "maximum_drawdown": analysis["maximum_drawdown"],
@@ -1162,6 +1289,186 @@ class TodayDecisionService:
             "turnover": analysis["turnover"],
             "cash_weight": analysis["cash_weight"],
         }
+
+    @staticmethod
+    def _record_rebalance(rebalance: Mapping[str, object]) -> dict[str, object]:
+        return {
+            key: rebalance[key]
+            for key in (
+                "price_session",
+                "price_basis",
+                "fractional_shares",
+                "weight_tolerance",
+                "target_position_count",
+                "target_position_weight",
+                "sector_position_limit",
+                "recommended_buy_value",
+                "recommended_sell_value",
+                "target_cash_value",
+                "projected_cash_after",
+                "balance_basis",
+            )
+        }
+
+    @classmethod
+    def _v2_actions(
+        cls,
+        snapshot: SnapshotRef,
+        strategy_version_id: str,
+        screening: Mapping[str, object],
+        actions: list[dict[str, Any]],
+        capital_evidence: Mapping[str, object],
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        screening_rows = screening.get("rows")
+        rows = (
+            {str(row["ticker"]): row for row in screening_rows if isinstance(row, Mapping)}
+            if isinstance(screening_rows, list)
+            else {}
+        )
+        normalized: list[dict[str, object]] = []
+        for original in actions:
+            if original["ticker"] == "CASH":
+                continue
+            item = dict(original)
+            action_type = str(item["action"])
+            if action_type not in {"review", "hold", "initiate", "increase", "reduce", "exit"}:
+                action_type = "review"
+            if not bool(capital_evidence["ready"]) and action_type not in {"review", "hold"}:
+                action_type = "review"
+                item.update(
+                    {
+                        "side": "hold",
+                        "reason": ("资本参考证据尚未通过，保留当前状态并等待完整验证后重新计算。"),
+                        "target_shares": None,
+                        "share_delta": None,
+                        "target_value": None,
+                        "dollar_delta": None,
+                        "target_weight": None,
+                        "weight_delta": None,
+                    }
+                )
+            row = rows.get(str(item["ticker"]), {})
+            reason_code = (
+                "holding_review"
+                if action_type == "review"
+                else "candidate_rank"
+                if action_type == "initiate" and not bool(item.get("current_holding"))
+                else "target_rebalance"
+            )
+            normalized.append(
+                {
+                    "ticker": str(item["ticker"]),
+                    "company_name": str(
+                        row.get("company_name") or row.get("name") or item["ticker"]
+                    ),
+                    "action": action_type,
+                    "side": str(item["side"]),
+                    "reason_code": reason_code,
+                    "reason": str(item["reason"]),
+                    "rank": item.get("rank"),
+                    "score": item.get("score"),
+                    "coverage": item.get("factor_coverage", row.get("factor_coverage")),
+                    "current_holding": bool(item.get("current_holding", False)),
+                    "sector": item.get("sector"),
+                    "current_shares": item.get("current_shares"),
+                    "target_shares": item.get("target_shares"),
+                    "share_delta": item.get("share_delta"),
+                    "current_price": item.get("current_price"),
+                    "current_value": item.get("current_value"),
+                    "target_value": item.get("target_value"),
+                    "dollar_delta": item.get("dollar_delta"),
+                    "current_weight": item.get("current_weight"),
+                    "target_weight": item.get("target_weight"),
+                    "weight_delta": item.get("weight_delta"),
+                    "cost_basis": item.get("cost_basis"),
+                    "unrealized_return": item.get("unrealized_return"),
+                    "risk_share": item.get("risk_share"),
+                    "price_session": snapshot.latest_session.isoformat(),
+                    "price_source": "latest_adjusted_close",
+                    "positive_drivers": list(item.get("positive_drivers", [])),
+                    "risk_driver": item.get("risk_driver"),
+                    "overlay_state": (
+                        "holding_overlay"
+                        if item.get("analysis_origin") == "holding_overlay"
+                        else "base"
+                    ),
+                    "evidence": {
+                        "snapshot_id": snapshot.id,
+                        "strategy_version_id": strategy_version_id,
+                        "capital_evidence_checksum": str(capital_evidence["checksum"]),
+                        "news_state": str(item.get("news_evidence_state", "unavailable")),
+                        "ai_state": "unavailable",
+                    },
+                }
+            )
+
+        def key(action: Mapping[str, object]) -> tuple[object, ...]:
+            dollar_delta = action["dollar_delta"]
+            risk_share = action["risk_share"]
+            return (
+                cls.ACTION_PRIORITY.get(str(action["action"]), 99),
+                -abs(float(dollar_delta)) if dollar_delta is not None else 0.0,
+                -abs(float(risk_share)) if risk_share is not None else 0.0,
+                str(action["ticker"]),
+            )
+
+        official = sorted((item for item in normalized if item["action"] != "hold"), key=key)
+        holds = sorted(
+            (item for item in normalized if item["action"] == "hold"),
+            key=lambda item: (
+                item["rank"] is None,
+                int(item["rank"]) if item["rank"] is not None else 10_001,
+                str(item["ticker"]),
+            ),
+        )
+        return official, holds
+
+    @staticmethod
+    def build_personalized_decision_record(
+        snapshot: SnapshotRef,
+        strategy_version_id: str,
+        portfolio_id: str,
+        portfolio_checksum: str,
+        capital_evidence_checksum: str,
+        portfolio_summary: Mapping[str, object],
+        rebalance: Mapping[str, object],
+        actions: list[dict[str, object]],
+        holds: list[dict[str, object]],
+        *,
+        created_at: datetime | None = None,
+    ) -> TodayDecisionRecord:
+        decision_json = {
+            "schema_version": 2,
+            "portfolio_summary": dict(portfolio_summary),
+            "rebalance": dict(rebalance),
+            "actions": [*actions, *holds],
+            "manual_execution": True,
+        }
+        payload = {
+            "schema_version": 2,
+            "snapshot_id": snapshot.id,
+            "strategy_version_id": strategy_version_id,
+            "portfolio_id": portfolio_id,
+            "portfolio_checksum": portfolio_checksum,
+            "capital_evidence_checksum": capital_evidence_checksum,
+            "session": snapshot.latest_session,
+            "decision_json": decision_json,
+        }
+        checksum = canonical_checksum(payload)
+        return TodayDecisionRecord(
+            id=f"today-v2-{checksum[:24]}",
+            snapshot_id=snapshot.id,
+            strategy_version_id=strategy_version_id,
+            mode=DataMode.LIVE,
+            session=snapshot.latest_session,
+            decision_json=decision_json,
+            checksum=checksum,
+            created_at=created_at or datetime.now(UTC),
+            schema_version=2,
+            portfolio_id=portfolio_id,
+            portfolio_checksum=portfolio_checksum,
+            capital_evidence_checksum=capital_evidence_checksum,
+        )
 
     def _get_consistent(self, mode: DataMode) -> dict[str, Any]:
         for _attempt in range(2):
@@ -1209,41 +1516,157 @@ class TodayDecisionService:
                 or resolved_after != resolved
             ):
                 continue
-            actions = (
+            calculated_actions = (
                 self._actions(screening, analysis, self.holding_decisions)
                 if analysis is not None
                 else []
             )
+            portfolio_checksum = (
+                self._portfolio_checksum(portfolio) if portfolio is not None else None
+            )
+            capital_evidence = (
+                self._capital_evidence(resolved.version_id) if resolved is not None else None
+            )
+            portfolio_summary = self._portfolio_summary(analysis) if analysis is not None else None
+            rebalance = (
+                self._rebalance(analysis, calculated_actions) if analysis is not None else None
+            )
+            actions = [
+                action for action in calculated_actions if action["action"] not in {"cash", "hold"}
+            ]
+            holds = [action for action in calculated_actions if action["action"] == "hold"]
+            decision_id: str | None = None
+            generated_at = datetime.now(UTC).isoformat()
+            if (
+                resolved is not None
+                and self.database is not None
+                and portfolio is not None
+                and analysis is not None
+                and portfolio_checksum is not None
+                and capital_evidence is not None
+                and portfolio_summary is not None
+                and rebalance is not None
+            ):
+                actions, holds = self._v2_actions(
+                    before,
+                    resolved.version_id,
+                    screening,
+                    calculated_actions,
+                    capital_evidence,
+                )
+                current_portfolio = self.portfolios.default(mode)
+                current_capital = self._capital_evidence(resolved.version_id)
+                if (
+                    current_portfolio is None
+                    or str(current_portfolio.get("id")) != str(portfolio["id"])
+                    or self._portfolio_checksum(current_portfolio) != portfolio_checksum
+                    or current_capital["checksum"] != capital_evidence["checksum"]
+                ):
+                    continue
+                record = self.build_personalized_decision_record(
+                    before,
+                    resolved.version_id,
+                    str(portfolio["id"]),
+                    portfolio_checksum,
+                    str(capital_evidence["checksum"]),
+                    portfolio_summary,
+                    self._record_rebalance(rebalance),
+                    actions,
+                    holds,
+                )
+                persisted = self._persist_personalized_decision(record)
+                decision_id = persisted.id
+                generated_at = persisted.created_at.isoformat()
+                stored = jsonable(dict(persisted.decision_json))
+                stored_actions = list(stored["actions"])
+                actions = [item for item in stored_actions if item["action"] != "hold"]
+                holds = [item for item in stored_actions if item["action"] == "hold"]
+                portfolio_summary = stored["portfolio_summary"]
+                rebalance = {
+                    **rebalance,
+                    **stored["rebalance"],
+                }
             result = {
                 "snapshot_id": before.id,
                 "strategy_version_id": None if resolved is None else resolved.version_id,
                 "mode": before.mode.value,
                 "session": str(before.latest_session),
-                "generated_at": datetime.now(UTC).isoformat(),
+                "generated_at": generated_at,
                 "status": status,
                 "market": market,
                 "screening": screening,
                 "portfolio": portfolio,
-                "portfolio_summary": (
-                    self._portfolio_summary(analysis) if analysis is not None else None
-                ),
-                "rebalance": self._rebalance(analysis, actions) if analysis is not None else None,
+                "portfolio_summary": portfolio_summary,
+                "rebalance": rebalance,
                 "actions": actions,
+                "holds": holds,
+                "decision_id": decision_id,
+                "portfolio_checksum": portfolio_checksum,
+                "capital_evidence": (
+                    None
+                    if capital_evidence is None
+                    else {
+                        "state": capital_evidence["state"],
+                        "checksum": capital_evidence["checksum"],
+                        "limitations": capital_evidence["limitations"],
+                    }
+                ),
                 "unavailable_positions": (
                     list(analysis.get("unavailable_positions", [])) if analysis is not None else []
                 ),
             }
-            if resolved is not None and self.database is not None:
-                result["decision_id"] = self._persist_decision(
-                    before,
-                    resolved.version_id,
-                    actions,
-                )
             return result
         raise StaleDataError(
             "The active snapshot changed while building today's decision.",
             details={"mode": mode.value},
         )
+
+    def _find_personalized_decision(
+        self,
+        record: TodayDecisionRecord,
+    ) -> TodayDecisionRecord | None:
+        if self.database is None:
+            raise AssertionError("today decision database is unavailable")
+        with self.database.session_factory() as session:
+            existing_id = session.scalar(
+                select(TodayDecisionORM.id).where(
+                    TodayDecisionORM.schema_version == 2,
+                    TodayDecisionORM.snapshot_id == record.snapshot_id,
+                    TodayDecisionORM.strategy_version_id == record.strategy_version_id,
+                    TodayDecisionORM.portfolio_id == record.portfolio_id,
+                    TodayDecisionORM.portfolio_checksum == record.portfolio_checksum,
+                    TodayDecisionORM.capital_evidence_checksum == record.capital_evidence_checksum,
+                )
+            )
+        if existing_id is None:
+            return None
+        with ResearchUnitOfWork(self.database) as unit:
+            return unit.today_decisions.get(existing_id)
+
+    def _persist_personalized_decision(
+        self,
+        record: TodayDecisionRecord,
+    ) -> TodayDecisionRecord:
+        if self.database is None:
+            raise AssertionError("today decision database is unavailable")
+        existing = self._find_personalized_decision(record)
+        if existing is not None:
+            if existing.id != record.id or existing.checksum != record.checksum:
+                raise StaleDataError(
+                    "The persisted personalized decision conflicts with the current inputs.",
+                    details={"snapshot_id": record.snapshot_id},
+                )
+            return existing
+        try:
+            with ResearchUnitOfWork(self.database) as unit:
+                unit.today_decisions.add(record)
+                unit.commit()
+            return record
+        except IntegrityError:
+            existing = self._find_personalized_decision(record)
+            if existing is None or existing.id != record.id or existing.checksum != record.checksum:
+                raise
+            return existing
 
     def _persist_decision(
         self,
@@ -1259,6 +1682,7 @@ class TodayDecisionService:
         with self.database.session_factory() as session:
             existing = session.scalar(
                 select(TodayDecisionORM).where(
+                    TodayDecisionORM.schema_version == 1,
                     TodayDecisionORM.snapshot_id == snapshot.id,
                     TodayDecisionORM.strategy_version_id == strategy_version_id,
                 )
@@ -1278,6 +1702,7 @@ class TodayDecisionService:
             with self.database.session_factory() as session:
                 existing = session.scalar(
                     select(TodayDecisionORM).where(
+                        TodayDecisionORM.schema_version == 1,
                         TodayDecisionORM.snapshot_id == snapshot.id,
                         TodayDecisionORM.strategy_version_id == strategy_version_id,
                     )
@@ -1357,8 +1782,13 @@ class TodayDecisionService:
             return None
         return {
             "id": record.id,
+            "decision_id": record.id,
+            "schema_version": record.schema_version,
             "snapshot_id": record.snapshot_id,
             "strategy_version_id": record.strategy_version_id,
+            "portfolio_id": record.portfolio_id,
+            "portfolio_checksum": record.portfolio_checksum,
+            "capital_evidence_checksum": record.capital_evidence_checksum,
             "mode": record.mode.value,
             "session": record.session.isoformat(),
             "decision": jsonable(dict(record.decision_json)),

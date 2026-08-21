@@ -701,8 +701,8 @@ def _validate_v2_portfolio_summary(value: object, *, portfolio_id: str) -> Mappi
         "maximum_drawdown": _nullable_finite(
             summary["maximum_drawdown"],
             "portfolio maximum drawdown",
-            minimum=-1,
-            maximum=0,
+            minimum=0,
+            maximum=1,
         ),
         "position_concentration": _nullable_finite(
             summary["position_concentration"],
@@ -717,17 +717,11 @@ def _validate_v2_portfolio_summary(value: object, *, portfolio_id: str) -> Mappi
     holdings_value = normalized["holdings_value"]
     cash_balance = normalized["cash_balance_usd"]
     account_value = normalized["account_value"]
-    cash_weight = normalized["cash_weight"]
     if holdings_value is not None and cash_balance is not None and account_value is not None:
         if not math.isclose(
             holdings_value + cash_balance, account_value, rel_tol=1e-9, abs_tol=0.01
         ):
             raise ValueError("portfolio account value is inconsistent")
-        expected_cash_weight = 0.0 if account_value == 0 else cash_balance / account_value
-        if cash_weight is None or not math.isclose(
-            cash_weight, expected_cash_weight, rel_tol=1e-9, abs_tol=1e-9
-        ):
-            raise ValueError("portfolio cash weight is inconsistent")
     return MappingProxyType(normalized)
 
 

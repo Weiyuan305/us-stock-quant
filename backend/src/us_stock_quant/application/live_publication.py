@@ -268,7 +268,7 @@ class LivePublicationService:
         today_record = TodayDecisionService.build_decision_record(
             candidate.snapshot,
             resolved.version_id,
-            today["actions"],
+            [*today["actions"], *today["holds"]],
             created_at=created_at,
         )
         return _Products(screening, screening_record, today_record)

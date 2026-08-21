@@ -467,6 +467,7 @@ class Container:
             runtime_path / "capital-reference",
             qlib=QlibAdapter(),
         )
+        today.bind_capital_reference(capital_reference)
         backtests.bind_versioned_runner(strategy_backtests)
         promotion = PromotionService(database)
         return cls(
