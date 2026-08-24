@@ -107,11 +107,11 @@ def test_operations_cli_failure_never_exposes_raw_exception(monkeypatch, tmp_pat
 class _Backups:
     def create(self, kind: str):  # type: ignore[no-untyped-def]
         assert kind == "daily"
-        return SimpleNamespace(backup_id="backup-safe", manifest_checksum="b" * 64)
+        return SimpleNamespace(backup_id="backup-safe", checksum="b" * 64)
 
     def verify(self, backup_id: str):  # type: ignore[no-untyped-def]
         assert backup_id == "backup-safe"
-        return SimpleNamespace(backup_id=backup_id, manifest_checksum="b" * 64)
+        return SimpleNamespace(backup_id=backup_id, checksum="b" * 64)
 
     def restore(self, backup_id: str, target):  # type: ignore[no-untyped-def]
         assert backup_id == "backup-safe"

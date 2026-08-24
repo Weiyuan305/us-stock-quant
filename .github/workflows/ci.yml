@@ -93,13 +93,20 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/pyproject.toml
-      - name: Install production backend
-        run: python -m pip install -e backend
+      - name: Install backend with operational tests
+        run: python -m pip install -e "backend[dev]"
       - name: Upgrade a fresh runtime twice
         run: |
           set -euo pipefail
           python -m us_stock_quant.cli --runtime "$RUNNER_TEMP/northstar-fresh-runtime" db-upgrade
           python -m us_stock_quant.cli --runtime "$RUNNER_TEMP/northstar-fresh-runtime" db-upgrade
+      - name: Verify personal runtime authority and restore path
+        run: |
+          python -m pytest \
+            backend/tests/infrastructure/test_personal_runtime_schema.py \
+            backend/tests/infrastructure/test_alpaca_sip_provider.py \
+            backend/tests/infrastructure/test_runtime_backup.py \
+            backend/tests/integration/test_personal_research_operations.py -q
 
   backend_tests:
     name: Backend tests (${{ matrix.name }})

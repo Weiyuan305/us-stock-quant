@@ -328,13 +328,13 @@ def main(argv: list[str] | None = None) -> int:
                 result = backups.create(args.kind)
                 output = {
                     "backup_id": result.backup_id,
-                    "manifest_checksum": result.manifest_checksum,
+                    "manifest_checksum": result.checksum,
                 }
             elif args.backup_command == "verify":
                 result = backups.verify(args.backup_id)
                 output = {
                     "backup_id": result.backup_id,
-                    "manifest_checksum": result.manifest_checksum,
+                    "manifest_checksum": result.checksum,
                     "status": "verified",
                 }
             elif args.backup_command == "restore":

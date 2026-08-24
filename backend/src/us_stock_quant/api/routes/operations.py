@@ -103,7 +103,12 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
         if all(item == "unavailable" for item in evidence_values)
         else "partial"
     )
-    backup_items = container.backups.list() if container.backups is not None else ()
+    backup_invalid = False
+    try:
+        backup_items = container.backups.list() if container.backups is not None else ()
+    except (OSError, ValueError):
+        backup_items = ()
+        backup_invalid = True
     latest_backup = backup_items[-1] if backup_items else None
     limitations: list[str] = []
     if sip == "unavailable":
@@ -140,7 +145,11 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
             ),
         },
         "backup": {
-            "state": "unavailable" if latest_backup is None else "healthy",
+            "state": "stale"
+            if backup_invalid
+            else "unavailable"
+            if latest_backup is None
+            else "healthy",
             "latest_backup_id": None if latest_backup is None else latest_backup.backup_id,
             "last_verified_at": None if latest_backup is None else latest_backup.created_at,
         },

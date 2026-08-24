@@ -62,3 +62,22 @@ def test_operations_status_is_strict_safe_live_only_and_truthful(tmp_path) -> No
         assert datetime.fromisoformat(value[field]).utcoffset() is not None
     assert "error_raw" not in response.text
     assert "api_key" not in response.text
+
+
+def test_operations_status_reports_corrupt_backup_without_failing_the_page(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    runtime = tmp_path / "runtime"
+    app = create_app(runtime_path=runtime, provider_settings=ProviderSettings())
+    backup = app.state.container.backups.create("daily")
+    (runtime / "backups" / backup.backup_id / "quant.sqlite3").write_bytes(b"corrupt")
+
+    response = TestClient(app).get("/api/v1/operations/status")
+
+    assert response.status_code == 200
+    value = response.json()
+    assert value["backup"] == {
+        "state": "stale",
+        "latest_backup_id": None,
+        "last_verified_at": None,
+    }
+    assert "backup_unavailable" in value["limitations"]
+    assert "backup integrity validation failed" not in response.text
