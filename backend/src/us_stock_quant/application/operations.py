@@ -16,6 +16,7 @@ from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.operations import OperationFailure
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
+from us_stock_quant.infrastructure.macos_notifications import OperationNotification
 from us_stock_quant.infrastructure.operations_repository import (
     OperationsRepository,
     StoredOperationsRun,
@@ -405,6 +406,7 @@ class OperationsOrchestrator:
         evidence_refresher: (
             Callable[[tuple[str, ...], date, date], OperationPhaseOutcome] | None
         ) = None,
+        notifier: Callable[[OperationNotification], str | None] | None = None,
     ) -> None:
         if set(handlers) != set(self.PHASES):
             raise ValueError("operations phase handlers do not match the fixed policy")
@@ -417,6 +419,7 @@ class OperationsOrchestrator:
         self.clock = clock
         self.lease = lease
         self.evidence_refresher = evidence_refresher
+        self.notifier = notifier
 
     def status(self, now: datetime | None = None) -> OperationsRuntimeStatus:
         observed = self.clock() if now is None else now
@@ -575,7 +578,25 @@ class OperationsOrchestrator:
         )
         completed = self.repository.get(reservation.run_id)
         assert completed is not None
-        return self._result(completed)
+        result = self._result(completed)
+        self._notify(result)
+        return result
+
+    def _notify(self, result: OperationsExecutionResult) -> None:
+        if self.notifier is None:
+            return
+        code = "refresh_succeeded"
+        if result.safe_failure is not None:
+            if result.safe_failure.code == "evidence_entitlement_unavailable":
+                code = "sip_unavailable"
+            elif result.safe_failure.code == "backup_failed":
+                code = "backup_failed"
+            else:
+                return
+        try:
+            self.notifier(OperationNotification(code))  # type: ignore[arg-type]
+        except BaseException:
+            return
 
     @classmethod
     def _result(cls, stored: StoredOperationsRun) -> OperationsExecutionResult:

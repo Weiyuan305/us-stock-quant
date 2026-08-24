@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -73,6 +75,24 @@ def _parser() -> argparse.ArgumentParser:
     evidence.add_argument("--symbols", required=True)
     evidence.add_argument("--start", type=date.fromisoformat, required=True)
     evidence.add_argument("--end", type=date.fromisoformat, required=True)
+    backup = commands.add_parser("backup", help="create and verify local runtime backups")
+    backup_commands = backup.add_subparsers(dest="backup_command", required=True)
+    backup_create = backup_commands.add_parser("create")
+    backup_create.add_argument("--kind", choices=("daily", "weekly", "monthly"), required=True)
+    backup_verify = backup_commands.add_parser("verify")
+    backup_verify.add_argument("backup_id")
+    backup_restore = backup_commands.add_parser("restore")
+    backup_restore.add_argument("backup_id")
+    backup_restore.add_argument("--target", type=Path, required=True)
+    backup_list = backup_commands.add_parser("list")
+    backup_list.add_argument("--kind", choices=("daily", "weekly", "monthly"))
+    local_services = commands.add_parser("local-services", help="render and inspect launchd jobs")
+    local_commands = local_services.add_subparsers(dest="local_command", required=True)
+    render = local_commands.add_parser("render")
+    render.add_argument("--project", type=Path, default=_project_root())
+    render.add_argument("--python", type=Path, default=_project_root() / "backend/.venv/bin/python")
+    render.add_argument("--target", type=Path, default=Path.home() / "Library/LaunchAgents")
+    local_commands.add_parser("status")
     return parser
 
 
@@ -110,6 +130,52 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(
             create_app(runtime_path=runtime, auto_seed=False), host=args.host, port=args.port
         )
+        return 0
+    if args.command == "local-services":
+        if args.local_command == "render":
+            result = subprocess.run(
+                [
+                    str(_project_root() / "scripts/install-local-services.py"),
+                    "--project",
+                    str(args.project.resolve()),
+                    "--runtime",
+                    str(runtime),
+                    "--python",
+                    str(args.python.resolve()),
+                    "--target",
+                    str(args.target.resolve()),
+                    "--render-only",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+            if result.returncode != 0:
+                _print(
+                    {
+                        "error": {
+                            "code": "local_services_failed",
+                            "details": {},
+                            "retryable": False,
+                        }
+                    }
+                )
+                return 2
+            _print({"status": "rendered"})
+            return 0
+        domain = f"gui/{os.getuid()}"
+        services = []
+        for label in ("com.northstar.api", "com.northstar.operations"):
+            result = subprocess.run(
+                ["/bin/launchctl", "print", f"{domain}/{label}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                shell=False,
+            )
+            services.append({"label": label, "loaded": result.returncode == 0})
+        _print({"services": services})
         return 0
 
     try:
@@ -247,6 +313,38 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                 }
                 exit_code = 0 if result.status in {"succeeded", "partial", "skipped"} else 2
+        elif args.command == "backup":
+            backups = container.backups
+            if backups is None:
+                raise RuntimeError("backup service is unavailable")
+            if args.backup_command == "create":
+                result = backups.create(args.kind)
+                output = {
+                    "backup_id": result.backup_id,
+                    "manifest_checksum": result.manifest_checksum,
+                }
+            elif args.backup_command == "verify":
+                result = backups.verify(args.backup_id)
+                output = {
+                    "backup_id": result.backup_id,
+                    "manifest_checksum": result.manifest_checksum,
+                    "status": "verified",
+                }
+            elif args.backup_command == "restore":
+                result = backups.restore(args.backup_id, args.target.resolve())
+                output = {
+                    "target": result.target,
+                    "database_integrity": result.database_integrity,
+                    "foreign_keys": result.foreign_keys,
+                    "schema_revision": result.schema_revision,
+                }
+            else:
+                output = {
+                    "backups": [
+                        {"backup_id": item.backup_id, "kind": item.kind}
+                        for item in backups.list(args.kind)
+                    ]
+                }
     except Exception as error:
         code = error.code if isinstance(error, DomainError) else "cli_validation_failed"
         output = {

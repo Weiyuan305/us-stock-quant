@@ -42,8 +42,9 @@ class _Operations:
 
 
 class _Container:
-    def __init__(self, operations: object) -> None:
+    def __init__(self, operations: object, backups: object | None = None) -> None:
         self.operations = operations
+        self.backups = backups
 
     def close(self) -> None:
         return None
@@ -101,3 +102,105 @@ def test_operations_cli_failure_never_exposes_raw_exception(monkeypatch, tmp_pat
     output = capsys.readouterr().out
     assert "super-secret" not in output
     assert json.loads(output)["error"]["code"] == "cli_validation_failed"
+
+
+class _Backups:
+    def create(self, kind: str):  # type: ignore[no-untyped-def]
+        assert kind == "daily"
+        return SimpleNamespace(backup_id="backup-safe", manifest_checksum="b" * 64)
+
+    def verify(self, backup_id: str):  # type: ignore[no-untyped-def]
+        assert backup_id == "backup-safe"
+        return SimpleNamespace(backup_id=backup_id, manifest_checksum="b" * 64)
+
+    def restore(self, backup_id: str, target):  # type: ignore[no-untyped-def]
+        assert backup_id == "backup-safe"
+        return SimpleNamespace(
+            target=target,
+            database_integrity="ok",
+            foreign_keys="ok",
+            schema_revision="20260824_0017",
+        )
+
+    def list(self, kind=None):  # type: ignore[no-untyped-def]
+        assert kind is None
+        return (SimpleNamespace(backup_id="backup-safe", kind="daily"),)
+
+
+def test_backup_cli_create_verify_restore_and_list_are_safe_json(
+    monkeypatch, tmp_path, capsys
+) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.setattr(
+        "us_stock_quant.cli.Container.for_demo",
+        lambda _runtime: _Container(_Operations(), _Backups()),
+    )
+
+    assert main(["--runtime", str(tmp_path), "backup", "create", "--kind", "daily"]) == 0
+    assert json.loads(capsys.readouterr().out)["backup_id"] == "backup-safe"
+    assert main(["--runtime", str(tmp_path), "backup", "verify", "backup-safe"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "verified"
+    target = tmp_path / "restored"
+    assert (
+        main(
+            [
+                "--runtime",
+                str(tmp_path),
+                "backup",
+                "restore",
+                "backup-safe",
+                "--target",
+                str(target),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["database_integrity"] == "ok"
+    assert main(["--runtime", str(tmp_path), "backup", "list"]) == 0
+    assert json.loads(capsys.readouterr().out)["backups"] == [
+        {"backup_id": "backup-safe", "kind": "daily"}
+    ]
+
+
+def test_local_services_cli_renders_and_reports_fixed_labels(monkeypatch, tmp_path, capsys) -> None:  # type: ignore[no-untyped-def]
+    calls: list[list[str]] = []
+
+    def run(arguments, **_options):  # type: ignore[no-untyped-def]
+        calls.append([str(value) for value in arguments])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("us_stock_quant.cli.subprocess.run", run)
+    project = tmp_path / "project"
+    target = tmp_path / "agents"
+    python = tmp_path / "python"
+    for path in (project, target):
+        path.mkdir()
+    python.write_bytes(b"python")
+
+    assert (
+        main(
+            [
+                "--runtime",
+                str(tmp_path / "runtime"),
+                "local-services",
+                "render",
+                "--project",
+                str(project),
+                "--python",
+                str(python),
+                "--target",
+                str(target),
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {"status": "rendered"}
+    assert calls[0][-1] == "--render-only"
+
+    assert main(["local-services", "status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status == {
+        "services": [
+            {"label": "com.northstar.api", "loaded": True},
+            {"label": "com.northstar.operations", "loaded": True},
+        ]
+    }

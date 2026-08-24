@@ -81,6 +81,7 @@ from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuotePro
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
 from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
 from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
+from us_stock_quant.infrastructure.macos_notifications import MacOSNotificationService
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
@@ -108,6 +109,7 @@ from us_stock_quant.infrastructure.repositories import (
     UnitOfWork,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
+from us_stock_quant.infrastructure.runtime_backup import RuntimeBackupService
 from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -163,6 +165,7 @@ class Container:
         corporate_actions: CorporateActionEvidenceService | None,
         sec_factor_candidates: SecFourFactorCandidateService | None = None,
         operations: OperationsOrchestrator | None = None,
+        backups: RuntimeBackupService | None = None,
     ) -> None:
         self.database = database
         self.data = data
@@ -181,6 +184,7 @@ class Container:
         self.factor_research = factor_research
         self.sec_factor_candidates = sec_factor_candidates
         self.operations = operations
+        self.backups = backups
         self.capital_reference = capital_reference
         self.ai_research = ai_research
         self.runs = runs
@@ -216,6 +220,7 @@ class Container:
         runtime_path.mkdir(parents=True, exist_ok=True)
         database = Database.from_path(runtime_path / "quant.sqlite3")
         database.initialize()
+        backups = RuntimeBackupService(runtime_path, database=database)
         runs = RunManager(database, inline=inline_runs)
         store = SnapshotStore(runtime_path / "snapshots")
         demo_provider = DemoProvider(root / "data" / "demo" / "universe.json")
@@ -569,6 +574,7 @@ class Container:
             market_evidence=market_evidence,
             corporate_actions=corporate_actions,
             sec_factor_candidates=sec_factor_candidates,
+            backups=backups,
         )
         operation_handlers = LocalResearchOperationHandlers(
             database=database,
@@ -581,6 +587,7 @@ class Container:
             corporate_actions=corporate_actions,
             capital_reference=capital_reference,
             health=container.check_live_consistency,
+            backup=backups,
         )
         container.operations = OperationsOrchestrator(
             OperationsRepository(database),
@@ -588,6 +595,7 @@ class Container:
             handlers=operation_handlers.mapping(),
             owner=f"local-{os.getpid()}",
             evidence_refresher=operation_handlers.refresh_evidence,
+            notifier=MacOSNotificationService().notify,
         )
         return container
 

@@ -58,6 +58,32 @@ def _orchestrator(path: Path, outcomes: dict[str, OperationPhaseOutcome] | None 
     )
 
 
+def test_terminal_notification_is_fixed_and_failure_does_not_change_run(tmp_path: Path) -> None:
+    database, _calls, orchestrator = _orchestrator(tmp_path / "notify.sqlite3")
+    notifications: list[str] = []
+    orchestrator.notifier = lambda value: notifications.append(value.code) or "notification_failed"
+    try:
+        result = orchestrator.run_due()
+        assert result.status == "succeeded"
+        assert notifications == ["refresh_succeeded"]
+    finally:
+        database.engine.dispose()
+
+    partial = OperationPhaseOutcome.partial(
+        OperationFailure("evidence_entitlement_unavailable", False)
+    )
+    database, _calls, orchestrator = _orchestrator(
+        tmp_path / "notify-sip.sqlite3", {"evidence": partial}
+    )
+    notifications = []
+    orchestrator.notifier = lambda value: notifications.append(value.code) or None
+    try:
+        assert orchestrator.run_due().status == "partial"
+        assert notifications == ["sip_unavailable"]
+    finally:
+        database.engine.dispose()
+
+
 def test_due_run_is_ordered_and_successful_retry_reuses_one_run(tmp_path: Path) -> None:
     database, calls, orchestrator = _orchestrator(tmp_path / "operations.sqlite3")
     try:
