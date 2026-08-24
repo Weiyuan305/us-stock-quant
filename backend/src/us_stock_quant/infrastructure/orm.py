@@ -1353,6 +1353,8 @@ class CorporateActionEventORM(Base):
     action_type: Mapped[str] = mapped_column(String(16))
     declaration_date: Mapped[date] = mapped_column(Date)
     effective_date: Mapped[date] = mapped_column(Date, index=True)
+    record_date: Mapped[date] = mapped_column(Date)
+    payable_date: Mapped[date] = mapped_column(Date)
     ratio: Mapped[str | None] = mapped_column(String(64), nullable=True)
     cash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     currency: Mapped[str | None] = mapped_column(String(3), nullable=True)

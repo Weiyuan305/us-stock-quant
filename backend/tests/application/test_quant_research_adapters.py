@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,6 +18,7 @@ import pandas as pd
 import pytest
 from sqlalchemy import text
 
+from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
 from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import ResearchContextArtifact
 from us_stock_quant.application.quant_research_adapters import (
@@ -27,9 +30,19 @@ from us_stock_quant.application.research_execution import (
     bind_execution_authority,
     reset_execution_authority,
 )
+from us_stock_quant.domain.calendar import TradingCalendar
+from us_stock_quant.domain.market_evidence import (
+    CorporateActionMatch,
+    CorporateActionRecord,
+    EvidenceRequest,
+    MarketEvidenceRow,
+)
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.universe_history import membership_frame
+from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence, CapturedPage
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.orm import (
     AgentTrialAttemptCompletionORM,
     NewsAiAnalysisORM,
@@ -147,6 +160,83 @@ class Portfolios:
             "cash_balance_usd": 1200.0,
             "positions": [{"ticker": "AAPL", "shares": 2.0, "cost_basis": 180.0}],
         }
+
+
+class RecordingSipProvider:
+    def __init__(self) -> None:
+        self.requests: list[EvidenceRequest] = []
+
+    def fetch(self, request: EvidenceRequest) -> CapturedEvidence:
+        self.requests.append(request)
+        calendar = TradingCalendar()
+        source = bars()
+        source["session"] = pd.to_datetime(source["session"]).dt.date
+        source = source.loc[
+            source["ticker"].isin(request.symbols)
+            & source["session"].between(request.start, request.end)
+        ]
+        rows = tuple(
+            sorted(
+                (
+                    MarketEvidenceRow.daily_bar(
+                        session=row.session,
+                        ticker=row.ticker,
+                        open=row.open,
+                        high=row.high,
+                        low=row.low,
+                        close=row.close,
+                        volume=row.volume,
+                        trade_count=100,
+                        vwap=(row.high + row.low + row.close) / 3.0,
+                        available_at=calendar.session_close(row.session),
+                    )
+                    for row in source.itertuples(index=False)
+                ),
+                key=lambda item: (item.ticker, item.session),
+            )
+        )
+        raw = b'{"authority":"test-alpaca-sip"}'
+        return CapturedEvidence(
+            request=request,
+            pages=(CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+            rows=rows,
+            received_at=datetime(2025, 1, 2, tzinfo=UTC),
+        )
+
+
+class FixedCorporateActions:
+    def refresh(
+        self, *, symbols: tuple[str, ...], start: date, end: date
+    ) -> CorporateActionCoverage:
+        assert "NVDA" in symbols and start < date(2020, 6, 8) < end
+        common = {
+            "ticker": "NVDA",
+            "declaration_date": date(2020, 5, 20),
+            "effective_date": date(2020, 6, 8),
+            "record_date": date(2020, 6, 5),
+            "payable_date": date(2020, 6, 5),
+            "ratio": Decimal("10"),
+            "received_at": datetime(2024, 5, 22, 22, tzinfo=UTC),
+        }
+        first = CorporateActionRecord.split(
+            provider="alpaca_corporate_actions",
+            provider_event_id="alpaca-nvda-split",
+            receipt_id="a" * 64,
+            **common,
+        )
+        second = CorporateActionRecord.split(
+            provider="massive_corporate_actions",
+            provider_event_id="massive-nvda-split",
+            receipt_id="b" * 64,
+            **common,
+        )
+        match = CorporateActionMatch.confirmed(first, second)
+        return CorporateActionCoverage(
+            matches=(match,),
+            formal_available=True,
+            records=(first, second),
+            receipt_ids=("a" * 64, "b" * 64),
+        )
 
 
 def _owned_context_publication(
@@ -344,6 +434,73 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     (agent_root / "agent-context.json").write_text(json.dumps(agent_context, indent=2) + "\n")
     with pytest.raises(RuntimeError, match="publication binding"):
         exporter.verify_publication(artifact)
+
+
+def test_context_export_binds_repository_owned_sip_receipt_without_private_account_data(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "evidence.sqlite3")
+    database.initialize()
+    repository = MarketEvidenceRepository(database, MarketEvidenceStore(tmp_path / "runtime"))
+    provider = RecordingSipProvider()
+    exporter = NorthstarResearchContextExporter(
+        tmp_path / "quant",
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+        market_evidence=repository,
+        sip_provider=provider,
+        corporate_actions=FixedCorporateActions(),
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-evidence",
+        question="Use authoritative public market evidence.",
+        include_trading_reports=False,
+    )
+
+    manifest = artifact.manifest
+    evidence = manifest["market_data"]["vwap_evidence"]
+    assert evidence["status"] == "complete"
+    assert evidence["provider"] == "alpaca-sip-vwap"
+    assert manifest["market_data"]["vwap_receipt_id"] == evidence["receipt_id"]
+    assert manifest["market_data"]["corporate_action_evidence"]["status"] == "complete"
+    assert len(manifest["market_data"]["corporate_action_match_checksums"]) == 1
+    assert provider.requests == [
+        EvidenceRequest.sip_daily_bars(
+            ("AAPL", "AMD", "COST", "MSFT", "NVDA"),
+            date.fromisoformat(manifest["market_data"]["first_session"]),
+            date.fromisoformat(manifest["market_data"]["last_session"]),
+        )
+    ]
+    root = tmp_path / "quant" / "authorities" / "quant-run-evidence" / "context"
+    receipt = json.loads((root / "market-evidence" / "vwap-receipt.json").read_text())
+    private_text = json.dumps(receipt, sort_keys=True).lower()
+    assert "cash_balance" not in private_text
+    assert "shares" not in private_text
+    assert "cost_basis" not in private_text
+    assert set(pd.read_csv(root / "market-evidence" / "vwap.csv").columns) == {
+        "date",
+        "ticker",
+        "vwap",
+        "vwap_provider",
+        "vwap_available_at",
+    }
+    actions = json.loads((root / "market-evidence" / "corporate-actions.json").read_text())
+    assert actions["actions"] == [
+        {
+            "available_at": "2020-05-20T20:00:00+00:00",
+            "cash_per_share": None,
+            "ex_session": "2020-06-08",
+            "kind": "split",
+            "match_checksum": manifest["market_data"]["corporate_action_match_checksums"][0],
+            "payable_date": "2020-06-05",
+            "ratio": "1E+1",
+            "record_session": "2020-06-05",
+            "ticker": "NVDA",
+        }
+    ]
 
 
 def test_agent_sec_catalog_uses_only_development_available_facts(tmp_path: Path) -> None:

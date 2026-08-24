@@ -253,18 +253,20 @@ class MarketEvidenceRepository:
         request: EvidenceRequest,
         relative: Path,
     ) -> None:
-        if (
-            row.provider != request.provider
-            or row.kind != request.kind
-            or row.request_checksum != receipt.request_checksum
-            or row.content_checksum != receipt.content_checksum
-            or row.request_json != _request_json(request)
-            or row.page_checksums_json != list(receipt.page_checksums)
-            or row.parser_version != receipt.parser_version
-            or row.relative_path != relative.as_posix()
-            or _aware(row.received_at) != receipt.received_at
-        ):
-            raise ValueError("immutable market evidence conflict")
+        checks = {
+            "provider": row.provider == request.provider,
+            "kind": row.kind == request.kind,
+            "request_checksum": row.request_checksum == receipt.request_checksum,
+            "content_checksum": row.content_checksum == receipt.content_checksum,
+            "request": row.request_json == _request_json(request),
+            "pages": row.page_checksums_json == list(receipt.page_checksums),
+            "parser": row.parser_version == receipt.parser_version,
+            "path": row.relative_path == relative.as_posix(),
+            "received_at": _aware(row.received_at) == receipt.received_at,
+        }
+        invalid = sorted(field for field, valid in checks.items() if not valid)
+        if invalid:
+            raise ValueError(f"immutable market evidence conflict: {','.join(invalid)}")
 
     def _load_receipt(self, receipt_id: str) -> EvidenceReceipt:
         if type(receipt_id) is not str or _SHA256.fullmatch(receipt_id) is None:
@@ -335,6 +337,20 @@ class MarketEvidenceRepository:
         if tuple(row.checksum for row in result) != receipt.row_checksums:
             raise ValueError("stored market evidence rows are invalid")
         return result
+
+    def receipt(self, receipt_id: str) -> EvidenceReceipt:
+        return self._load_receipt(receipt_id)
+
+    def request(self, receipt_id: str) -> EvidenceRequest:
+        receipt = self._load_receipt(receipt_id)
+        with self.database.session_factory() as session:
+            row = session.get(MarketEvidenceReceiptORM, receipt.id)
+            if row is None:
+                raise LookupError("market evidence receipt was not found")
+            request = _request_from_json(row.request_json)
+        if request.checksum != receipt.request_checksum:
+            raise ValueError("stored market evidence request is invalid")
+        return request
 
     def receipt_path(self, receipt_id: str) -> Path:
         receipt = self._load_receipt(receipt_id)

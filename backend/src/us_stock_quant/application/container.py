@@ -477,6 +477,9 @@ class Container:
                 portfolios=portfolios,
                 trading_reports=trading_reports,
                 database=database,
+                market_evidence=market_evidence,
+                sip_provider=None if market_evidence is None else market_evidence.provider,
+                corporate_actions=corporate_actions,
             ),
             harness=AutoQuantHarness(
                 root,
@@ -497,6 +500,7 @@ class Container:
             database,
             store,
             quant_research_root,
+            market_evidence=market_evidence,
         )
         strategy_backtests = StrategyBacktestService(
             database,

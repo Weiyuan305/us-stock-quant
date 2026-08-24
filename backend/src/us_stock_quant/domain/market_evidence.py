@@ -381,6 +381,8 @@ class CorporateActionRecord:
     action_type: Literal["split", "dividend"]
     declaration_date: date
     effective_date: date
+    record_date: date
+    payable_date: date
     ratio: Decimal | None
     cash: Decimal | None
     currency: str | None
@@ -397,6 +399,8 @@ class CorporateActionRecord:
         ticker: str,
         declaration_date: date,
         effective_date: date,
+        record_date: date,
+        payable_date: date,
         ratio: Decimal,
         received_at: datetime,
         receipt_id: str,
@@ -408,6 +412,8 @@ class CorporateActionRecord:
             action_type="split",
             declaration_date=declaration_date,
             effective_date=effective_date,
+            record_date=record_date,
+            payable_date=payable_date,
             ratio=_decimal(ratio, field="split ratio"),
             cash=None,
             currency=None,
@@ -424,6 +430,8 @@ class CorporateActionRecord:
         ticker: str,
         declaration_date: date,
         effective_date: date,
+        record_date: date,
+        payable_date: date,
         cash: Decimal,
         currency: str,
         received_at: datetime,
@@ -438,6 +446,8 @@ class CorporateActionRecord:
             action_type="dividend",
             declaration_date=declaration_date,
             effective_date=effective_date,
+            record_date=record_date,
+            payable_date=payable_date,
             ratio=None,
             cash=_decimal(cash, field="dividend cash"),
             currency=currency,
@@ -451,9 +461,17 @@ class CorporateActionRecord:
         event_id = value["provider_event_id"]
         declaration = value["declaration_date"]
         effective = value["effective_date"]
+        record = value["record_date"]
+        payable = value["payable_date"]
         if provider not in _PROVIDERS or type(event_id) is not str or not event_id.strip():
             raise ValueError("corporate action is invalid")
-        if type(declaration) is not date or type(effective) is not date or declaration > effective:
+        if (
+            type(declaration) is not date
+            or type(effective) is not date
+            or type(record) is not date
+            or type(payable) is not date
+            or declaration > effective
+        ):
             raise ValueError("corporate action is invalid")
         normalized = _symbol(value["ticker"])
         receipt = _sha256(value["receipt_id"], field="corporate action receipt")
@@ -465,6 +483,8 @@ class CorporateActionRecord:
             "action_type": value["action_type"],
             "declaration_date": declaration.isoformat(),
             "effective_date": effective.isoformat(),
+            "record_date": record.isoformat(),
+            "payable_date": payable.isoformat(),
             "ratio": None if value["ratio"] is None else str(value["ratio"]),
             "cash": None if value["cash"] is None else str(value["cash"]),
             "currency": value["currency"],
@@ -478,6 +498,8 @@ class CorporateActionRecord:
             action_type=value["action_type"],
             declaration_date=declaration,
             effective_date=effective,
+            record_date=record,
+            payable_date=payable,
             ratio=value["ratio"],
             cash=value["cash"],
             currency=value["currency"],
@@ -498,6 +520,8 @@ class CorporateActionRecord:
             "ticker": candidate.ticker,
             "declaration_date": candidate.declaration_date,
             "effective_date": candidate.effective_date,
+            "record_date": candidate.record_date,
+            "payable_date": candidate.payable_date,
             "received_at": candidate.received_at,
             "receipt_id": receipt_id,
         }
@@ -529,6 +553,9 @@ class CorporateActionMatch:
             or first.ticker != second.ticker
             or first.action_type != second.action_type
             or first.effective_date != second.effective_date
+            or first.declaration_date != second.declaration_date
+            or first.record_date != second.record_date
+            or first.payable_date != second.payable_date
             or first.ratio != second.ratio
             or first.cash != second.cash
             or first.currency != second.currency
@@ -583,7 +610,22 @@ class CorporateActionMatch:
         if status not in {"single_source", "conflict", "ambiguous", "late", "incomplete"}:
             raise ValueError("corporate action match is invalid")
         exact = all(
-            (item.ratio, item.cash, item.currency) == (first.ratio, first.cash, first.currency)
+            (
+                item.declaration_date,
+                item.record_date,
+                item.payable_date,
+                item.ratio,
+                item.cash,
+                item.currency,
+            )
+            == (
+                first.declaration_date,
+                first.record_date,
+                first.payable_date,
+                first.ratio,
+                first.cash,
+                first.currency,
+            )
             for item in records
         )
         ratio = first.ratio if exact else None

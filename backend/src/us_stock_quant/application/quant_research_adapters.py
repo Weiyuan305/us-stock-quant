@@ -23,17 +23,22 @@ import pandas as pd
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
+from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
 from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.application.research_execution import (
     assert_execution_authority,
     current_execution_authority,
 )
+from us_stock_quant.domain.calendar import TradingCalendar
+from us_stock_quant.domain.market_evidence import EvidenceRequest
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import membership_by_session
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.orm import (
     NewsAiAnalysisORM,
     NewsEventORM,
@@ -332,6 +337,9 @@ class NorthstarResearchContextExporter:
         portfolios: object,
         trading_reports: Callable[..., list[dict[str, object]]] | None = None,
         database: Database | None = None,
+        market_evidence: MarketEvidenceRepository | None = None,
+        sip_provider: object | None = None,
+        corporate_actions: object | None = None,
     ) -> None:
         self.runtime_root = runtime_root.resolve()
         self.data = data
@@ -340,6 +348,9 @@ class NorthstarResearchContextExporter:
         self.portfolios = portfolios
         self.trading_reports = trading_reports
         self.database = database
+        self.market_evidence = market_evidence
+        self.sip_provider = sip_provider
+        self.corporate_actions = corporate_actions
         if self.database is not None:
             self._replay_discard_journals()
 
@@ -1074,6 +1085,15 @@ class NorthstarResearchContextExporter:
             }
         )
 
+        market_evidence_manifest = self._export_market_evidence(
+            context_root,
+            file_records,
+            symbols=tuple(symbols),
+            member_grid=member_grid,
+            start=expected_sessions[0],
+            end=expected_sessions[-1],
+        )
+
         raw_strategy_id = strategy.get("strategy")
         if type(raw_strategy_id) is not str or not raw_strategy_id:
             raise ValueError("LIVE research strategy identity is invalid")
@@ -1207,6 +1227,7 @@ class NorthstarResearchContextExporter:
                 },
                 "benchmark_source": "snapshot.market.SPY.adjusted_close",
                 "membership_manifest": "development-membership.json",
+                **market_evidence_manifest,
             },
             "files": file_records,
             "publication": {
@@ -1236,6 +1257,211 @@ class NorthstarResearchContextExporter:
             include_trading_reports=include_trading_reports,
             publication_state="new_unbound",
         )
+
+    def _export_market_evidence(
+        self,
+        context_root: Path,
+        file_records: list[dict[str, object]],
+        *,
+        symbols: tuple[str, ...],
+        member_grid: set[tuple[date, str]],
+        start: date,
+        end: date,
+    ) -> dict[str, object]:
+        result: dict[str, object] = {}
+        evidence_root = context_root / "market-evidence"
+        if self.market_evidence is not None and self.sip_provider is not None:
+            request = EvidenceRequest.sip_daily_bars(symbols, start, end)
+            try:
+                receipt = self.market_evidence.capture(request, self.sip_provider)
+            except EvidenceProviderError as error:
+                result["vwap_evidence"] = {
+                    "status": "unavailable",
+                    "reason": error.code,
+                    "retryable": error.retryable,
+                }
+            else:
+                rows = tuple(
+                    row
+                    for row in self.market_evidence.daily_bars(receipt.id)
+                    if (row.session, row.ticker) in member_grid
+                )
+                if {(row.session, row.ticker) for row in rows} != member_grid:
+                    result["vwap_evidence"] = {
+                        "status": "unavailable",
+                        "reason": "evidence_grid_incomplete",
+                        "retryable": True,
+                    }
+                else:
+                    evidence_root.mkdir(exist_ok=True)
+                    vwap_path = evidence_root / "vwap.csv"
+                    vwap_frame = pd.DataFrame(
+                        [
+                            {
+                                "date": row.session.isoformat(),
+                                "ticker": row.ticker,
+                                "vwap": row.vwap,
+                                "vwap_provider": "alpaca-sip-vwap",
+                                "vwap_available_at": row.available_at.isoformat(),
+                            }
+                            for row in sorted(rows, key=lambda item: (item.session, item.ticker))
+                        ]
+                    )
+                    vwap_frame.to_csv(vwap_path, index=False, lineterminator="\n")
+                    receipt_path = evidence_root / "vwap-receipt.json"
+                    receipt_payload = {
+                        "schema_version": 1,
+                        "receipt_id": receipt.id,
+                        "request_checksum": request.checksum,
+                        "content_checksum": receipt.content_checksum,
+                        "page_checksums": list(receipt.page_checksums),
+                        "row_checksums": list(receipt.row_checksums),
+                        "parser_version": receipt.parser_version,
+                        "received_at": receipt.received_at.isoformat(),
+                        "request": {
+                            "provider": request.provider,
+                            "kind": request.kind,
+                            "symbols": list(request.symbols),
+                            "start": request.start.isoformat(),
+                            "end": request.end.isoformat(),
+                            "feed": request.feed,
+                            "timeframe": request.timeframe,
+                            "adjustment": request.adjustment,
+                        },
+                    }
+                    _write_json(receipt_path, receipt_payload)
+                    for path, rows_count in ((vwap_path, len(rows)), (receipt_path, 1)):
+                        self._append_file_record(context_root, file_records, path, rows_count)
+                    result.update(
+                        {
+                            "vwap_receipt_id": receipt.id,
+                            "vwap_evidence": {
+                                "status": "complete",
+                                "provider": "alpaca-sip-vwap",
+                                "artifact": "market-evidence/vwap.csv",
+                                "receipt_artifact": "market-evidence/vwap-receipt.json",
+                                "receipt_id": receipt.id,
+                            },
+                        }
+                    )
+        if self.corporate_actions is not None:
+            refresh = getattr(self.corporate_actions, "refresh", None)
+            if not callable(refresh):
+                raise ValueError("corporate action evidence service is invalid")
+            try:
+                coverage = refresh(symbols=symbols, start=start, end=end)
+            except EvidenceProviderError as error:
+                result["corporate_action_evidence"] = {
+                    "status": "unavailable",
+                    "reason": error.code,
+                    "retryable": error.retryable,
+                }
+            else:
+                if not isinstance(coverage, CorporateActionCoverage):
+                    raise ValueError("corporate action evidence service is invalid")
+                if not coverage.formal_available:
+                    result["corporate_action_evidence"] = {
+                        "status": "unavailable",
+                        "reason": "corporate_action_sources_disagree",
+                        "match_checksums": [item.checksum for item in coverage.matches],
+                    }
+                else:
+                    evidence_root.mkdir(exist_ok=True)
+                    action_path = evidence_root / "corporate-actions.json"
+                    action_payload = self._corporate_action_payload(
+                        coverage, symbols=symbols, start=start, end=end
+                    )
+                    _write_json(action_path, action_payload)
+                    self._append_file_record(
+                        context_root,
+                        file_records,
+                        action_path,
+                        len(action_payload["actions"]),
+                    )
+                    match_checksums = [item.checksum for item in coverage.matches]
+                    result.update(
+                        {
+                            "corporate_action_match_checksums": match_checksums,
+                            "corporate_action_evidence": {
+                                "status": "complete",
+                                "source": "alpaca-massive-corporate-actions-v1",
+                                "artifact": "market-evidence/corporate-actions.json",
+                                "match_checksums": match_checksums,
+                                "receipt_ids": list(coverage.receipt_ids),
+                            },
+                        }
+                    )
+        return result
+
+    @staticmethod
+    def _append_file_record(
+        context_root: Path,
+        file_records: list[dict[str, object]],
+        path: Path,
+        rows: int,
+    ) -> None:
+        file_records.append(
+            {
+                "path": path.relative_to(context_root).as_posix(),
+                "rows": rows,
+                "bytes": path.stat().st_size,
+                "sha256": _file_checksum(path),
+            }
+        )
+
+    @staticmethod
+    def _corporate_action_payload(
+        coverage: CorporateActionCoverage,
+        *,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+    ) -> dict[str, object]:
+        record_by_checksum = {record.checksum: record for record in coverage.records}
+        calendar = TradingCalendar()
+        actions: list[dict[str, object]] = []
+        for match in coverage.matches:
+            if match.status != "confirmed" or len(match.source_event_checksums) != 2:
+                raise ValueError("corporate action evidence is not formally confirmed")
+            try:
+                sources = tuple(record_by_checksum[item] for item in match.source_event_checksums)
+            except KeyError:
+                raise ValueError("corporate action evidence records are incomplete") from None
+            first, second = sources
+            if (
+                first.declaration_date != second.declaration_date
+                or first.record_date != second.record_date
+                or first.payable_date != second.payable_date
+            ):
+                raise ValueError("corporate action source dates disagree")
+            declaration_session = first.declaration_date
+            if not calendar.is_session(declaration_session):
+                declaration_session = calendar.next_session(declaration_session)
+            if not calendar.is_session(first.record_date):
+                raise ValueError("corporate action record date is not an XNYS session")
+            actions.append(
+                {
+                    "match_checksum": match.checksum,
+                    "kind": "split" if match.action_type == "split" else "cash_dividend",
+                    "ticker": match.ticker,
+                    "ex_session": match.effective_date.isoformat(),
+                    "record_session": first.record_date.isoformat(),
+                    "payable_date": first.payable_date.isoformat(),
+                    "available_at": calendar.session_close(declaration_session).isoformat(),
+                    "ratio": None if match.ratio is None else str(match.ratio),
+                    "cash_per_share": None if match.cash is None else str(match.cash),
+                }
+            )
+        return {
+            "schema_version": 1,
+            "source": "alpaca-massive-corporate-actions-v1",
+            "symbols": list(symbols),
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "receipt_ids": list(coverage.receipt_ids),
+            "match_checksums": [item.checksum for item in coverage.matches],
+            "actions": actions,
+        }
 
     def verify_publication(self, artifact: ResearchContextArtifact) -> None:
         manifest = artifact.manifest

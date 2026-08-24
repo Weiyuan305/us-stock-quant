@@ -61,6 +61,8 @@ def test_capture_publishes_bytes_and_commits_receipt_rows_atomically(tmp_path: P
     receipt = repository.capture(REQUEST, FixedProvider())
 
     assert receipt.request_checksum == REQUEST.checksum
+    assert repository.receipt(receipt.id) == receipt
+    assert repository.request(receipt.id) == REQUEST
     assert repository.daily_bars(receipt.id) == (ROW,)
     assert repository.receipt_path(receipt.id).is_file()
     with repository.database.session_factory() as session:

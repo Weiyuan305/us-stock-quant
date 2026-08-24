@@ -4,6 +4,9 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
+
+from sqlalchemy import select
 
 from us_stock_quant.domain.market_evidence import (
     CorporateActionCandidate,
@@ -23,6 +26,8 @@ from us_stock_quant.infrastructure.orm import (
 class CorporateActionCoverage:
     matches: tuple[CorporateActionMatch, ...]
     formal_available: bool
+    records: tuple[CorporateActionRecord, ...] = ()
+    receipt_ids: tuple[str, ...] = ()
 
 
 def _aware(value: datetime) -> datetime:
@@ -110,8 +115,21 @@ class CorporateActionEvidenceService:
             raise ValueError("corporate action receipt identities are invalid")
 
         records = tuple(
-            CorporateActionRecord.from_candidate(item, receipt_id=receipt_ids[item.provider])
-            for item in candidates
+            sorted(
+                (
+                    CorporateActionRecord.from_candidate(
+                        item, receipt_id=receipt_ids[item.provider]
+                    )
+                    for item in candidates
+                ),
+                key=lambda item: (
+                    item.ticker,
+                    item.effective_date,
+                    item.action_type,
+                    item.provider,
+                    item.checksum,
+                ),
+            )
         )
         grouped: dict[tuple[str, str, date], list[CorporateActionRecord]] = defaultdict(list)
         for record in records:
@@ -120,10 +138,23 @@ class CorporateActionEvidenceService:
         for key in sorted(grouped):
             group = tuple(sorted(grouped[key], key=lambda item: (item.provider, item.checksum)))
             providers = [item.provider for item in group]
-            economics = {(item.ratio, item.cash, item.currency) for item in group}
+            economics = {
+                (
+                    item.declaration_date,
+                    item.record_date,
+                    item.payable_date,
+                    item.ratio,
+                    item.cash,
+                    item.currency,
+                )
+                for item in group
+            }
             if len(providers) != len(set(providers)) or len(group) > 2:
                 status = "ambiguous"
-            elif any(item.received_at > cutoff for item in group):
+            elif any(
+                item.received_at > cutoff or item.declaration_date >= item.effective_date
+                for item in group
+            ):
                 status = "late"
             elif len(group) == 1:
                 status = "single_source"
@@ -161,7 +192,109 @@ class CorporateActionEvidenceService:
         return CorporateActionCoverage(
             ordered_matches,
             all(item.status == "confirmed" for item in ordered_matches),
+            records,
+            tuple(sorted(receipt_ids.values())),
         )
+
+    def confirmed_coverage(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        as_of: datetime,
+    ) -> CorporateActionCoverage:
+        normalized = tuple(sorted({symbol.strip().upper().replace(".", "-") for symbol in symbols}))
+        cutoff = _aware(as_of)
+        if not normalized or type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("corporate action coverage scope is invalid")
+        with self.database.session_factory() as session:
+            match_rows = session.scalars(
+                select(CorporateActionMatchORM)
+                .where(
+                    CorporateActionMatchORM.ticker.in_(normalized),
+                    CorporateActionMatchORM.effective_date >= start,
+                    CorporateActionMatchORM.effective_date <= end,
+                    CorporateActionMatchORM.created_at <= cutoff,
+                )
+                .order_by(
+                    CorporateActionMatchORM.ticker,
+                    CorporateActionMatchORM.effective_date,
+                    CorporateActionMatchORM.action_type,
+                )
+            ).all()
+            event_checksums = tuple(
+                sorted(
+                    {checksum for row in match_rows for checksum in row.source_event_checksums_json}
+                )
+            )
+            event_rows = (
+                []
+                if not event_checksums
+                else session.scalars(
+                    select(CorporateActionEventORM).where(
+                        CorporateActionEventORM.checksum.in_(event_checksums)
+                    )
+                ).all()
+            )
+        records = tuple(
+            sorted(
+                (self._domain_record(row) for row in event_rows),
+                key=lambda item: (
+                    item.ticker,
+                    item.effective_date,
+                    item.action_type,
+                    item.provider,
+                    item.checksum,
+                ),
+            )
+        )
+        record_by_checksum = {record.checksum: record for record in records}
+        if set(record_by_checksum) != set(event_checksums):
+            raise ValueError("corporate action match authority is invalid")
+        matches: list[CorporateActionMatch] = []
+        for row in match_rows:
+            sources = tuple(record_by_checksum[item] for item in row.source_event_checksums_json)
+            restored = CorporateActionMatch.create(row.status, sources)
+            if restored.checksum != row.checksum:
+                raise ValueError("corporate action match authority is invalid")
+            matches.append(restored)
+        receipt_ids = tuple(sorted({record.receipt_id for record in records}))
+        return CorporateActionCoverage(
+            tuple(matches),
+            bool(matches) and all(item.status == "confirmed" for item in matches),
+            records,
+            receipt_ids,
+        )
+
+    @staticmethod
+    def _domain_record(row: CorporateActionEventORM) -> CorporateActionRecord:
+        common = {
+            "provider": row.provider,
+            "provider_event_id": row.provider_event_id,
+            "ticker": row.ticker,
+            "declaration_date": row.declaration_date,
+            "effective_date": row.effective_date,
+            "record_date": row.record_date,
+            "payable_date": row.payable_date,
+            "received_at": (
+                row.received_at.replace(tzinfo=UTC)
+                if row.received_at.tzinfo is None or row.received_at.utcoffset() is None
+                else row.received_at.astimezone(UTC)
+            ),
+            "receipt_id": row.receipt_id,
+        }
+        if row.action_type == "split" and row.ratio is not None:
+            restored = CorporateActionRecord.split(ratio=Decimal(row.ratio), **common)
+        elif row.action_type == "dividend" and row.cash is not None and row.currency is not None:
+            restored = CorporateActionRecord.dividend(
+                cash=Decimal(row.cash), currency=row.currency, **common
+            )
+        else:
+            raise ValueError("corporate action event authority is invalid")
+        if restored.checksum != row.checksum:
+            raise ValueError("corporate action event authority is invalid")
+        return restored
 
     @staticmethod
     def _stored_values_match(row: object, values: dict[str, object]) -> bool:
@@ -192,6 +325,8 @@ class CorporateActionEvidenceService:
             "action_type": record.action_type,
             "declaration_date": record.declaration_date,
             "effective_date": record.effective_date,
+            "record_date": record.record_date,
+            "payable_date": record.payable_date,
             "ratio": None if record.ratio is None else str(record.ratio),
             "cash": None if record.cash is None else str(record.cash),
             "currency": record.currency,

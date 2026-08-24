@@ -14,7 +14,7 @@ from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_PAGE_BYTES = 16 * 1024 * 1024
 _MAX_PAGES = 100
-_MAX_MANIFEST_BYTES = 256_000
+_MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 
 
 def _canonical(value: object) -> bytes:

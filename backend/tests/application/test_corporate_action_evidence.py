@@ -92,7 +92,8 @@ def service(tmp_path: Path, *, fail_before_commit=None) -> CorporateActionEviden
 
 
 def test_two_exact_sources_confirm_split_and_dividend_atomically(tmp_path: Path) -> None:
-    result = service(tmp_path).persist(
+    evidence = service(tmp_path)
+    result = evidence.persist(
         alpaca=(split("alpaca_corporate_actions"), dividend("alpaca_corporate_actions")),
         massive=(split("massive_corporate_actions"), dividend("massive_corporate_actions")),
         receipt_ids={"alpaca_corporate_actions": "a" * 64, "massive_corporate_actions": "b" * 64},
@@ -102,6 +103,31 @@ def test_two_exact_sources_confirm_split_and_dividend_atomically(tmp_path: Path)
     assert result.formal_available is True
     assert [item.status for item in result.matches] == ["confirmed", "confirmed"]
     assert str(next(item for item in result.matches if item.action_type == "split").ratio) == "1E+1"
+    assert {item.record_date for item in result.records} == {
+        date(2024, 5, 13),
+        date(2024, 6, 7),
+    }
+    assert {item.payable_date for item in result.records} == {
+        date(2024, 5, 16),
+        date(2024, 6, 7),
+    }
+    with evidence.database.session_factory() as session:
+        stored = session.scalars(select(CorporateActionEventORM)).all()
+    assert {item.record_date for item in stored} == {
+        date(2024, 5, 13),
+        date(2024, 6, 7),
+    }
+    assert {item.payable_date for item in stored} == {
+        date(2024, 5, 16),
+        date(2024, 6, 7),
+    }
+    restored = evidence.confirmed_coverage(
+        symbols=("AAPL", "NVDA"),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        as_of=NOW,
+    )
+    assert restored == result
 
 
 @pytest.mark.parametrize(

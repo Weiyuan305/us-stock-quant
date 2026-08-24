@@ -63,7 +63,9 @@ _RESULT_REASONS = frozenset(
         "provider_vwap_unavailable",
     )
 )
-_TRUSTED_VWAP_PROVIDERS = frozenset(("massive-aggregate-vwap", "polygon-sip-vwap"))
+_TRUSTED_VWAP_PROVIDERS = frozenset(
+    ("alpaca-sip-vwap", "massive-aggregate-vwap", "polygon-sip-vwap")
+)
 _BAR_COLUMNS = frozenset(
     ("session", "ticker", "open", "high", "low", "close", "adjusted_close", "volume")
 )

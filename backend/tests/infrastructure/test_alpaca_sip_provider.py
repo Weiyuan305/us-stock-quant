@@ -8,6 +8,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.market_evidence import EvidenceRequest
 from us_stock_quant.infrastructure.alpaca_sip_provider import (
     AlpacaSipEvidenceProvider,
@@ -66,6 +67,12 @@ def test_fetch_uses_exact_sip_raw_daily_contract_and_preserves_pages() -> None:
         (date(2024, 1, 2), "AAPL", 186.5),
         (date(2024, 1, 3), "AAPL", 187.5),
     )
+    calendar = TradingCalendar()
+    assert tuple(row.available_at for row in captured.rows) == (
+        calendar.session_close(date(2024, 1, 2)),
+        calendar.session_close(date(2024, 1, 3)),
+    )
+    assert captured.received_at == NOW
 
 
 @pytest.mark.parametrize(

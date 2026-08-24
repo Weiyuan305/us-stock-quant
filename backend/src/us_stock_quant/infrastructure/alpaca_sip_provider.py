@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from pydantic import SecretStr
 
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.market_evidence import EvidenceRequest, MarketEvidenceRow
 
 _URL = "https://data.alpaca.markets/v2/stocks/bars"
@@ -84,6 +85,7 @@ class AlpacaSipEvidenceProvider:
         self._secret_key = secret_key
         self._transport = transport
         self._clock = clock
+        self._calendar = TradingCalendar()
 
     def __repr__(self) -> str:
         return "AlpacaSipEvidenceProvider(feed='sip', configured=True)"
@@ -238,7 +240,7 @@ class AlpacaSipEvidenceProvider:
                         volume=item["v"],
                         trade_count=item["n"],
                         vwap=item["vw"],
-                        available_at=self._clock(),
+                        available_at=self._calendar.session_close(session),
                     )
                 )
         return tuple(result)

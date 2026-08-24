@@ -95,6 +95,8 @@ def _metadata() -> sa.MetaData:
         sa.Column("action_type", sa.String(16), nullable=False),
         sa.Column("declaration_date", sa.Date(), nullable=False),
         sa.Column("effective_date", sa.Date(), nullable=False),
+        sa.Column("record_date", sa.Date(), nullable=False),
+        sa.Column("payable_date", sa.Date(), nullable=False),
         sa.Column("ratio", sa.String(64), nullable=True),
         sa.Column("cash", sa.String(64), nullable=True),
         sa.Column("currency", sa.String(3), nullable=True),
