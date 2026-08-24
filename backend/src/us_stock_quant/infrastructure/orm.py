@@ -1286,6 +1286,180 @@ class TodayDecisionORM(Base):
     capital_evidence_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
+class MarketEvidenceReceiptORM(Base):
+    __tablename__ = "market_evidence_receipts"
+    __table_args__ = (
+        UniqueConstraint(
+            "request_checksum", "content_checksum", name="uq_market_evidence_receipt_content"
+        ),
+        CheckConstraint(
+            "length(request_checksum) = 64", name="ck_market_evidence_receipt_request_checksum"
+        ),
+        CheckConstraint(
+            "length(content_checksum) = 64", name="ck_market_evidence_receipt_content_checksum"
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(48), index=True)
+    kind: Mapped[str] = mapped_column(String(32), index=True)
+    request_checksum: Mapped[str] = mapped_column(String(64), index=True)
+    content_checksum: Mapped[str] = mapped_column(String(64))
+    request_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    page_checksums_json: Mapped[list[str]] = mapped_column(JSON)
+    parser_version: Mapped[str] = mapped_column(String(64))
+    relative_path: Mapped[str] = mapped_column(Text)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class MarketEvidenceRowORM(Base):
+    __tablename__ = "market_evidence_rows"
+    __table_args__ = (
+        UniqueConstraint("receipt_id", "ticker", "session", name="uq_market_evidence_row_grid"),
+        CheckConstraint("volume >= 0", name="ck_market_evidence_row_volume"),
+        CheckConstraint("trade_count >= 0", name="ck_market_evidence_row_trade_count"),
+    )
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    receipt_id: Mapped[str] = mapped_column(
+        ForeignKey("market_evidence_receipts.id", ondelete="CASCADE"), index=True
+    )
+    session: Mapped[date] = mapped_column(Date, index=True)
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    open: Mapped[float] = mapped_column(Float)
+    high: Mapped[float] = mapped_column(Float)
+    low: Mapped[float] = mapped_column(Float)
+    close: Mapped[float] = mapped_column(Float)
+    volume: Mapped[float] = mapped_column(Float)
+    trade_count: Mapped[int] = mapped_column(Integer)
+    vwap: Mapped[float] = mapped_column(Float)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CorporateActionEventORM(Base):
+    __tablename__ = "corporate_action_events"
+    __table_args__ = (
+        UniqueConstraint(
+            "provider", "provider_event_id", name="uq_corporate_action_provider_event"
+        ),
+        CheckConstraint("action_type IN ('split', 'dividend')", name="ck_corporate_action_type"),
+    )
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    receipt_id: Mapped[str] = mapped_column(
+        ForeignKey("market_evidence_receipts.id", ondelete="RESTRICT"), index=True
+    )
+    provider: Mapped[str] = mapped_column(String(48), index=True)
+    provider_event_id: Mapped[str] = mapped_column(String(128))
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    action_type: Mapped[str] = mapped_column(String(16))
+    declaration_date: Mapped[date] = mapped_column(Date)
+    effective_date: Mapped[date] = mapped_column(Date, index=True)
+    ratio: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CorporateActionMatchORM(Base):
+    __tablename__ = "corporate_action_matches"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('confirmed', 'single_source', 'conflict', "
+            "'ambiguous', 'late', 'incomplete')",
+            name="ck_corporate_action_match_status",
+        ),
+    )
+    checksum: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ticker: Mapped[str] = mapped_column(String(16), index=True)
+    action_type: Mapped[str] = mapped_column(String(16))
+    effective_date: Mapped[date] = mapped_column(Date, index=True)
+    status: Mapped[str] = mapped_column(String(20), index=True)
+    ratio: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    cash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
+    source_event_checksums_json: Mapped[list[str]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OperationsRunORM(Base):
+    __tablename__ = "operations_runs"
+    __table_args__ = (
+        UniqueConstraint(
+            "target_session", "trigger_kind", "input_checksum", name="uq_operations_run_identity"
+        ),
+        CheckConstraint(
+            "trigger_kind IN ('scheduled', 'manual', 'catch_up')", name="ck_operations_run_trigger"
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'skipped')",
+            name="ck_operations_run_status",
+        ),
+        CheckConstraint("fence >= 0", name="ck_operations_run_fence"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    target_session: Mapped[date] = mapped_column(Date, index=True)
+    trigger_kind: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    owner: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    fence: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    input_checksum: Mapped[str] = mapped_column(String(64))
+    output_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failure_retryable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class OperationsStepORM(Base):
+    __tablename__ = "operations_steps"
+    __table_args__ = (
+        UniqueConstraint("run_id", "sequence", "attempt", name="uq_operations_step_attempt"),
+        CheckConstraint(
+            "sequence >= 1 AND attempt >= 1 AND fence >= 1", name="ck_operations_step_sequence"
+        ),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'partial', 'failed', 'skipped')",
+            name="ck_operations_step_status",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    run_id: Mapped[str] = mapped_column(
+        ForeignKey("operations_runs.id", ondelete="CASCADE"), index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    phase: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), index=True)
+    attempt: Mapped[int] = mapped_column(Integer)
+    owner: Mapped[str] = mapped_column(String(64))
+    fence: Mapped[int] = mapped_column(Integer)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    input_checksum: Mapped[str] = mapped_column(String(64))
+    output_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failure_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    failure_retryable: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class RuntimeBackupORM(Base):
+    __tablename__ = "runtime_backups"
+    __table_args__ = (
+        UniqueConstraint("manifest_checksum", name="uq_runtime_backup_manifest"),
+        CheckConstraint("kind IN ('daily', 'weekly', 'monthly')", name="ck_runtime_backup_kind"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), index=True)
+    relative_path: Mapped[str] = mapped_column(Text)
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    manifest_checksum: Mapped[str] = mapped_column(String(64))
+    schema_revision: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class FactorStudyORM(Base):
     __tablename__ = "factor_studies"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)

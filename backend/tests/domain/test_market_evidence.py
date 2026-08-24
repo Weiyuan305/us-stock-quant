@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime
+from decimal import Decimal
+
+import pytest
+
+from us_stock_quant.domain.market_evidence import (
+    CorporateActionMatch,
+    CorporateActionRecord,
+    EvidenceReceipt,
+    EvidenceRequest,
+    MarketEvidenceRow,
+)
+
+START = date(2024, 1, 2)
+END = date(2024, 1, 5)
+RECEIVED_AT = datetime(2024, 1, 6, 12, tzinfo=UTC)
+
+
+def test_sip_request_requires_exact_formal_policy_and_canonical_symbols() -> None:
+    request = EvidenceRequest.sip_daily_bars(
+        symbols=("SPY", "aapl", "SPY"),
+        start=START,
+        end=END,
+    )
+
+    assert request.provider == "alpaca_sip"
+    assert request.kind == "daily_bars"
+    assert request.feed == "sip"
+    assert request.adjustment == "raw"
+    assert request.timeframe == "1Day"
+    assert request.symbols == ("AAPL", "SPY")
+    assert len(request.checksum) == 64
+    assert request == EvidenceRequest.sip_daily_bars(symbols=("AAPL", "SPY"), start=START, end=END)
+
+
+@pytest.mark.parametrize(
+    ("symbols", "start", "end"),
+    [
+        ((), START, END),
+        (("",), START, END),
+        (("AAPL?query=x",), START, END),
+        (("AAPL",), END, START),
+    ],
+)
+def test_sip_request_rejects_invalid_public_scope(
+    symbols: tuple[str, ...], start: date, end: date
+) -> None:
+    with pytest.raises(ValueError, match="market evidence request is invalid"):
+        EvidenceRequest.sip_daily_bars(symbols=symbols, start=start, end=end)
+
+
+def test_daily_bar_is_strict_and_content_addressed() -> None:
+    row = MarketEvidenceRow.daily_bar(
+        session=START,
+        ticker="aapl",
+        open=185.0,
+        high=188.0,
+        low=184.0,
+        close=187.0,
+        volume=1_000_000.0,
+        trade_count=50_000,
+        vwap=186.5,
+        available_at=RECEIVED_AT,
+    )
+
+    assert row.ticker == "AAPL"
+    assert row.session == START
+    assert row.vwap == 186.5
+    assert len(row.checksum) == 64
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), True, "185.0"])
+def test_daily_bar_rejects_non_exact_numbers(value: object) -> None:
+    with pytest.raises(ValueError, match="market evidence row is invalid"):
+        MarketEvidenceRow.daily_bar(
+            session=START,
+            ticker="AAPL",
+            open=value,
+            high=188.0,
+            low=184.0,
+            close=187.0,
+            volume=1_000_000.0,
+            trade_count=50_000,
+            vwap=186.5,
+            available_at=RECEIVED_AT,
+        )
+
+
+def test_receipt_binds_request_pages_and_rows() -> None:
+    request = EvidenceRequest.sip_daily_bars(("AAPL",), START, END)
+    row = MarketEvidenceRow.daily_bar(
+        session=START,
+        ticker="AAPL",
+        open=185.0,
+        high=188.0,
+        low=184.0,
+        close=187.0,
+        volume=1_000_000.0,
+        trade_count=50_000,
+        vwap=186.5,
+        available_at=RECEIVED_AT,
+    )
+    receipt = EvidenceReceipt.create(
+        request=request,
+        page_checksums=("a" * 64, "b" * 64),
+        rows=(row,),
+        received_at=RECEIVED_AT,
+        parser_version="alpaca-sip-bars-v1",
+    )
+
+    assert receipt.request_checksum == request.checksum
+    assert receipt.row_checksums == (row.checksum,)
+    assert receipt.page_checksums == ("a" * 64, "b" * 64)
+    assert len(receipt.id) == 64
+    assert len(receipt.content_checksum) == 64
+
+
+def test_corporate_action_match_uses_exact_decimal_economics() -> None:
+    alpaca = CorporateActionRecord.split(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-1",
+        ticker="NVDA",
+        declaration_date=date(2024, 5, 22),
+        effective_date=date(2024, 6, 10),
+        ratio=Decimal("10"),
+        received_at=RECEIVED_AT,
+        receipt_id="a" * 64,
+    )
+    massive = CorporateActionRecord.split(
+        provider="massive_corporate_actions",
+        provider_event_id="massive-1",
+        ticker="NVDA",
+        declaration_date=date(2024, 5, 22),
+        effective_date=date(2024, 6, 10),
+        ratio=Decimal("10"),
+        received_at=RECEIVED_AT,
+        receipt_id="b" * 64,
+    )
+
+    match = CorporateActionMatch.confirmed(alpaca, massive)
+
+    assert match.status == "confirmed"
+    assert match.ticker == "NVDA"
+    assert match.ratio == Decimal("10")
+    assert match.source_event_checksums == tuple(sorted((alpaca.checksum, massive.checksum)))
+
+
+def test_confirmed_match_rejects_different_economics() -> None:
+    first = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="a",
+        ticker="AAPL",
+        declaration_date=date(2024, 1, 1),
+        effective_date=date(2024, 2, 1),
+        cash=Decimal("0.25"),
+        currency="USD",
+        received_at=RECEIVED_AT,
+        receipt_id="a" * 64,
+    )
+    second = CorporateActionRecord.dividend(
+        provider="massive_corporate_actions",
+        provider_event_id="b",
+        ticker="AAPL",
+        declaration_date=date(2024, 1, 1),
+        effective_date=date(2024, 2, 1),
+        cash=Decimal("0.26"),
+        currency="USD",
+        received_at=RECEIVED_AT,
+        receipt_id="b" * 64,
+    )
+
+    with pytest.raises(ValueError, match="corporate action match is invalid"):
+        CorporateActionMatch.confirmed(first, second)
