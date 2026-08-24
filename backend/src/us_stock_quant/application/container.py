@@ -56,6 +56,7 @@ from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
+from us_stock_quant.infrastructure.alpaca_sip_provider import AlpacaSipEvidenceProvider
 from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVantageNewsProvider
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
@@ -70,6 +71,8 @@ from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuotePro
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
 from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
 from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
 from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
 from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
@@ -142,6 +145,7 @@ class Container:
         live_publication: LivePublicationService,
         holding_sync: HoldingSyncService,
         holding_repository: HoldingRepository,
+        market_evidence: MarketEvidenceRepository | None,
     ) -> None:
         self.database = database
         self.data = data
@@ -175,6 +179,7 @@ class Container:
         self.live_publication = live_publication
         self.holding_sync = holding_sync
         self.holding_repository = holding_repository
+        self.market_evidence = market_evidence
         self.live_consistency_error = False
 
     @classmethod
@@ -195,6 +200,16 @@ class Container:
         store = SnapshotStore(runtime_path / "snapshots")
         demo_provider = DemoProvider(root / "data" / "demo" / "universe.json")
         settings = provider_settings or ProviderSettings.load(root)
+        market_evidence = None
+        if settings.alpaca_api_key is not None and settings.alpaca_secret_key is not None:
+            market_evidence = MarketEvidenceRepository(
+                database,
+                MarketEvidenceStore(runtime_path),
+                provider=AlpacaSipEvidenceProvider(
+                    settings.alpaca_api_key,
+                    settings.alpaca_secret_key,
+                ),
+            )
         sec_provider = (
             SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
             if settings.sec_user_agent is not None
@@ -513,6 +528,7 @@ class Container:
             live_publication=live_publication,
             holding_sync=holding_sync,
             holding_repository=holding_repository,
+            market_evidence=market_evidence,
         )
 
     def recover_startup(self) -> int:

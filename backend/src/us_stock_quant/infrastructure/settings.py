@@ -86,9 +86,11 @@ class ProviderSettings(BaseSettings):
         return cls(_env_file=env_file if env_file.exists() else None)
 
     def configuration_status(self) -> dict[str, bool | str]:
+        alpaca_configured = bool(self.alpaca_api_key and self.alpaca_secret_key)
         return {
             "usage_tier": self.usage_tier,
-            "alpaca": bool(self.alpaca_api_key and self.alpaca_secret_key),
+            "alpaca": alpaca_configured,
+            "alpaca_sip": alpaca_configured,
             "twelve_data": self.twelve_data_api_key is not None,
             "finnhub_quotes": self.finnhub_api_key is not None,
             "massive": self.massive_api_key is not None,

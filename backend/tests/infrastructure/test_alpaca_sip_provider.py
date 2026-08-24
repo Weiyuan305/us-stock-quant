@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from us_stock_quant.domain.market_evidence import EvidenceRequest
+from us_stock_quant.infrastructure.alpaca_sip_provider import (
+    AlpacaSipEvidenceProvider,
+    EvidenceProviderError,
+)
+
+FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "evidence"
+NOW = datetime(2024, 1, 6, 12, tzinfo=UTC)
+REQUEST = EvidenceRequest.sip_daily_bars(("AAPL",), date(2024, 1, 2), date(2024, 1, 3))
+
+
+def _fixture(name: str) -> bytes:
+    return (FIXTURES / name).read_bytes()
+
+
+def test_fetch_uses_exact_sip_raw_daily_contract_and_preserves_pages() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        page = (
+            "alpaca_sip_bars_page_2.json"
+            if request.url.params.get("page_token")
+            else "alpaca_sip_bars_page_1.json"
+        )
+        return httpx.Response(200, content=_fixture(page))
+
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(REQUEST)
+
+    assert len(requests) == 2
+    first = requests[0]
+    assert first.url.scheme == "https"
+    assert first.url.host == "data.alpaca.markets"
+    assert first.url.path == "/v2/stocks/bars"
+    assert first.url.params["symbols"] == "AAPL"
+    assert first.url.params["timeframe"] == "1Day"
+    assert first.url.params["feed"] == "sip"
+    assert first.url.params["adjustment"] == "raw"
+    assert first.url.params["start"] == "2024-01-02"
+    assert first.url.params["end"] == "2024-01-03"
+    assert first.headers["APCA-API-KEY-ID"] == "key"
+    assert first.headers["APCA-API-SECRET-KEY"] == "secret"
+    assert requests[1].url.params["page_token"] == "page-2"
+    assert tuple(page.content for page in captured.pages) == (
+        _fixture("alpaca_sip_bars_page_1.json"),
+        _fixture("alpaca_sip_bars_page_2.json"),
+    )
+    assert tuple((row.session, row.ticker, row.vwap) for row in captured.rows) == (
+        (date(2024, 1, 2), "AAPL", 186.5),
+        (date(2024, 1, 3), "AAPL", 187.5),
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "retryable"),
+    [
+        (403, "evidence_entitlement_unavailable", False),
+        (429, "evidence_rate_limited", True),
+        (503, "evidence_provider_unavailable", True),
+    ],
+)
+def test_probe_maps_only_fixed_safe_errors(status: int, code: str, retryable: bool) -> None:
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(status, text="secret")),
+        clock=lambda: NOW,
+    )
+
+    availability = provider.probe()
+
+    assert availability.state == "unavailable"
+    assert availability.code == code
+    assert availability.retryable is retryable
+    assert "secret" not in repr(availability)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"bars": {"MSFT": []}, "next_page_token": None},
+        {
+            "bars": {
+                "AAPL": [
+                    {
+                        "o": True,
+                        "h": 2,
+                        "l": 1,
+                        "c": 1,
+                        "v": 1,
+                        "n": 1,
+                        "vw": 1,
+                        "t": "2024-01-02T05:00:00Z",
+                    }
+                ]
+            },
+            "next_page_token": None,
+        },
+        {
+            "bars": {
+                "AAPL": [
+                    {"o": 1, "h": 2, "l": 1, "c": 1, "v": 1, "n": 1, "t": "2024-01-02T05:00:00Z"}
+                ]
+            },
+            "next_page_token": None,
+        },
+        {
+            "bars": {
+                "AAPL": [
+                    {
+                        "o": 1,
+                        "h": 2,
+                        "l": 1,
+                        "c": 1,
+                        "v": 1,
+                        "n": 1,
+                        "vw": 1,
+                        "t": "2024-01-04T05:00:00Z",
+                    }
+                ]
+            },
+            "next_page_token": None,
+        },
+    ],
+)
+def test_fetch_rejects_wrong_scope_or_schema(payload: dict[str, object]) -> None:
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload)),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(REQUEST)
+
+    assert captured.value.code == "evidence_invalid_response"
+    assert "secret" not in str(captured.value)
+
+
+def test_fetch_rejects_pagination_cycle_without_repeating_request() -> None:
+    payload = json.loads(_fixture("alpaca_sip_bars_page_1.json"))
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=payload)),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(REQUEST)
+
+    assert captured.value.code == "evidence_invalid_response"
+
+
+def test_fetch_rejects_redirect_and_oversized_response() -> None:
+    redirect = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(302, headers={"Location": "https://evil.test"})
+        ),
+        clock=lambda: NOW,
+    )
+    oversized = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, content=b"x" * (16 * 1024 * 1024 + 1))
+        ),
+        clock=lambda: NOW,
+    )
+
+    for provider in (redirect, oversized):
+        with pytest.raises(EvidenceProviderError) as captured:
+            provider.fetch(REQUEST)
+        assert captured.value.code == "evidence_invalid_response"
