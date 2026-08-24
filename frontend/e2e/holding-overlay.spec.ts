@@ -66,8 +66,9 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
   await expect(page.getByText(/持仓扩展相对排名 #\d+/).first()).toBeVisible();
-  await expect(page.getByText(/质量 \d+ · 风险 \d+/).first()).toBeVisible();
-  await expect(page.getByText("当前无额外风险项，不改变上方正式动作。")).toBeVisible();
+  await expect(page.getByRole("heading", { level: 3, name: "风险 100 · 动量 53" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 3, name: "质量 19" })).toBeVisible();
+  await expect(page.getByText("当前最需要继续观察的维度")).toBeVisible();
   await expect(page.getByText("持仓专项复核")).toHaveCount(0);
 
   await page.getByRole("link", { name: "筛选股票" }).first().click();
