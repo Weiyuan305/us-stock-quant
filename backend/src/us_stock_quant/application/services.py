@@ -455,9 +455,18 @@ class ScreeningService:
 
 
 class StockService:
-    def __init__(self, data: DataService, screenings: ScreeningService) -> None:
+    def __init__(
+        self,
+        data: DataService,
+        screenings: ScreeningService,
+        *,
+        portfolios: PortfolioService | None = None,
+        holding_repository: Any | None = None,
+    ) -> None:
         self.data = data
         self.screenings = screenings
+        self.portfolios = portfolios
+        self.holding_repository = holding_repository
 
     def _ticker_data(
         self, ticker: str, mode: DataMode | None = None
@@ -489,7 +498,10 @@ class StockService:
         }
 
     def bars(self, ticker: str, range_name: str, mode: DataMode | None = None) -> dict[str, Any]:
-        _, history, _ = self._ticker_data(ticker, mode)
+        try:
+            _, history, _ = self._ticker_data(ticker, mode)
+        except KeyError:
+            history = self._holding_history(ticker, mode)
         lengths = {"1m": 21, "3m": 63, "6m": 126, "1y": 252, "5y": 1260, "max": len(history)}
         length = lengths.get(range_name, 252)
         selected = history.iloc[-length:]
@@ -499,6 +511,41 @@ class StockService:
             "range": range_name,
             "bars": jsonable(selected[columns].to_dict("records")),
         }
+
+    def _holding_history(self, ticker: str, mode: DataMode | None) -> pd.DataFrame:
+        snapshot = self.data.active_snapshot(mode)
+        normalized = ticker.upper()
+        if (
+            snapshot.mode is not DataMode.LIVE
+            or self.portfolios is None
+            or self.holding_repository is None
+        ):
+            raise KeyError(normalized)
+        portfolio = self.portfolios.default(DataMode.LIVE)
+        positions = [] if portfolio is None else portfolio.get("positions", [])
+        if normalized not in {
+            str(position.get("ticker", "")).upper()
+            for position in positions
+            if isinstance(position, Mapping)
+        }:
+            raise KeyError(normalized)
+        holding_snapshot = self.holding_repository.latest_ticker_snapshot(normalized)
+        if holding_snapshot is None:
+            raise KeyError(normalized)
+        return pd.DataFrame(
+            [
+                {
+                    "session": bar.session,
+                    "open": bar.adjusted_open,
+                    "high": bar.adjusted_high,
+                    "low": bar.adjusted_low,
+                    "close": bar.adjusted_close,
+                    "adjusted_close": bar.adjusted_close,
+                    "volume": bar.volume,
+                }
+                for bar in holding_snapshot.bars
+            ]
+        ).sort_values("session")
 
     def factors(self, ticker: str, mode: DataMode | None = None) -> dict[str, Any]:
         mode, _, _ = self._ticker_data(ticker, mode)
@@ -1348,6 +1395,28 @@ class TodayDecisionService:
                 if action_type == "initiate" and not bool(item.get("current_holding"))
                 else "target_rebalance"
             )
+            factor_details = item.get("factor_details") or (
+                {
+                    "group_scores": {
+                        "momentum": row.get("momentum_score"),
+                        "quality": row.get("quality_score"),
+                        "value": row.get("value_score"),
+                        "risk": row.get("risk_score"),
+                    },
+                    "reason_codes": [],
+                }
+                if row
+                and all(
+                    key in row
+                    for key in (
+                        "momentum_score",
+                        "quality_score",
+                        "value_score",
+                        "risk_score",
+                    )
+                )
+                else None
+            )
             normalized.append(
                 {
                     "ticker": str(item["ticker"]),
@@ -1383,6 +1452,7 @@ class TodayDecisionService:
                     "price_source": "latest_adjusted_close",
                     "positive_drivers": list(item.get("positive_drivers", [])),
                     "risk_driver": item.get("risk_driver"),
+                    **({"factor_details": factor_details} if factor_details is not None else {}),
                     "overlay_state": (
                         "holding_overlay"
                         if item.get("analysis_origin") == "holding_overlay"
@@ -1648,6 +1718,8 @@ class TodayDecisionService:
         existing = self._find_personalized_decision(record)
         if existing is not None:
             if existing.id != record.id or existing.checksum != record.checksum:
+                if self._is_factor_evidence_upgrade(existing, record):
+                    return existing
                 raise StaleDataError(
                     "The persisted personalized decision conflicts with the current inputs.",
                     details={"snapshot_id": record.snapshot_id},
@@ -1663,6 +1735,34 @@ class TodayDecisionService:
             if existing is None or existing.id != record.id or existing.checksum != record.checksum:
                 raise
             return existing
+
+    @staticmethod
+    def _is_factor_evidence_upgrade(
+        existing: TodayDecisionRecord,
+        candidate: TodayDecisionRecord,
+    ) -> bool:
+        existing_decision = jsonable(existing.decision_json)
+        candidate_decision = jsonable(candidate.decision_json)
+        existing_actions = existing_decision.get("actions")
+        candidate_actions = candidate_decision.get("actions")
+        if (
+            not isinstance(existing_actions, list)
+            or not isinstance(candidate_actions, list)
+            or len(existing_actions) != len(candidate_actions)
+            or not existing_actions
+            or any(
+                not isinstance(action, dict) or "factor_details" in action
+                for action in existing_actions
+            )
+            or any(
+                not isinstance(action, dict) or "factor_details" not in action
+                for action in candidate_actions
+            )
+        ):
+            return False
+        for action in candidate_actions:
+            action.pop("factor_details")
+        return existing_decision == candidate_decision
 
     def _persist_decision(
         self,

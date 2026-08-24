@@ -826,6 +826,24 @@ export interface TodayActionEvidence {
   ai_state: "available" | "partial" | "unavailable";
 }
 
+export type HoldingFactorReason =
+  | "price_below_minimum"
+  | "liquidity_below_minimum"
+  | "insufficient_history"
+  | "low_coverage"
+  | "blocked_price_data"
+  | "low_factor_coverage";
+
+export interface TodayFactorDetails {
+  group_scores: {
+    momentum: number | null;
+    quality: number | null;
+    value: number | null;
+    risk: number | null;
+  };
+  reason_codes: HoldingFactorReason[];
+}
+
 export interface TodayAction {
   ticker: string;
   company_name: string;
@@ -855,6 +873,7 @@ export interface TodayAction {
   price_source: "latest_adjusted_close";
   positive_drivers: string[];
   risk_driver: string | null;
+  factor_details?: TodayFactorDetails | null;
   overlay_state: "base" | "holding_overlay" | "syncing" | "unavailable";
   evidence: TodayActionEvidence;
 }
@@ -974,6 +993,7 @@ export interface CompanyDecision {
     coverage: number | null;
     positive_drivers: string[];
     risk_driver: string | null;
+    factor_details?: TodayFactorDetails | null;
   };
   strategy_evidence: {
     strategy_version_id: string | null;

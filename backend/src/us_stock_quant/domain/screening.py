@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -92,7 +93,22 @@ def _rounded_optional_score(value: float | None) -> float | None:
     return None if value is None else round(value, 8)
 
 
-def _driver_labels(scores: dict[str, float | None]) -> tuple[tuple[str, ...], str]:
+def factor_driver_labels(
+    scores: Mapping[str, float | None],
+) -> tuple[tuple[str, ...], str]:
+    if set(scores) != {"momentum", "quality", "value", "risk"}:
+        raise ValueError("factor driver scores do not match the fixed groups")
+    if any(
+        value is not None
+        and (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 0 <= value <= 100
+        )
+        for value in scores.values()
+    ):
+        raise ValueError("factor driver score is invalid")
     names = {"momentum": "动量", "quality": "质量", "value": "估值", "risk": "风险"}
     available = {key: value for key, value in scores.items() if value is not None}
     if not available:
@@ -185,7 +201,7 @@ def run_screening(
             group: _optional_score(row[f"{group}_score"])
             for group in ("momentum", "quality", "value", "risk")
         }
-        positive, risk_driver = _driver_labels(group_scores)
+        positive, risk_driver = factor_driver_labels(group_scores)
         rows.append(
             ScreeningRow(
                 ticker=str(row["ticker"]),

@@ -63,7 +63,12 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   await expect(page.getByText("唯一正式动作 · 降低仓位")).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: /卖出 [\d,.]+ 股 · 约 \$[\d,.]+/ })).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
-  await expect(page.getByText("当前无额外风险项，不改变上方正式动作。")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
+  await expect(page.getByText(/持仓扩展相对排名 #\d+/).first()).toBeVisible();
+  await expect(page.getByRole("heading", { level: 3, name: "风险 100 · 动量 53" })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 3, name: "质量 19" })).toBeVisible();
+  await expect(page.getByText("当前最需要继续观察的维度")).toBeVisible();
   await expect(page.getByText("持仓专项复核")).toHaveCount(0);
 
   await page.getByRole("link", { name: "筛选股票" }).first().click();
@@ -71,10 +76,9 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   expect(await stableScreening(page)).toEqual(before);
   expect(failedResponses.sort((left, right) => left.path.localeCompare(right.path))).toEqual([
     { path: "/api/v1/stocks/INTC", status: 404 },
-    { path: "/api/v1/stocks/INTC/bars", status: 404 },
     { path: "/api/v1/stocks/INTC/factors", status: 404 },
   ]);
-  expect(consoleErrors).toEqual(Array(3).fill(
+  expect(consoleErrors).toEqual(Array(2).fill(
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
   ));
 });
@@ -109,6 +113,8 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   await decision.click();
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
   await expect(page.getByText("持仓专项复核")).toHaveCount(0);
   expect(await page.evaluate(
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth,

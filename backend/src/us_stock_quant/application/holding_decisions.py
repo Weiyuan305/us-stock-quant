@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy.exc import SQLAlchemyError
 
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.domain.screening import factor_driver_labels
 
 _NEWS_FIELDS = frozenset(
     {
@@ -70,6 +71,12 @@ class HoldingDecisionBuilder:
             raise ValueError("holding decision inputs are invalid")
         evidence = position.get("factor_evidence")
         factor = dict(evidence) if isinstance(evidence, Mapping) else {}
+        raw_groups = factor.get("group_scores")
+        groups = dict(raw_groups) if isinstance(raw_groups, Mapping) else None
+        positive_drivers, risk_driver = (
+            factor_driver_labels(groups) if groups is not None else ((), "")
+        )
+        reason_codes = list(factor.get("reason_codes", []))
         current_value = shares * price
         current_weight = current_value / account_value
         cost_basis = position.get("cost_basis")
@@ -93,14 +100,22 @@ class HoldingDecisionBuilder:
             "cost_basis": cost,
             "unrealized_return": price / cost - 1 if cost is not None and cost > 0 else None,
             "risk_share": risk_share,
-            "positive_drivers": [],
-            "risk_driver": None,
+            "positive_drivers": list(positive_drivers),
+            "risk_driver": risk_driver or None,
+            "factor_details": (
+                None
+                if groups is None
+                else {
+                    "group_scores": groups,
+                    "reason_codes": reason_codes,
+                }
+            ),
             "analysis_origin": "holding_overlay",
             "data_status": position.get("sync_state", "ready"),
             "factor_coverage": factor.get("factor_coverage"),
             "shadow_score": factor.get("shadow_score"),
             "shadow_rank": factor.get("shadow_rank"),
-            "reason_codes": list(factor.get("reason_codes", [])),
+            "reason_codes": reason_codes,
             "data_coverage": position.get("data_coverage"),
             "reference_session": (
                 position.get("data_coverage", {}).get("last_session")

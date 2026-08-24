@@ -21,6 +21,12 @@ def _holding(*, eligible: bool) -> dict[str, object]:
             "factor_coverage": 0.8,
             "shadow_score": 70.0 if eligible else None,
             "shadow_rank": 18 if eligible else None,
+            "group_scores": {
+                "momentum": 61.2,
+                "quality": 82.4,
+                "value": 45.1,
+                "risk": 70.0,
+            },
             "reason_codes": [] if eligible else ["low_factor_coverage"],
         },
         "data_coverage": {
@@ -49,6 +55,17 @@ def test_eligible_overlay_gets_real_five_percent_amount_and_shares() -> None:
     assert result["analysis_origin"] == "holding_overlay"
     assert result["factor_coverage"] == 0.8
     assert result["shadow_rank"] == 18
+    assert result["positive_drivers"] == ["质量 82", "风险 70"]
+    assert result["risk_driver"] == "估值 45"
+    assert result["factor_details"] == {
+        "group_scores": {
+            "momentum": 61.2,
+            "quality": 82.4,
+            "value": 45.1,
+            "risk": 70.0,
+        },
+        "reason_codes": [],
+    }
     assert result["news_evidence_state"] == "unavailable"
 
 
@@ -64,6 +81,9 @@ def test_ineligible_overlay_review_has_null_target_fields() -> None:
     assert result["action"] == "review"
     assert result["side"] == "hold"
     assert result["reason_codes"] == ["low_factor_coverage"]
+    assert result["positive_drivers"] == ["质量 82", "风险 70"]
+    assert result["risk_driver"] == "估值 45"
+    assert result["factor_details"]["reason_codes"] == ["low_factor_coverage"]
     for key in (
         "target_weight",
         "target_value",

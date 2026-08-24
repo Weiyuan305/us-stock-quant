@@ -166,6 +166,7 @@ class CompanyDecisionService:
                 "coverage": action["coverage"],
                 "positive_drivers": _plain(action["positive_drivers"]),
                 "risk_driver": action["risk_driver"],
+                "factor_details": _plain(action.get("factor_details")),
             },
             "strategy_evidence": {
                 "strategy_version_id": record.strategy_version_id,
@@ -250,6 +251,28 @@ class CompanyDecisionService:
                 ),
                 "risk_driver": (
                     screening.get("risk_driver") if isinstance(screening, Mapping) else None
+                ),
+                "factor_details": (
+                    {
+                        "group_scores": {
+                            "momentum": screening.get("momentum_score"),
+                            "quality": screening.get("quality_score"),
+                            "value": screening.get("value_score"),
+                            "risk": screening.get("risk_score"),
+                        },
+                        "reason_codes": [],
+                    }
+                    if isinstance(screening, Mapping)
+                    and all(
+                        key in screening
+                        for key in (
+                            "momentum_score",
+                            "quality_score",
+                            "value_score",
+                            "risk_score",
+                        )
+                    )
+                    else None
                 ),
             },
             "strategy_evidence": {

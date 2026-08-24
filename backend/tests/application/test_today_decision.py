@@ -7,12 +7,15 @@ from pathlib import Path
 import pytest
 
 from us_stock_quant.application.active_strategy import ActiveStrategyResolver
-from us_stock_quant.application.services import TodayDecisionService
+from us_stock_quant.application.services import TodayDecisionService, jsonable
 from us_stock_quant.domain.errors import StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
 from us_stock_quant.infrastructure.orm import DataSnapshotORM, PortfolioORM
+from us_stock_quant.infrastructure.repositories import ResearchUnitOfWork
+from us_stock_quant.infrastructure.research_repositories import TodayDecisionRecord
 
 SNAPSHOT = SnapshotRef("live-2026-08-12", DataMode.LIVE, date(2026, 8, 12), DataState.FRESH)
 
@@ -73,6 +76,10 @@ class Screenings:
                     "reference_price": 302.25,
                     "rank": 2,
                     "total_score": 71.2,
+                    "momentum_score": 79.0,
+                    "quality_score": 78.0,
+                    "value_score": 65.0,
+                    "risk_score": 58.0,
                     "positive_drivers": ["动量 79", "质量 78"],
                     "risk_driver": "风险 58",
                 },
@@ -82,6 +89,10 @@ class Screenings:
                     "reference_price": 267.28,
                     "rank": 41,
                     "total_score": 48.3,
+                    "momentum_score": 59.0,
+                    "quality_score": 45.0,
+                    "value_score": 51.0,
+                    "risk_score": 24.0,
                     "positive_drivers": ["动量 59", "估值 51"],
                     "risk_driver": "风险 24",
                 },
@@ -91,6 +102,10 @@ class Screenings:
                     "reference_price": 150.0,
                     "rank": 1,
                     "total_score": 75.0,
+                    "momentum_score": 70.0,
+                    "quality_score": 67.0,
+                    "value_score": 77.0,
+                    "risk_score": 82.0,
                     "positive_drivers": ["风险 82", "估值 77"],
                     "risk_driver": "质量 67",
                 },
@@ -331,6 +346,12 @@ def test_overlay_review_never_becomes_a_zero_weight_exit() -> None:
                 "factor_coverage": 0.6,
                 "shadow_score": None,
                 "shadow_rank": None,
+                "group_scores": {
+                    "momentum": 62.0,
+                    "quality": None,
+                    "value": 48.0,
+                    "risk": 71.0,
+                },
                 "reason_codes": ["low_factor_coverage"],
             },
             "data_coverage": {"sessions": 253, "last_session": "2026-08-12"},
@@ -354,6 +375,17 @@ def test_overlay_review_never_becomes_a_zero_weight_exit() -> None:
     assert action["analysis_origin"] == "holding_overlay"
     assert action["factor_coverage"] == 0.6
     assert action["reason_codes"] == ["low_factor_coverage"]
+    assert action["positive_drivers"] == ["风险 71", "动量 62"]
+    assert action["risk_driver"] == "估值 48"
+    assert action["factor_details"] == {
+        "group_scores": {
+            "momentum": 62.0,
+            "quality": None,
+            "value": 48.0,
+            "risk": 71.0,
+        },
+        "reason_codes": ["low_factor_coverage"],
+    }
     assert action["reference_session"] == "2026-08-12"
     for field in (
         "target_shares",
@@ -364,6 +396,16 @@ def test_overlay_review_never_becomes_a_zero_weight_exit() -> None:
         "weight_delta",
     ):
         assert action[field] is None
+
+    official, holds = TodayDecisionService._v2_actions(
+        SNAPSHOT,
+        BASELINE_ID,
+        {"rows": []},
+        actions,
+        {"checksum": "c" * 64},
+    )
+    assert holds == []
+    assert official[0]["factor_details"] == action["factor_details"]
 
 
 def test_pending_overlay_is_visible_in_today_unavailable_positions() -> None:
@@ -522,8 +564,13 @@ def test_today_without_portfolio_does_not_publish_a_personalized_decision(tmp_pa
     assert first["holds"] == []
 
 
-def _personalized_today(tmp_path: Path, *, capital_ready: bool = True):  # type: ignore[no-untyped-def]
-    database = Database.from_path(tmp_path / "personalized-today.sqlite3")
+def _personalized_today(
+    tmp_path: Path,
+    *,
+    capital_ready: bool = True,
+    database_name: str = "personalized-today.sqlite3",
+):  # type: ignore[no-untyped-def]
+    database = Database.from_path(tmp_path / database_name)
     database.initialize()
     portfolio = {
         "id": "portfolio-1",
@@ -600,6 +647,60 @@ def test_today_persists_the_same_full_personalized_actions_it_returns(tmp_path: 
     assert historical["schema_version"] == 2
     assert historical["portfolio_checksum"] == result["portfolio_checksum"]
     assert historical["decision"]["actions"] == result["actions"] + result["holds"]
+
+
+def test_existing_pre_factor_decision_remains_usable_until_the_next_snapshot(
+    tmp_path: Path,
+) -> None:
+    current, current_database, _ = _personalized_today(
+        tmp_path,
+        database_name="current-factor-decision.sqlite3",
+    )
+    current_result = current.get(DataMode.LIVE)
+    with ResearchUnitOfWork(current_database) as unit:
+        current_record = unit.today_decisions.get(str(current_result["decision_id"]))
+    assert current_record is not None
+    old_decision = jsonable(current_record.decision_json)
+    for action in old_decision["actions"]:
+        action.pop("factor_details")
+    old_payload = {
+        "schema_version": 2,
+        "snapshot_id": current_record.snapshot_id,
+        "strategy_version_id": current_record.strategy_version_id,
+        "portfolio_id": current_record.portfolio_id,
+        "portfolio_checksum": current_record.portfolio_checksum,
+        "capital_evidence_checksum": current_record.capital_evidence_checksum,
+        "session": current_record.session,
+        "decision_json": old_decision,
+    }
+    old_checksum = canonical_checksum(old_payload)
+    old_record = TodayDecisionRecord(
+        id=f"today-v2-{old_checksum[:24]}",
+        snapshot_id=current_record.snapshot_id,
+        strategy_version_id=current_record.strategy_version_id,
+        mode=current_record.mode,
+        session=current_record.session,
+        decision_json=old_decision,
+        checksum=old_checksum,
+        created_at=current_record.created_at,
+        schema_version=2,
+        portfolio_id=current_record.portfolio_id,
+        portfolio_checksum=current_record.portfolio_checksum,
+        capital_evidence_checksum=current_record.capital_evidence_checksum,
+    )
+
+    legacy, legacy_database, _ = _personalized_today(
+        tmp_path,
+        database_name="legacy-factor-decision.sqlite3",
+    )
+    with ResearchUnitOfWork(legacy_database) as unit:
+        unit.today_decisions.add(old_record)
+        unit.commit()
+
+    result = legacy.get(DataMode.LIVE)
+
+    assert result["decision_id"] == old_record.id
+    assert all("factor_details" not in item for item in result["actions"] + result["holds"])
 
 
 def test_changed_cash_creates_a_new_decision_on_the_same_snapshot(tmp_path: Path) -> None:

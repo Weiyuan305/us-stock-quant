@@ -1,9 +1,10 @@
 import json
 
 import pandas as pd
+import pytest
 
 from us_stock_quant.domain.models import ScreeningStatus
-from us_stock_quant.domain.screening import run_screening
+from us_stock_quant.domain.screening import factor_driver_labels, run_screening
 
 
 def make_row(index: int) -> dict[str, object]:
@@ -97,3 +98,23 @@ def test_screening_keeps_eligible_rows_with_an_explicit_missing_factor_group() -
     assert all(not driver.startswith("质量") for driver in aep.positive_drivers)
     assert not aep.risk_driver.startswith("质量")
     assert '"quality_score": null' in json.dumps(aep.to_dict(), allow_nan=False)
+
+
+def test_factor_driver_labels_are_shared_and_deterministic_for_holding_evidence() -> None:
+    positive, risk = factor_driver_labels(
+        {"momentum": 61.2, "quality": 82.4, "value": 45.1, "risk": 70.0}
+    )
+
+    assert positive == ("质量 82", "风险 70")
+    assert risk == "估值 45"
+
+    tied, tied_risk = factor_driver_labels(
+        {"momentum": 50.0, "quality": 50.0, "value": None, "risk": 50.0}
+    )
+    assert tied == ("动量 50", "质量 50")
+    assert tied_risk == "动量 50"
+
+    with pytest.raises(ValueError, match="score is invalid"):
+        factor_driver_labels(
+            {"momentum": float("nan"), "quality": 50.0, "value": 40.0, "risk": 30.0}
+        )
