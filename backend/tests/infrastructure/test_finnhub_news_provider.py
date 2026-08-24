@@ -186,6 +186,31 @@ def test_finnhub_maps_safe_fields_quarantines_bad_sibling_and_deduplicates_ids()
         assert forbidden not in rendered
 
 
+def test_finnhub_quarantines_generic_api_url_instead_of_clustering_distinct_articles() -> None:
+    payload = _fixture()
+    assert isinstance(payload, list)
+    first = payload[0]
+    second = deepcopy(first)
+    first["id"] = 101
+    first["headline"] = "First unrelated company story"
+    first["url"] = "https://finnhub.io/api/news"
+    second["id"] = 102
+    second["headline"] = "Second unrelated market story"
+    second["url"] = "https://finnhub.io/api/v1/company-news"
+    payload[:] = [first, second]
+
+    page = _provider(_JsonClient(payload, default=[])).fetch(
+        _request(universe=(NewsUniverseIdentity("AAPL", "Apple"),))
+    )
+
+    assert page.items == ()
+    assert [entry.provider_item_id for entry in page.rejected] == ["101", "102"]
+    assert all(
+        dict(entry.safe_fields) == {"provider_item_id": entry.provider_item_id}
+        for entry in page.rejected
+    )
+
+
 def test_finnhub_quarantines_percent_encoded_userinfo_and_unsafe_vendor_id() -> None:
     payload = _fixture()
     assert isinstance(payload, list)

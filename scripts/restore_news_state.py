@@ -26,13 +26,9 @@ MAX_PAGES = 1_000
 
 
 class ArtifactApi(Protocol):
-    def list_artifacts(
-        self, *, repository: str, page: int, per_page: int
-    ) -> Mapping[str, Any]: ...
+    def list_artifacts(self, *, repository: str, page: int, per_page: int) -> Mapping[str, Any]: ...
 
-    def get_workflow_run(
-        self, *, repository: str, run_id: int
-    ) -> Mapping[str, Any]: ...
+    def get_workflow_run(self, *, repository: str, run_id: int) -> Mapping[str, Any]: ...
 
     def download_artifact(self, archive_url: str) -> bytes: ...
 
@@ -182,9 +178,7 @@ def extract_news_state(archive_bytes: bytes, output_dir: Path) -> Path:
 def _artifact_pages(api: ArtifactApi, repository: str) -> list[Mapping[str, Any]]:
     artifacts: list[Mapping[str, Any]] = []
     for page in range(1, MAX_PAGES + 1):
-        payload = api.list_artifacts(
-            repository=repository, page=page, per_page=PER_PAGE
-        )
+        payload = api.list_artifacts(repository=repository, page=page, per_page=PER_PAGE)
         if not isinstance(payload, Mapping):
             raise TypeError("invalid artifact response")
         page_items = payload.get("artifacts")
@@ -194,11 +188,7 @@ def _artifact_pages(api: ArtifactApi, repository: str) -> list[Mapping[str, Any]
             raise ValueError("invalid artifact response")
         artifacts.extend(page_items)
         total_count = payload.get("total_count")
-        if (
-            isinstance(total_count, bool)
-            or not isinstance(total_count, int)
-            or total_count < 0
-        ):
+        if isinstance(total_count, bool) or not isinstance(total_count, int) or total_count < 0:
             raise TypeError("invalid artifact response")
         if len(artifacts) >= total_count:
             break
@@ -233,9 +223,7 @@ def restore_latest_news_state(
     ]
     successful_run_ids: set[int] = set()
     checked_run_ids: set[int] = set()
-    for candidate in sorted(
-        candidates, key=lambda item: (item.created_at, item.id), reverse=True
-    ):
+    for candidate in sorted(candidates, key=lambda item: (item.created_at, item.id), reverse=True):
         if candidate.run_id in checked_run_ids:
             continue
         checked_run_ids.add(candidate.run_id)
@@ -290,9 +278,7 @@ class GitHubActionsApi:
         with self._opener(request, timeout=30) as response:
             return _read_limited(response, limit)
 
-    def list_artifacts(
-        self, *, repository: str, page: int, per_page: int
-    ) -> Mapping[str, Any]:
+    def list_artifacts(self, *, repository: str, page: int, per_page: int) -> Mapping[str, Any]:
         owner, name = repository.split("/", 1)
         query = urlencode({"per_page": per_page, "page": page})
         url = f"https://api.github.com/repos/{quote(owner)}/{quote(name)}/actions/artifacts?{query}"
@@ -334,9 +320,7 @@ def _parser() -> argparse.ArgumentParser:
 def _valid_repository(value: str) -> bool:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value):
         return False
-    return all(
-        part not in {".", ".."} and ".." not in part for part in value.split("/")
-    )
+    return all(part not in {".", ".."} and ".." not in part for part in value.split("/"))
 
 
 def _valid_environment_name(value: str) -> bool:
@@ -354,9 +338,7 @@ def main(
     try:
         args = _parser().parse_args(argv)
         environment = os.environ if environ is None else environ
-        if not _valid_repository(args.repository) or not _valid_environment_name(
-            args.token_env
-        ):
+        if not _valid_repository(args.repository) or not _valid_environment_name(args.token_env):
             raise ValueError("invalid configuration")
         token = environment.get(args.token_env)
         if not isinstance(token, str) or not token:

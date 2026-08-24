@@ -180,6 +180,11 @@ class FinnhubNewsProvider:
             or parsed.username is not None
             or parsed.password is not None
             or "@" in unquote(parsed.netloc)
+            or (
+                parsed.hostname is not None
+                and parsed.hostname.casefold() in {"finnhub.io", "www.finnhub.io"}
+                and parsed.path.casefold().startswith("/api/")
+            )
         ):
             raise ValueError("article URL is invalid") from None
         return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path, "", ""))
