@@ -25,6 +25,11 @@ _ALLOWED_ROOTS = (
     "capital-reference",
     "tradingagents",
 )
+_IGNORED_RUNTIME_DIRECTORIES = {"quant-research/execution-locks"}
+_IGNORED_RUNTIME_FILES = {
+    "snapshots/.live-refresh.lock",
+    "factor-research/research/factor-evaluations/.publication.lock",
+}
 _RETENTION = {"daily": 14, "weekly": 8, "monthly": 12}
 _MAX_MEMBER_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024 * 1024
@@ -235,11 +240,28 @@ class RuntimeBackupService:
             for current, directories, names in os.walk(root, topdown=True, followlinks=False):
                 current_path = Path(current)
                 _require_directory(current_path, "runtime backup source is unsafe")
-                if any(name.startswith(".") for name in (*directories, *names)):
-                    raise ValueError("runtime backup source is unsafe")
                 for directory in directories:
                     _require_directory(current_path / directory, "runtime backup source is unsafe")
+                directories[:] = [
+                    directory
+                    for directory in directories
+                    if (current_path / directory).relative_to(self.runtime_root).as_posix()
+                    not in _IGNORED_RUNTIME_DIRECTORIES
+                ]
+                retained_names: list[str] = []
                 for name in names:
+                    relative_name = (current_path / name).relative_to(self.runtime_root).as_posix()
+                    if relative_name in _IGNORED_RUNTIME_FILES:
+                        _require_regular(
+                            current_path / name,
+                            4096,
+                            "runtime backup source is unsafe",
+                        )
+                    else:
+                        retained_names.append(name)
+                if any(name.startswith(".") for name in (*directories, *retained_names)):
+                    raise ValueError("runtime backup source is unsafe")
+                for name in retained_names:
                     source = current_path / name
                     metadata = _require_regular(
                         source, _MAX_MEMBER_BYTES, "runtime backup source is unsafe"

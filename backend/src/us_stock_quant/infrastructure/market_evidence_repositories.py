@@ -33,6 +33,14 @@ def _aware(value: datetime) -> datetime:
     return value.astimezone(UTC)
 
 
+def _stored_row_identity(receipt_id: str, row_checksum: str) -> str:
+    if _SHA256.fullmatch(receipt_id) is None or _SHA256.fullmatch(row_checksum) is None:
+        raise ValueError("market evidence row identity is invalid")
+    return hashlib.sha256(
+        f"northstar-market-evidence-row-v2\0{receipt_id}\0{row_checksum}".encode()
+    ).hexdigest()
+
+
 def _request_json(request: EvidenceRequest) -> dict[str, object]:
     return {
         "provider": request.provider,
@@ -120,6 +128,9 @@ class MarketEvidenceRepository:
         for page in captured.pages:
             if hashlib.sha256(page.content).hexdigest() != page.sha256:
                 raise ValueError("provider page checksum is invalid")
+        equivalent = self._equivalent_receipt(request, captured)
+        if equivalent is not None:
+            return equivalent
         receipt = EvidenceReceipt.create(
             request=request,
             page_checksums=tuple(page.sha256 for page in captured.pages),
@@ -152,7 +163,7 @@ class MarketEvidenceRepository:
                     for row in captured.rows:
                         session.add(
                             MarketEvidenceRowORM(
-                                checksum=row.checksum,
+                                checksum=_stored_row_identity(receipt.id, row.checksum),
                                 receipt_id=receipt.id,
                                 session=row.session,
                                 ticker=row.ticker,
@@ -170,16 +181,63 @@ class MarketEvidenceRepository:
                 else:
                     self._validate_receipt_row(existing, receipt, request, relative)
         except IntegrityError:
-            stored = self._load_receipt(receipt.id)
+            try:
+                stored = self._load_receipt(receipt.id)
+            except LookupError:
+                stored = self._equivalent_receipt(request, captured)
+                if stored is None:
+                    self._discard_if_unreferenced(receipt)
+                    raise ValueError("immutable market evidence conflict") from None
             if stored != receipt:
+                if stored.row_checksums != tuple(row.checksum for row in captured.rows):
+                    self._discard_if_unreferenced(receipt)
+                    raise ValueError("immutable market evidence conflict") from None
                 self._discard_if_unreferenced(receipt)
-                raise ValueError("immutable market evidence conflict") from None
             return stored
         except Exception:
             self._discard_if_unreferenced(receipt)
             raise
         self.store.verify(receipt, request)
         return receipt
+
+    def _equivalent_receipt(
+        self,
+        request: EvidenceRequest,
+        captured: CapturedEvidence,
+    ) -> EvidenceReceipt | None:
+        pages = [page.sha256 for page in captured.pages]
+        row_checksums = tuple(row.checksum for row in captured.rows)
+        with self.database.session_factory() as session:
+            candidates = tuple(
+                session.scalars(
+                    select(MarketEvidenceReceiptORM)
+                    .where(
+                        MarketEvidenceReceiptORM.request_checksum == request.checksum,
+                        MarketEvidenceReceiptORM.parser_version == captured.parser_version,
+                    )
+                    .order_by(MarketEvidenceReceiptORM.received_at)
+                )
+            )
+            for candidate in candidates:
+                if (
+                    candidate.request_json != _request_json(request)
+                    or candidate.page_checksums_json != pages
+                ):
+                    continue
+                stored_rows = tuple(
+                    session.scalars(
+                        select(MarketEvidenceRowORM)
+                        .where(MarketEvidenceRowORM.receipt_id == candidate.id)
+                        .order_by(MarketEvidenceRowORM.ticker, MarketEvidenceRowORM.session)
+                    )
+                )
+                stored_checksums = tuple(self._domain_row(row).checksum for row in stored_rows)
+                if stored_checksums == row_checksums:
+                    identity = candidate.id
+                    break
+            else:
+                return None
+        return self._load_receipt(identity)
 
     def capture_raw(self, captured: object) -> EvidenceReceipt:
         request = getattr(captured, "request", None)
@@ -318,7 +376,10 @@ class MarketEvidenceRepository:
             vwap=row.vwap,
             available_at=_aware(row.available_at),
         )
-        if restored.checksum != row.checksum:
+        if row.checksum not in {
+            restored.checksum,
+            _stored_row_identity(row.receipt_id, restored.checksum),
+        }:
             raise ValueError("stored market evidence row is invalid")
         return restored
 

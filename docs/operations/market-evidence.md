@@ -36,3 +36,7 @@ backend/.venv/bin/python -m us_stock_quant.cli --runtime runtime \
 | `evidence_conflict` | 公司行动两源不一致 | 人工核对官方公告，不允许覆盖门槛 |
 
 正式回测只接受数据库绑定、内容寻址、逐行可得时间和来源 receipt 均能重验的证据。没有正式公司行动或 provider VWAP 时返回结构化 unavailable；不会把 close 冒充 VWAP，也不会用当前 SEC 页面值回填历史。
+
+Massive 使用当前 `/stocks/v1/splits` 与 `/stocks/v1/dividends` 合同，不再调用已弃用的 `/v3/reference/*`。当前 split 响应没有 declaration、record、payable 等完整生命周期日期时，Northstar 会保留原始 receipt 但判定为字段不全；不会根据 execution date 猜测其他日期。dividend 同样只接受供应商明确返回且通过严格类型/日期校验的字段。
+
+状态页的 “SIP 健康” 不是“曾经成功抓过一只股票”。最新 receipt 必须覆盖当前 LIVE 股票池、实际持仓、SPY、QQQ 和当前交易日，并且逐股票持久化行与 artifact 都可复验；范围不全或时效落后显示“正式 VWAP 覆盖待更新”。

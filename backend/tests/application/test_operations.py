@@ -2,14 +2,17 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from us_stock_quant.application.operations import (
+    LocalResearchOperationHandlers,
     OperationPhaseOutcome,
     OperationsOrchestrator,
     OperationsSchedule,
 )
 from us_stock_quant.domain.operations import OperationFailure
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.operations_repository import OperationsRepository
 
@@ -119,6 +122,39 @@ def test_optional_partial_continues_but_fatal_publication_skips_downstream(tmp_p
         assert calls == list(OperationsOrchestrator.PHASES)
     finally:
         database.engine.dispose()
+
+
+def test_corporate_action_provider_failure_preserves_sip_receipt_as_safe_partial() -> None:
+    class MarketEvidence:
+        def capture(self, _request):  # type: ignore[no-untyped-def]
+            return SimpleNamespace(id="a" * 64)
+
+    class CorporateActions:
+        def refresh(self, **_scope):  # type: ignore[no-untyped-def]
+            raise EvidenceProviderError("evidence_entitlement_unavailable", False)
+
+    handlers = LocalResearchOperationHandlers(
+        database=None,
+        live_publication=None,
+        portfolios=None,
+        holding_sync=None,
+        news=None,
+        data=None,
+        market_evidence=MarketEvidence(),
+        corporate_actions=CorporateActions(),
+        capital_reference=None,
+        health=lambda: True,
+    )
+
+    result = handlers.refresh_evidence(
+        ("AAPL", "SPY"),
+        date(2026, 8, 17),
+        date(2026, 8, 21),
+    )
+
+    assert result.status == "partial"
+    assert result.failure == OperationFailure("evidence_entitlement_unavailable", False)
+    assert result.output_checksum is not None
 
 
 def test_retryable_fatal_step_resumes_same_run_without_repeating_successes(tmp_path: Path) -> None:

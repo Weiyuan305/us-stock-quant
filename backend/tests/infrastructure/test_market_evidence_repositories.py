@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -82,6 +82,49 @@ def test_idempotent_recapture_returns_stored_identity_without_duplicate_rows(
     with repository.database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
         assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_equivalent_recapture_with_later_received_at_reuses_first_receipt(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    repeated = CapturedEvidence(
+        request=REQUEST,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    second = repository.capture(REQUEST, FixedProvider(repeated))
+
+    assert second == first
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_overlapping_request_can_reference_the_same_economic_row(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    overlapping = EvidenceRequest.sip_daily_bars(
+        ("AAPL",),
+        date(2026, 8, 19),
+        date(2026, 8, 20),
+    )
+    captured = CapturedEvidence(
+        request=overlapping,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    second = repository.capture(overlapping, FixedProvider(captured))
+
+    assert second.id != first.id
+    assert repository.daily_bars(first.id) == (ROW,)
+    assert repository.daily_bars(second.id) == (ROW,)
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 2
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 2
 
 
 def test_late_database_failure_discards_orphan_publication(tmp_path: Path) -> None:

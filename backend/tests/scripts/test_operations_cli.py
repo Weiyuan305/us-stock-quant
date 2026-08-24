@@ -116,7 +116,7 @@ class _Backups:
     def restore(self, backup_id: str, target):  # type: ignore[no-untyped-def]
         assert backup_id == "backup-safe"
         return SimpleNamespace(
-            target=target,
+            path=target,
             database_integrity="ok",
             foreign_keys="ok",
             schema_revision="20260824_0017",

@@ -30,6 +30,35 @@ def _utc(value: datetime | None) -> datetime | None:
     return value.astimezone(UTC)
 
 
+def _sip_state(
+    container: Container,
+    latest_receipt: MarketEvidenceReceiptORM | None,
+) -> str:
+    if latest_receipt is None or container.market_evidence is None:
+        return "unavailable"
+    try:
+        receipt_id = str(latest_receipt.id)
+        snapshot = container.data.active_snapshot(DataMode.LIVE)
+        bars = container.data.read_frame("bars", DataMode.LIVE)
+        required = set(bars["ticker"].astype(str).str.upper())
+        portfolio = container.portfolios.default(DataMode.LIVE)
+        if portfolio is not None:
+            required.update(str(item["ticker"]).upper() for item in portfolio.get("positions", ()))
+        required.update({"SPY", "QQQ"})
+        request = container.market_evidence.request(receipt_id)
+        if request.end != snapshot.latest_session or not required.issubset(request.symbols):
+            return "stale"
+        rows = container.market_evidence.daily_bars(receipt_id)
+        covered = {
+            row.ticker
+            for row in rows
+            if row.session == snapshot.latest_session and row.ticker in required
+        }
+        return "healthy" if covered == required else "stale"
+    except (FileNotFoundError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError):
+        return "stale"
+
+
 @router.get("/status", response_model=OperationsStatusRead)
 def status(container: Container = Depends(get_container)) -> dict[str, object]:
     now = datetime.now(UTC)
@@ -81,7 +110,7 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
             while current < end:
                 current = calendar.next_session(current)
                 shadow_sessions += 1
-    sip = "healthy" if latest_receipt is not None else "unavailable"
+    sip = _sip_state(container, latest_receipt)
     if any(item.status == "confirmed" for item in matches):
         corporate = "healthy"
     elif matches:
@@ -111,7 +140,7 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
         backup_invalid = True
     latest_backup = backup_items[-1] if backup_items else None
     limitations: list[str] = []
-    if sip == "unavailable":
+    if sip != "healthy":
         limitations.append("sip_evidence_unavailable")
     if corporate == "unavailable":
         limitations.append("corporate_action_evidence_unavailable")

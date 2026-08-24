@@ -5,6 +5,7 @@ import { useApi } from "../../app/ApiProvider";
 
 function evidenceLabel(name: string, state: string): string {
   if (name === "SIP" && state === "unavailable") return "正式 VWAP 尚不可用";
+  if (name === "SIP" && state === "stale") return "正式 VWAP 覆盖待更新";
   if (name === "公司行动" && state === "healthy") return "公司行动 双源健康";
   if (name === "SEC" && state === "healthy") return "SEC 点时因子健康";
   const label = state === "healthy" ? "健康" : state === "partial" ? "部分可用" : state === "stale" ? "已过期" : "不可用";

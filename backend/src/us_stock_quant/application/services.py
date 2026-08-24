@@ -1101,6 +1101,7 @@ class TodayDecisionService:
         holding_decisions: HoldingDecisionBuilder | None = None,
     ) -> list[dict[str, Any]]:
         overlay_builder = holding_decisions or HoldingDecisionBuilder()
+        mode = DataMode(str(analysis.get("mode", DataMode.LIVE.value)))
         positions = {
             str(position["ticker"]): position for position in analysis.get("positions", [])
         }
@@ -1162,7 +1163,6 @@ class TodayDecisionService:
                 position is not None and position.get("analysis_origin") == "holding_overlay"
             )
             if overlay_position:
-                mode = DataMode(str(analysis.get("mode", DataMode.LIVE.value)))
                 actions.append(
                     overlay_builder.build(
                         position,
@@ -1216,6 +1216,7 @@ class TodayDecisionService:
                 else None
             )
             raw_risk = risk_contributions.get(ticker)
+            news = overlay_builder.recent_news(ticker, mode)
             actions.append(
                 {
                     "ticker": ticker,
@@ -1245,6 +1246,7 @@ class TodayDecisionService:
                     ),
                     "positive_drivers": list(row.get("positive_drivers", [])) if row else [],
                     "risk_driver": row.get("risk_driver") if row else None,
+                    "news_evidence_state": "unavailable" if news is None else "available",
                 }
             )
         priority = {
@@ -1750,18 +1752,26 @@ class TodayDecisionService:
             or not isinstance(candidate_actions, list)
             or len(existing_actions) != len(candidate_actions)
             or not existing_actions
-            or any(
-                not isinstance(action, dict) or "factor_details" in action
-                for action in existing_actions
-            )
-            or any(
-                not isinstance(action, dict) or "factor_details" not in action
-                for action in candidate_actions
-            )
+            or any(not isinstance(action, dict) for action in existing_actions)
+            or any(not isinstance(action, dict) for action in candidate_actions)
         ):
             return False
-        for action in candidate_actions:
-            action.pop("factor_details")
+        for existing_action, candidate_action in zip(
+            existing_actions,
+            candidate_actions,
+            strict=True,
+        ):
+            if "factor_details" not in existing_action and "factor_details" in candidate_action:
+                candidate_action.pop("factor_details")
+            existing_evidence = existing_action.get("evidence")
+            candidate_evidence = candidate_action.get("evidence")
+            if (
+                isinstance(existing_evidence, dict)
+                and isinstance(candidate_evidence, dict)
+                and existing_evidence.get("news_state") == "unavailable"
+                and candidate_evidence.get("news_state") == "available"
+            ):
+                candidate_evidence["news_state"] = "unavailable"
         return existing_decision == candidate_decision
 
     def _persist_decision(

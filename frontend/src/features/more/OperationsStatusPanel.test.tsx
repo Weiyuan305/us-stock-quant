@@ -55,3 +55,16 @@ it("uses a fixed safe error instead of exposing response details", async () => {
   expect(await screen.findByText("运行状态暂时不可读取")).toBeInTheDocument();
   expect(screen.queryByText(/secret/)).not.toBeInTheDocument();
 });
+
+it("does not call a partial SIP receipt healthy or merely expired", async () => {
+  const client = {
+    operationsStatus: async () => ({
+      ...partial,
+      evidence: { ...partial.evidence, sip: "stale" as const },
+    }),
+  } as ApiClient;
+  render(<OperationsStatusPanel client={client} />);
+
+  expect(await screen.findByText("正式 VWAP 覆盖待更新")).toBeInTheDocument();
+  expect(screen.queryByText("SIP 健康")).not.toBeInTheDocument();
+});

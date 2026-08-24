@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
+from types import SimpleNamespace
 
+import pandas as pd
 from fastapi.testclient import TestClient
 
 from us_stock_quant.api.app import create_app
+from us_stock_quant.api.routes.operations import _sip_state
+from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
 
@@ -81,3 +85,63 @@ def test_operations_status_reports_corrupt_backup_without_failing_the_page(tmp_p
     }
     assert "backup_unavailable" in value["limitations"]
     assert "backup integrity validation failed" not in response.text
+
+
+def test_sip_status_requires_current_complete_live_universe_evidence() -> None:
+    latest_session = date(2026, 8, 21)
+
+    class Data:
+        def active_snapshot(self, mode):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            return SnapshotRef("live-snapshot", mode, latest_session, DataState.FRESH)
+
+        def read_frame(self, name, mode):  # type: ignore[no-untyped-def]
+            assert name == "bars"
+            assert mode is DataMode.LIVE
+            return pd.DataFrame({"ticker": ["AAPL", "MSFT"]})
+
+    class Portfolios:
+        def default(self, mode):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            return {"positions": [{"ticker": "INTC"}]}
+
+    class Evidence:
+        def request(self, receipt_id):  # type: ignore[no-untyped-def]
+            assert receipt_id == "receipt"
+            return SimpleNamespace(
+                symbols=("AAPL", "SPY"),
+                end=latest_session,
+            )
+
+        def daily_bars(self, receipt_id):  # type: ignore[no-untyped-def]
+            assert receipt_id == "receipt"
+            return (
+                SimpleNamespace(ticker="AAPL", session=latest_session),
+                SimpleNamespace(ticker="SPY", session=latest_session),
+            )
+
+    container = SimpleNamespace(
+        data=Data(),
+        portfolios=Portfolios(),
+        market_evidence=Evidence(),
+    )
+
+    assert _sip_state(container, SimpleNamespace(id="receipt")) == "stale"
+
+    class CompleteEvidence(Evidence):
+        def request(self, receipt_id):  # type: ignore[no-untyped-def]
+            assert receipt_id == "receipt"
+            return SimpleNamespace(
+                symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
+                end=latest_session,
+            )
+
+        def daily_bars(self, receipt_id):  # type: ignore[no-untyped-def]
+            assert receipt_id == "receipt"
+            return tuple(
+                SimpleNamespace(ticker=ticker, session=latest_session)
+                for ticker in ("AAPL", "INTC", "MSFT", "QQQ", "SPY")
+            )
+
+    container.market_evidence = CompleteEvidence()
+    assert _sip_state(container, SimpleNamespace(id="receipt")) == "healthy"

@@ -17,17 +17,18 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "evidence"
 NOW = datetime(2024, 6, 12, 12, tzinfo=UTC)
 
 
-def test_massive_actions_fetch_both_endpoints_and_normalize_exact_economics() -> None:
+def test_massive_current_endpoints_normalize_complete_dividend_economics() -> None:
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
         ticker = request.url.params["ticker"]
-        if request.url.path.endswith("/splits") and ticker == "NVDA":
-            return httpx.Response(200, content=(FIXTURES / "massive_splits.json").read_bytes())
         if request.url.path.endswith("/dividends") and ticker == "AAPL":
             return httpx.Response(200, content=(FIXTURES / "massive_dividends.json").read_bytes())
-        return httpx.Response(200, json={"status": "OK", "results": [], "next_url": None})
+        return httpx.Response(
+            200,
+            json={"status": "OK", "request_id": "request-empty", "results": []},
+        )
 
     captured = MassiveCorporateActionsProvider(
         SecretStr("test-massive-key"), transport=httpx.MockTransport(handler), clock=lambda: NOW
@@ -35,14 +36,34 @@ def test_massive_actions_fetch_both_endpoints_and_normalize_exact_economics() ->
 
     assert len(requests) == 4
     assert all(request.url.host == "api.massive.com" for request in requests)
+    assert all(request.url.path.startswith("/stocks/v1/") for request in requests)
     assert all(
         request.headers["Authorization"] == "Bearer test-massive-key" for request in requests
     )
     assert all("test-massive-key" not in str(request.url) for request in requests)
-    assert [(item.ticker, item.action_type) for item in captured.items] == [
-        ("AAPL", "dividend"),
-        ("NVDA", "split"),
-    ]
+    assert [(item.ticker, item.action_type) for item in captured.items] == [("AAPL", "dividend")]
+
+
+def test_massive_split_without_lifecycle_dates_fails_closed() -> None:
+    provider = MassiveCorporateActionsProvider(
+        SecretStr("test-key"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                content=(FIXTURES / "massive_splits.json").read_bytes()
+                if request.url.path.endswith("/splits")
+                else json.dumps(
+                    {"status": "OK", "request_id": "request-empty", "results": []}
+                ).encode(),
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(symbols=("NVDA",), start=date(2024, 5, 1), end=date(2024, 6, 30))
+
+    assert captured.value.code == "evidence_invalid_response"
 
 
 def test_massive_rejects_cross_origin_or_credential_pagination() -> None:

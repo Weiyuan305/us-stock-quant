@@ -12,7 +12,7 @@ from us_stock_quant.domain.market_evidence import CorporateActionCandidate, Evid
 from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import CorporateActionCapture
 from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedPage, EvidenceProviderError
 
-_BASE = "https://api.massive.com/v3/reference"
+_BASE = "https://api.massive.com/stocks/v1"
 _MAX_BYTES = 16 * 1024 * 1024
 _MAX_PAGES = 100
 _CREDENTIALS = frozenset({"api_key", "apikey", "token", "secret", "access_token"})
@@ -25,10 +25,10 @@ def _date(value: object) -> date:
 
 
 def _decimal(value: object) -> Decimal:
-    if type(value) is not str:
+    if type(value) not in {int, float}:
         raise ValueError("corporate action number is invalid")
     try:
-        result = Decimal(value)
+        result = Decimal(str(value))
     except InvalidOperation:
         raise ValueError("corporate action number is invalid") from None
     if not result.is_finite() or result <= 0:
@@ -77,7 +77,9 @@ class MassiveCorporateActionsProvider:
                             if kind == "splits"
                             else "ex_dividend_date.lte": end.isoformat(),
                             "limit": "1000",
-                            "sort": "execution_date" if kind == "splits" else "ex_dividend_date",
+                            "sort": "execution_date.asc"
+                            if kind == "splits"
+                            else "ex_dividend_date.asc",
                         }
                         seen: set[str] = set()
                         for _ in range(_MAX_PAGES):
@@ -95,18 +97,30 @@ class MassiveCorporateActionsProvider:
                                 raise ValueError("response is too large")
                             pages.append(CapturedPage.from_bytes(len(pages) + 1, response.content))
                             payload = json.loads(response.content)
+                            if not isinstance(payload, dict):
+                                raise ValueError("response schema is invalid")
+                            keys = set(payload)
                             if (
-                                not isinstance(payload, dict)
-                                or set(payload) != {"status", "results", "next_url"}
+                                not {"status", "results"}.issubset(keys)
+                                or not keys.issubset(
+                                    {"status", "request_id", "results", "next_url"}
+                                )
                                 or payload["status"] != "OK"
                                 or not isinstance(payload["results"], list)
+                            ):
+                                raise ValueError("response schema is invalid")
+                            request_id = payload.get("request_id")
+                            if request_id is not None and (
+                                type(request_id) is not str
+                                or not request_id
+                                or len(request_id) > 128
                             ):
                                 raise ValueError("response schema is invalid")
                             items.extend(
                                 self._item(request, ticker, kind, raw, received_at)
                                 for raw in payload["results"]
                             )
-                            next_url = self._next(payload["next_url"])
+                            next_url = self._next(payload.get("next_url"))
                             if next_url is None:
                                 break
                             url = next_url
@@ -130,7 +144,7 @@ class MassiveCorporateActionsProvider:
                 tuple(pages),
                 ordered,
                 received_at,
-                "massive-corporate-actions-v1",
+                "massive-corporate-actions-v2",
             )
         except EvidenceProviderError:
             raise
@@ -179,24 +193,30 @@ class MassiveCorporateActionsProvider:
         if not isinstance(raw, dict):
             raise ValueError("corporate action schema is invalid")
         if kind == "splits":
-            if set(raw) != {
+            required = {
                 "id",
                 "ticker",
                 "execution_date",
-                "declaration_date",
-                "record_date",
-                "pay_date",
                 "split_from",
                 "split_to",
+            }
+            allowed = required | {"adjustment_type", "historical_adjustment_factor"}
+            if not required.issubset(raw) or not set(raw).issubset(allowed):
+                raise ValueError("corporate action schema is invalid")
+            if "adjustment_type" in raw and raw["adjustment_type"] not in {
+                "forward_split",
+                "reverse_split",
+                "stock_dividend",
             }:
                 raise ValueError("corporate action schema is invalid")
-            effective = _date(raw["execution_date"])
-            ratio = (_decimal(raw["split_to"]) / _decimal(raw["split_from"])).normalize()
-            cash = None
-            currency = None
-            action_type = "split"
+            if "historical_adjustment_factor" in raw:
+                _decimal(raw["historical_adjustment_factor"])
+            # Massive's current split contract has no declaration/record/payable dates.
+            # The formal policy forbids inventing them, so a non-empty split page is
+            # retained only as raw captured evidence and cannot become a candidate.
+            raise ValueError("corporate action lifecycle is incomplete")
         else:
-            if set(raw) != {
+            required = {
                 "id",
                 "ticker",
                 "declaration_date",
@@ -205,8 +225,28 @@ class MassiveCorporateActionsProvider:
                 "pay_date",
                 "cash_amount",
                 "currency",
+            }
+            allowed = required | {
+                "distribution_type",
+                "frequency",
+                "historical_adjustment_factor",
+                "split_adjusted_cash_amount",
+            }
+            if not required.issubset(raw) or not set(raw).issubset(allowed):
+                raise ValueError("corporate action schema is invalid")
+            if "distribution_type" in raw and raw["distribution_type"] not in {
+                "recurring",
+                "special",
+                "supplemental",
+                "irregular",
+                "unknown",
             }:
                 raise ValueError("corporate action schema is invalid")
+            if "frequency" in raw and (type(raw["frequency"]) is not int or raw["frequency"] < 0):
+                raise ValueError("corporate action schema is invalid")
+            for field in ("historical_adjustment_factor", "split_adjusted_cash_amount"):
+                if field in raw:
+                    _decimal(raw[field])
             effective = _date(raw["ex_dividend_date"])
             ratio = None
             cash = _decimal(raw["cash_amount"]).normalize()

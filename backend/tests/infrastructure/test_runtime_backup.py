@@ -74,6 +74,38 @@ def test_backup_rejects_symlink_hardlink_and_unknown_runtime_members(tmp_path: P
         database.engine.dispose()
 
 
+def test_backup_omits_known_runtime_locks_but_rejects_other_hidden_members(tmp_path: Path) -> None:
+    database, service = _runtime(tmp_path / "runtime")
+    try:
+        snapshot_lock = service.runtime_root / "snapshots" / ".live-refresh.lock"
+        snapshot_lock.write_bytes(b"")
+        execution_locks = service.runtime_root / "quant-research" / "execution-locks"
+        execution_locks.mkdir(parents=True)
+        (execution_locks / "run-safe.lock").write_bytes(b"")
+        publication_lock = (
+            service.runtime_root
+            / "factor-research"
+            / "research"
+            / "factor-evaluations"
+            / ".publication.lock"
+        )
+        publication_lock.parent.mkdir(parents=True)
+        publication_lock.write_bytes(b"")
+
+        backup = service.create("daily")
+
+        paths = {member.path for member in backup.members}
+        assert "snapshots/.live-refresh.lock" not in paths
+        assert not any(path.startswith("quant-research/execution-locks/") for path in paths)
+        assert "factor-research/research/factor-evaluations/.publication.lock" not in paths
+
+        (service.runtime_root / "snapshots" / ".env").write_text("unsafe", encoding="utf-8")
+        with pytest.raises(ValueError, match="runtime backup source is unsafe"):
+            service.create("daily")
+    finally:
+        database.engine.dispose()
+
+
 def test_retention_prunes_only_published_backup_directories(tmp_path: Path) -> None:
     database, service = _runtime(tmp_path / "runtime")
     try:

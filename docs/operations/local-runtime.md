@@ -36,7 +36,7 @@ backend/.venv/bin/python -m us_stock_quant.cli local-services status
 curl -s http://127.0.0.1:8000/api/v1/operations/status
 ```
 
-`healthy` 只表示已有并通过校验的正式证据；`partial` 表示至少一项缺失或冲突；`stale` 表示有旧证据但当前时效不够；`unavailable` 表示尚无可验证证据。月末观察 `N / 20` 与影子交易日 `N / 63` 来自持久化 20 日 LIVE 信号结果，不能通过重跑、demo 或手工改库增加。
+`healthy` 只表示当前 LIVE 全范围已有并通过校验的正式证据；`partial` 表示至少一项缺失或冲突；`stale` 也包括 receipt 范围小于当前股票池/持仓，不能只凭一段局部成功历史显示健康；`unavailable` 表示尚无可验证证据。月末观察 `N / 20` 与影子交易日 `N / 63` 来自持久化 20 日 LIVE 信号结果，不能通过重跑、demo 或手工改库增加。
 
 卸载只停止并删除两个精确 label，不删除 runtime：
 

@@ -312,16 +312,15 @@ class LocalResearchOperationHandlers:
                 EvidenceRequest.sip_daily_bars(symbols, start, end)
             )
         except EvidenceProviderError as error:
-            code = error.code
-            if code not in {
-                "evidence_entitlement_unavailable",
-                "evidence_rate_limited",
-                "evidence_provider_unavailable",
-                "evidence_invalid_response",
-            }:
-                code = "evidence_invalid_response"
-            return OperationPhaseOutcome.partial(OperationFailure(code, error.retryable))
-        coverage = self.corporate_actions.refresh(symbols=symbols, start=start, end=end)
+            return OperationPhaseOutcome.partial(self._evidence_failure(error))
+        try:
+            coverage = self.corporate_actions.refresh(symbols=symbols, start=start, end=end)
+        except EvidenceProviderError as error:
+            failure = self._evidence_failure(error)
+            return OperationPhaseOutcome.partial(
+                failure,
+                canonical_checksum({"sip_receipt": receipt.id, "corporate_error": failure.code}),
+            )
         checksum = canonical_checksum(
             {
                 "sip_receipt": receipt.id,
@@ -334,6 +333,18 @@ class LocalResearchOperationHandlers:
                 OperationFailure("evidence_conflict", False), checksum
             )
         return OperationPhaseOutcome.succeeded(checksum)
+
+    @staticmethod
+    def _evidence_failure(error: EvidenceProviderError) -> OperationFailure:
+        code = error.code
+        if code not in {
+            "evidence_entitlement_unavailable",
+            "evidence_rate_limited",
+            "evidence_provider_unavailable",
+            "evidence_invalid_response",
+        }:
+            code = "evidence_invalid_response"
+        return OperationFailure(code, error.retryable)
 
     def evidence(self, target: date, identity: str) -> OperationPhaseOutcome:
         del identity

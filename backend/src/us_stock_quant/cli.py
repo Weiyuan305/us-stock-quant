@@ -340,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
             elif args.backup_command == "restore":
                 result = backups.restore(args.backup_id, args.target.resolve())
                 output = {
-                    "target": result.target,
+                    "target": result.path,
                     "database_integrity": result.database_integrity,
                     "foreign_keys": result.foreign_keys,
                     "schema_revision": result.schema_revision,

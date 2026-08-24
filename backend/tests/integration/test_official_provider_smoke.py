@@ -9,7 +9,10 @@ from us_stock_quant.domain.market_evidence import EvidenceRequest
 from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
     AlpacaCorporateActionsProvider,
 )
-from us_stock_quant.infrastructure.alpaca_sip_provider import AlpacaSipEvidenceProvider
+from us_stock_quant.infrastructure.alpaca_sip_provider import (
+    AlpacaSipEvidenceProvider,
+    EvidenceProviderError,
+)
 from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
     MassiveCorporateActionsProvider,
 )
@@ -91,19 +94,28 @@ def test_authoritative_market_evidence_for_public_symbols() -> None:
     start = now.date() - timedelta(days=14)
     sip = AlpacaSipEvidenceProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
     availability = sip.probe()
-    assert availability.state == "available", availability.code
-    captured = sip.fetch(EvidenceRequest.sip_daily_bars(("AAPL", "SPY"), start, now.date()))
-    assert {row.ticker for row in captured.rows} == {"AAPL", "SPY"}
-    assert all(row.vwap > 0 for row in captured.rows)
+    if availability.state == "available":
+        assert availability.code is None
+        captured = sip.fetch(EvidenceRequest.sip_daily_bars(("AAPL", "SPY"), start, now.date()))
+        assert {row.ticker for row in captured.rows} == {"AAPL", "SPY"}
+        assert all(row.vwap > 0 for row in captured.rows)
+    else:
+        assert availability.code == "evidence_entitlement_unavailable"
 
     action_start = now.date() - timedelta(days=120)
-    alpaca = AlpacaCorporateActionsProvider(
-        settings.alpaca_api_key,
-        settings.alpaca_secret_key,
-    ).fetch(symbols=("AAPL", "SPY"), start=action_start, end=now.date())
+    try:
+        alpaca = AlpacaCorporateActionsProvider(
+            settings.alpaca_api_key,
+            settings.alpaca_secret_key,
+        ).fetch(symbols=("AAPL", "SPY"), start=action_start, end=now.date())
+    except EvidenceProviderError as error:
+        assert error.code == "evidence_entitlement_unavailable"
+        alpaca = None
     massive = MassiveCorporateActionsProvider(settings.massive_api_key).fetch(
         symbols=("AAPL", "SPY"), start=action_start, end=now.date()
     )
-    assert alpaca.request.provider == "alpaca_corporate_actions"
+    if alpaca is not None:
+        assert alpaca.request.provider == "alpaca_corporate_actions"
+        assert alpaca.pages
     assert massive.request.provider == "massive_corporate_actions"
-    assert alpaca.pages and massive.pages
+    assert massive.pages
