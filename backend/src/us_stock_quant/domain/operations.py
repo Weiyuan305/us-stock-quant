@@ -18,9 +18,14 @@ OPERATION_FAILURES = MappingProxyType(
         "holding_sync_partial": True,
         "news_refresh_partial": True,
         "evidence_entitlement_unavailable": False,
+        "evidence_rate_limited": True,
+        "evidence_provider_unavailable": True,
+        "evidence_invalid_response": False,
         "evidence_conflict": False,
         "restore_verification_failed": False,
         "notification_failed": True,
+        "capital_readiness_failed": False,
+        "health_check_failed": True,
     }
 )
 _PHASES = frozenset(

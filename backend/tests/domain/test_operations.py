@@ -24,9 +24,14 @@ NOW = datetime(2026, 8, 24, 9, tzinfo=UTC)
         ("holding_sync_partial", True),
         ("news_refresh_partial", True),
         ("evidence_entitlement_unavailable", False),
+        ("evidence_rate_limited", True),
+        ("evidence_provider_unavailable", True),
+        ("evidence_invalid_response", False),
         ("evidence_conflict", False),
         ("restore_verification_failed", False),
         ("notification_failed", True),
+        ("capital_readiness_failed", False),
+        ("health_check_failed", True),
     ],
 )
 def test_operation_failure_accepts_only_fixed_safe_pairs(code: str, retryable: bool) -> None:

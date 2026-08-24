@@ -26,6 +26,11 @@ from us_stock_quant.application.news_ingestion import NewsRunCoordinator
 from us_stock_quant.application.news_scheduler import NewsIncrementalScheduler, NewsSchedulePolicy
 from us_stock_quant.application.news_service import NewsService
 from us_stock_quant.application.news_universe import NewsUniverseService
+from us_stock_quant.application.operations import (
+    LocalResearchOperationHandlers,
+    OperationsOrchestrator,
+    OperationsSchedule,
+)
 from us_stock_quant.application.point_in_time import PointInTimePanelBuilder
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.provider_health import ProviderHealthService
@@ -89,6 +94,7 @@ from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistr
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
 from us_stock_quant.infrastructure.news_state_exchange import NewsStateExchange
 from us_stock_quant.infrastructure.openfda_news_provider import OpenFdaNewsProvider
+from us_stock_quant.infrastructure.operations_repository import OperationsRepository
 from us_stock_quant.infrastructure.orm import (
     ActiveStrategyORM,
     DataSnapshotORM,
@@ -156,6 +162,7 @@ class Container:
         market_evidence: MarketEvidenceRepository | None,
         corporate_actions: CorporateActionEvidenceService | None,
         sec_factor_candidates: SecFourFactorCandidateService | None = None,
+        operations: OperationsOrchestrator | None = None,
     ) -> None:
         self.database = database
         self.data = data
@@ -173,6 +180,7 @@ class Container:
         self.quant_research = quant_research
         self.factor_research = factor_research
         self.sec_factor_candidates = sec_factor_candidates
+        self.operations = operations
         self.capital_reference = capital_reference
         self.ai_research = ai_research
         self.runs = runs
@@ -525,7 +533,7 @@ class Container:
         company_decisions = CompanyDecisionService(database, portfolios, stocks)
         backtests.bind_versioned_runner(strategy_backtests)
         promotion = PromotionService(database)
-        return cls(
+        container = cls(
             database=database,
             data=data,
             market=market,
@@ -562,6 +570,26 @@ class Container:
             corporate_actions=corporate_actions,
             sec_factor_candidates=sec_factor_candidates,
         )
+        operation_handlers = LocalResearchOperationHandlers(
+            database=database,
+            live_publication=live_publication,
+            portfolios=portfolios,
+            holding_sync=holding_sync,
+            news=news,
+            data=data,
+            market_evidence=market_evidence,
+            corporate_actions=corporate_actions,
+            capital_reference=capital_reference,
+            health=container.check_live_consistency,
+        )
+        container.operations = OperationsOrchestrator(
+            OperationsRepository(database),
+            schedule=OperationsSchedule(),
+            handlers=operation_handlers.mapping(),
+            owner=f"local-{os.getpid()}",
+            evidence_refresher=operation_handlers.refresh_evidence,
+        )
+        return container
 
     def recover_startup(self) -> int:
         recovered = (
