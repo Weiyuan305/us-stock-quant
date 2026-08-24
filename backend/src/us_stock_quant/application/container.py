@@ -36,6 +36,7 @@ from us_stock_quant.application.quant_research_adapters import (
 )
 from us_stock_quant.application.quote_hub import QuoteHub
 from us_stock_quant.application.run_manager import RunManager
+from us_stock_quant.application.sec_factor_research import SecFourFactorCandidateService
 from us_stock_quant.application.services import (
     BacktestService,
     DataService,
@@ -154,6 +155,7 @@ class Container:
         holding_repository: HoldingRepository,
         market_evidence: MarketEvidenceRepository | None,
         corporate_actions: CorporateActionEvidenceService | None,
+        sec_factor_candidates: SecFourFactorCandidateService | None = None,
     ) -> None:
         self.database = database
         self.data = data
@@ -170,6 +172,7 @@ class Container:
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
+        self.sec_factor_candidates = sec_factor_candidates
         self.capital_reference = capital_reference
         self.ai_research = ai_research
         self.runs = runs
@@ -466,6 +469,7 @@ class Container:
             artifact_store=factor_artifacts,
             trial_ledger=trial_ledger,
         )
+        sec_factor_candidates = SecFourFactorCandidateService(database, factor_research)
         quant_research = QuantResearchService(
             database,
             quant_research_root,
@@ -556,6 +560,7 @@ class Container:
             holding_repository=holding_repository,
             market_evidence=market_evidence,
             corporate_actions=corporate_actions,
+            sec_factor_candidates=sec_factor_candidates,
         )
 
     def recover_startup(self) -> int:

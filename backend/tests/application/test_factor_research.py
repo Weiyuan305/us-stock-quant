@@ -18,6 +18,7 @@ from us_stock_quant.application.point_in_time import (
     _frame_checksum,
     _frame_schema,
 )
+from us_stock_quant.application.sec_factor_research import FOUR_FACTOR_RECIPES
 from us_stock_quant.application.strategy_compiler import StrategyCompiler, decode_agent_proposal
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
@@ -28,6 +29,7 @@ from us_stock_quant.domain.research_protocol import (
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    ActiveStrategyORM,
     AgentTrialAttemptORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
@@ -102,6 +104,29 @@ def test_register_is_content_addressed_and_content_change_forks_generation(tmp_p
         assert first.id == canonical_factor_id(recipe())
         assert changed.id != first.id
         assert changed.recipe.parent_factor_version_id == first.id
+    finally:
+        database.engine.dispose()
+
+
+def test_register_candidates_is_atomic_and_never_changes_active_strategy(tmp_path: Path) -> None:
+    database = database_with_run(tmp_path / "sec-candidates.sqlite3")
+    service = FactorResearchService(database, panel_builder=None, artifact_store=None)
+    try:
+        with database.session_factory() as session:
+            before = tuple(
+                (row.mode, row.strategy_version_id, row.lock_version)
+                for row in session.query(ActiveStrategyORM).all()
+            )
+
+        versions = service.register_candidates(FOUR_FACTOR_RECIPES, "quant-run-1")
+
+        assert tuple(version.recipe for version in versions) == FOUR_FACTOR_RECIPES
+        with database.session_factory() as session:
+            after = tuple(
+                (row.mode, row.strategy_version_id, row.lock_version)
+                for row in session.query(ActiveStrategyORM).all()
+            )
+        assert after == before
     finally:
         database.engine.dispose()
 
