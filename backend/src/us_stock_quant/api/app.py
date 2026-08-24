@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from us_stock_quant.api.errors import install_error_handlers
 from us_stock_quant.api.routes import ROUTERS
+from us_stock_quant.api.static_frontend import mount_static_frontend, validate_frontend_dist
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode
@@ -23,8 +24,10 @@ def create_app(
     inline_runs: bool = False,
     ai_research_service: TradingAgentsService | None = None,
     provider_settings: ProviderSettings | None = None,
+    frontend_dist: Path | None = None,
 ) -> FastAPI:
     project_root = Path(__file__).resolve().parents[4]
+    validated_frontend = None if frontend_dist is None else validate_frontend_dist(frontend_dist)
     container = Container.for_demo(
         runtime_path or project_root / "runtime",
         project_root=project_root,
@@ -73,6 +76,8 @@ def create_app(
     for router in ROUTERS:
         app.include_router(router)
     install_error_handlers(app)
+    if validated_frontend is not None:
+        mount_static_frontend(app, validated_frontend)
 
     return app
 

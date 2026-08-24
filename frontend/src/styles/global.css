@@ -246,6 +246,13 @@ h1 {
 .more-destinations small { color: var(--color-secondary); font-size: 13px; }
 .more-affordance { flex: 0 0 auto; color: var(--color-secondary); font-size: 26px; }
 .more-destinations a:hover .more-affordance { color: var(--color-accent); }
+.operations-status-panel { margin-top: 44px; padding-top: 32px; border-top: 1px solid var(--color-line); }
+.operations-status-panel h2 { margin: 4px 0 0; font-size: 24px; }
+.operations-status-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; margin-top: 20px; overflow: hidden; border: 1px solid var(--color-line); border-radius: var(--radius-large); background: var(--color-line); }
+.operations-status-grid article { display: grid; min-height: 126px; padding: 20px; align-content: center; background: var(--color-surface); }
+.operations-status-grid span, .operations-status-grid small { color: var(--color-secondary); font-size: 11px; line-height: 1.5; }
+.operations-status-grid strong { margin: 8px 0 5px; font-size: 15px; font-weight: 600; }
+.operations-safe-error { margin-top: 20px; color: var(--color-warning); }
 
 .data-status {
   display: flex;
@@ -337,6 +344,7 @@ h1 {
   .more-page { overflow-x: hidden; }
   .more-destinations { margin-top: 36px; }
   .more-destinations a { min-height: 72px; padding-right: 2px; }
+  .operations-status-grid { grid-template-columns: 1fr 1fr; }
   .mobile-navigation {
     position: fixed;
     right: 0;

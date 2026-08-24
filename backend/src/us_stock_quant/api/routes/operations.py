@@ -1,0 +1,155 @@
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
+
+from us_stock_quant.api.routes.dependencies import get_container
+from us_stock_quant.api.schemas import OperationsStatusRead
+from us_stock_quant.application.container import Container
+from us_stock_quant.domain.calendar import TradingCalendar
+from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.orm import (
+    ActiveStrategyORM,
+    CorporateActionMatchORM,
+    MarketEvidenceReceiptORM,
+    SignalBatchORM,
+    SignalORM,
+    SignalOutcomeORM,
+)
+
+router = APIRouter(prefix="/api/v1/operations", tags=["operations"])
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+@router.get("/status", response_model=OperationsStatusRead)
+def status(container: Container = Depends(get_container)) -> dict[str, object]:
+    now = datetime.now(UTC)
+    runtime = container.operations.status(now)
+    with container.database.session_factory() as session:
+        latest_receipt = session.scalar(
+            select(MarketEvidenceReceiptORM)
+            .where(
+                MarketEvidenceReceiptORM.provider == "alpaca_sip",
+                MarketEvidenceReceiptORM.kind == "daily_bars",
+            )
+            .order_by(MarketEvidenceReceiptORM.received_at.desc())
+            .limit(1)
+        )
+        matches = tuple(
+            session.scalars(
+                select(CorporateActionMatchORM).order_by(CorporateActionMatchORM.created_at.desc())
+            )
+        )
+        active = session.get(ActiveStrategyORM, DataMode.LIVE.value)
+        observations = (
+            ()
+            if active is None
+            else tuple(
+                session.execute(
+                    select(
+                        SignalBatchORM.id,
+                        SignalBatchORM.session,
+                        SignalOutcomeORM.outcome_session,
+                    )
+                    .join(SignalORM, SignalORM.batch_id == SignalBatchORM.id)
+                    .join(SignalOutcomeORM, SignalOutcomeORM.signal_id == SignalORM.id)
+                    .where(
+                        SignalBatchORM.mode == DataMode.LIVE.value,
+                        SignalBatchORM.strategy_version_id == active.strategy_version_id,
+                        SignalOutcomeORM.horizon == 20,
+                    )
+                    .distinct()
+                )
+            )
+        )
+        observation_count = len(observations)
+        shadow_sessions = 0
+        if observations:
+            calendar = TradingCalendar()
+            current = min(item.session for item in observations)
+            end = max(item.outcome_session for item in observations)
+            shadow_sessions = 1
+            while current < end:
+                current = calendar.next_session(current)
+                shadow_sessions += 1
+    sip = "healthy" if latest_receipt is not None else "unavailable"
+    if any(item.status == "confirmed" for item in matches):
+        corporate = "healthy"
+    elif matches:
+        corporate = "partial"
+    else:
+        corporate = "unavailable"
+    sec = "unavailable"
+    try:
+        frame = container.data.read_frame("sec_facts", DataMode.LIVE)
+        if not frame.empty:
+            sec = "healthy"
+    except (FileNotFoundError, KeyError, RuntimeError, ValueError):
+        pass
+    evidence_values = (sip, corporate, sec)
+    evidence_state = (
+        "healthy"
+        if all(item == "healthy" for item in evidence_values)
+        else "unavailable"
+        if all(item == "unavailable" for item in evidence_values)
+        else "partial"
+    )
+    backup_items = container.backups.list() if container.backups is not None else ()
+    latest_backup = backup_items[-1] if backup_items else None
+    limitations: list[str] = []
+    if sip == "unavailable":
+        limitations.append("sip_evidence_unavailable")
+    if corporate == "unavailable":
+        limitations.append("corporate_action_evidence_unavailable")
+    if sec == "unavailable":
+        limitations.append("sec_evidence_unavailable")
+    if latest_backup is None:
+        limitations.append("backup_unavailable")
+    if observation_count < 20 or shadow_sessions < 63:
+        limitations.append("observations_immature")
+    current = runtime.current_run
+    return {
+        "service": "running",
+        "runner": runtime.runner,
+        "last_completed_session": runtime.last_completed_session,
+        "current_run": None
+        if current is None
+        else {
+            "id": current.id,
+            "target_session": current.target_session,
+            "status": current.status,
+            "phases": list(current.phases),
+        },
+        "next_due_at": runtime.next_due_at,
+        "evidence": {
+            "state": evidence_state,
+            "sip": sip,
+            "corporate_actions": corporate,
+            "sec": sec,
+            "latest_receipt_at": _utc(
+                None if latest_receipt is None else latest_receipt.received_at
+            ),
+        },
+        "backup": {
+            "state": "unavailable" if latest_backup is None else "healthy",
+            "latest_backup_id": None if latest_backup is None else latest_backup.backup_id,
+            "last_verified_at": None if latest_backup is None else latest_backup.created_at,
+        },
+        "maturity": {
+            "monthly_observations": observation_count,
+            "monthly_required": 20,
+            "shadow_sessions": shadow_sessions,
+            "shadow_required": 63,
+        },
+        "limitations": limitations,
+        "generated_at": now,
+    }

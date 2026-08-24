@@ -127,8 +127,15 @@ def main(argv: list[str] | None = None) -> int:
         _print({"database": str(runtime / "quant.sqlite3"), "revision": "head"})
         return 0
     if args.command == "serve":
+        frontend_dist = _project_root() / "frontend" / "dist"
         uvicorn.run(
-            create_app(runtime_path=runtime, auto_seed=False), host=args.host, port=args.port
+            create_app(
+                runtime_path=runtime,
+                auto_seed=False,
+                frontend_dist=frontend_dist if frontend_dist.is_dir() else None,
+            ),
+            host=args.host,
+            port=args.port,
         )
         return 0
     if args.command == "local-services":
