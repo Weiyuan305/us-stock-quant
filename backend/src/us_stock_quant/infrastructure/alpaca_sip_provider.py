@@ -48,6 +48,12 @@ class CapturedPage:
     content: bytes
     sha256: str
 
+    @classmethod
+    def from_bytes(cls, sequence: int, content: bytes) -> CapturedPage:
+        if type(sequence) is not int or sequence <= 0 or type(content) is not bytes:
+            raise ValueError("captured page is invalid")
+        return cls(sequence, content, hashlib.sha256(content).hexdigest())
+
 
 @dataclass(frozen=True, slots=True)
 class CapturedEvidence:

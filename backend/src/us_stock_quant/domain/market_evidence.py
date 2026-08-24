@@ -58,7 +58,7 @@ def _decimal(value: object, *, field: str) -> Decimal:
 @dataclass(frozen=True, slots=True)
 class EvidenceRequest:
     provider: Literal["alpaca_sip", "alpaca_corporate_actions", "massive_corporate_actions"]
-    kind: Literal["daily_bars", "splits", "dividends"]
+    kind: Literal["daily_bars", "splits", "dividends", "corporate_actions"]
     symbols: tuple[str, ...]
     start: date
     end: date
@@ -93,6 +93,43 @@ class EvidenceRequest:
             feed="sip",
             timeframe="1Day",
             adjustment="raw",
+            checksum=_checksum(value),
+        )
+
+    @classmethod
+    def corporate_actions(
+        cls,
+        provider: Literal["alpaca_corporate_actions", "massive_corporate_actions"],
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+    ) -> EvidenceRequest:
+        if provider not in {"alpaca_corporate_actions", "massive_corporate_actions"}:
+            raise ValueError("market evidence request is invalid")
+        if type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("market evidence request is invalid")
+        if not isinstance(symbols, tuple) or not symbols:
+            raise ValueError("market evidence request is invalid")
+        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        value = {
+            "provider": provider,
+            "kind": "corporate_actions",
+            "symbols": list(normalized),
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "feed": None,
+            "timeframe": None,
+            "adjustment": None,
+        }
+        return cls(
+            provider=provider,
+            kind="corporate_actions",
+            symbols=normalized,
+            start=start,
+            end=end,
+            feed=None,
+            timeframe=None,
+            adjustment=None,
             checksum=_checksum(value),
         )
 
@@ -209,6 +246,132 @@ class EvidenceReceipt:
             content_checksum=content_checksum,
         )
 
+    @classmethod
+    def create_pages(
+        cls,
+        *,
+        request: EvidenceRequest,
+        page_checksums: tuple[str, ...],
+        received_at: datetime,
+        parser_version: str,
+    ) -> EvidenceReceipt:
+        if not page_checksums or type(parser_version) is not str or not parser_version:
+            raise ValueError("market evidence receipt is invalid")
+        pages = tuple(_sha256(item, field="page checksum") for item in page_checksums)
+        observed = _aware(received_at)
+        content = {
+            "request_checksum": request.checksum,
+            "page_checksums": list(pages),
+            "row_checksums": [],
+            "received_at": observed.isoformat(),
+            "parser_version": parser_version,
+        }
+        content_checksum = _checksum(content)
+        return cls(
+            id=_checksum({"request": request.checksum, "content": content_checksum}),
+            request_checksum=request.checksum,
+            page_checksums=pages,
+            row_checksums=(),
+            received_at=observed,
+            parser_version=parser_version,
+            content_checksum=content_checksum,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionCandidate:
+    provider: Literal["alpaca_corporate_actions", "massive_corporate_actions"]
+    provider_event_id: str
+    ticker: str
+    action_type: Literal["split", "dividend"]
+    declaration_date: date
+    effective_date: date
+    record_date: date
+    payable_date: date
+    ratio: Decimal | None
+    cash: Decimal | None
+    currency: str | None
+    received_at: datetime
+    checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        provider: str,
+        provider_event_id: str,
+        ticker: str,
+        action_type: str,
+        declaration_date: date,
+        effective_date: date,
+        record_date: date,
+        payable_date: date,
+        ratio: Decimal | None,
+        cash: Decimal | None,
+        currency: str | None,
+        received_at: datetime,
+    ) -> CorporateActionCandidate:
+        if provider not in {"alpaca_corporate_actions", "massive_corporate_actions"}:
+            raise ValueError("corporate action candidate is invalid")
+        if (
+            type(provider_event_id) is not str
+            or not provider_event_id.strip()
+            or len(provider_event_id) > 128
+            or any(token in provider_event_id.lower() for token in ("secret", "token", "key="))
+            or action_type not in {"split", "dividend"}
+        ):
+            raise ValueError("corporate action candidate is invalid")
+        dates = (declaration_date, effective_date, record_date, payable_date)
+        if any(type(item) is not date for item in dates) or declaration_date > effective_date:
+            raise ValueError("corporate action candidate is invalid")
+        normalized = _symbol(ticker)
+        if action_type == "split":
+            normalized_ratio = _decimal(ratio, field="split ratio")
+            if cash is not None or currency is not None:
+                raise ValueError("corporate action candidate is invalid")
+            normalized_cash = None
+            normalized_currency = None
+        else:
+            normalized_cash = _decimal(cash, field="dividend cash")
+            if (
+                ratio is not None
+                or type(currency) is not str
+                or not re.fullmatch(r"[A-Z]{3}", currency)
+            ):
+                raise ValueError("corporate action candidate is invalid")
+            normalized_ratio = None
+            normalized_currency = currency
+        observed = _aware(received_at)
+        content = {
+            "provider": provider,
+            "provider_event_id": provider_event_id.strip(),
+            "ticker": normalized,
+            "action_type": action_type,
+            "declaration_date": declaration_date.isoformat(),
+            "effective_date": effective_date.isoformat(),
+            "record_date": record_date.isoformat(),
+            "payable_date": payable_date.isoformat(),
+            "ratio": None if normalized_ratio is None else str(normalized_ratio),
+            "cash": None if normalized_cash is None else str(normalized_cash),
+            "currency": normalized_currency,
+            "received_at": observed.isoformat(),
+        }
+        return cls(
+            provider=provider,
+            provider_event_id=provider_event_id.strip(),
+            ticker=normalized,
+            action_type=action_type,
+            declaration_date=declaration_date,
+            effective_date=effective_date,
+            record_date=record_date,
+            payable_date=payable_date,
+            ratio=normalized_ratio,
+            cash=normalized_cash,
+            currency=normalized_currency,
+            received_at=observed,
+            checksum=_checksum(content),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class CorporateActionRecord:
@@ -323,6 +486,27 @@ class CorporateActionRecord:
             checksum=_checksum(content),
         )
 
+    @classmethod
+    def from_candidate(
+        cls, candidate: CorporateActionCandidate, *, receipt_id: str
+    ) -> CorporateActionRecord:
+        if not isinstance(candidate, CorporateActionCandidate):
+            raise ValueError("corporate action candidate is invalid")
+        common = {
+            "provider": candidate.provider,
+            "provider_event_id": candidate.provider_event_id,
+            "ticker": candidate.ticker,
+            "declaration_date": candidate.declaration_date,
+            "effective_date": candidate.effective_date,
+            "received_at": candidate.received_at,
+            "receipt_id": receipt_id,
+        }
+        if candidate.action_type == "split":
+            assert candidate.ratio is not None
+            return cls.split(ratio=candidate.ratio, **common)
+        assert candidate.cash is not None and candidate.currency is not None
+        return cls.dividend(cash=candidate.cash, currency=candidate.currency, **common)
+
 
 @dataclass(frozen=True, slots=True)
 class CorporateActionMatch:
@@ -369,6 +553,61 @@ class CorporateActionMatch:
             ratio=first.ratio,
             cash=first.cash,
             currency=first.currency,
+            source_event_checksums=sources,
+            checksum=_checksum(content),
+        )
+
+    @classmethod
+    def create(
+        cls,
+        status: Literal[
+            "confirmed", "single_source", "conflict", "ambiguous", "late", "incomplete"
+        ],
+        records: tuple[CorporateActionRecord, ...],
+    ) -> CorporateActionMatch:
+        if not records or not isinstance(records, tuple):
+            raise ValueError("corporate action match is invalid")
+        first = records[0]
+        if any(
+            not isinstance(item, CorporateActionRecord)
+            or item.ticker != first.ticker
+            or item.action_type != first.action_type
+            or item.effective_date != first.effective_date
+            for item in records
+        ):
+            raise ValueError("corporate action match is invalid")
+        if status == "confirmed":
+            if len(records) != 2:
+                raise ValueError("corporate action match is invalid")
+            return cls.confirmed(records[0], records[1])
+        if status not in {"single_source", "conflict", "ambiguous", "late", "incomplete"}:
+            raise ValueError("corporate action match is invalid")
+        exact = all(
+            (item.ratio, item.cash, item.currency) == (first.ratio, first.cash, first.currency)
+            for item in records
+        )
+        ratio = first.ratio if exact else None
+        cash = first.cash if exact else None
+        currency = first.currency if exact else None
+        sources = tuple(sorted(item.checksum for item in records))
+        content = {
+            "status": status,
+            "ticker": first.ticker,
+            "action_type": first.action_type,
+            "effective_date": first.effective_date.isoformat(),
+            "ratio": None if ratio is None else str(ratio),
+            "cash": None if cash is None else str(cash),
+            "currency": currency,
+            "source_event_checksums": list(sources),
+        }
+        return cls(
+            status=status,
+            ticker=first.ticker,
+            action_type=first.action_type,
+            effective_date=first.effective_date,
+            ratio=ratio,
+            cash=cash,
+            currency=currency,
             source_event_checksums=sources,
             checksum=_checksum(content),
         )

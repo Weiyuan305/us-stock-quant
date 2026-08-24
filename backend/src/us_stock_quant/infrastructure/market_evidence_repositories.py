@@ -61,22 +61,28 @@ def _request_from_json(value: object) -> EvidenceRequest:
     }:
         raise ValueError("stored market evidence request is invalid")
     if (
-        value["provider"] != "alpaca_sip"
-        or value["kind"] != "daily_bars"
-        or value["feed"] != "sip"
-        or value["timeframe"] != "1Day"
-        or value["adjustment"] != "raw"
-        or not isinstance(value["symbols"], list)
+        not isinstance(value["symbols"], list)
         or any(type(item) is not str for item in value["symbols"])
         or type(value["start"]) is not str
         or type(value["end"]) is not str
     ):
         raise ValueError("stored market evidence request is invalid")
-    request = EvidenceRequest.sip_daily_bars(
-        tuple(value["symbols"]),
-        date.fromisoformat(value["start"]),
-        date.fromisoformat(value["end"]),
-    )
+    symbols = tuple(value["symbols"])
+    start = date.fromisoformat(value["start"])
+    end = date.fromisoformat(value["end"])
+    if value["provider"] == "alpaca_sip" and value["kind"] == "daily_bars":
+        request = EvidenceRequest.sip_daily_bars(symbols, start, end)
+    elif (
+        value["provider"]
+        in {
+            "alpaca_corporate_actions",
+            "massive_corporate_actions",
+        }
+        and value["kind"] == "corporate_actions"
+    ):
+        request = EvidenceRequest.corporate_actions(value["provider"], symbols, start, end)
+    else:
+        raise ValueError("stored market evidence request is invalid")
     if _request_json(request) != value:
         raise ValueError("stored market evidence request is invalid")
     return request
@@ -175,6 +181,65 @@ class MarketEvidenceRepository:
         self.store.verify(receipt, request)
         return receipt
 
+    def capture_raw(self, captured: object) -> EvidenceReceipt:
+        request = getattr(captured, "request", None)
+        pages = getattr(captured, "pages", None)
+        received_at = getattr(captured, "received_at", None)
+        parser_version = getattr(captured, "parser_version", None)
+        if (
+            not isinstance(request, EvidenceRequest)
+            or request.kind != "corporate_actions"
+            or not isinstance(pages, tuple)
+            or not pages
+            or type(received_at) is not datetime
+            or type(parser_version) is not str
+        ):
+            raise ValueError("raw market evidence capture is invalid")
+        for page in pages:
+            if hashlib.sha256(page.content).hexdigest() != page.sha256:
+                raise ValueError("provider page checksum is invalid")
+        receipt = EvidenceReceipt.create_pages(
+            request=request,
+            page_checksums=tuple(page.sha256 for page in pages),
+            received_at=received_at,
+            parser_version=parser_version,
+        )
+        publication = CapturedEvidence(
+            request=request,
+            pages=pages,
+            rows=(),
+            received_at=received_at,
+            parser_version=parser_version,
+        )
+        relative = self.store.publish(receipt, publication)
+        try:
+            with self.database.session_factory.begin() as session:
+                existing = session.get(MarketEvidenceReceiptORM, receipt.id)
+                if existing is None:
+                    session.add(
+                        MarketEvidenceReceiptORM(
+                            id=receipt.id,
+                            provider=request.provider,
+                            kind=request.kind,
+                            request_checksum=receipt.request_checksum,
+                            content_checksum=receipt.content_checksum,
+                            request_json=_request_json(request),
+                            page_checksums_json=list(receipt.page_checksums),
+                            parser_version=receipt.parser_version,
+                            relative_path=relative.as_posix(),
+                            received_at=receipt.received_at,
+                            created_at=receipt.received_at,
+                        )
+                    )
+                    session.flush()
+                else:
+                    self._validate_receipt_row(existing, receipt, request, relative)
+        except Exception:
+            self._discard_if_unreferenced(receipt)
+            raise
+        self.store.verify(receipt, request)
+        return receipt
+
     def _discard_if_unreferenced(self, receipt: EvidenceReceipt) -> None:
         with self.database.session_factory() as session:
             referenced = session.get(MarketEvidenceReceiptORM, receipt.id) is not None
@@ -215,13 +280,21 @@ class MarketEvidenceRepository:
                 .order_by(MarketEvidenceRowORM.ticker, MarketEvidenceRowORM.session)
             ).all()
             domain_rows = tuple(self._domain_row(row) for row in rows)
-            receipt = EvidenceReceipt.create(
-                request=request,
-                page_checksums=tuple(receipt_row.page_checksums_json),
-                rows=domain_rows,
-                received_at=_aware(receipt_row.received_at),
-                parser_version=receipt_row.parser_version,
-            )
+            if domain_rows:
+                receipt = EvidenceReceipt.create(
+                    request=request,
+                    page_checksums=tuple(receipt_row.page_checksums_json),
+                    rows=domain_rows,
+                    received_at=_aware(receipt_row.received_at),
+                    parser_version=receipt_row.parser_version,
+                )
+            else:
+                receipt = EvidenceReceipt.create_pages(
+                    request=request,
+                    page_checksums=tuple(receipt_row.page_checksums_json),
+                    received_at=_aware(receipt_row.received_at),
+                    parser_version=receipt_row.parser_version,
+                )
             expected_relative = self.store.path_for(receipt.id)
             self._validate_receipt_row(receipt_row, receipt, request, expected_relative)
             if receipt.id != receipt_id:
@@ -250,6 +323,9 @@ class MarketEvidenceRepository:
     def daily_bars(self, receipt_id: str) -> tuple[MarketEvidenceRow, ...]:
         receipt = self._load_receipt(receipt_id)
         with self.database.session_factory() as session:
+            receipt_row = session.get(MarketEvidenceReceiptORM, receipt.id)
+            if receipt_row is None or receipt_row.kind != "daily_bars":
+                raise ValueError("market evidence receipt is not daily bars")
             rows = session.scalars(
                 select(MarketEvidenceRowORM)
                 .where(MarketEvidenceRowORM.receipt_id == receipt.id)

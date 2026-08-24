@@ -195,13 +195,21 @@ class MarketEvidenceStore:
                 or hashlib.sha256(page.content).hexdigest() != page.sha256
             ):
                 raise ValueError("market evidence page is invalid")
-        expected = EvidenceReceipt.create(
-            request=captured.request,
-            page_checksums=tuple(page.sha256 for page in captured.pages),
-            rows=captured.rows,
-            received_at=captured.received_at,
-            parser_version=captured.parser_version,
-        )
+        if captured.rows:
+            expected = EvidenceReceipt.create(
+                request=captured.request,
+                page_checksums=tuple(page.sha256 for page in captured.pages),
+                rows=captured.rows,
+                received_at=captured.received_at,
+                parser_version=captured.parser_version,
+            )
+        else:
+            expected = EvidenceReceipt.create_pages(
+                request=captured.request,
+                page_checksums=tuple(page.sha256 for page in captured.pages),
+                received_at=captured.received_at,
+                parser_version=captured.parser_version,
+            )
         if receipt != expected:
             raise ValueError("market evidence receipt is invalid")
         return _manifest(receipt, captured)

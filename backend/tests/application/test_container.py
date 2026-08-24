@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic import SecretStr
 
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.application.strategy_backtests import (
@@ -58,6 +59,36 @@ def test_container_wires_sip_evidence_only_with_complete_credentials(tmp_path: P
     finally:
         configured.close()
         unconfigured.close()
+
+
+def test_container_wires_dual_source_corporate_action_authority(tmp_path: Path) -> None:
+    configured = Container.for_demo(
+        tmp_path / "configured-actions",
+        inline_runs=True,
+        provider_settings=ProviderSettings(
+            alpaca_api_key=SecretStr("test-key"),
+            alpaca_secret_key=SecretStr("test-secret"),
+            massive_api_key=SecretStr("test-massive"),
+            news_background_enabled=False,
+        ),
+    )
+    missing_secondary = Container.for_demo(
+        tmp_path / "missing-actions",
+        inline_runs=True,
+        provider_settings=ProviderSettings(
+            alpaca_api_key=SecretStr("test-key"),
+            alpaca_secret_key=SecretStr("test-secret"),
+            news_background_enabled=False,
+        ),
+    )
+    try:
+        assert isinstance(configured.corporate_actions, CorporateActionEvidenceService)
+        assert configured.corporate_actions.alpaca_provider is not None
+        assert configured.corporate_actions.massive_provider is not None
+        assert missing_secondary.corporate_actions is None
+    finally:
+        configured.close()
+        missing_secondary.close()
 
 
 def test_container_wires_massive_holding_provider_and_recovers_interrupted_sync(

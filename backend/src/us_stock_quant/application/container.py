@@ -11,6 +11,7 @@ from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.capital_reference import CapitalReferenceService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.company_decisions import CompanyDecisionService
+from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
@@ -54,6 +55,9 @@ from us_stock_quant.application.strategy_compiler import StrategyCompiler
 from us_stock_quant.application.strategy_promotion import PromotionService
 from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
+    AlpacaCorporateActionsProvider,
+)
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
 from us_stock_quant.infrastructure.alpaca_sip_provider import AlpacaSipEvidenceProvider
@@ -74,6 +78,9 @@ from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
+from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
+    MassiveCorporateActionsProvider,
+)
 from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
 from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
@@ -146,6 +153,7 @@ class Container:
         holding_sync: HoldingSyncService,
         holding_repository: HoldingRepository,
         market_evidence: MarketEvidenceRepository | None,
+        corporate_actions: CorporateActionEvidenceService | None,
     ) -> None:
         self.database = database
         self.data = data
@@ -180,6 +188,7 @@ class Container:
         self.holding_sync = holding_sync
         self.holding_repository = holding_repository
         self.market_evidence = market_evidence
+        self.corporate_actions = corporate_actions
         self.live_consistency_error = False
 
     @classmethod
@@ -209,6 +218,19 @@ class Container:
                     settings.alpaca_api_key,
                     settings.alpaca_secret_key,
                 ),
+            )
+        corporate_actions = None
+        if market_evidence is not None and settings.massive_api_key is not None:
+            assert settings.alpaca_api_key is not None
+            assert settings.alpaca_secret_key is not None
+            corporate_actions = CorporateActionEvidenceService(
+                database,
+                receipt_repository=market_evidence,
+                alpaca_provider=AlpacaCorporateActionsProvider(
+                    settings.alpaca_api_key,
+                    settings.alpaca_secret_key,
+                ),
+                massive_provider=MassiveCorporateActionsProvider(settings.massive_api_key),
             )
         sec_provider = (
             SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
@@ -529,6 +551,7 @@ class Container:
             holding_sync=holding_sync,
             holding_repository=holding_repository,
             market_evidence=market_evidence,
+            corporate_actions=corporate_actions,
         )
 
     def recover_startup(self) -> int:
