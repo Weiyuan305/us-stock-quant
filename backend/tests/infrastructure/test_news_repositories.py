@@ -1137,6 +1137,7 @@ def test_status_summary_is_empty_for_new_database(news_repository: NewsRepositor
 
     assert summary.latest_run is None
     assert summary.latest_successful_run is None
+    assert summary.latest_fixed_run is None
     assert summary.latest_universe is None
     assert summary.provider_results == ()
     assert summary.visible_event_count == 0

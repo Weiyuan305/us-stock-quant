@@ -268,23 +268,39 @@ def _one_terminal(rows: pd.DataFrame, *, identity: str) -> pd.Series:
         raise LookupError(identity)
     latest = rows["filed_at"].max()
     terminal = rows.loc[rows["filed_at"].eq(latest)].drop_duplicates(list(_FACT_COLUMNS))
+    latest_period_end = terminal["period_end"].max()
+    terminal = terminal.loc[terminal["period_end"].eq(latest_period_end)]
     if len(terminal) != 1:
-        raise ValueError(f"SEC {identity} selection is ambiguous")
+        if terminal["value"].nunique(dropna=False) != 1:
+            raise ValueError(f"SEC {identity} selection is ambiguous")
+        terminal = (
+            terminal.assign(_is_amendment=terminal["form"].astype(str).str.endswith("/A"))
+            .sort_values(
+                ["_is_amendment", "period_start", "accession"],
+                ascending=[False, False, False],
+                na_position="last",
+            )
+            .head(1)
+        )
     return terminal.iloc[0]
 
 
 def _period_candidate(rows: pd.DataFrame, fiscal_year: int, period: str) -> pd.Series | None:
     candidates = rows.loc[
         rows["fiscal_year"].eq(fiscal_year) & rows["fiscal_period"].astype(str).eq(period)
-    ]
+    ].dropna(subset=["period_start", "period_end"])
     if candidates.empty:
         return None
     durations = candidates.apply(
         lambda row: (row["period_end"] - row["period_start"]).days + 1,
         axis=1,
     )
-    discrete = candidates.loc[durations.le(120)]
-    preferred = discrete if not discrete.empty else candidates
+    if period == "FY":
+        annual = candidates.loc[durations.ge(300)]
+        preferred = annual if not annual.empty else candidates
+    else:
+        discrete = candidates.loc[durations.le(120)]
+        preferred = discrete if not discrete.empty else candidates
     return _one_terminal(preferred, identity=f"{fiscal_year} {period}")
 
 
@@ -296,8 +312,8 @@ def _flow_value(
     if tag is None:
         return None
     rows = visible.loc[visible["tag"].eq(tag)].copy()
-    units = set(rows["unit"].astype(str))
-    if units != {"USD"}:
+    rows = rows.loc[rows["unit"].astype(str).eq("USD")]
+    if rows.empty:
         raise ValueError(f"SEC {tag} unit must be USD")
     quarter_values: dict[int, _ObservedValue] = {}
     for fiscal_year in sorted(set(int(value) for value in rows["fiscal_year"])):
@@ -305,7 +321,6 @@ def _flow_value(
             period: _period_candidate(rows, fiscal_year, period)
             for period in ("Q1", "Q2", "Q3", "FY")
         }
-        q3 = selected["Q3"]
         annual = selected["FY"]
         cumulative: dict[str, pd.Series] = {}
         for period, item in selected.items():
@@ -337,12 +352,24 @@ def _flow_value(
                 accessions=tuple(sorted(set(evidence))),
             )
             previous = item
-        if annual is not None and q3 is not None and annual["period_start"] == q3["period_start"]:
+        quarter_keys = tuple(fiscal_year * 4 + offset for offset in range(3))
+        if annual is not None and all(key in quarter_values for key in quarter_keys):
+            first_three = tuple(quarter_values[key] for key in quarter_keys)
             quarter_values[fiscal_year * 4 + 3] = _ObservedValue(
-                value=float(annual["value"]) - float(q3["value"]),
-                available_at=max(annual["filed_at"], q3["filed_at"]),
+                value=float(annual["value"]) - sum(item.value for item in first_three),
+                available_at=max(
+                    annual["filed_at"],
+                    *(item.available_at for item in first_three),
+                ),
                 period_end=annual["period_end"],
-                accessions=tuple(sorted({str(annual["accession"]), str(q3["accession"])})),
+                accessions=tuple(
+                    sorted(
+                        {
+                            str(annual["accession"]),
+                            *(accession for item in first_three for accession in item.accessions),
+                        }
+                    )
+                ),
             )
     if len(quarter_values) < 4:
         return None
@@ -369,7 +396,8 @@ def _instant_value(
     if tag is None:
         return None
     rows = visible.loc[visible["tag"].eq(tag)].copy()
-    if set(rows["unit"].astype(str)) != {unit}:
+    rows = rows.loc[rows["unit"].astype(str).eq(unit)]
+    if rows.empty:
         raise ValueError(f"SEC {tag} unit must be {unit}")
     latest_period = rows["period_end"].max()
     item = _one_terminal(rows.loc[rows["period_end"].eq(latest_period)], identity=tag)

@@ -672,6 +672,7 @@ class NewsStatusSummary:
     mode: DataMode
     latest_run: NewsRunRecord | None
     latest_successful_run: NewsRunRecord | None
+    latest_fixed_run: NewsRunRecord | None
     latest_universe: NewsUniverseSnapshotRecord | None
     provider_results: tuple[ProviderRunRecord, ...]
     visible_event_count: int
@@ -1795,6 +1796,16 @@ class NewsRepository:
                 .order_by(NewsIngestionRunORM.started_at.desc(), NewsIngestionRunORM.id.desc())
                 .limit(1)
             )
+            latest_fixed_row = session.scalar(
+                base.where(
+                    NewsIngestionRunORM.phase == NewsRunPhase.FIXED.value,
+                    NewsIngestionRunORM.status.in_(
+                        [NewsRunStatus.SUCCEEDED.value, NewsRunStatus.PARTIAL.value]
+                    ),
+                )
+                .order_by(NewsIngestionRunORM.started_at.desc(), NewsIngestionRunORM.id.desc())
+                .limit(1)
+            )
             provider_candidates = session.execute(
                 select(NewsProviderRunItemORM, NewsIngestionRunORM.started_at)
                 .join(
@@ -1846,6 +1857,9 @@ class NewsRepository:
                     self._to_run(latest_successful_row)
                     if latest_successful_row is not None
                     else None
+                ),
+                latest_fixed_run=(
+                    self._to_run(latest_fixed_row) if latest_fixed_row is not None else None
                 ),
                 latest_universe=(
                     self._to_universe(session, universe_row) if universe_row is not None else None

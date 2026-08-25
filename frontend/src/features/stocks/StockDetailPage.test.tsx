@@ -142,6 +142,27 @@ it("keeps the existing price, factor, and data-integrity evidence below the deci
   expect(screen.getByText("数据质量")).toBeInTheDocument();
 });
 
+it("presents a same-session closed quote without calling it expired", async () => {
+  const client = {
+    ...makeClient(),
+    quotes: async () => ({
+      generated_at: "2026-08-21T01:00:00Z",
+      quotes: [{
+        ticker: "AAPL", price: 219, bid: null, ask: null, last_size: null,
+        market_timestamp: "2026-08-20T21:30:00Z",
+        received_at: "2026-08-20T21:30:01Z", provider: "twelve-data", feed: null,
+        latency_state: "stale", market_session: "closed",
+      }],
+    }),
+  } as unknown as ApiClient;
+
+  render(<ApiProvider client={client}><StockDetailPage ticker="AAPL" /></ApiProvider>);
+
+  expect(await screen.findByText("最近收盘")).toBeInTheDocument();
+  expect(screen.getByText("Twelve Data")).toBeInTheDocument();
+  expect(screen.queryByText("已过期")).not.toBeInTheDocument();
+});
+
 it("strictly decodes and renders review history with no fabricated target", async () => {
   const payload: CompanyDecision = {
     ...companyDecision,
