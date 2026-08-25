@@ -33,6 +33,7 @@ def test_settings_report_configuration_without_exposing_secret_values(tmp_path: 
     assert settings.configuration_status() == {
         "usage_tier": "personal_research",
         "alpaca": True,
+        "alpaca_sip": True,
         "twelve_data": False,
         "finnhub_quotes": False,
         "massive": False,
@@ -57,6 +58,7 @@ def test_blank_optional_credentials_are_unconfigured(tmp_path: Path) -> None:
     assert ProviderSettings.load(tmp_path).configuration_status() == {
         "usage_tier": "personal_research",
         "alpaca": False,
+        "alpaca_sip": False,
         "twelve_data": False,
         "finnhub_quotes": False,
         "massive": False,
@@ -73,6 +75,7 @@ def test_quote_provider_settings_are_boolean_and_secret_safe() -> None:
     assert settings.configuration_status() == {
         "usage_tier": "personal_research",
         "alpaca": False,
+        "alpaca_sip": False,
         "twelve_data": False,
         "finnhub_quotes": True,
         "massive": True,

@@ -83,6 +83,7 @@ import type {
   NewsStatus,
   NewsSummaryAi,
   NewsVersionSummary,
+  OperationsStatus,
   ResearchNote,
   ResearchFailure,
   ResearchFailureCode,
@@ -193,6 +194,86 @@ function requiredBoolean(value: unknown, label: string): boolean {
     throw new ApiError(500, "invalid_response", `${label} is not a boolean.`);
   }
   return value;
+}
+
+const OPERATIONS_STATES = new Set(["unavailable", "partial", "stale", "healthy"] as const);
+const OPERATIONS_LIMITATIONS = new Set([
+  "sip_evidence_unavailable",
+  "corporate_action_evidence_unavailable",
+  "sec_evidence_unavailable",
+  "backup_unavailable",
+  "observations_immature",
+] as const);
+const OPERATIONS_PHASES = new Set([
+  "schema_audit", "pre_backup", "live_publication", "holding_overlay", "news",
+  "evidence", "capital_readiness", "health", "post_backup",
+]);
+
+function requiredDateString(value: unknown, label: string): string {
+  const item = requiredString(value, label);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(item) || Number.isNaN(Date.parse(`${item}T00:00:00Z`))) {
+    throw new ApiError(500, "invalid_response", `${label} is not a date.`);
+  }
+  return item;
+}
+
+function decodeOperationsStatus(value: unknown): OperationsStatus {
+  requiredExactObject(
+    value,
+    "operations status",
+    new Set([
+      "service", "runner", "last_completed_session", "current_run", "next_due_at",
+      "evidence", "backup", "maturity", "limitations", "generated_at",
+    ]),
+  );
+  if (value.service !== "running") throw new ApiError(500, "invalid_response", "operations service is invalid.");
+  const runner = requiredEnum(value.runner, "operations runner", new Set(["idle", "queued", "running", "failed"] as const));
+  requiredExactObject(value.evidence, "operations evidence", new Set(["state", "sip", "corporate_actions", "sec", "latest_receipt_at"]));
+  const evidence = {
+    state: requiredEnum(value.evidence.state, "operations evidence state", OPERATIONS_STATES),
+    sip: requiredEnum(value.evidence.sip, "operations SIP", new Set(["unavailable", "stale", "healthy"] as const)),
+    corporate_actions: requiredEnum(value.evidence.corporate_actions, "operations corporate actions", OPERATIONS_STATES),
+    sec: requiredEnum(value.evidence.sec, "operations SEC", new Set(["unavailable", "stale", "healthy"] as const)),
+    latest_receipt_at: value.evidence.latest_receipt_at === null ? null : requiredTimestamp(value.evidence.latest_receipt_at, "operations latest receipt"),
+  };
+  requiredExactObject(value.backup, "operations backup", new Set(["state", "latest_backup_id", "last_verified_at"]));
+  const backup = {
+    state: requiredEnum(value.backup.state, "operations backup state", new Set(["unavailable", "stale", "healthy"] as const)),
+    latest_backup_id: value.backup.latest_backup_id === null ? null : requiredBoundedString(value.backup.latest_backup_id, "operations backup id", 64),
+    last_verified_at: value.backup.last_verified_at === null ? null : requiredTimestamp(value.backup.last_verified_at, "operations backup time"),
+  };
+  requiredExactObject(value.maturity, "operations maturity", new Set(["monthly_observations", "monthly_required", "shadow_sessions", "shadow_required"]));
+  const maturity = {
+    monthly_observations: requiredInteger(value.maturity.monthly_observations, "monthly observations"),
+    monthly_required: requiredInteger(value.maturity.monthly_required, "monthly required"),
+    shadow_sessions: requiredInteger(value.maturity.shadow_sessions, "shadow sessions"),
+    shadow_required: requiredInteger(value.maturity.shadow_required, "shadow required"),
+  };
+  if (maturity.monthly_observations < 0 || maturity.monthly_required !== 20 || maturity.shadow_sessions < 0 || maturity.shadow_required !== 63) {
+    throw new ApiError(500, "invalid_response", "operations maturity is invalid.");
+  }
+  const limitations = requiredArray(value.limitations, "operations limitations").map((item) => requiredEnum(item, "operations limitation", OPERATIONS_LIMITATIONS));
+  if (limitations.length > 5 || new Set(limitations).size !== limitations.length) throw new ApiError(500, "invalid_response", "operations limitations are invalid.");
+  let currentRun: OperationsStatus["current_run"] = null;
+  if (value.current_run !== null) {
+    requiredExactObject(value.current_run, "operations current run", new Set(["id", "target_session", "status", "phases"]));
+    const phases = requiredArray(value.current_run.phases, "operations phases").map((item) => requiredEnum(item, "operations phase", OPERATIONS_PHASES));
+    if (phases.length > 9 || new Set(phases).size !== phases.length) throw new ApiError(500, "invalid_response", "operations phases are invalid.");
+    currentRun = {
+      id: requiredBoundedString(value.current_run.id, "operations run id", 64),
+      target_session: requiredDateString(value.current_run.target_session, "operations target session"),
+      status: requiredEnum(value.current_run.status, "operations run status", new Set(["queued", "running", "succeeded", "partial", "failed", "skipped"] as const)),
+      phases,
+    };
+  }
+  return {
+    service: "running", runner,
+    last_completed_session: value.last_completed_session === null ? null : requiredDateString(value.last_completed_session, "operations completed session"),
+    current_run: currentRun,
+    next_due_at: requiredTimestamp(value.next_due_at, "operations next due"),
+    evidence, backup, maturity: maturity as OperationsStatus["maturity"], limitations,
+    generated_at: requiredTimestamp(value.generated_at, "operations generated time"),
+  };
 }
 
 function nullableNumber(value: unknown, label: string): number | null {
@@ -4171,6 +4252,11 @@ export class ApiClient {
       providers: requiredArray(payload.providers, "provider status.providers").map(decodeProvider),
       generated_at: requiredString(payload.generated_at, "provider status.generated_at"),
     };
+  }
+  async operationsStatus(signal?: AbortSignal): Promise<OperationsStatus> {
+    return decodeOperationsStatus(
+      await this.request<unknown>("/api/v1/operations/status", { signal }),
+    );
   }
   async quotes(symbols: string[], signal?: AbortSignal): Promise<QuotesResponse> {
     const query = symbols.map((item) => item.trim().toUpperCase()).filter(Boolean).join(",");

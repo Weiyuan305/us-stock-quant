@@ -195,6 +195,13 @@ def test_database_initialization_enables_sqlite_safety_and_required_tables(tmp_p
         "news_ingestion_runs",
         "news_provider_run_items",
         "news_provider_cursors",
+        "market_evidence_receipts",
+        "market_evidence_rows",
+        "corporate_action_events",
+        "corporate_action_matches",
+        "operations_runs",
+        "operations_steps",
+        "runtime_backups",
     }
     with database.engine.connect() as connection:
         assert connection.execute(text("PRAGMA journal_mode")).scalar_one().lower() == "wal"

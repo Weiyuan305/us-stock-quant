@@ -11,6 +11,7 @@ from us_stock_quant.application.alerts import RiskAlertService
 from us_stock_quant.application.capital_reference import CapitalReferenceService
 from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.company_decisions import CompanyDecisionService
+from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
@@ -25,6 +26,11 @@ from us_stock_quant.application.news_ingestion import NewsRunCoordinator
 from us_stock_quant.application.news_scheduler import NewsIncrementalScheduler, NewsSchedulePolicy
 from us_stock_quant.application.news_service import NewsService
 from us_stock_quant.application.news_universe import NewsUniverseService
+from us_stock_quant.application.operations import (
+    LocalResearchOperationHandlers,
+    OperationsOrchestrator,
+    OperationsSchedule,
+)
 from us_stock_quant.application.point_in_time import PointInTimePanelBuilder
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.provider_health import ProviderHealthService
@@ -35,6 +41,7 @@ from us_stock_quant.application.quant_research_adapters import (
 )
 from us_stock_quant.application.quote_hub import QuoteHub
 from us_stock_quant.application.run_manager import RunManager
+from us_stock_quant.application.sec_factor_research import SecFourFactorCandidateService
 from us_stock_quant.application.services import (
     BacktestService,
     DataService,
@@ -54,8 +61,12 @@ from us_stock_quant.application.strategy_compiler import StrategyCompiler
 from us_stock_quant.application.strategy_promotion import PromotionService
 from us_stock_quant.domain.market_data import MonitoringPlan
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
+    AlpacaCorporateActionsProvider,
+)
 from us_stock_quant.infrastructure.alpaca_news_provider import AlpacaNewsProvider
 from us_stock_quant.infrastructure.alpaca_provider import AlpacaQuoteProvider
+from us_stock_quant.infrastructure.alpaca_sip_provider import AlpacaSipEvidenceProvider
 from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVantageNewsProvider
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
@@ -70,7 +81,13 @@ from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuotePro
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
 from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
 from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
+from us_stock_quant.infrastructure.macos_notifications import MacOSNotificationService
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
+from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
+    MassiveCorporateActionsProvider,
+)
 from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
 from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
@@ -78,6 +95,7 @@ from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistr
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
 from us_stock_quant.infrastructure.news_state_exchange import NewsStateExchange
 from us_stock_quant.infrastructure.openfda_news_provider import OpenFdaNewsProvider
+from us_stock_quant.infrastructure.operations_repository import OperationsRepository
 from us_stock_quant.infrastructure.orm import (
     ActiveStrategyORM,
     DataSnapshotORM,
@@ -91,6 +109,7 @@ from us_stock_quant.infrastructure.repositories import (
     UnitOfWork,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
+from us_stock_quant.infrastructure.runtime_backup import RuntimeBackupService
 from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -142,6 +161,11 @@ class Container:
         live_publication: LivePublicationService,
         holding_sync: HoldingSyncService,
         holding_repository: HoldingRepository,
+        market_evidence: MarketEvidenceRepository | None,
+        corporate_actions: CorporateActionEvidenceService | None,
+        sec_factor_candidates: SecFourFactorCandidateService | None = None,
+        operations: OperationsOrchestrator | None = None,
+        backups: RuntimeBackupService | None = None,
     ) -> None:
         self.database = database
         self.data = data
@@ -158,6 +182,9 @@ class Container:
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
+        self.sec_factor_candidates = sec_factor_candidates
+        self.operations = operations
+        self.backups = backups
         self.capital_reference = capital_reference
         self.ai_research = ai_research
         self.runs = runs
@@ -175,6 +202,8 @@ class Container:
         self.live_publication = live_publication
         self.holding_sync = holding_sync
         self.holding_repository = holding_repository
+        self.market_evidence = market_evidence
+        self.corporate_actions = corporate_actions
         self.live_consistency_error = False
 
     @classmethod
@@ -191,10 +220,34 @@ class Container:
         runtime_path.mkdir(parents=True, exist_ok=True)
         database = Database.from_path(runtime_path / "quant.sqlite3")
         database.initialize()
+        backups = RuntimeBackupService(runtime_path, database=database)
         runs = RunManager(database, inline=inline_runs)
         store = SnapshotStore(runtime_path / "snapshots")
         demo_provider = DemoProvider(root / "data" / "demo" / "universe.json")
         settings = provider_settings or ProviderSettings.load(root)
+        market_evidence = None
+        if settings.alpaca_api_key is not None and settings.alpaca_secret_key is not None:
+            market_evidence = MarketEvidenceRepository(
+                database,
+                MarketEvidenceStore(runtime_path),
+                provider=AlpacaSipEvidenceProvider(
+                    settings.alpaca_api_key,
+                    settings.alpaca_secret_key,
+                ),
+            )
+        corporate_actions = None
+        if market_evidence is not None and settings.massive_api_key is not None:
+            assert settings.alpaca_api_key is not None
+            assert settings.alpaca_secret_key is not None
+            corporate_actions = CorporateActionEvidenceService(
+                database,
+                receipt_repository=market_evidence,
+                alpaca_provider=AlpacaCorporateActionsProvider(
+                    settings.alpaca_api_key,
+                    settings.alpaca_secret_key,
+                ),
+                massive_provider=MassiveCorporateActionsProvider(settings.massive_api_key),
+            )
         sec_provider = (
             SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
             if settings.sec_user_agent is not None
@@ -429,6 +482,7 @@ class Container:
             artifact_store=factor_artifacts,
             trial_ledger=trial_ledger,
         )
+        sec_factor_candidates = SecFourFactorCandidateService(database, factor_research)
         quant_research = QuantResearchService(
             database,
             quant_research_root,
@@ -440,6 +494,9 @@ class Container:
                 portfolios=portfolios,
                 trading_reports=trading_reports,
                 database=database,
+                market_evidence=market_evidence,
+                sip_provider=None if market_evidence is None else market_evidence.provider,
+                corporate_actions=corporate_actions,
             ),
             harness=AutoQuantHarness(
                 root,
@@ -460,6 +517,7 @@ class Container:
             database,
             store,
             quant_research_root,
+            market_evidence=market_evidence,
         )
         strategy_backtests = StrategyBacktestService(
             database,
@@ -480,7 +538,7 @@ class Container:
         company_decisions = CompanyDecisionService(database, portfolios, stocks)
         backtests.bind_versioned_runner(strategy_backtests)
         promotion = PromotionService(database)
-        return cls(
+        container = cls(
             database=database,
             data=data,
             market=market,
@@ -513,7 +571,33 @@ class Container:
             live_publication=live_publication,
             holding_sync=holding_sync,
             holding_repository=holding_repository,
+            market_evidence=market_evidence,
+            corporate_actions=corporate_actions,
+            sec_factor_candidates=sec_factor_candidates,
+            backups=backups,
         )
+        operation_handlers = LocalResearchOperationHandlers(
+            database=database,
+            live_publication=live_publication,
+            portfolios=portfolios,
+            holding_sync=holding_sync,
+            news=news,
+            data=data,
+            market_evidence=market_evidence,
+            corporate_actions=corporate_actions,
+            capital_reference=capital_reference,
+            health=container.check_live_consistency,
+            backup=backups,
+        )
+        container.operations = OperationsOrchestrator(
+            OperationsRepository(database),
+            schedule=OperationsSchedule(),
+            handlers=operation_handlers.mapping(),
+            owner=f"local-{os.getpid()}",
+            evidence_refresher=operation_handlers.refresh_evidence,
+            notifier=MacOSNotificationService().notify,
+        )
+        return container
 
     def recover_startup(self) -> int:
         recovered = (

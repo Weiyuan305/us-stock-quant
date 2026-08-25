@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from us_stock_quant.application.active_strategy import ActiveStrategyResolver
+from us_stock_quant.application.holding_decisions import HoldingDecisionBuilder
 from us_stock_quant.application.services import TodayDecisionService, jsonable
 from us_stock_quant.domain.errors import StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
@@ -793,3 +794,83 @@ def test_today_decision_does_not_turn_a_hold_tolerance_into_a_small_order() -> N
     assert actions[0]["dollar_delta"] == pytest.approx(1.0)
     assert rebalance["recommended_buy_value"] == 0
     assert rebalance["recommended_sell_value"] == 0
+
+
+def test_base_universe_actions_bind_real_news_evidence_state() -> None:
+    class NewsRepository:
+        def __init__(self) -> None:
+            self.tickers: list[str] = []
+
+        def recent_ticker_evidence(self, ticker, *, mode, limit):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            assert limit == 3
+            self.tickers.append(ticker)
+            return ()
+
+    repository = NewsRepository()
+    analysis = Portfolios({"cash_balance_usd": 430.47}).analysis(
+        "portfolio-1",
+        mode=DataMode.LIVE,
+    )
+    screening = Screenings().latest(DataMode.LIVE)
+
+    actions = TodayDecisionService._actions(
+        screening,
+        analysis,
+        HoldingDecisionBuilder(repository),
+    )
+    official, holds = TodayDecisionService._v2_actions(
+        SNAPSHOT,
+        BASELINE_ID,
+        screening,
+        actions,
+        {"checksum": "c" * 64},
+    )
+
+    assert set(repository.tickers) == {
+        str(item["ticker"]) for item in actions if item["ticker"] != "CASH"
+    }
+    assert all(
+        item["evidence"]["news_state"] == "available"  # type: ignore[index]
+        for item in [*official, *holds]
+    )
+
+    unavailable_actions = TodayDecisionService._actions(
+        screening,
+        analysis,
+        HoldingDecisionBuilder(),
+    )
+    unavailable_official, unavailable_holds = TodayDecisionService._v2_actions(
+        SNAPSHOT,
+        BASELINE_ID,
+        screening,
+        unavailable_actions,
+        {"checksum": "c" * 64},
+    )
+    summary = TodayDecisionService._portfolio_summary(analysis)
+    rebalance = TodayDecisionService._record_rebalance(
+        TodayDecisionService._rebalance(analysis, actions)
+    )
+    existing = TodayDecisionService.build_personalized_decision_record(
+        SNAPSHOT,
+        BASELINE_ID,
+        "portfolio-1",
+        "a" * 64,
+        "c" * 64,
+        summary,
+        rebalance,
+        unavailable_official,
+        unavailable_holds,
+    )
+    candidate = TodayDecisionService.build_personalized_decision_record(
+        SNAPSHOT,
+        BASELINE_ID,
+        "portfolio-1",
+        "a" * 64,
+        "c" * 64,
+        summary,
+        rebalance,
+        official,
+        holds,
+    )
+    assert TodayDecisionService._is_factor_evidence_upgrade(existing, candidate)

@@ -1,10 +1,21 @@
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 
+from us_stock_quant.domain.market_evidence import EvidenceRequest
+from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
+    AlpacaCorporateActionsProvider,
+)
+from us_stock_quant.infrastructure.alpaca_sip_provider import (
+    AlpacaSipEvidenceProvider,
+    EvidenceProviderError,
+)
+from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
+    MassiveCorporateActionsProvider,
+)
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
@@ -70,3 +81,41 @@ def test_treasury_official_rates() -> None:
     _live_settings()
     treasury = TreasuryRateProvider().rates(datetime.now(UTC).year)
     assert not treasury.empty and treasury.iloc[-1]["provider"] == "us-treasury"
+
+
+@pytest.mark.integration
+def test_authoritative_market_evidence_for_public_symbols() -> None:
+    settings = _live_settings()
+    if settings.massive_api_key is None:
+        pytest.skip("Massive configuration is required for corporate-action corroboration")
+    assert settings.alpaca_api_key is not None
+    assert settings.alpaca_secret_key is not None
+    now = datetime.now(UTC)
+    start = now.date() - timedelta(days=14)
+    sip = AlpacaSipEvidenceProvider(settings.alpaca_api_key, settings.alpaca_secret_key)
+    availability = sip.probe()
+    if availability.state == "available":
+        assert availability.code is None
+        captured = sip.fetch(EvidenceRequest.sip_daily_bars(("AAPL", "SPY"), start, now.date()))
+        assert {row.ticker for row in captured.rows} == {"AAPL", "SPY"}
+        assert all(row.vwap > 0 for row in captured.rows)
+    else:
+        assert availability.code == "evidence_entitlement_unavailable"
+
+    action_start = now.date() - timedelta(days=120)
+    try:
+        alpaca = AlpacaCorporateActionsProvider(
+            settings.alpaca_api_key,
+            settings.alpaca_secret_key,
+        ).fetch(symbols=("AAPL", "SPY"), start=action_start, end=now.date())
+    except EvidenceProviderError as error:
+        assert error.code == "evidence_entitlement_unavailable"
+        alpaca = None
+    massive = MassiveCorporateActionsProvider(settings.massive_api_key).fetch(
+        symbols=("AAPL", "SPY"), start=action_start, end=now.date()
+    )
+    if alpaca is not None:
+        assert alpaca.request.provider == "alpaca_corporate_actions"
+        assert alpaca.pages
+    assert massive.request.provider == "massive_corporate_actions"
+    assert massive.pages

@@ -1,3 +1,6 @@
+import type { ApiClient } from "../../api/client";
+import { OperationsStatusPanel } from "./OperationsStatusPanel";
+
 const moreDestinations = [
   {
     to: "/news",
@@ -11,7 +14,7 @@ const moreDestinations = [
   },
 ] as const;
 
-export function MorePage() {
+export function MorePage({ client }: { client?: ApiClient } = {}) {
   return (
     <main className="page-shell more-page" id="main-content" aria-labelledby="more-title">
       <header>
@@ -30,6 +33,7 @@ export function MorePage() {
           </a>
         ))}
       </nav>
+      <OperationsStatusPanel client={client} />
     </main>
   );
 }

@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import us_stock_quant.application.point_in_time as point_in_time_module
 from us_stock_quant.application.point_in_time import (
     _SEC_COLUMNS,
     PointInTimePanelBuilder,
@@ -20,6 +21,7 @@ from us_stock_quant.application.point_in_time import (
     _visible_join,
 )
 from us_stock_quant.application.quant_research_adapters import build_frozen_news_evidence
+from us_stock_quant.application.sec_factor_research import FOUR_FACTOR_RECIPES
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
@@ -459,6 +461,59 @@ def test_sec_materializes_only_referenced_tag_and_preserves_period_end(
     assert result.loc[0, "sec_margin"] == pytest.approx(0.25)
     assert result.loc[0, "sec_margin_period_end"] == date(2025, 3, 31)
     assert "sec_unused_tag" not in result
+
+
+def test_sec_fixed_candidates_use_the_ttm_materializer(
+    panel_setup: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    decision = datetime(2025, 5, 2, 20, tzinfo=UTC)
+    features = pd.DataFrame(
+        [
+            {
+                "session": date(2025, 5, 2),
+                "ticker": "AAPL",
+                "decision_at": decision,
+                "close": 100.0,
+            }
+        ]
+    )
+    facts = pd.DataFrame(
+        [
+            {
+                "ticker": "AAPL",
+                "tag": "NetIncomeLoss",
+                "value": 1.0,
+                "unit": "USD",
+                "period_start": date(2025, 1, 1),
+                "period_end": date(2025, 3, 31),
+                "fiscal_year": 2025,
+                "fiscal_period": "Q1",
+                "form": "10-Q",
+                "filed_at": datetime(2025, 5, 1, 20, tzinfo=UTC),
+                "accession": "q1",
+            }
+        ],
+        columns=_SEC_COLUMNS,
+    )
+    observed: dict[str, object] = {}
+
+    def fake_materializer(
+        source_features: pd.DataFrame,
+        source_facts: pd.DataFrame,
+        columns: tuple[str, ...],
+    ) -> pd.DataFrame:
+        observed["facts"] = source_facts.copy(deep=True)
+        observed["columns"] = columns
+        result = source_features.copy(deep=True)
+        result["sec_quality"] = 0.5
+        return result
+
+    monkeypatch.setattr(point_in_time_module, "materialize_sec_four_factors", fake_materializer)
+    result = panel_setup["builder"]._sec_features(features, facts, FOUR_FACTOR_RECIPES[0])
+
+    assert result.loc[0, "sec_quality"] == pytest.approx(0.5)
+    assert observed["columns"] == ("sec_quality",)
+    pd.testing.assert_frame_equal(observed["facts"], facts)
 
 
 def test_sec_same_availability_selects_newest_period(

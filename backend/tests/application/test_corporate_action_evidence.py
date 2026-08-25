@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select
+
+from us_stock_quant.application.corporate_action_evidence import (
+    CorporateActionCoverage,
+    CorporateActionEvidenceService,
+)
+from us_stock_quant.domain.market_evidence import CorporateActionCandidate, EvidenceRequest
+from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import CorporateActionCapture
+from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedPage
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
+from us_stock_quant.infrastructure.orm import (
+    CorporateActionEventORM,
+    CorporateActionMatchORM,
+    MarketEvidenceReceiptORM,
+)
+
+NOW = datetime(2024, 6, 12, 12, tzinfo=UTC)
+
+
+def split(
+    provider: str, ratio: str = "10", *, received_at: datetime = NOW
+) -> CorporateActionCandidate:
+    return CorporateActionCandidate.create(
+        provider=provider,
+        provider_event_id=f"{provider}-split-{ratio}",
+        ticker="NVDA",
+        action_type="split",
+        declaration_date=date(2024, 5, 22),
+        effective_date=date(2024, 6, 10),
+        record_date=date(2024, 6, 7),
+        payable_date=date(2024, 6, 7),
+        ratio=Decimal(ratio),
+        cash=None,
+        currency=None,
+        received_at=received_at,
+    )
+
+
+def dividend(provider: str, cash: str = "0.25", currency: str = "USD") -> CorporateActionCandidate:
+    return CorporateActionCandidate.create(
+        provider=provider,
+        provider_event_id=f"{provider}-dividend",
+        ticker="AAPL",
+        action_type="dividend",
+        declaration_date=date(2024, 5, 2),
+        effective_date=date(2024, 5, 10),
+        record_date=date(2024, 5, 13),
+        payable_date=date(2024, 5, 16),
+        ratio=None,
+        cash=Decimal(cash),
+        currency=currency,
+        received_at=NOW,
+    )
+
+
+def service(tmp_path: Path, *, fail_before_commit=None) -> CorporateActionEvidenceService:  # type: ignore[no-untyped-def]
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    with database.session_factory.begin() as session:
+        for sequence, (receipt_id, provider) in enumerate(
+            (
+                ("a" * 64, "alpaca_corporate_actions"),
+                ("b" * 64, "massive_corporate_actions"),
+            )
+        ):
+            session.add(
+                MarketEvidenceReceiptORM(
+                    id=receipt_id,
+                    provider=provider,
+                    kind="corporate_actions",
+                    request_checksum=("c" if sequence == 0 else "f") * 64,
+                    content_checksum=("d" if sequence == 0 else "0") * 64,
+                    request_json={},
+                    page_checksums_json=["e" * 64],
+                    parser_version="test-v1",
+                    relative_path=f"market-evidence/{receipt_id}",
+                    received_at=NOW,
+                    created_at=NOW,
+                )
+            )
+    return CorporateActionEvidenceService(database, fail_before_commit=fail_before_commit)
+
+
+def test_two_exact_sources_confirm_split_and_dividend_atomically(tmp_path: Path) -> None:
+    evidence = service(tmp_path)
+    result = evidence.persist(
+        alpaca=(split("alpaca_corporate_actions"), dividend("alpaca_corporate_actions")),
+        massive=(split("massive_corporate_actions"), dividend("massive_corporate_actions")),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64, "massive_corporate_actions": "b" * 64},
+        as_of=NOW,
+    )
+    assert isinstance(result, CorporateActionCoverage)
+    assert result.formal_available is True
+    assert [item.status for item in result.matches] == ["confirmed", "confirmed"]
+    assert str(next(item for item in result.matches if item.action_type == "split").ratio) == "1E+1"
+    assert {item.record_date for item in result.records} == {
+        date(2024, 5, 13),
+        date(2024, 6, 7),
+    }
+    assert {item.payable_date for item in result.records} == {
+        date(2024, 5, 16),
+        date(2024, 6, 7),
+    }
+    with evidence.database.session_factory() as session:
+        stored = session.scalars(select(CorporateActionEventORM)).all()
+    assert {item.record_date for item in stored} == {
+        date(2024, 5, 13),
+        date(2024, 6, 7),
+    }
+    assert {item.payable_date for item in stored} == {
+        date(2024, 5, 16),
+        date(2024, 6, 7),
+    }
+    restored = evidence.confirmed_coverage(
+        symbols=("AAPL", "NVDA"),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        as_of=NOW,
+    )
+    assert restored == result
+
+
+@pytest.mark.parametrize(
+    "alpaca,massive,status",
+    [
+        (
+            (dividend("alpaca_corporate_actions"),),
+            (dividend("massive_corporate_actions", "0.26"),),
+            "conflict",
+        ),
+        ((split("alpaca_corporate_actions"),), (), "single_source"),
+        (
+            (split("alpaca_corporate_actions", received_at=NOW + timedelta(days=1)),),
+            (split("massive_corporate_actions"),),
+            "late",
+        ),
+        (
+            (split("alpaca_corporate_actions"), split("alpaca_corporate_actions", "2")),
+            (split("massive_corporate_actions"),),
+            "ambiguous",
+        ),
+    ],
+)
+def test_non_exact_evidence_never_becomes_formal(
+    tmp_path: Path, alpaca, massive, status: str
+) -> None:  # type: ignore[no-untyped-def]
+    result = service(tmp_path).persist(
+        alpaca=alpaca,
+        massive=massive,
+        receipt_ids={"alpaca_corporate_actions": "a" * 64, "massive_corporate_actions": "b" * 64},
+        as_of=NOW,
+    )
+    assert result.formal_available is False
+    assert result.matches[0].status == status
+
+
+def test_persistence_failure_rolls_back_events_and_matches(tmp_path: Path) -> None:
+    def fail() -> None:
+        raise RuntimeError("injected match failure")
+
+    evidence = service(tmp_path, fail_before_commit=fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        evidence.persist(
+            alpaca=(split("alpaca_corporate_actions"),),
+            massive=(split("massive_corporate_actions"),),
+            receipt_ids={
+                "alpaca_corporate_actions": "a" * 64,
+                "massive_corporate_actions": "b" * 64,
+            },
+            as_of=NOW,
+        )
+    with evidence.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(CorporateActionEventORM)) == 0
+        assert session.scalar(select(func.count()).select_from(CorporateActionMatchORM)) == 0
+
+
+def test_exact_retry_is_idempotent_and_returns_same_match(tmp_path: Path) -> None:
+    evidence = service(tmp_path)
+    arguments = {
+        "alpaca": (split("alpaca_corporate_actions"),),
+        "massive": (split("massive_corporate_actions"),),
+        "receipt_ids": {
+            "alpaca_corporate_actions": "a" * 64,
+            "massive_corporate_actions": "b" * 64,
+        },
+        "as_of": NOW,
+    }
+    first = evidence.persist(**arguments)
+    second = evidence.persist(**arguments)
+    assert second == first
+    with evidence.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(CorporateActionEventORM)) == 2
+        assert session.scalar(select(func.count()).select_from(CorporateActionMatchORM)) == 1
+
+
+def test_only_public_ticker_and_date_scope_is_exposed_to_providers(tmp_path: Path) -> None:
+    calls: list[tuple[tuple[str, ...], date, date]] = []
+
+    class Provider:
+        def fetch(self, *, symbols: tuple[str, ...], start: date, end: date):  # type: ignore[no-untyped-def]
+            calls.append((symbols, start, end))
+            return ()
+
+    evidence = service(tmp_path)
+    evidence.refresh(
+        symbols=("AAPL", "NVDA"),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        alpaca=Provider(),
+        massive=Provider(),
+    )
+    assert calls == [
+        (("AAPL", "NVDA"), date(2024, 5, 1), date(2024, 6, 30)),
+        (("AAPL", "NVDA"), date(2024, 5, 1), date(2024, 6, 30)),
+    ]
+
+
+def test_refresh_persists_two_raw_receipts_before_confirmed_match(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = MarketEvidenceRepository(database, MarketEvidenceStore(tmp_path / "runtime"))
+    evidence = CorporateActionEvidenceService(database, receipt_repository=repository)
+
+    class Provider:
+        def __init__(self, provider: str, candidate: CorporateActionCandidate) -> None:
+            request = EvidenceRequest.corporate_actions(
+                provider, ("NVDA",), date(2024, 5, 1), date(2024, 6, 30)
+            )
+            raw = f'{{"provider":"{provider}"}}'.encode()
+            self.capture = CorporateActionCapture(
+                request=request,
+                pages=(CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+                items=(candidate,),
+                received_at=NOW,
+                parser_version=f"{provider}-v1",
+            )
+
+        def fetch(self, **_scope: object) -> CorporateActionCapture:
+            return self.capture
+
+    result = evidence.refresh(
+        symbols=("NVDA",),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        alpaca=Provider("alpaca_corporate_actions", split("alpaca_corporate_actions")),
+        massive=Provider("massive_corporate_actions", split("massive_corporate_actions")),
+    )
+
+    assert result.formal_available is True
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 2
+        receipt_ids = tuple(session.scalars(select(MarketEvidenceReceiptORM.id)))
+    assert len(receipt_ids) == 2
+    assert all(repository.receipt_path(receipt_id).is_file() for receipt_id in receipt_ids)

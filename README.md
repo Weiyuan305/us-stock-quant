@@ -18,6 +18,7 @@ Northstar 是一个本地优先的美股选股、持仓诊断与策略研究工�
 - 交易日八个美东固定时点、非交易日一次快照，以及 API 在线时按游标运行的有界增量采集；
 - 确定性的离线演示数据，以及 Yahoo Finance、Nasdaq Trader、SEC EDGAR、美国财政部、Alpaca IEX、Finnhub、Twelve Data 与 Massive 组成的可审计免费数据链路；
 - 完整筛选股票池的分层行情监控、来源健康状态、降级行情和风险提醒，榜单分数仍只由已确认的日线快照决定。
+- 本机常驻研究运行：按 XNYS 收盘后执行原子 LIVE 刷新，保存 Alpaca SIP 原始 VWAP 收据、Alpaca/Massive 公司行动核验与 SEC 点时四因子候选，运行前后在线备份，并在“更多”页展示真实证据和自然成熟度。
 
 系统不连接券商，不自动下单，也不承诺收益。当前免费数据配置仅面向个人研究，不能等同于全市场 SIP 行情；只有带申报/可得时间并进入冻结研究上下文的 SEC 事实可以参与正式历史验证，网页当前值不能回填历史。历史成分股参考仍可能缺少已退市证券的完整价格、公司行动或权威 VWAP；缺失时正式回测会结构化不可用，而不是合成成功。用于客户展示、私募或其他商业用途前，必须重新确认并采购相应的数据展示、再分发和专业使用授权。
 
@@ -55,6 +56,8 @@ make web
 
 然后打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。完整离线演示模式不依赖购买 API。
 
+个人长期运行不需要同时启动 Vite：先执行 `npm --prefix frontend run build`，再按[本机常驻运行](docs/operations/local-runtime.md)安装两个 launchd 任务。FastAPI 会直接服务 `frontend/dist`，调度器每 15 分钟检查一次是否有到期交易日，但同一 XNYS session 只会成功执行一次。
+
 网页默认读取真实免费行情，并可打开“数据源”查看每个来源的配置、时间和降级状态。首次刷新会下载多年日线、上市名单、利率和可选 SEC 基本面，可能需要数分钟；失败时不会删除上一份有效快照。命令行也可执行 `make live`。演示数据只作为显式选择的离线兜底。
 
 完全零密钥时仍可使用 Yahoo、Nasdaq Trader、美国财政部构成的真实日线链路，离线演示需显式启用。Alpaca IEX 负责前 30 只，Finnhub 补充其余实时观察，Twelve Data 只补缺失报价，Massive 批量校验最近收盘；所有密钥只写入本地 `.env`。SEC 只要求在 `SEC_USER_AGENT` 中填写“应用名 联系邮箱”。详细配置和限流恢复见 [运行与维护](docs/operations.md)。
@@ -84,3 +87,6 @@ make web
 - [系统架构](docs/architecture.md)
 - [数据与量化方法](docs/data-methodology.md)
 - [安装、运行与维护](docs/operations.md)
+- [本机常驻运行](docs/operations/local-runtime.md)
+- [正式市场证据](docs/operations/market-evidence.md)
+- [备份与恢复演练](docs/operations/backup-restore.md)

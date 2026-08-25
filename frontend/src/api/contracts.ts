@@ -80,6 +80,47 @@ export interface HealthResponse {
   api_version: "v1";
 }
 
+export type OperationsHealthState = "unavailable" | "partial" | "stale" | "healthy";
+
+export interface OperationsStatus {
+  service: "running";
+  runner: "idle" | "queued" | "running" | "failed";
+  last_completed_session: string | null;
+  current_run: {
+    id: string;
+    target_session: string;
+    status: "queued" | "running" | "succeeded" | "partial" | "failed" | "skipped";
+    phases: string[];
+  } | null;
+  next_due_at: string;
+  evidence: {
+    state: OperationsHealthState;
+    sip: "unavailable" | "stale" | "healthy";
+    corporate_actions: OperationsHealthState;
+    sec: "unavailable" | "stale" | "healthy";
+    latest_receipt_at: string | null;
+  };
+  backup: {
+    state: "unavailable" | "stale" | "healthy";
+    latest_backup_id: string | null;
+    last_verified_at: string | null;
+  };
+  maturity: {
+    monthly_observations: number;
+    monthly_required: 20;
+    shadow_sessions: number;
+    shadow_required: 63;
+  };
+  limitations: Array<
+    | "sip_evidence_unavailable"
+    | "corporate_action_evidence_unavailable"
+    | "sec_evidence_unavailable"
+    | "backup_unavailable"
+    | "observations_immature"
+  >;
+  generated_at: string;
+}
+
 export interface DataStatus {
   snapshot_id: string;
   mode: DataMode;

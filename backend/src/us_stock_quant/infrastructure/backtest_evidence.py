@@ -7,12 +7,15 @@ import os
 import stat
 from collections.abc import Mapping
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pandas as pd
+from sqlalchemy import select
 
 from us_stock_quant.domain.calendar import TradingCalendar
+from us_stock_quant.domain.market_evidence import CorporateActionMatch, CorporateActionRecord
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.strategy_backtest import (
@@ -28,7 +31,10 @@ from us_stock_quant.domain.strategy_backtest import (
 )
 from us_stock_quant.domain.universe_history import membership_by_session
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.orm import (
+    CorporateActionEventORM,
+    CorporateActionMatchORM,
     DataSnapshotORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
@@ -174,6 +180,14 @@ def _aware(value: object, *, field: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _database_aware(value: object, *, field: str) -> datetime:
+    if type(value) is not datetime:
+        raise ValueError(f"{field} is invalid")
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def _persisted_aware(value: object, *, field: str) -> datetime:
     if not isinstance(value, datetime):
         raise ValueError(f"{field} is invalid")
@@ -209,10 +223,13 @@ class ResearchContextBacktestEvidenceRepository:
         database: Database,
         snapshot_store: SnapshotStore,
         context_root: Path,
+        *,
+        market_evidence: MarketEvidenceRepository | None = None,
     ) -> None:
         self.database = database
         self.snapshot_store = snapshot_store
         self.context_root = context_root.resolve()
+        self.market_evidence = market_evidence
 
     def load(self, context_snapshot_id: str) -> PortfolioBacktestEvidenceBundle:
         return self._load(context_snapshot_id, development_only=False)
@@ -386,8 +403,16 @@ class ResearchContextBacktestEvidenceRepository:
                     rows = 1
                 elif name == "news-evidence.json":
                     rows = len(value.get("events", [])) + len(value.get("provider_runs", []))
-                elif name == "corporate-actions.json":
+                elif name in {
+                    "corporate-actions.json",
+                    "market-evidence/corporate-actions.json",
+                }:
                     rows = len(value.get("actions", []))
+                elif name in {
+                    "vwap/provider-vwap-receipt.json",
+                    "market-evidence/vwap-receipt.json",
+                }:
+                    rows = 1
                 else:
                     raise ValueError(f"research context artifact is not allowlisted: {name}")
             if rows != records[name]["rows"]:
@@ -466,7 +491,13 @@ class ResearchContextBacktestEvidenceRepository:
             not isinstance(market_data, dict)
             or not _MARKET_DATA_KEYS.issubset(market_data)
             or not set(market_data).issubset(
-                _MARKET_DATA_KEYS | {"vwap_evidence", "benchmark_evidence"}
+                _MARKET_DATA_KEYS
+                | {
+                    "vwap_evidence",
+                    "vwap_receipt_id",
+                    "benchmark_evidence",
+                    "corporate_action_match_checksums",
+                }
             )
         ):
             raise ValueError("research context market data manifest is invalid")
@@ -525,7 +556,7 @@ class ResearchContextBacktestEvidenceRepository:
             cutoff,
         )
         context_created_at = _aware(manifest["created_at"], field="research context created_at")
-        self._validate_unreceipted_vwap(
+        bars_frame = self._vwap(
             artifacts,
             market_data,
             bars_frame,
@@ -771,21 +802,34 @@ class ResearchContextBacktestEvidenceRepository:
             raise ValueError("research context bars are outside the exact calendar axis")
         return result
 
-    @staticmethod
-    def _validate_unreceipted_vwap(
+    def _vwap(
+        self,
         artifacts: Mapping[str, bytes],
         market_data: Mapping[str, object],
         bars: pd.DataFrame,
         *,
         cutoff: date,
         context_created_at: datetime,
-    ) -> None:
+    ) -> pd.DataFrame:
         raw = market_data.get("vwap_evidence")
         if raw is None:
-            return
+            return bars
+        if isinstance(raw, dict) and raw.get("status") == "unavailable":
+            if (
+                set(raw) != {"status", "reason", "retryable"}
+                or type(raw.get("reason")) is not str
+                or type(raw.get("retryable")) is not bool
+            ):
+                raise ValueError("VWAP provider provenance is invalid")
+            return bars
+        legacy = isinstance(raw, dict) and set(raw) == {"status", "artifact", "provider"}
         if (
             not isinstance(raw, dict)
-            or set(raw) != {"status", "artifact", "provider"}
+            or set(raw)
+            not in (
+                {"status", "artifact", "provider"},
+                {"status", "artifact", "provider", "receipt_artifact", "receipt_id"},
+            )
             or raw["status"] != "complete"
             or type(raw["artifact"]) is not str
             or type(raw["provider"]) is not str
@@ -832,9 +876,83 @@ class ResearchContextBacktestEvidenceRepository:
             bars[["session", "ticker"]].itertuples(index=False, name=None)
         ):
             raise ValueError("VWAP provider artifact does not cover exact bar rows")
+        if legacy:
+            return bars
+        if (
+            self.market_evidence is None
+            or raw["provider"] != "alpaca-sip-vwap"
+            or market_data.get("vwap_receipt_id") != raw["receipt_id"]
+            or type(raw["receipt_artifact"]) is not str
+            or type(raw["receipt_id"]) is not str
+        ):
+            raise ValueError("VWAP evidence authority is invalid")
+        try:
+            receipt_payload = _strict_json(
+                artifacts[raw["receipt_artifact"]], field="VWAP receipt artifact"
+            )
+            receipt = self.market_evidence.receipt(raw["receipt_id"])
+            request = self.market_evidence.request(raw["receipt_id"])
+            stored_rows = self.market_evidence.daily_bars(raw["receipt_id"])
+        except (KeyError, LookupError, ValueError):
+            raise ValueError("VWAP evidence authority is invalid") from None
+        expected_receipt = {
+            "schema_version": 1,
+            "receipt_id": receipt.id,
+            "request_checksum": request.checksum,
+            "content_checksum": receipt.content_checksum,
+            "page_checksums": list(receipt.page_checksums),
+            "row_checksums": list(receipt.row_checksums),
+            "parser_version": receipt.parser_version,
+            "received_at": receipt.received_at.isoformat(),
+            "request": {
+                "provider": request.provider,
+                "kind": request.kind,
+                "symbols": list(request.symbols),
+                "start": request.start.isoformat(),
+                "end": request.end.isoformat(),
+                "feed": request.feed,
+                "timeframe": request.timeframe,
+                "adjustment": request.adjustment,
+            },
+        }
+        if receipt_payload != expected_receipt:
+            raise ValueError("VWAP evidence authority is invalid")
+        if (
+            request.provider != "alpaca_sip"
+            or request.kind != "daily_bars"
+            or request.feed != "sip"
+            or request.timeframe != "1Day"
+            or request.adjustment != "raw"
+            or request.symbols != tuple(sorted(str(item) for item in bars["ticker"].unique()))
+            or request.start != min(bars["session"])
+            or request.end != max(bars["session"])
+            or receipt.received_at > context_created_at
+        ):
+            raise ValueError("VWAP evidence authority is invalid")
+        row_by_key = {
+            (row.session, row.ticker): row
+            for row in stored_rows
+            if (row.session, row.ticker)
+            in set(bars[["session", "ticker"]].itertuples(index=False, name=None))
+        }
+        if set(row_by_key) != set(bars[["session", "ticker"]].itertuples(index=False, name=None)):
+            raise ValueError("VWAP evidence authority is invalid")
+        for session, ticker, vwap, available_at in frame[
+            ["session", "ticker", "vwap", "vwap_available_at"]
+        ].itertuples(index=False, name=None):
+            stored = row_by_key[(session, ticker)]
+            if float(vwap) != stored.vwap or available_at != stored.available_at:
+                raise ValueError("VWAP evidence authority is invalid")
+        merged = bars.merge(
+            frame,
+            on=["session", "ticker"],
+            how="left",
+            validate="one_to_one",
+        )
+        return merged
 
-    @staticmethod
     def _corporate_actions(
+        self,
         artifacts: Mapping[str, bytes],
         raw: object,
         symbols: tuple[str, ...],
@@ -855,9 +973,40 @@ class ResearchContextBacktestEvidenceRepository:
                 end_session=end,
                 reason="source_does_not_publish_point_in_time_actions",
             )
+        if isinstance(raw, dict) and raw.get("status") == "unavailable":
+            if set(raw) == {"status", "reason", "retryable"}:
+                valid = type(raw.get("reason")) is str and type(raw.get("retryable")) is bool
+            elif set(raw) == {"status", "reason", "match_checksums"}:
+                checksums = raw.get("match_checksums")
+                valid = (
+                    type(raw.get("reason")) is str
+                    and isinstance(checksums, list)
+                    and checksums == sorted(checksums)
+                    and len(checksums) == len(set(checksums))
+                )
+            else:
+                valid = False
+            if not valid:
+                raise ValueError("corporate action provenance is invalid")
+            return CorporateActionEvidence.unavailable(
+                source="research-context-manifest",
+                source_checksum=canonical_checksum(raw),
+                symbols=symbols,
+                start_session=start,
+                end_session=end,
+                reason="source_does_not_publish_point_in_time_actions",
+            )
+        legacy = isinstance(raw, dict) and set(raw) == {"status", "source", "artifact"}
+        exact_keys = {
+            "status",
+            "source",
+            "artifact",
+            "match_checksums",
+            "receipt_ids",
+        }
         if (
             not isinstance(raw, dict)
-            or set(raw) != {"status", "source", "artifact"}
+            or set(raw) not in ({"status", "source", "artifact"}, exact_keys)
             or raw["status"] != "complete"
             or type(raw["source"]) is not str
             or type(raw["artifact"]) is not str
@@ -868,11 +1017,32 @@ class ResearchContextBacktestEvidenceRepository:
         except KeyError:
             raise ValueError("corporate action artifact is missing") from None
         value = _strict_json(data, field="corporate action artifact")
+        legacy_payload = set(value) == {"schema_version", "source", "actions"}
+        exact_payload_keys = {
+            "schema_version",
+            "source",
+            "symbols",
+            "start",
+            "end",
+            "receipt_ids",
+            "match_checksums",
+            "actions",
+        }
         if (
-            set(value) != {"schema_version", "source", "actions"}
+            (legacy and not legacy_payload)
+            or (not legacy and set(value) != exact_payload_keys)
             or value.get("source") != raw["source"]
         ):
             raise ValueError("corporate action provenance is invalid")
+        if not legacy:
+            self._validate_corporate_action_authority(
+                raw,
+                value,
+                symbols=symbols,
+                start=start,
+                end=end,
+                context_created_at=context_created_at,
+            )
         raw_actions = value["actions"]
         if not isinstance(raw_actions, list):
             raise ValueError("corporate action artifact rows are invalid")
@@ -890,25 +1060,48 @@ class ResearchContextBacktestEvidenceRepository:
                     item.get("available_at"), field="corporate action available_at"
                 ),
             }
-            if item.get("kind") == "split" and set(item) == {
+            legacy_split = {
                 "kind",
                 "ticker",
                 "ex_session",
                 "record_session",
                 "available_at",
                 "ratio",
-            }:
-                actions.append(CorporateAction.split(ratio=item["ratio"], **common))
-            elif item.get("kind") == "cash_dividend" and set(item) == {
+            }
+            exact_action = {
+                "match_checksum",
                 "kind",
                 "ticker",
                 "ex_session",
                 "record_session",
+                "payable_date",
                 "available_at",
+                "ratio",
                 "cash_per_share",
-            }:
+            }
+            if item.get("kind") == "split" and set(item) in (legacy_split, exact_action):
+                ratio = float(item["ratio"]) if set(item) == exact_action else item["ratio"]
+                actions.append(CorporateAction.split(ratio=ratio, **common))
+            elif item.get("kind") == "cash_dividend" and set(item) in (
+                {
+                    "kind",
+                    "ticker",
+                    "ex_session",
+                    "record_session",
+                    "available_at",
+                    "cash_per_share",
+                },
+                exact_action,
+            ):
                 actions.append(
-                    CorporateAction.cash_dividend(cash_per_share=item["cash_per_share"], **common)
+                    CorporateAction.cash_dividend(
+                        cash_per_share=(
+                            float(item["cash_per_share"])
+                            if set(item) == exact_action
+                            else item["cash_per_share"]
+                        ),
+                        **common,
+                    )
                 )
             else:
                 raise ValueError("corporate action artifact row is invalid")
@@ -927,6 +1120,161 @@ class ResearchContextBacktestEvidenceRepository:
             end_session=end,
             actions=tuple(actions),
         )
+
+    def _validate_corporate_action_authority(
+        self,
+        raw: Mapping[str, object],
+        value: Mapping[str, object],
+        *,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        context_created_at: datetime,
+    ) -> None:
+        if self.market_evidence is None:
+            raise ValueError("corporate action evidence authority is invalid")
+        receipt_ids = raw.get("receipt_ids")
+        match_checksums = raw.get("match_checksums")
+        if (
+            raw.get("source") != "alpaca-massive-corporate-actions-v1"
+            or not isinstance(receipt_ids, list)
+            or receipt_ids != sorted(receipt_ids)
+            or len(receipt_ids) != 2
+            or len(set(receipt_ids)) != 2
+            or not isinstance(match_checksums, list)
+            or match_checksums != sorted(match_checksums)
+            or len(match_checksums) != len(set(match_checksums))
+            or value.get("receipt_ids") != receipt_ids
+            or value.get("match_checksums") != match_checksums
+            or value.get("symbols") != list(symbols)
+            or value.get("start") != start.isoformat()
+            or value.get("end") != end.isoformat()
+        ):
+            raise ValueError("corporate action evidence authority is invalid")
+        requests = []
+        for receipt_id in receipt_ids:
+            try:
+                receipt = self.market_evidence.receipt(receipt_id)
+                request = self.market_evidence.request(receipt_id)
+            except (LookupError, ValueError):
+                raise ValueError("corporate action evidence authority is invalid") from None
+            if receipt.received_at > context_created_at:
+                raise ValueError("corporate action evidence authority is invalid")
+            requests.append(request)
+        if {request.provider for request in requests} != {
+            "alpaca_corporate_actions",
+            "massive_corporate_actions",
+        } or any(
+            request.kind != "corporate_actions"
+            or request.symbols != symbols
+            or request.start != start
+            or request.end != end
+            for request in requests
+        ):
+            raise ValueError("corporate action evidence authority is invalid")
+        with self.database.session_factory() as session:
+            match_rows = (
+                []
+                if not match_checksums
+                else session.scalars(
+                    select(CorporateActionMatchORM).where(
+                        CorporateActionMatchORM.checksum.in_(match_checksums)
+                    )
+                ).all()
+            )
+            event_checksums = tuple(
+                sorted(
+                    {checksum for row in match_rows for checksum in row.source_event_checksums_json}
+                )
+            )
+            event_rows = (
+                []
+                if not event_checksums
+                else session.scalars(
+                    select(CorporateActionEventORM).where(
+                        CorporateActionEventORM.checksum.in_(event_checksums)
+                    )
+                ).all()
+            )
+        if sorted(row.checksum for row in match_rows) != match_checksums:
+            raise ValueError("corporate action evidence authority is invalid")
+        records = {row.checksum: self._corporate_action_record(row) for row in event_rows}
+        restored_matches: dict[str, CorporateActionMatch] = {}
+        for row in match_rows:
+            if (
+                row.status != "confirmed"
+                or _database_aware(row.created_at, field="corporate action match created_at")
+                > context_created_at
+            ):
+                raise ValueError("corporate action evidence authority is invalid")
+            try:
+                sources = tuple(records[item] for item in row.source_event_checksums_json)
+            except KeyError:
+                raise ValueError("corporate action evidence authority is invalid") from None
+            restored = CorporateActionMatch.create("confirmed", sources)
+            if restored.checksum != row.checksum:
+                raise ValueError("corporate action evidence authority is invalid")
+            restored_matches[row.checksum] = restored
+        raw_actions = value.get("actions")
+        if not isinstance(raw_actions, list) or len(raw_actions) != len(restored_matches):
+            raise ValueError("corporate action evidence authority is invalid")
+        calendar = TradingCalendar()
+        for item in raw_actions:
+            if not isinstance(item, dict) or item.get("match_checksum") not in restored_matches:
+                raise ValueError("corporate action evidence authority is invalid")
+            match = restored_matches[item["match_checksum"]]
+            sources = tuple(records[value] for value in match.source_event_checksums)
+            first, second = sources
+            declaration = first.declaration_date
+            if (
+                declaration != second.declaration_date
+                or first.record_date != second.record_date
+                or first.payable_date != second.payable_date
+            ):
+                raise ValueError("corporate action evidence authority is invalid")
+            declaration_session = (
+                declaration
+                if calendar.is_session(declaration)
+                else calendar.next_session(declaration)
+            )
+            expected = {
+                "match_checksum": match.checksum,
+                "kind": "split" if match.action_type == "split" else "cash_dividend",
+                "ticker": match.ticker,
+                "ex_session": match.effective_date.isoformat(),
+                "record_session": first.record_date.isoformat(),
+                "payable_date": first.payable_date.isoformat(),
+                "available_at": calendar.session_close(declaration_session).isoformat(),
+                "ratio": None if match.ratio is None else str(match.ratio),
+                "cash_per_share": None if match.cash is None else str(match.cash),
+            }
+            if item != expected:
+                raise ValueError("corporate action evidence authority is invalid")
+
+    @staticmethod
+    def _corporate_action_record(row: CorporateActionEventORM) -> CorporateActionRecord:
+        common = {
+            "provider": row.provider,
+            "provider_event_id": row.provider_event_id,
+            "ticker": row.ticker,
+            "declaration_date": row.declaration_date,
+            "effective_date": row.effective_date,
+            "record_date": row.record_date,
+            "payable_date": row.payable_date,
+            "received_at": _database_aware(row.received_at, field="corporate action received_at"),
+            "receipt_id": row.receipt_id,
+        }
+        if row.action_type == "split" and row.ratio is not None:
+            restored = CorporateActionRecord.split(ratio=Decimal(row.ratio), **common)
+        elif row.action_type == "dividend" and row.cash is not None and row.currency is not None:
+            restored = CorporateActionRecord.dividend(
+                cash=Decimal(row.cash), currency=row.currency, **common
+            )
+        else:
+            raise ValueError("corporate action evidence authority is invalid")
+        if restored.checksum != row.checksum:
+            raise ValueError("corporate action evidence authority is invalid")
+        return restored
 
     @staticmethod
     def _benchmarks(

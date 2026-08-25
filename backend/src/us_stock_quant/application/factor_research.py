@@ -1036,29 +1036,22 @@ class FactorResearchService:
         self.clock = clock
 
     def register(self, recipe: FactorRecipe, run_id: str) -> FactorVersion:
-        if not isinstance(recipe, FactorRecipe):
+        return self.register_candidates((recipe,), run_id)[0]
+
+    def register_candidates(
+        self,
+        recipes: tuple[FactorRecipe, ...],
+        run_id: str,
+    ) -> tuple[FactorVersion, ...]:
+        if not isinstance(recipes, tuple) or not recipes:
+            raise ValueError("factor recipes are required")
+        if any(not isinstance(recipe, FactorRecipe) for recipe in recipes):
             raise ValueError("factor recipe is required")
         if type(run_id) is not str or not run_id.strip():
             raise ValueError("research run id is required")
-        factor_id = canonical_factor_id(recipe)
-        recipe_payload = recipe.to_json()
-        code_checksum = canonical_checksum(
-            {"compiler": "bounded-factor-expression-v1", "recipe": recipe_payload}
-        )
-        record = FactorVersionRecord(
-            id=factor_id,
-            name=recipe.name,
-            family=recipe.family,
-            source_dependencies_json=tuple(source.value for source in recipe.source_dependencies),
-            expression_json=recipe_payload["expression"],  # type: ignore[arg-type]
-            observation_policy_json=recipe_payload["observation_policy"],  # type: ignore[arg-type]
-            expected_direction=recipe.expected_direction,
-            primary_horizon=recipe.primary_horizon,
-            code_checksum=code_checksum,
-            parent_factor_version_id=recipe.parent_factor_version_id,
-            created_by_run_id=run_id,
-            created_at=self.clock(),
-        )
+        identities = tuple(canonical_factor_id(recipe) for recipe in recipes)
+        if len(identities) != len(set(identities)):
+            raise ValueError("factor recipes must be unique")
         engine = self.database.engine
         with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             connection.exec_driver_sql("BEGIN IMMEDIATE")
@@ -1075,36 +1068,60 @@ class FactorResearchService:
                 locked = session.scalar(
                     select(FactorCandidateLockORM).where(FactorCandidateLockORM.run_id == run_id)
                 )
-                if locked is not None and factor_id not in locked.factor_version_ids_json:
-                    raise ValueError("locked research run cannot register a new factor generation")
-                if (
-                    recipe.parent_factor_version_id is not None
-                    and session.get(FactorVersionORM, recipe.parent_factor_version_id) is None
+                if locked is not None and any(
+                    factor_id not in locked.factor_version_ids_json for factor_id in identities
                 ):
-                    raise ValueError("parent factor generation is unavailable")
-                existing = session.get(FactorVersionORM, factor_id)
-                if existing is None:
-                    if locked is not None:
-                        raise ValueError("locked candidate references an unavailable factor")
-                    session.add(
-                        FactorVersionORM(
-                            id=record.id,
-                            name=record.name,
-                            family=record.family,
-                            source_dependencies_json=recipe_payload["source_dependencies"],
-                            expression_json=recipe_payload["expression"],
-                            observation_policy_json=recipe_payload["observation_policy"],
-                            expected_direction=record.expected_direction,
-                            primary_horizon=record.primary_horizon,
-                            code_checksum=record.code_checksum,
-                            parent_factor_version_id=record.parent_factor_version_id,
-                            created_by_run_id=record.created_by_run_id,
-                            created_at=record.created_at,
-                        )
+                    raise ValueError("locked research run cannot register a new factor generation")
+                results: list[FactorVersion] = []
+                for recipe, factor_id in zip(recipes, identities, strict=True):
+                    recipe_payload = recipe.to_json()
+                    code_checksum = canonical_checksum(
+                        {"compiler": "bounded-factor-expression-v1", "recipe": recipe_payload}
                     )
-                    session.flush()
-                    result = record.to_domain()
-                else:
+                    record = FactorVersionRecord(
+                        id=factor_id,
+                        name=recipe.name,
+                        family=recipe.family,
+                        source_dependencies_json=tuple(
+                            source.value for source in recipe.source_dependencies
+                        ),
+                        expression_json=recipe_payload["expression"],  # type: ignore[arg-type]
+                        observation_policy_json=recipe_payload["observation_policy"],  # type: ignore[arg-type]
+                        expected_direction=recipe.expected_direction,
+                        primary_horizon=recipe.primary_horizon,
+                        code_checksum=code_checksum,
+                        parent_factor_version_id=recipe.parent_factor_version_id,
+                        created_by_run_id=run_id,
+                        created_at=self.clock(),
+                    )
+                    if (
+                        recipe.parent_factor_version_id is not None
+                        and session.get(FactorVersionORM, recipe.parent_factor_version_id) is None
+                    ):
+                        raise ValueError("parent factor generation is unavailable")
+                    existing = session.get(FactorVersionORM, factor_id)
+                    if existing is None:
+                        if locked is not None:
+                            raise ValueError("locked candidate references an unavailable factor")
+                        session.add(
+                            FactorVersionORM(
+                                id=record.id,
+                                name=record.name,
+                                family=record.family,
+                                source_dependencies_json=recipe_payload["source_dependencies"],
+                                expression_json=recipe_payload["expression"],
+                                observation_policy_json=recipe_payload["observation_policy"],
+                                expected_direction=record.expected_direction,
+                                primary_horizon=record.primary_horizon,
+                                code_checksum=record.code_checksum,
+                                parent_factor_version_id=record.parent_factor_version_id,
+                                created_by_run_id=record.created_by_run_id,
+                                created_at=record.created_at,
+                            )
+                        )
+                        session.flush()
+                        results.append(record.to_domain())
+                        continue
                     stored = FactorVersionRecord(
                         id=existing.id,
                         name=existing.name,
@@ -1121,9 +1138,9 @@ class FactorResearchService:
                     ).to_domain()
                     if stored.recipe != recipe or stored.code_checksum != code_checksum:
                         raise ValueError("immutable factor version conflict")
-                    result = stored
+                    results.append(stored)
                 connection.exec_driver_sql("COMMIT")
-                return result
+                return tuple(results)
             except BaseException:
                 if connection.in_transaction():
                     connection.exec_driver_sql("ROLLBACK")

@@ -1,0 +1,169 @@
+from __future__ import annotations
+
+import hashlib
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+
+import pytest
+from sqlalchemy import func, select
+
+from us_stock_quant.domain.market_evidence import EvidenceRequest, MarketEvidenceRow
+from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence, CapturedPage
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.orm import MarketEvidenceReceiptORM, MarketEvidenceRowORM
+
+NOW = datetime(2026, 8, 24, 12, tzinfo=UTC)
+REQUEST = EvidenceRequest.sip_daily_bars(("AAPL",), date(2026, 8, 20), date(2026, 8, 20))
+PAGE = b'{"bars":{"AAPL":[]},"next_page_token":null}'
+ROW = MarketEvidenceRow.daily_bar(
+    session=date(2026, 8, 20),
+    ticker="AAPL",
+    open=226.1,
+    high=228.0,
+    low=225.0,
+    close=227.4,
+    volume=45_000_000,
+    trade_count=700_000,
+    vwap=226.9,
+    available_at=NOW,
+)
+CAPTURED = CapturedEvidence(
+    request=REQUEST,
+    pages=(CapturedPage(1, PAGE, hashlib.sha256(PAGE).hexdigest()),),
+    rows=(ROW,),
+    received_at=NOW,
+)
+
+
+class FixedProvider:
+    def __init__(self, captured: CapturedEvidence = CAPTURED) -> None:
+        self.captured = captured
+        self.calls = 0
+
+    def fetch(self, request: EvidenceRequest) -> CapturedEvidence:
+        self.calls += 1
+        return self.captured
+
+
+def _repository(tmp_path: Path, *, after_publish=None):  # type: ignore[no-untyped-def]
+    from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+    from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
+
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    return MarketEvidenceRepository(
+        database, MarketEvidenceStore(tmp_path / "runtime"), after_publish=after_publish
+    )
+
+
+def test_capture_publishes_bytes_and_commits_receipt_rows_atomically(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    receipt = repository.capture(REQUEST, FixedProvider())
+
+    assert receipt.request_checksum == REQUEST.checksum
+    assert repository.receipt(receipt.id) == receipt
+    assert repository.request(receipt.id) == REQUEST
+    assert repository.daily_bars(receipt.id) == (ROW,)
+    assert repository.receipt_path(receipt.id).is_file()
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_idempotent_recapture_returns_stored_identity_without_duplicate_rows(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    provider = FixedProvider()
+    first = repository.capture(REQUEST, provider)
+    second = repository.capture(REQUEST, provider)
+
+    assert second == first
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_equivalent_recapture_with_later_received_at_reuses_first_receipt(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    repeated = CapturedEvidence(
+        request=REQUEST,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    second = repository.capture(REQUEST, FixedProvider(repeated))
+
+    assert second == first
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_overlapping_request_can_reference_the_same_economic_row(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    overlapping = EvidenceRequest.sip_daily_bars(
+        ("AAPL",),
+        date(2026, 8, 19),
+        date(2026, 8, 20),
+    )
+    captured = CapturedEvidence(
+        request=overlapping,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    second = repository.capture(overlapping, FixedProvider(captured))
+
+    assert second.id != first.id
+    assert repository.daily_bars(first.id) == (ROW,)
+    assert repository.daily_bars(second.id) == (ROW,)
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 2
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 2
+
+
+def test_late_database_failure_discards_orphan_publication(tmp_path: Path) -> None:
+    def fail() -> None:
+        raise RuntimeError("injected database boundary failure")
+
+    repository = _repository(tmp_path, after_publish=fail)
+    with pytest.raises(RuntimeError, match="injected database"):
+        repository.capture(REQUEST, FixedProvider())
+
+    assert list((tmp_path / "runtime" / "market-evidence").glob("*/manifest.json")) == []
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 0
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 0
+
+
+def test_capture_rejects_provider_request_or_page_checksum_mismatch(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    other = EvidenceRequest.sip_daily_bars(("MSFT",), REQUEST.start, REQUEST.end)
+    wrong_request = CapturedEvidence(other, CAPTURED.pages, CAPTURED.rows, NOW)
+    with pytest.raises(ValueError, match="request"):
+        repository.capture(REQUEST, FixedProvider(wrong_request))
+
+    wrong_page = CapturedEvidence(REQUEST, (CapturedPage(1, PAGE, "0" * 64),), CAPTURED.rows, NOW)
+    with pytest.raises(ValueError, match="page"):
+        repository.capture(REQUEST, FixedProvider(wrong_page))
+
+
+def test_database_row_or_published_byte_tampering_is_rejected_on_read(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    receipt = repository.capture(REQUEST, FixedProvider())
+    repository.receipt_path(receipt.id).with_name("page-0001.json").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="integrity"):
+        repository.daily_bars(receipt.id)
+
+
+def test_unknown_receipt_and_noncanonical_identity_fail_closed(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    with pytest.raises(ValueError, match="identity"):
+        repository.daily_bars("../escape")
+    with pytest.raises(LookupError, match="not found"):
+        repository.daily_bars("0" * 64)

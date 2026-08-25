@@ -1846,3 +1846,52 @@ class QlibValidationStatusRead(StrictResearchApiModel):
     required_for_capital_reference: Literal[True]
     message: str
     latest: QlibValidationSummaryRead | None
+
+
+class OperationsCurrentRunRead(StrictResearchApiModel):
+    id: str = Field(min_length=1, max_length=64)
+    target_session: date
+    status: Literal["queued", "running", "succeeded", "partial", "failed", "skipped"]
+    phases: list[str] = Field(max_length=9)
+
+
+class OperationsEvidenceRead(StrictResearchApiModel):
+    state: Literal["unavailable", "partial", "stale", "healthy"]
+    sip: Literal["unavailable", "stale", "healthy"]
+    corporate_actions: Literal["unavailable", "partial", "stale", "healthy"]
+    sec: Literal["unavailable", "stale", "healthy"]
+    latest_receipt_at: datetime | None
+
+
+class OperationsBackupRead(StrictResearchApiModel):
+    state: Literal["unavailable", "stale", "healthy"]
+    latest_backup_id: str | None = Field(default=None, max_length=64)
+    last_verified_at: datetime | None
+
+
+class OperationsMaturityRead(StrictResearchApiModel):
+    monthly_observations: int = Field(ge=0, le=100_000)
+    monthly_required: Literal[20]
+    shadow_sessions: int = Field(ge=0, le=100_000)
+    shadow_required: Literal[63]
+
+
+class OperationsStatusRead(StrictResearchApiModel):
+    service: Literal["running"]
+    runner: Literal["idle", "queued", "running", "failed"]
+    last_completed_session: date | None
+    current_run: OperationsCurrentRunRead | None
+    next_due_at: datetime
+    evidence: OperationsEvidenceRead
+    backup: OperationsBackupRead
+    maturity: OperationsMaturityRead
+    limitations: list[
+        Literal[
+            "sip_evidence_unavailable",
+            "corporate_action_evidence_unavailable",
+            "sec_evidence_unavailable",
+            "backup_unavailable",
+            "observations_immature",
+        ]
+    ] = Field(max_length=5)
+    generated_at: datetime

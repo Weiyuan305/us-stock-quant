@@ -176,6 +176,44 @@ function jsonResponse(payload: unknown, status = 200) {
   return new Response(JSON.stringify(payload), { status });
 }
 
+const operationsStatusJson = {
+  service: "running",
+  runner: "idle",
+  last_completed_session: "2026-08-21",
+  current_run: null,
+  next_due_at: "2026-08-24T20:30:00+00:00",
+  evidence: {
+    state: "partial",
+    sip: "unavailable",
+    corporate_actions: "healthy",
+    sec: "healthy",
+    latest_receipt_at: null,
+  },
+  backup: {
+    state: "healthy",
+    latest_backup_id: "backup-1",
+    last_verified_at: "2026-08-24T13:00:00+00:00",
+  },
+  maturity: {
+    monthly_observations: 3,
+    monthly_required: 20,
+    shadow_sessions: 14,
+    shadow_required: 63,
+  },
+  limitations: ["sip_evidence_unavailable", "observations_immature"],
+  generated_at: "2026-08-24T13:00:00+00:00",
+};
+
+it("strictly decodes safe operations status", async () => {
+  const client = new ApiClient("", async () => jsonResponse(operationsStatusJson));
+  await expect(client.operationsStatus()).resolves.toEqual(operationsStatusJson);
+
+  const hostile = new ApiClient("", async () =>
+    jsonResponse({ ...operationsStatusJson, api_key: "secret" }),
+  );
+  await expect(hostile.operationsStatus()).rejects.toMatchObject({ code: "invalid_response" });
+});
+
 describe("ApiClient", () => {
   it("creates and reads a strict LIVE quantitative research run", async () => {
     const run = {

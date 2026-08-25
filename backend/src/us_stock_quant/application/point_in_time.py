@@ -16,6 +16,11 @@ import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
 
+from us_stock_quant.application.sec_factor_research import (
+    SEC_FOUR_FACTOR_COLUMNS,
+    materialize_sec_four_factors,
+    sec_factor_required_tags,
+)
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
@@ -1244,6 +1249,16 @@ class PointInTimePanelBuilder:
         facts["filed_at"] = _datetime_series(facts, "filed_at")
         _validate_finite(facts, ("value", "fiscal_year"))
         facts = facts.drop_duplicates(list(_SEC_COLUMNS), keep="first")
+        derived_columns = tuple(
+            column for column in expression_columns if column in SEC_FOUR_FACTOR_COLUMNS
+        )
+        if derived_columns:
+            result = materialize_sec_four_factors(result, facts, derived_columns)
+        expression_columns = tuple(
+            column for column in expression_columns if column not in SEC_FOUR_FACTOR_COLUMNS
+        )
+        if not expression_columns:
+            return result
         facts["feature"] = facts["tag"].map(lambda value: f"sec_{_snake(value)}")
         facts = facts.loc[facts["feature"].isin(expression_columns)].copy()
         tag_mapping = facts.groupby("feature")["tag"].nunique()
@@ -1724,11 +1739,22 @@ class PointInTimePanelBuilder:
         price_market_sessions = min(relevant_session_counts) if relevant_session_counts else None
         sec_quarters: int | None = None
         if FactorSource.SEC in recipe.source_dependencies:
+            derived_sec_columns = tuple(
+                column for column in expression_columns if column in SEC_FOUR_FACTOR_COLUMNS
+            )
             referenced = {
                 column.removeprefix("sec_")
                 for column in expression_columns
-                if column.startswith("sec_")
+                if column.startswith("sec_") and column not in SEC_FOUR_FACTOR_COLUMNS
             }
+            coverage_facts = (
+                facts if facts is not None and "tag" in facts else pd.DataFrame({"tag": []})
+            )
+            if derived_sec_columns:
+                referenced.update(
+                    _snake(tag)
+                    for tag in sec_factor_required_tags(coverage_facts, derived_sec_columns)
+                )
             applicable_tickers = tuple(sorted(expected["ticker"].unique()))
             counts: list[int] = []
             visible_facts = facts.copy(deep=True) if facts is not None else pd.DataFrame()

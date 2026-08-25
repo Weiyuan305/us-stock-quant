@@ -4,13 +4,21 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import exchange_calendars as xcals
 import pandas as pd
 import pytest
 
+from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
+from us_stock_quant.application.quant_research_adapters import NorthstarResearchContextExporter
 from us_stock_quant.domain.calendar import TradingCalendar
+from us_stock_quant.domain.market_evidence import (
+    CorporateActionCandidate,
+    EvidenceRequest,
+    MarketEvidenceRow,
+)
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
 from us_stock_quant.domain.signals import canonical_checksum
@@ -20,10 +28,14 @@ from us_stock_quant.domain.strategy_backtest import (
     SimulationBounds,
 )
 from us_stock_quant.domain.universe_history import membership_frame
+from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import CorporateActionCapture
+from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence, CapturedPage
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.orm import (
     DataSnapshotORM,
     QuantResearchRunORM,
@@ -74,6 +86,10 @@ def _persist_task4_context(
     artifact_after_cutoff: bool = False,
     source_checksum: str | None = None,
     vwap_artifact_provider: str | None = None,
+    repository_owned_vwap: bool = False,
+    repository_owned_corporate_actions: bool = False,
+    vwap_unavailable_reason: str | None = None,
+    corporate_unavailable_reason: str | None = None,
     complete_backtest_evidence: bool = False,
     complete_corporate_action_evidence: bool = False,
     persisted_context_created_offset: timedelta = timedelta(0),
@@ -266,11 +282,14 @@ def _persist_task4_context(
                     "price_basis": price_basis,
                 }
             )
-    if vwap_artifact_provider is not None:
+    vwap_receipt = None
+    if vwap_artifact_provider is not None or repository_owned_vwap:
         vwap_root = authority / "vwap"
         vwap_root.mkdir()
         vwap = bars[["session", "ticker", "close"]].rename(columns={"close": "vwap"})
-        vwap["vwap_provider"] = vwap_artifact_provider
+        vwap["vwap_provider"] = (
+            "alpaca-sip-vwap" if repository_owned_vwap else vwap_artifact_provider
+        )
         vwap["vwap_available_at"] = vwap["session"].map(
             lambda session: calendar.session_close(pd.Timestamp(session)).isoformat()
         )
@@ -287,6 +306,72 @@ def _persist_task4_context(
                 "sha256": _sha256(vwap_path),
             }
         )
+        if repository_owned_vwap:
+            request = EvidenceRequest.sip_daily_bars(symbols, sessions[0], sessions[-1])
+            rows = tuple(
+                MarketEvidenceRow.daily_bar(
+                    session=row.session,
+                    ticker=row.ticker,
+                    open=row.open,
+                    high=row.high,
+                    low=row.low,
+                    close=row.close,
+                    volume=row.volume,
+                    trade_count=100,
+                    vwap=row.close,
+                    available_at=calendar.session_close(pd.Timestamp(row.session)).to_pydatetime(),
+                )
+                for row in bars.sort_values(["ticker", "session"], kind="stable").itertuples(
+                    index=False
+                )
+            )
+            raw = b'{"authority":"fixture-alpaca-sip"}'
+            capture = CapturedEvidence(
+                request,
+                (CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+                rows,
+                datetime.now(UTC),
+            )
+
+            class Provider:
+                def fetch(self, _request: EvidenceRequest) -> CapturedEvidence:
+                    assert _request == request
+                    return capture
+
+            evidence_repository = MarketEvidenceRepository(database, MarketEvidenceStore(runtime))
+            vwap_receipt = evidence_repository.capture(request, Provider())
+            receipt_path = vwap_root / "provider-vwap-receipt.json"
+            _write_json(
+                receipt_path,
+                {
+                    "schema_version": 1,
+                    "receipt_id": vwap_receipt.id,
+                    "request_checksum": request.checksum,
+                    "content_checksum": vwap_receipt.content_checksum,
+                    "page_checksums": list(vwap_receipt.page_checksums),
+                    "row_checksums": list(vwap_receipt.row_checksums),
+                    "parser_version": vwap_receipt.parser_version,
+                    "received_at": vwap_receipt.received_at.isoformat(),
+                    "request": {
+                        "provider": request.provider,
+                        "kind": request.kind,
+                        "symbols": list(request.symbols),
+                        "start": request.start.isoformat(),
+                        "end": request.end.isoformat(),
+                        "feed": request.feed,
+                        "timeframe": request.timeframe,
+                        "adjustment": request.adjustment,
+                    },
+                },
+            )
+            files.append(
+                {
+                    "path": "vwap/provider-vwap-receipt.json",
+                    "rows": 1,
+                    "bytes": receipt_path.stat().st_size,
+                    "sha256": _sha256(receipt_path),
+                }
+            )
     package = {
         "schemaVersion": 1,
         "kind": "autoquant-ohlcv-dataset-package",
@@ -329,11 +414,89 @@ def _persist_task4_context(
         }
     )
 
+    corporate_coverage = None
+    if repository_owned_corporate_actions:
+        evidence_repository = MarketEvidenceRepository(database, MarketEvidenceStore(runtime))
+        action_service = CorporateActionEvidenceService(
+            database, receipt_repository=evidence_repository
+        )
+
+        class ActionProvider:
+            def __init__(self, provider: str) -> None:
+                request = EvidenceRequest.corporate_actions(
+                    provider, symbols, sessions[0], sessions[-1]
+                )
+                raw = _json_bytes({"provider": provider, "event": "split-fixture"})
+                item = CorporateActionCandidate.create(
+                    provider=provider,
+                    provider_event_id=f"{provider}-split-fixture",
+                    ticker="A",
+                    action_type="split",
+                    declaration_date=date(2026, 6, 1),
+                    effective_date=date(2026, 6, 15),
+                    record_date=date(2026, 6, 12),
+                    payable_date=date(2026, 6, 19),
+                    ratio=Decimal("2"),
+                    cash=None,
+                    currency=None,
+                    received_at=datetime.now(UTC),
+                )
+                self.capture = CorporateActionCapture(
+                    request=request,
+                    pages=(CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+                    items=(item,),
+                    received_at=item.received_at,
+                    parser_version=f"{provider}-v1",
+                )
+
+            def fetch(self, **_scope: object) -> CorporateActionCapture:
+                return self.capture
+
+        corporate_coverage = action_service.refresh(
+            symbols=symbols,
+            start=sessions[0],
+            end=sessions[-1],
+            alpaca=ActionProvider("alpaca_corporate_actions"),
+            massive=ActionProvider("massive_corporate_actions"),
+        )
+
     corporate_action_evidence: dict[str, object] = {
         "status": "unavailable",
         "reason": "source_does_not_publish_point_in_time_actions",
     }
-    if complete_backtest_evidence or complete_corporate_action_evidence:
+    if corporate_unavailable_reason is not None:
+        corporate_action_evidence = {
+            "status": "unavailable",
+            "reason": corporate_unavailable_reason,
+            "retryable": True,
+        }
+    if repository_owned_corporate_actions:
+        assert corporate_coverage is not None
+        corporate_action_path = authority / "market-evidence" / "corporate-actions.json"
+        corporate_action_path.parent.mkdir(exist_ok=True)
+        payload = NorthstarResearchContextExporter._corporate_action_payload(
+            corporate_coverage,
+            symbols=symbols,
+            start=sessions[0],
+            end=sessions[-1],
+        )
+        _write_json(corporate_action_path, payload)
+        files.append(
+            {
+                "path": "market-evidence/corporate-actions.json",
+                "rows": len(payload["actions"]),
+                "bytes": corporate_action_path.stat().st_size,
+                "sha256": _sha256(corporate_action_path),
+            }
+        )
+        corporate_action_evidence = {
+            "status": "complete",
+            "source": "alpaca-massive-corporate-actions-v1",
+            "artifact": "market-evidence/corporate-actions.json",
+            "match_checksums": [item.checksum for item in corporate_coverage.matches],
+            "receipt_ids": list(corporate_coverage.receipt_ids),
+        }
+    elif complete_backtest_evidence or complete_corporate_action_evidence:
         corporate_action_path = authority / "corporate-actions.json"
         _write_json(
             corporate_action_path,
@@ -372,12 +535,32 @@ def _persist_task4_context(
         "benchmark_source": "snapshot.market.SPY.adjusted_close",
         "membership_manifest": "development-membership.json",
     }
-    if vwap_artifact_provider is not None:
+    if vwap_artifact_provider is not None or repository_owned_vwap:
         market_data["vwap_evidence"] = {
             "status": "complete",
             "artifact": "vwap/provider-vwap.csv",
-            "provider": vwap_artifact_provider,
+            "provider": "alpaca-sip-vwap" if repository_owned_vwap else vwap_artifact_provider,
         }
+        if repository_owned_vwap:
+            assert vwap_receipt is not None
+            market_data["vwap_receipt_id"] = vwap_receipt.id
+            market_data["vwap_evidence"].update(
+                {
+                    "receipt_artifact": "vwap/provider-vwap-receipt.json",
+                    "receipt_id": vwap_receipt.id,
+                }
+            )
+    elif vwap_unavailable_reason is not None:
+        market_data["vwap_evidence"] = {
+            "status": "unavailable",
+            "reason": vwap_unavailable_reason,
+            "retryable": False,
+        }
+    if repository_owned_corporate_actions:
+        assert corporate_coverage is not None
+        market_data["corporate_action_match_checksums"] = [
+            item.checksum for item in corporate_coverage.matches
+        ]
     if complete_backtest_evidence:
         market_data["benchmark_evidence"] = {
             "status": "complete",
@@ -473,6 +656,10 @@ def _repository(context: _PersistedContext) -> ResearchContextBacktestEvidenceRe
         context.database,
         context.snapshot_store,
         context.context_root,
+        market_evidence=MarketEvidenceRepository(
+            context.database,
+            MarketEvidenceStore(context.context_root.parent),
+        ),
     )
 
 
@@ -555,6 +742,72 @@ def test_context_vwap_artifact_cannot_unlock_without_provider_receipt(tmp_path: 
     finally:
         allowlisted_label.database.engine.dispose()
         arbitrary_label.database.engine.dispose()
+
+
+def test_provider_unavailable_states_remain_typed_without_unlocking_evidence(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        vwap_unavailable_reason="evidence_entitlement_unavailable",
+        corporate_unavailable_reason="corporate_action_sources_disagree",
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.status == "unavailable"
+        assert bundle.reason_code == "corporate_action_evidence_unavailable"
+        assert bundle.bars.has_vwap is False
+    finally:
+        context.database.engine.dispose()
+
+
+def test_repository_owned_alpaca_sip_receipt_unlocks_exact_vwap_rows(tmp_path: Path) -> None:
+    context = _persist_task4_context(tmp_path, repository_owned_vwap=True)
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.bars.has_vwap is True
+        assert {record.vwap_provider for record in bundle.bars.records} == {"alpaca-sip-vwap"}
+    finally:
+        context.database.engine.dispose()
+
+
+def test_context_receipt_reference_cannot_survive_raw_page_tampering(tmp_path: Path) -> None:
+    context = _persist_task4_context(tmp_path, repository_owned_vwap=True)
+    repository = MarketEvidenceRepository(
+        context.database, MarketEvidenceStore(context.context_root.parent)
+    )
+    manifest = json.loads((context.authority_root / "manifest.json").read_text())
+    exact_id = manifest["market_data"]["vwap_receipt_id"]
+    repository.receipt_path(exact_id).with_name("page-0001.json").write_bytes(b"tampered")
+    try:
+        with pytest.raises(ValueError, match="VWAP evidence authority"):
+            _repository(context).load(context.context_id)
+    finally:
+        context.database.engine.dispose()
+
+
+def test_repository_owned_dual_source_corporate_actions_unlock_formal_action(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_backtest_evidence=True,
+        repository_owned_corporate_actions=True,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.status == "completed"
+        assert bundle.bars.corporate_actions.status == "complete"
+        assert len(bundle.bars.corporate_actions.actions) == 1
+        action = bundle.bars.corporate_actions.actions[0]
+        assert action.ticker == "A"
+        assert action.kind == "split"
+        assert action.ratio == 2.0
+    finally:
+        context.database.engine.dispose()
 
 
 @pytest.mark.parametrize(
