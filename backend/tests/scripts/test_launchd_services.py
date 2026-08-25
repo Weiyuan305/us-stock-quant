@@ -67,6 +67,37 @@ def test_rendered_jobs_use_explicit_paths_fixed_schedule_and_no_secrets(tmp_path
     assert b"TOKEN" not in rendered
 
 
+def test_render_accepts_a_venv_python_symlink_to_a_regular_interpreter(
+    tmp_path: Path,
+) -> None:
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    target = tmp_path / "agents"
+    python = tmp_path / "venv" / "bin" / "python"
+    interpreter = tmp_path / "python3.12"
+    for path in (project, runtime, python.parent, target):
+        path.mkdir(parents=True, exist_ok=True)
+    interpreter.write_bytes(b"python")
+    python.symlink_to(interpreter)
+
+    result = _run(
+        INSTALL,
+        "--project",
+        str(project),
+        "--runtime",
+        str(runtime),
+        "--python",
+        str(python),
+        "--target",
+        str(target),
+        "--render-only",
+    )
+
+    assert result.returncode == 0, result.stderr
+    api = plistlib.loads((target / "com.northstar.api.plist").read_bytes())
+    assert api["ProgramArguments"][0] == str(python)
+
+
 def test_render_is_atomic_idempotent_and_uninstall_is_exact(tmp_path: Path) -> None:
     project = tmp_path / "project"
     runtime = tmp_path / "runtime"
