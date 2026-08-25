@@ -16,9 +16,12 @@ def _safe_existing(path: Path, *, directory: bool) -> Path:
     if not path.is_absolute():
         raise ValueError("service path is invalid")
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or (directory and not stat.S_ISDIR(info.st_mode)):
+    if directory and (stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode)):
         raise ValueError("service path is invalid")
-    if not directory and not stat.S_ISREG(info.st_mode):
+    if not directory and not (
+        stat.S_ISREG(info.st_mode)
+        or (stat.S_ISLNK(info.st_mode) and path.resolve(strict=True).is_file())
+    ):
         raise ValueError("service path is invalid")
     return path
 
