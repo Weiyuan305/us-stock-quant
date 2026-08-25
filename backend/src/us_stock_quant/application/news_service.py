@@ -619,9 +619,9 @@ class NewsService:
         successful_snapshot = (
             self._snapshot(
                 normalized_mode,
-                universe_id=status.latest_successful_run.universe_id,
+                universe_id=status.latest_fixed_run.universe_id,
             )
-            if status.latest_successful_run is not None
+            if status.latest_fixed_run is not None
             else None
         )
         provider_results = {item.provider: item for item in status.provider_results}
@@ -683,11 +683,16 @@ class NewsService:
                 for item in upcoming[:10]
             ],
         }
-        latest_run = status.latest_run
-        checked = min(snapshot["universe_count"], latest_run.symbol_count if latest_run else 0)
-        completed = (
-            status.latest_successful_run.completed_at if status.latest_successful_run else None
+        coverage_run = status.latest_fixed_run
+        coverage_snapshot = successful_snapshot or snapshot
+        checked = min(
+            coverage_snapshot["universe_count"],
+            coverage_run.symbol_count
+            if coverage_run is not None
+            and coverage_run.universe_id == coverage_snapshot["universe_id"]
+            else 0,
         )
+        completed = status.latest_fixed_run.completed_at if status.latest_fixed_run else None
         next_slot = self.schedule.next_slot(now)
         return {
             "mode": normalized_mode,
@@ -700,9 +705,9 @@ class NewsService:
             },
             "stale_age_seconds": max(0.0, (now - completed).total_seconds()) if completed else None,
             "coverage": {
-                "universe_count": snapshot["universe_count"],
+                "universe_count": coverage_snapshot["universe_count"],
                 "symbols_checked": checked,
-                "symbols_pending": max(0, snapshot["universe_count"] - checked),
+                "symbols_pending": max(0, coverage_snapshot["universe_count"] - checked),
             },
             "sources": source_rows,
             "upcoming_earnings": upcoming_payload,

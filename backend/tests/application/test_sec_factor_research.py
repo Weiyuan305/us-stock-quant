@@ -324,6 +324,112 @@ def test_missing_capex_keeps_only_fcf_dependent_factors_null() -> None:
     assert pd.isna(result.loc[0, "sec_fcf_yield"])
 
 
+def test_same_filing_comparative_context_uses_latest_period_end() -> None:
+    facts = _facts()
+    comparative = _fact(
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        180,
+        fiscal_period="Q1",
+        period_start=date(2023, 1, 1),
+        period_end=date(2023, 3, 31),
+        filed_at=datetime(2024, 5, 1, 19, tzinfo=UTC),
+        accession="RevenueFromContractWithCustomerExcludingAssessedTax-q1",
+    )
+
+    result = materialize_sec_four_factors(
+        _features(datetime(2025, 2, 3, 21, tzinfo=UTC)),
+        pd.concat([facts, pd.DataFrame([comparative])], ignore_index=True),
+        ("sec_quality",),
+    )
+
+    assert result.loc[0, "sec_quality"] == pytest.approx(
+        ((100 / 400) * 0.30 + (100 / 840) * 0.25 + (115 / 840) * 0.25) / 0.80
+    )
+
+
+def test_discrete_income_statement_quarters_derive_q4_from_annual_total() -> None:
+    facts = _facts()
+    discrete_values = {
+        "RevenueFromContractWithCustomerExcludingAssessedTax": {
+            "Q2": (date(2024, 4, 1), 210.0),
+            "Q3": (date(2024, 7, 1), 210.0),
+        },
+        "NetIncomeLoss": {
+            "Q2": (date(2024, 4, 1), 25.0),
+            "Q3": (date(2024, 7, 1), 25.0),
+        },
+    }
+    for tag, periods in discrete_values.items():
+        for period, (period_start, value) in periods.items():
+            mask = facts["tag"].eq(tag) & facts["fiscal_period"].eq(period)
+            facts.loc[mask, "period_start"] = period_start
+            facts.loc[mask, "value"] = value
+
+    result = materialize_sec_four_factors(
+        _features(datetime(2025, 2, 3, 21, tzinfo=UTC)),
+        facts,
+        ("sec_quality", "sec_earnings_yield"),
+    )
+
+    assert result.loc[0, "sec_quality"] == pytest.approx(
+        ((100 / 400) * 0.30 + (100 / 840) * 0.25 + (115 / 840) * 0.25) / 0.80
+    )
+    assert result.loc[0, "sec_earnings_yield"] == pytest.approx(0.2)
+
+
+def test_fiscal_year_selection_prefers_full_year_over_q4_context() -> None:
+    facts = _facts()
+    q4_context = facts.loc[facts["accession"].eq("NetIncomeLoss-fy")].copy()
+    q4_context["value"] = 30.0
+    q4_context["period_start"] = date(2024, 10, 1)
+    q4_context["accession"] = "NetIncomeLoss-fy-q4-context"
+
+    result = materialize_sec_four_factors(
+        _features(datetime(2025, 2, 3, 21, tzinfo=UTC)),
+        pd.concat([facts, q4_context], ignore_index=True),
+        ("sec_earnings_yield",),
+    )
+
+    assert result.loc[0, "sec_earnings_yield"] == pytest.approx(0.2)
+
+
+def test_missing_duration_context_and_foreign_unit_context_are_ignored() -> None:
+    facts = _facts()
+    missing_start = facts.loc[facts["accession"].eq("NetIncomeLoss-q1")].copy()
+    missing_start["period_start"] = None
+    missing_start["filed_at"] = datetime(2024, 5, 2, 19, tzinfo=UTC)
+    missing_start["accession"] = "NetIncomeLoss-q1-dimension"
+    foreign_debt = facts.loc[facts["accession"].eq("debt-current")].copy()
+    foreign_debt["unit"] = "EUR"
+    foreign_debt["accession"] = "debt-current-foreign-unit"
+
+    result = materialize_sec_four_factors(
+        _features(datetime(2025, 2, 3, 21, tzinfo=UTC)),
+        pd.concat([facts, missing_start, foreign_debt], ignore_index=True),
+        ("sec_balance_quality", "sec_earnings_yield"),
+    )
+
+    assert result.loc[0, "sec_balance_quality"] == pytest.approx(-0.25)
+    assert result.loc[0, "sec_earnings_yield"] == pytest.approx(0.2)
+
+
+def test_value_equivalent_official_contexts_are_selected_deterministically() -> None:
+    facts = _facts()
+    amendment = facts.loc[facts["accession"].eq("NetIncomeLoss-q1")].copy()
+    amendment["form"] = "10-Q/A"
+    amendment["accession"] = "NetIncomeLoss-q1-amendment"
+    equivalent_period = facts.loc[facts["accession"].eq("NetIncomeLoss-q1")].copy()
+    equivalent_period["period_start"] = date(2024, 1, 2)
+
+    result = materialize_sec_four_factors(
+        _features(datetime(2025, 2, 3, 21, tzinfo=UTC)),
+        pd.concat([facts, amendment, equivalent_period], ignore_index=True),
+        ("sec_earnings_yield",),
+    )
+
+    assert result.loc[0, "sec_earnings_yield"] == pytest.approx(0.2)
+
+
 def test_same_priority_accessions_and_currency_mismatch_fail_closed() -> None:
     facts = _facts()
     duplicate = facts.loc[facts["accession"].eq("NetIncomeLoss-fy")].copy()

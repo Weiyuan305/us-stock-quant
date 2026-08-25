@@ -191,7 +191,7 @@ export function StockDetailPage({ ticker, decisionId = null }: { ticker: string;
       </aside> : null}
       <header className="stock-hero">
         <div><p className="eyebrow">{companySector} · UNIFIED DECISION</p><h1>{companyName}<span>{companyDecision.company.ticker}</span></h1><p className="stock-meta">证据截至 {evidenceSession} 收盘 · 数据覆盖 {factorCoverage === null ? "待确认" : `${Math.round(factorCoverage * 100)}%`}</p></div>
-        <div className="stock-quote-stack"><div className="stock-quote"><strong>{evidencePrice === null ? "待确认" : `$${evidencePrice.toFixed(2)}`}</strong>{detail ? <span className={detail.change >= 0 ? "positive" : "negative"}>{detail.change >= 0 ? "+" : ""}{(detail.change * 100).toFixed(2)}%</span> : null}<small>日线调整后收盘价</small></div>{evidencePrice === null || isHistoricalDecision ? null : <LiveQuote quote={realtime.quotes[ticker] ?? null} referencePrice={evidencePrice} />}</div>
+        <div className="stock-quote-stack"><div className="stock-quote"><strong>{evidencePrice === null ? "待确认" : `$${evidencePrice.toFixed(2)}`}</strong>{detail ? <span className={detail.change >= 0 ? "positive" : "negative"}>{detail.change >= 0 ? "+" : ""}{(detail.change * 100).toFixed(2)}%</span> : null}<small>日线调整后收盘价</small></div>{evidencePrice === null || isHistoricalDecision ? null : <LiveQuote quote={realtime.quotes[ticker] ?? null} referencePrice={evidencePrice} referenceSession={evidenceSession} />}</div>
       </header>
 
       <OfficialDecision decision={companyDecision} />

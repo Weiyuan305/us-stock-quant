@@ -81,6 +81,102 @@ def test_news_status_does_not_fabricate_upcoming_earnings_without_evidence(
         container.close()
 
 
+def test_news_status_keeps_fixed_batch_coverage_after_empty_stream_heartbeat(
+    tmp_path: Path,
+) -> None:
+    container = Container.for_demo(tmp_path, inline_runs=True)
+    fixed_at = datetime(2026, 8, 10, 12, tzinfo=UTC)
+    universe_id = "live-status-fixed-coverage"
+    try:
+        container.news.clock = lambda: fixed_at + timedelta(minutes=10)
+        container.news_repository.add_universe_snapshot(
+            NewsUniverseSnapshotRecord(
+                id=universe_id,
+                screening_id=None,
+                market_snapshot_id=None,
+                mode=DataMode.LIVE,
+                source_state="latest_screening",
+                identities=(
+                    UniverseSymbolRecord("AAPL", "Apple Inc.", None, None, 1, True, True),
+                    UniverseSymbolRecord("MSFT", "Microsoft Corp.", None, None, 2, True, False),
+                ),
+                created_at=fixed_at - timedelta(minutes=1),
+            )
+        )
+        heartbeat_universe_id = "live-status-heartbeat-coverage"
+        container.news_repository.add_universe_snapshot(
+            NewsUniverseSnapshotRecord(
+                id=heartbeat_universe_id,
+                screening_id=None,
+                market_snapshot_id=None,
+                mode=DataMode.LIVE,
+                source_state="latest_screening",
+                identities=(
+                    UniverseSymbolRecord("AAPL", "Apple Inc.", None, None, 1, True, True),
+                    UniverseSymbolRecord("MSFT", "Microsoft Corp.", None, None, 2, True, False),
+                ),
+                created_at=fixed_at + timedelta(minutes=4),
+            )
+        )
+        for run_id, phase, slot, started_at, symbol_count, run_universe_id in (
+            ("fixed-coverage", NewsRunPhase.FIXED, "20:00", fixed_at, 2, universe_id),
+            (
+                "empty-stream-heartbeat",
+                NewsRunPhase.INCREMENTAL,
+                "alpaca-stream",
+                fixed_at + timedelta(minutes=5),
+                0,
+                heartbeat_universe_id,
+            ),
+        ):
+            container.news_repository.create_run(
+                NewsRunRecord(
+                    id=run_id,
+                    generic_run_id=None,
+                    phase=phase,
+                    mode=DataMode.LIVE,
+                    slot=slot,
+                    scheduled_for=started_at,
+                    started_at=started_at,
+                    completed_at=None,
+                    status=NewsRunStatus.RUNNING,
+                    universe_id=run_universe_id,
+                    requested_providers=("alpaca",),
+                    source_count=0,
+                    event_count=0,
+                    symbol_count=0,
+                    unmatched_count=0,
+                    report_id=None,
+                    error_summary=None,
+                )
+            )
+            container.news_repository.finish_run(
+                run_id,
+                RepositoryNewsRunResult(
+                    status=NewsRunStatus.SUCCEEDED,
+                    completed_at=started_at + timedelta(seconds=1),
+                    source_count=0,
+                    event_count=0,
+                    symbol_count=symbol_count,
+                    unmatched_count=0,
+                    report_id=None,
+                    error_summary=None,
+                ),
+            )
+
+        status = container.news.status(DataMode.LIVE)
+
+        assert status["coverage"] == {
+            "universe_count": 2,
+            "symbols_checked": 2,
+            "symbols_pending": 0,
+        }
+        assert status["last_successful_snapshot"]["universe_id"] == universe_id
+        assert status["stale_age_seconds"] == 599.0
+    finally:
+        container.close()
+
+
 def test_news_status_explains_real_failure_categories_and_circuit_retry(
     tmp_path: Path,
 ) -> None:
