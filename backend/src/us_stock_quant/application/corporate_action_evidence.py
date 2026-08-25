@@ -13,6 +13,7 @@ from us_stock_quant.domain.market_evidence import (
     CorporateActionMatch,
     CorporateActionRecord,
 )
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.orm import (
@@ -23,11 +24,19 @@ from us_stock_quant.infrastructure.orm import (
 
 
 @dataclass(frozen=True, slots=True)
+class CorporateActionProviderFailure:
+    provider: str
+    code: str
+    retryable: bool
+
+
+@dataclass(frozen=True, slots=True)
 class CorporateActionCoverage:
     matches: tuple[CorporateActionMatch, ...]
     formal_available: bool
     records: tuple[CorporateActionRecord, ...] = ()
     receipt_ids: tuple[str, ...] = ()
+    provider_failures: tuple[CorporateActionProviderFailure, ...] = ()
 
 
 def _aware(value: datetime) -> datetime:
@@ -65,11 +74,26 @@ class CorporateActionEvidenceService:
         if not normalized or type(start) is not date or type(end) is not date or start > end:
             raise ValueError("corporate action refresh scope is invalid")
         captures = []
-        for provider in (alpaca or self.alpaca_provider, massive or self.massive_provider):
+        failures: list[CorporateActionProviderFailure] = []
+        providers = (
+            ("alpaca_corporate_actions", alpaca or self.alpaca_provider),
+            ("massive_corporate_actions", massive or self.massive_provider),
+        )
+        for provider_name, provider in providers:
             fetch = getattr(provider, "fetch", None)
             if not callable(fetch):
                 raise ValueError("corporate action provider is invalid")
-            captures.append(fetch(symbols=normalized, start=start, end=end))
+            try:
+                captured = fetch(symbols=normalized, start=start, end=end)
+            except EvidenceProviderError as error:
+                failures.append(
+                    CorporateActionProviderFailure(provider_name, error.code, error.retryable)
+                )
+                continue
+            request = getattr(captured, "request", None)
+            if request is not None and getattr(request, "provider", None) != provider_name:
+                raise ValueError("corporate action provider identity is invalid")
+            captures.append(captured)
         items = tuple(
             item
             for captured in captures
@@ -79,21 +103,30 @@ class CorporateActionEvidenceService:
             not hasattr(item, "request") for item in captures
         ):
             if not items:
-                return CorporateActionCoverage((), False)
+                return CorporateActionCoverage((), False, provider_failures=tuple(failures))
             raise ValueError(
                 "captured corporate actions must be persisted with raw receipt identities"
             )
+        if not captures:
+            return CorporateActionCoverage((), False, provider_failures=tuple(failures))
         receipts = tuple(self.receipt_repository.capture_raw(captured) for captured in captures)
         by_provider = {
             captured.request.provider: receipt.id
             for captured, receipt in zip(captures, receipts, strict=True)
         }
         candidates = {captured.request.provider: tuple(captured.items) for captured in captures}
-        return self.persist(
+        coverage = self.persist(
             alpaca=candidates.get("alpaca_corporate_actions", ()),
             massive=candidates.get("massive_corporate_actions", ()),
             receipt_ids=by_provider,
             as_of=max(captured.received_at for captured in captures),
+        )
+        return CorporateActionCoverage(
+            coverage.matches,
+            coverage.formal_available,
+            coverage.records,
+            coverage.receipt_ids,
+            tuple(failures),
         )
 
     def persist(
@@ -111,10 +144,15 @@ class CorporateActionEvidenceService:
         if any(not isinstance(item, CorporateActionCandidate) for item in candidates):
             raise ValueError("corporate action candidates are invalid")
         expected_receipts = {"alpaca_corporate_actions", "massive_corporate_actions"}
-        if set(receipt_ids) != expected_receipts:
+        candidate_providers = {item.provider for item in candidates}
+        if (
+            not receipt_ids
+            or not set(receipt_ids).issubset(expected_receipts)
+            or not candidate_providers.issubset(receipt_ids)
+        ):
             raise ValueError("corporate action receipt identities are invalid")
 
-        records = tuple(
+        proposed_records = tuple(
             sorted(
                 (
                     CorporateActionRecord.from_candidate(
@@ -131,6 +169,32 @@ class CorporateActionEvidenceService:
                 ),
             )
         )
+        existing_by_identity: dict[tuple[str, str], CorporateActionRecord] = {}
+        if proposed_records:
+            with self.database.session_factory() as session:
+                rows = session.scalars(
+                    select(CorporateActionEventORM).where(
+                        CorporateActionEventORM.provider.in_(
+                            {item.provider for item in proposed_records}
+                        ),
+                        CorporateActionEventORM.provider_event_id.in_(
+                            {item.provider_event_id for item in proposed_records}
+                        ),
+                    )
+                ).all()
+            existing_by_identity = {
+                (row.provider, row.provider_event_id): self._domain_record(row) for row in rows
+            }
+        resolved_records: list[CorporateActionRecord] = []
+        for proposed in proposed_records:
+            existing = existing_by_identity.get((proposed.provider, proposed.provider_event_id))
+            if existing is None:
+                resolved_records.append(proposed)
+                continue
+            if self._event_economics(existing) != self._event_economics(proposed):
+                raise ValueError("immutable corporate action event conflict")
+            resolved_records.append(existing)
+        records = tuple(resolved_records)
         grouped: dict[tuple[str, str, date], list[CorporateActionRecord]] = defaultdict(list)
         for record in records:
             grouped[(record.ticker, record.action_type, record.effective_date)].append(record)
@@ -191,7 +255,8 @@ class CorporateActionEvidenceService:
                 self._fail_before_commit()
         return CorporateActionCoverage(
             ordered_matches,
-            all(item.status == "confirmed" for item in ordered_matches),
+            set(receipt_ids) == expected_receipts
+            and all(item.status == "confirmed" for item in ordered_matches),
             records,
             tuple(sorted(receipt_ids.values())),
         )
@@ -223,6 +288,16 @@ class CorporateActionEvidenceService:
                     CorporateActionMatchORM.action_type,
                 )
             ).all()
+            latest_rows: dict[tuple[str, str, date], CorporateActionMatchORM] = {}
+            for row in match_rows:
+                key = (row.ticker, row.action_type, row.effective_date)
+                current = latest_rows.get(key)
+                if current is None or (row.created_at, row.checksum) > (
+                    current.created_at,
+                    current.checksum,
+                ):
+                    latest_rows[key] = row
+            match_rows = list(latest_rows.values())
             event_checksums = tuple(
                 sorted(
                     {checksum for row in match_rows for checksum in row.source_event_checksums_json}
@@ -265,6 +340,22 @@ class CorporateActionEvidenceService:
             bool(matches) and all(item.status == "confirmed" for item in matches),
             records,
             receipt_ids,
+        )
+
+    @staticmethod
+    def _event_economics(record: CorporateActionRecord) -> tuple[object, ...]:
+        return (
+            record.provider,
+            record.provider_event_id,
+            record.ticker,
+            record.action_type,
+            record.declaration_date,
+            record.effective_date,
+            record.record_date,
+            record.payable_date,
+            record.ratio,
+            record.cash,
+            record.currency,
         )
 
     @staticmethod
@@ -349,4 +440,8 @@ class CorporateActionEvidenceService:
         }
 
 
-__all__ = ["CorporateActionCoverage", "CorporateActionEvidenceService"]
+__all__ = [
+    "CorporateActionCoverage",
+    "CorporateActionEvidenceService",
+    "CorporateActionProviderFailure",
+]

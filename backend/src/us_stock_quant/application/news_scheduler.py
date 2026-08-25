@@ -233,10 +233,23 @@ class NewsIncrementalScheduler:
             scheduled_for=now,
         )
         last_success: dict[str, datetime | None] = {}
+        circuit_blocked: set[str] = set()
         for provider in _INCREMENTAL_CADENCES:
             cursor = self.repository.get_cursor(provider, scope_request.scope_for(provider))
             last_success[provider] = cursor.last_success_at if cursor is not None else None
-        due = self.policy.due_incremental_providers(now, last_success)
+            circuit_open_until = (
+                None if cursor is None else getattr(cursor, "circuit_open_until", None)
+            )
+            if (
+                circuit_open_until is not None
+                and _aware_utc(circuit_open_until, "circuit open until") > now
+            ):
+                circuit_blocked.add(provider)
+        due = tuple(
+            provider
+            for provider in self.policy.due_incremental_providers(now, last_success)
+            if provider not in circuit_blocked
+        )
         if not due:
             return
         since = min(

@@ -55,8 +55,13 @@ class _UniverseService:
 
 
 class _Repository:
-    def __init__(self, successes: dict[str, datetime | None] | None = None) -> None:
+    def __init__(
+        self,
+        successes: dict[str, datetime | None] | None = None,
+        circuits: dict[str, datetime | None] | None = None,
+    ) -> None:
         self.successes = successes or {}
+        self.circuits = circuits or {}
         self.calls: list[tuple[str, str]] = []
         self.stream_cursor: str | None = None
 
@@ -70,7 +75,11 @@ class _Repository:
             )
         if provider not in self.successes:
             return None
-        return SimpleNamespace(cursor=None, last_success_at=self.successes[provider])
+        return SimpleNamespace(
+            cursor=None,
+            last_success_at=self.successes[provider],
+            circuit_open_until=self.circuits.get(provider),
+        )
 
 
 class _Coordinator:
@@ -303,6 +312,22 @@ async def test_no_due_provider_does_not_call_coordinator() -> None:
         ("federal_reserve", "market"),
         ("openfda", "market"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_open_provider_circuit_does_not_create_skipped_incremental_run() -> None:
+    successes = {provider: NOW for provider in PROVIDERS}
+    successes["gdelt"] = None
+    repository = _Repository(
+        successes,
+        circuits={"gdelt": NOW + timedelta(minutes=5)},
+    )
+    coordinator = _Coordinator()
+    scheduler = _scheduler(repository=repository, coordinator=coordinator)
+
+    await scheduler._poll_once()
+
+    assert coordinator.requests == []
 
 
 @pytest.mark.asyncio

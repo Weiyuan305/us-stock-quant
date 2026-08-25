@@ -65,67 +65,64 @@ class MassiveCorporateActionsProvider:
             with httpx.Client(
                 timeout=30, follow_redirects=False, transport=self._transport
             ) as client:
-                for ticker in request.symbols:
-                    for kind in ("splits", "dividends"):
-                        url = f"{_BASE}/{kind}"
-                        params: dict[str, str] | None = {
-                            "ticker": ticker,
-                            "execution_date.gte"
-                            if kind == "splits"
-                            else "ex_dividend_date.gte": start.isoformat(),
-                            "execution_date.lte"
-                            if kind == "splits"
-                            else "ex_dividend_date.lte": end.isoformat(),
-                            "limit": "1000",
-                            "sort": "execution_date.asc"
-                            if kind == "splits"
-                            else "ex_dividend_date.asc",
-                        }
-                        seen: set[str] = set()
-                        for _ in range(_MAX_PAGES):
-                            identity = str(httpx.URL(url, params=params))
-                            if identity in seen:
-                                raise ValueError("pagination cycle")
-                            seen.add(identity)
-                            response = client.get(url, params=params, headers=headers)
-                            params = None
-                            if 300 <= response.status_code < 400:
-                                raise ValueError("redirect is invalid")
-                            if response.status_code >= 400:
-                                self._raise_http(response.status_code)
-                            if len(response.content) > _MAX_BYTES:
-                                raise ValueError("response is too large")
-                            pages.append(CapturedPage.from_bytes(len(pages) + 1, response.content))
-                            payload = json.loads(response.content)
-                            if not isinstance(payload, dict):
-                                raise ValueError("response schema is invalid")
-                            keys = set(payload)
-                            if (
-                                not {"status", "results"}.issubset(keys)
-                                or not keys.issubset(
-                                    {"status", "request_id", "results", "next_url"}
-                                )
-                                or payload["status"] != "OK"
-                                or not isinstance(payload["results"], list)
-                            ):
-                                raise ValueError("response schema is invalid")
-                            request_id = payload.get("request_id")
-                            if request_id is not None and (
-                                type(request_id) is not str
-                                or not request_id
-                                or len(request_id) > 128
-                            ):
-                                raise ValueError("response schema is invalid")
-                            items.extend(
-                                self._item(request, ticker, kind, raw, received_at)
-                                for raw in payload["results"]
-                            )
-                            next_url = self._next(payload.get("next_url"))
-                            if next_url is None:
-                                break
-                            url = next_url
-                        else:
-                            raise ValueError("pagination exceeds limit")
+                for kind in ("splits", "dividends"):
+                    url = f"{_BASE}/{kind}"
+                    params: dict[str, str] | None = {
+                        "execution_date.gte"
+                        if kind == "splits"
+                        else "ex_dividend_date.gte": start.isoformat(),
+                        "execution_date.lte"
+                        if kind == "splits"
+                        else "ex_dividend_date.lte": end.isoformat(),
+                        "limit": "1000",
+                        "sort": "execution_date.asc"
+                        if kind == "splits"
+                        else "ex_dividend_date.asc",
+                    }
+                    seen: set[str] = set()
+                    for _ in range(_MAX_PAGES):
+                        identity = str(httpx.URL(url, params=params))
+                        if identity in seen:
+                            raise ValueError("pagination cycle")
+                        seen.add(identity)
+                        response = client.get(url, params=params, headers=headers)
+                        params = None
+                        if 300 <= response.status_code < 400:
+                            raise ValueError("redirect is invalid")
+                        if response.status_code >= 400:
+                            self._raise_http(response.status_code)
+                        if len(response.content) > _MAX_BYTES:
+                            raise ValueError("response is too large")
+                        pages.append(CapturedPage.from_bytes(len(pages) + 1, response.content))
+                        payload = json.loads(response.content)
+                        if not isinstance(payload, dict):
+                            raise ValueError("response schema is invalid")
+                        keys = set(payload)
+                        if (
+                            not {"status", "results"}.issubset(keys)
+                            or not keys.issubset({"status", "request_id", "results", "next_url"})
+                            or payload["status"] != "OK"
+                            or not isinstance(payload["results"], list)
+                        ):
+                            raise ValueError("response schema is invalid")
+                        request_id = payload.get("request_id")
+                        if request_id is not None and (
+                            type(request_id) is not str or not request_id or len(request_id) > 128
+                        ):
+                            raise ValueError("response schema is invalid")
+                        for raw in payload["results"]:
+                            if not isinstance(raw, dict) or type(raw.get("ticker")) is not str:
+                                raise ValueError("corporate action schema is invalid")
+                            if raw["ticker"] in request.symbols:
+                                item = self._item(request, kind, raw, received_at)
+                                if item is not None:
+                                    items.append(item)
+                        next_url = self._next(payload.get("next_url"))
+                        if next_url is None:
+                            break
+                        url = next_url
+                    else:
+                        raise ValueError("pagination exceeds limit")
             ordered = tuple(
                 sorted(
                     items,
@@ -185,11 +182,10 @@ class MassiveCorporateActionsProvider:
     @staticmethod
     def _item(
         request: EvidenceRequest,
-        ticker: str,
         kind: str,
         raw: object,
         received_at: datetime,
-    ) -> CorporateActionCandidate:
+    ) -> CorporateActionCandidate | None:
         if not isinstance(raw, dict):
             raise ValueError("corporate action schema is invalid")
         if kind == "splits":
@@ -211,10 +207,16 @@ class MassiveCorporateActionsProvider:
                 raise ValueError("corporate action schema is invalid")
             if "historical_adjustment_factor" in raw:
                 _decimal(raw["historical_adjustment_factor"])
+            effective = _date(raw["execution_date"])
+            if (
+                raw["ticker"] not in request.symbols
+                or not request.start <= effective <= request.end
+            ):
+                raise ValueError("corporate action scope is invalid")
             # Massive's current split contract has no declaration/record/payable dates.
             # The formal policy forbids inventing them, so a non-empty split page is
             # retained only as raw captured evidence and cannot become a candidate.
-            raise ValueError("corporate action lifecycle is incomplete")
+            return None
         else:
             required = {
                 "id",
@@ -252,11 +254,8 @@ class MassiveCorporateActionsProvider:
             cash = _decimal(raw["cash_amount"]).normalize()
             currency = raw["currency"]
             action_type = "dividend"
-        if (
-            raw["ticker"] != ticker
-            or ticker not in request.symbols
-            or not request.start <= effective <= request.end
-        ):
+        ticker = raw["ticker"]
+        if ticker not in request.symbols or not request.start <= effective <= request.end:
             raise ValueError("corporate action scope is invalid")
         return CorporateActionCandidate.create(
             provider="massive_corporate_actions",

@@ -59,6 +59,65 @@ def _sip_state(
         return "stale"
 
 
+def _corporate_state(
+    container: Container,
+    latest_receipts: tuple[MarketEvidenceReceiptORM, ...],
+    matches: tuple[CorporateActionMatchORM, ...],
+) -> str:
+    if not latest_receipts or container.market_evidence is None:
+        return "unavailable"
+    try:
+        snapshot = container.data.active_snapshot(DataMode.LIVE)
+        bars = container.data.read_frame("bars", DataMode.LIVE)
+        required = set(bars["ticker"].astype(str).str.upper())
+        portfolio = container.portfolios.default(DataMode.LIVE)
+        if portfolio is not None:
+            required.update(str(item["ticker"]).upper() for item in portfolio.get("positions", ()))
+        required.update({"SPY", "QQQ"})
+        valid_providers: set[str] = set()
+        expected = {"alpaca_corporate_actions", "massive_corporate_actions"}
+        for receipt in latest_receipts:
+            if receipt.provider not in expected:
+                continue
+            request = container.market_evidence.request(str(receipt.id))
+            if (
+                request.kind == "corporate_actions"
+                and request.start <= snapshot.latest_session <= request.end
+                and required.issubset(request.symbols)
+            ):
+                valid_providers.add(str(receipt.provider))
+        if not valid_providers:
+            return "unavailable"
+        if valid_providers != expected:
+            return "partial"
+        current_matches = tuple(
+            item for item in matches if item.effective_date == snapshot.latest_session
+        )
+        latest_matches: dict[tuple[str, str, object], CorporateActionMatchORM] = {}
+        for index, item in enumerate(current_matches):
+            key = (
+                str(getattr(item, "ticker", "")),
+                str(getattr(item, "action_type", "")),
+                item.effective_date,
+            )
+            current = latest_matches.get(key)
+            order = (
+                getattr(item, "created_at", datetime.min),
+                str(getattr(item, "checksum", index)),
+            )
+            current_order = (
+                datetime.min if current is None else getattr(current, "created_at", datetime.min),
+                "" if current is None else str(getattr(current, "checksum", "")),
+            )
+            if current is None or order > current_order:
+                latest_matches[key] = item
+        if any(item.status != "confirmed" for item in latest_matches.values()):
+            return "partial"
+        return "healthy"
+    except (FileNotFoundError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError):
+        return "stale"
+
+
 @router.get("/status", response_model=OperationsStatusRead)
 def status(container: Container = Depends(get_container)) -> dict[str, object]:
     now = datetime.now(UTC)
@@ -72,6 +131,22 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
             )
             .order_by(MarketEvidenceReceiptORM.received_at.desc())
             .limit(1)
+        )
+        corporate_receipts = tuple(
+            item
+            for provider in ("alpaca_corporate_actions", "massive_corporate_actions")
+            if (
+                item := session.scalar(
+                    select(MarketEvidenceReceiptORM)
+                    .where(
+                        MarketEvidenceReceiptORM.provider == provider,
+                        MarketEvidenceReceiptORM.kind == "corporate_actions",
+                    )
+                    .order_by(MarketEvidenceReceiptORM.received_at.desc())
+                    .limit(1)
+                )
+            )
+            is not None
         )
         matches = tuple(
             session.scalars(
@@ -111,12 +186,7 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
                 current = calendar.next_session(current)
                 shadow_sessions += 1
     sip = _sip_state(container, latest_receipt)
-    if any(item.status == "confirmed" for item in matches):
-        corporate = "healthy"
-    elif matches:
-        corporate = "partial"
-    else:
-        corporate = "unavailable"
+    corporate = _corporate_state(container, corporate_receipts, matches)
     sec = "unavailable"
     try:
         frame = container.data.read_frame("sec_facts", DataMode.LIVE)

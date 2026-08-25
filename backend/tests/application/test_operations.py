@@ -157,6 +157,48 @@ def test_corporate_action_provider_failure_preserves_sip_receipt_as_safe_partial
     assert result.output_checksum is not None
 
 
+def test_sip_entitlement_failure_does_not_skip_corporate_action_collection() -> None:
+    calls: list[str] = []
+
+    class MarketEvidence:
+        def capture(self, _request):  # type: ignore[no-untyped-def]
+            raise EvidenceProviderError("evidence_entitlement_unavailable", False)
+
+    class CorporateActions:
+        def refresh(self, **_scope):  # type: ignore[no-untyped-def]
+            calls.append("corporate_actions")
+            return SimpleNamespace(
+                receipt_ids=("b" * 64,),
+                matches=(),
+                formal_available=False,
+                provider_failures=(),
+            )
+
+    handlers = LocalResearchOperationHandlers(
+        database=None,
+        live_publication=None,
+        portfolios=None,
+        holding_sync=None,
+        news=None,
+        data=None,
+        market_evidence=MarketEvidence(),
+        corporate_actions=CorporateActions(),
+        capital_reference=None,
+        health=lambda: True,
+    )
+
+    result = handlers.refresh_evidence(
+        ("AAPL", "SPY"),
+        date(2026, 8, 17),
+        date(2026, 8, 21),
+    )
+
+    assert calls == ["corporate_actions"]
+    assert result.status == "partial"
+    assert result.failure == OperationFailure("evidence_entitlement_unavailable", False)
+    assert result.output_checksum is not None
+
+
 def test_retryable_fatal_step_resumes_same_run_without_repeating_successes(tmp_path: Path) -> None:
     database, calls, orchestrator = _orchestrator(tmp_path / "retry.sqlite3")
     orchestrator.handlers["live_publication"] = lambda _target, _input: (_ for _ in ()).throw(

@@ -14,7 +14,7 @@ from us_stock_quant.application.corporate_action_evidence import (
 )
 from us_stock_quant.domain.market_evidence import CorporateActionCandidate, EvidenceRequest
 from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import CorporateActionCapture
-from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedPage
+from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedPage, EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
@@ -203,6 +203,38 @@ def test_exact_retry_is_idempotent_and_returns_same_match(tmp_path: Path) -> Non
         assert session.scalar(select(func.count()).select_from(CorporateActionMatchORM)) == 1
 
 
+def test_later_two_source_confirmation_supersedes_prior_single_source_state(
+    tmp_path: Path,
+) -> None:
+    evidence = service(tmp_path)
+    partial = evidence.persist(
+        alpaca=(),
+        massive=(split("massive_corporate_actions", received_at=NOW - timedelta(minutes=2)),),
+        receipt_ids={"massive_corporate_actions": "b" * 64},
+        as_of=NOW - timedelta(minutes=1),
+    )
+    confirmed = evidence.persist(
+        alpaca=(split("alpaca_corporate_actions"),),
+        massive=(split("massive_corporate_actions"),),
+        receipt_ids={
+            "alpaca_corporate_actions": "a" * 64,
+            "massive_corporate_actions": "b" * 64,
+        },
+        as_of=NOW,
+    )
+
+    assert partial.matches[0].status == "single_source"
+    assert confirmed.matches[0].status == "confirmed"
+    restored = evidence.confirmed_coverage(
+        symbols=("NVDA",),
+        start=date(2024, 6, 10),
+        end=date(2024, 6, 10),
+        as_of=NOW,
+    )
+    assert restored.formal_available is True
+    assert [item.status for item in restored.matches] == ["confirmed"]
+
+
 def test_only_public_ticker_and_date_scope_is_exposed_to_providers(tmp_path: Path) -> None:
     calls: list[tuple[tuple[str, ...], date, date]] = []
 
@@ -262,3 +294,49 @@ def test_refresh_persists_two_raw_receipts_before_confirmed_match(tmp_path: Path
         receipt_ids = tuple(session.scalars(select(MarketEvidenceReceiptORM.id)))
     assert len(receipt_ids) == 2
     assert all(repository.receipt_path(receipt_id).is_file() for receipt_id in receipt_ids)
+
+
+def test_refresh_persists_massive_when_alpaca_entitlement_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = MarketEvidenceRepository(database, MarketEvidenceStore(tmp_path / "runtime"))
+    evidence = CorporateActionEvidenceService(database, receipt_repository=repository)
+
+    class UnavailableAlpaca:
+        def fetch(self, **_scope: object) -> CorporateActionCapture:
+            raise EvidenceProviderError("evidence_entitlement_unavailable", False)
+
+    class AvailableMassive:
+        def fetch(self, **_scope: object) -> CorporateActionCapture:
+            request = EvidenceRequest.corporate_actions(
+                "massive_corporate_actions", ("NVDA",), date(2024, 5, 1), date(2024, 6, 30)
+            )
+            raw = b'{"provider":"massive_corporate_actions"}'
+            return CorporateActionCapture(
+                request=request,
+                pages=(CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+                items=(split("massive_corporate_actions"),),
+                received_at=NOW,
+                parser_version="massive-corporate-actions-v2",
+            )
+
+    result = evidence.refresh(
+        symbols=("NVDA",),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        alpaca=UnavailableAlpaca(),
+        massive=AvailableMassive(),
+    )
+
+    assert result.formal_available is False
+    assert [item.status for item in result.matches] == ["single_source"]
+    assert [(item.provider, item.code) for item in result.provider_failures] == [
+        ("alpaca_corporate_actions", "evidence_entitlement_unavailable")
+    ]
+    with database.session_factory() as session:
+        receipts = session.scalars(select(MarketEvidenceReceiptORM)).all()
+        events = session.scalars(select(CorporateActionEventORM)).all()
+    assert [item.provider for item in receipts] == ["massive_corporate_actions"]
+    assert [item.provider for item in events] == ["massive_corporate_actions"]

@@ -7,6 +7,7 @@ import pandas as pd
 from fastapi.testclient import TestClient
 
 from us_stock_quant.api.app import create_app
+from us_stock_quant.api.routes import operations as operations_routes
 from us_stock_quant.api.routes.operations import _sip_state
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -145,3 +146,83 @@ def test_sip_status_requires_current_complete_live_universe_evidence() -> None:
 
     container.market_evidence = CompleteEvidence()
     assert _sip_state(container, SimpleNamespace(id="receipt")) == "healthy"
+
+
+def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_healthy() -> None:
+    assert hasattr(operations_routes, "_corporate_state")
+    corporate_state = operations_routes._corporate_state
+    latest_session = date(2026, 8, 21)
+
+    class Data:
+        def active_snapshot(self, mode):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            return SnapshotRef("live-snapshot", mode, latest_session, DataState.FRESH)
+
+        def read_frame(self, name, mode):  # type: ignore[no-untyped-def]
+            assert name == "bars"
+            assert mode is DataMode.LIVE
+            return pd.DataFrame({"ticker": ["AAPL", "MSFT"]})
+
+    class Portfolios:
+        def default(self, mode):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            return {"positions": [{"ticker": "INTC"}]}
+
+    class Evidence:
+        def request(self, receipt_id):  # type: ignore[no-untyped-def]
+            assert receipt_id in {"alpaca", "massive"}
+            return SimpleNamespace(
+                kind="corporate_actions",
+                symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
+                start=latest_session,
+                end=latest_session,
+            )
+
+    container = SimpleNamespace(
+        data=Data(),
+        portfolios=Portfolios(),
+        market_evidence=Evidence(),
+    )
+    massive = SimpleNamespace(id="massive", provider="massive_corporate_actions")
+    alpaca = SimpleNamespace(id="alpaca", provider="alpaca_corporate_actions")
+
+    assert corporate_state(container, (massive,), ()) == "partial"
+    assert corporate_state(container, (alpaca, massive), ()) == "healthy"
+    assert (
+        corporate_state(
+            container,
+            (alpaca, massive),
+            (
+                SimpleNamespace(
+                    effective_date=latest_session,
+                    status="conflict",
+                ),
+            ),
+        )
+        == "partial"
+    )
+    assert (
+        corporate_state(
+            container,
+            (alpaca, massive),
+            (
+                SimpleNamespace(
+                    ticker="AAPL",
+                    action_type="dividend",
+                    effective_date=latest_session,
+                    status="single_source",
+                    created_at=datetime(2026, 8, 21, 20, 0),
+                    checksum="a",
+                ),
+                SimpleNamespace(
+                    ticker="AAPL",
+                    action_type="dividend",
+                    effective_date=latest_session,
+                    status="confirmed",
+                    created_at=datetime(2026, 8, 21, 20, 1),
+                    checksum="b",
+                ),
+            ),
+        )
+        == "healthy"
+    )

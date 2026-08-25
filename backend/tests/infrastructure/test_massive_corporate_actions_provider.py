@@ -22,8 +22,7 @@ def test_massive_current_endpoints_normalize_complete_dividend_economics() -> No
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append(request)
-        ticker = request.url.params["ticker"]
-        if request.url.path.endswith("/dividends") and ticker == "AAPL":
+        if request.url.path.endswith("/dividends"):
             return httpx.Response(200, content=(FIXTURES / "massive_dividends.json").read_bytes())
         return httpx.Response(
             200,
@@ -34,9 +33,10 @@ def test_massive_current_endpoints_normalize_complete_dividend_economics() -> No
         SecretStr("test-massive-key"), transport=httpx.MockTransport(handler), clock=lambda: NOW
     ).fetch(symbols=("NVDA", "AAPL"), start=date(2024, 5, 1), end=date(2024, 6, 30))
 
-    assert len(requests) == 4
+    assert len(requests) == 2
     assert all(request.url.host == "api.massive.com" for request in requests)
     assert all(request.url.path.startswith("/stocks/v1/") for request in requests)
+    assert all("ticker" not in request.url.params for request in requests)
     assert all(
         request.headers["Authorization"] == "Bearer test-massive-key" for request in requests
     )
@@ -44,7 +44,7 @@ def test_massive_current_endpoints_normalize_complete_dividend_economics() -> No
     assert [(item.ticker, item.action_type) for item in captured.items] == [("AAPL", "dividend")]
 
 
-def test_massive_split_without_lifecycle_dates_fails_closed() -> None:
+def test_massive_split_without_lifecycle_dates_is_retained_raw_but_not_promoted() -> None:
     provider = MassiveCorporateActionsProvider(
         SecretStr("test-key"),
         transport=httpx.MockTransport(
@@ -60,10 +60,10 @@ def test_massive_split_without_lifecycle_dates_fails_closed() -> None:
         clock=lambda: NOW,
     )
 
-    with pytest.raises(EvidenceProviderError) as captured:
-        provider.fetch(symbols=("NVDA",), start=date(2024, 5, 1), end=date(2024, 6, 30))
+    captured = provider.fetch(symbols=("NVDA",), start=date(2024, 5, 1), end=date(2024, 6, 30))
 
-    assert captured.value.code == "evidence_invalid_response"
+    assert captured.pages
+    assert captured.items == ()
 
 
 def test_massive_rejects_cross_origin_or_credential_pagination() -> None:
@@ -84,7 +84,7 @@ def test_massive_rejects_cross_origin_or_credential_pagination() -> None:
             provider.fetch(symbols=("NVDA",), start=date(2024, 5, 1), end=date(2024, 6, 30))
 
 
-def test_massive_rejects_partial_symbol_coverage() -> None:
+def test_massive_global_query_ignores_events_outside_requested_universe() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         payload = {"status": "OK", "results": [], "next_url": None}
         if request.url.path.endswith("/splits"):
@@ -94,7 +94,9 @@ def test_massive_rejects_partial_symbol_coverage() -> None:
     provider = MassiveCorporateActionsProvider(
         SecretStr("test-key"), transport=httpx.MockTransport(handler), clock=lambda: NOW
     )
-    with pytest.raises(EvidenceProviderError, match="could not be completed"):
-        provider.fetch(
-            symbols=("NVDA", "AAPL", "MSFT"), start=date(2024, 5, 1), end=date(2024, 6, 30)
-        )
+    captured = provider.fetch(
+        symbols=("AAPL", "MSFT"), start=date(2024, 5, 1), end=date(2024, 6, 30)
+    )
+
+    assert captured.pages
+    assert captured.items == ()

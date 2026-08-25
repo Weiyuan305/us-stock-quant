@@ -303,31 +303,52 @@ class LocalResearchOperationHandlers:
         start: date,
         end: date,
     ) -> OperationPhaseOutcome:
-        if self.market_evidence is None or self.corporate_actions is None:
+        if self.market_evidence is None and self.corporate_actions is None:
             return OperationPhaseOutcome.partial(
                 OperationFailure("evidence_entitlement_unavailable", False)
             )
-        try:
-            receipt = self.market_evidence.capture(
-                EvidenceRequest.sip_daily_bars(symbols, start, end)
-            )
-        except EvidenceProviderError as error:
-            return OperationPhaseOutcome.partial(self._evidence_failure(error))
-        try:
-            coverage = self.corporate_actions.refresh(symbols=symbols, start=start, end=end)
-        except EvidenceProviderError as error:
-            failure = self._evidence_failure(error)
-            return OperationPhaseOutcome.partial(
-                failure,
-                canonical_checksum({"sip_receipt": receipt.id, "corporate_error": failure.code}),
-            )
+        receipt = None
+        sip_failure = None
+        if self.market_evidence is not None:
+            try:
+                receipt = self.market_evidence.capture(
+                    EvidenceRequest.sip_daily_bars(symbols, start, end)
+                )
+            except EvidenceProviderError as error:
+                sip_failure = self._evidence_failure(error)
+        coverage = None
+        corporate_failure = None
+        if self.corporate_actions is not None:
+            try:
+                coverage = self.corporate_actions.refresh(symbols=symbols, start=start, end=end)
+            except EvidenceProviderError as error:
+                corporate_failure = self._evidence_failure(error)
+        provider_failures = () if coverage is None else coverage.provider_failures
         checksum = canonical_checksum(
             {
-                "sip_receipt": receipt.id,
-                "corporate_receipts": list(coverage.receipt_ids),
-                "matches": [item.checksum for item in coverage.matches],
+                "sip_receipt": None if receipt is None else receipt.id,
+                "sip_failure": None if sip_failure is None else sip_failure.code,
+                "corporate_receipts": [] if coverage is None else list(coverage.receipt_ids),
+                "matches": [] if coverage is None else [item.checksum for item in coverage.matches],
+                "corporate_failures": [
+                    {"provider": item.provider, "code": item.code} for item in provider_failures
+                ],
             }
         )
+        if sip_failure is not None:
+            return OperationPhaseOutcome.partial(sip_failure, checksum)
+        if corporate_failure is not None:
+            return OperationPhaseOutcome.partial(corporate_failure, checksum)
+        if provider_failures:
+            failure = OperationFailure(
+                provider_failures[0].code,
+                any(item.retryable for item in provider_failures),
+            )
+            return OperationPhaseOutcome.partial(failure, checksum)
+        if receipt is None or coverage is None:
+            return OperationPhaseOutcome.partial(
+                OperationFailure("evidence_entitlement_unavailable", False), checksum
+            )
         if not coverage.formal_available:
             return OperationPhaseOutcome.partial(
                 OperationFailure("evidence_conflict", False), checksum
