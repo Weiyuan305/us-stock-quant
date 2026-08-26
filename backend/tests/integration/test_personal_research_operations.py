@@ -17,6 +17,7 @@ from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.operations_repository import OperationsRepository
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
 NOW = datetime(2026, 8, 24, 22, tzinfo=UTC)
@@ -96,7 +97,7 @@ def test_due_operation_receipt_and_backup_restore_one_exact_runtime(tmp_path) ->
         restored = container.backups.restore(backup.backup_id, tmp_path / "restored")
         assert restored.database_integrity == "ok"
         assert restored.foreign_keys == "ok"
-        assert restored.schema_revision == "20260824_0017"
+        assert restored.schema_revision == CURRENT_SCHEMA_REVISION
         with sqlite3.connect(restored.path / "quant.sqlite3") as database:
             assert database.execute("SELECT count(*) FROM market_evidence_receipts").fetchone() == (
                 1,

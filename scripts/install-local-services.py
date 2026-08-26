@@ -67,7 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         python = _safe_existing(args.python, directory=False)
         target = _safe_existing(args.target, directory=True)
         templates = project / "ops" / "launchd"
-        # Packaged tests may use a minimal project directory; templates always come from this script.
+        # Packaged tests may use a minimal project directory; templates always
+        # come from this script.
         if not templates.is_dir():
             templates = Path(__file__).resolve().parents[1] / "ops" / "launchd"
         log_root = runtime / "logs"

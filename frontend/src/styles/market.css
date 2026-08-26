@@ -421,3 +421,51 @@
 @media (prefers-reduced-transparency: reduce) {
   .filter-bar { background: var(--color-page); backdrop-filter: none; }
 }
+
+.account-ledger-panel { display: grid; gap: 22px; }
+.account-ledger-panel .primary-button { justify-self: start; }
+.account-activation > label { display: flex; align-items: flex-start; gap: 10px; color: var(--color-secondary); }
+.account-ledger-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; overflow: hidden; border: 1px solid var(--color-line); border-radius: var(--radius-medium); background: var(--color-line); }
+.account-ledger-metrics > div { display: grid; gap: 8px; padding: 20px; background: var(--color-surface); }
+.account-ledger-metrics span, .account-performance span { color: var(--color-secondary); font-size: .78rem; }
+.account-ledger-metrics strong { font-size: 1.25rem; }
+.account-position-truth { display: grid; gap: 1px; border-block: 1px solid var(--color-line); }
+.account-position-truth article { display: flex; justify-content: space-between; gap: 16px; padding: 14px 0; }
+.account-position-truth span { color: var(--color-secondary); }
+.account-performance { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding: 18px; border-radius: var(--radius-medium); background: var(--color-page); }
+.account-performance > div { display: grid; gap: 5px; }
+.account-performance > small { align-self: end; color: var(--color-secondary); }
+.account-performance.is-insufficient { grid-template-columns: 1fr; }
+.account-performance.is-insufficient p { margin: 0; color: var(--color-secondary); }
+.account-workspace-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.account-workspace-grid > section { display: grid; align-content: start; gap: 12px; padding: 20px; border: 1px solid var(--color-line); border-radius: var(--radius-medium); }
+.account-workspace-grid h3, .account-transaction-history h3, .account-reconciliation h3 { margin: 0; }
+.account-workspace-grid p { margin: 0; color: var(--color-secondary); }
+.account-workspace-grid label { display: grid; gap: 6px; color: var(--color-secondary); font-size: .82rem; }
+.account-workspace-grid input, .account-workspace-grid select, .account-workspace-grid textarea { width: 100%; border: 1px solid var(--color-line); border-radius: 10px; padding: 10px 12px; background: var(--color-surface); color: var(--color-ink); }
+.account-workspace-grid textarea { min-height: 126px; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .75rem; }
+.account-workspace-grid button, .account-transaction-history button { border: 1px solid var(--color-line); border-radius: 999px; padding: 9px 14px; background: transparent; color: var(--color-ink); cursor: pointer; }
+.import-preview-valid { color: var(--color-positive); }
+.import-preview-errors { color: var(--color-negative); }
+.account-transaction-history { display: grid; gap: 1px; border-top: 1px solid var(--color-line); padding-top: 18px; }
+.account-transaction-history article { display: grid; grid-template-columns: 1fr 1fr auto auto; align-items: center; gap: 16px; padding: 12px 0; border-bottom: 1px solid var(--color-line); }
+.account-transaction-history time, .account-transaction-history span { color: var(--color-secondary); }
+.account-reconciliation { display: grid; gap: 10px; padding-top: 18px; border-top: 1px solid var(--color-line); }
+.account-reconciliation > p { margin: 0; color: var(--color-secondary); }
+.account-reconciliation article { display: grid; grid-template-columns: 140px 1fr 1fr; gap: 12px; padding: 14px; border: 1px solid var(--color-line); border-radius: var(--radius-medium); }
+.account-reconciliation article small { grid-column: 2 / -1; color: var(--color-secondary); }
+.today-readiness { display: flex; align-items: center; justify-content: space-between; gap: 24px; margin-bottom: 20px; padding: 18px 22px; border: 1px solid var(--color-line); border-radius: var(--radius-medium); }
+.today-readiness > div { display: grid; gap: 6px; }
+.today-readiness span { font-size: .72rem; letter-spacing: .14em; color: var(--color-secondary); }
+.today-readiness p { margin: 0; color: var(--color-secondary); }
+.today-readiness code { color: var(--color-secondary); }
+.today-readiness.is-ready { border-color: color-mix(in srgb, var(--color-positive) 35%, var(--color-line)); background: color-mix(in srgb, var(--color-positive) 5%, var(--color-surface)); }
+.today-readiness.is-research { border-color: color-mix(in srgb, var(--color-warning) 30%, var(--color-line)); }
+
+@media (max-width: 900px) {
+  .account-ledger-metrics, .account-workspace-grid, .account-performance { grid-template-columns: 1fr; }
+  .account-transaction-history article { grid-template-columns: 1fr auto; }
+  .account-reconciliation article { grid-template-columns: 1fr; }
+  .account-reconciliation article small { grid-column: 1; }
+  .today-readiness { align-items: flex-start; flex-direction: column; }
+}

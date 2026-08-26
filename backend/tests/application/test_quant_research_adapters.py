@@ -380,6 +380,15 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "row_count",
         "report_excerpt",
         "result_id",
+        "portfolio",
+        "cash_balance",
+        "shares",
+        "cost_basis",
+        "transaction",
+        "realized_profit",
+        "unrealized_profit",
+        "fees",
+        "taxes",
     ):
         assert forbidden not in agent_text
     all_sessions = xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")

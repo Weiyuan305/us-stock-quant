@@ -30,10 +30,13 @@ function percent(value: number | null): string {
 }
 
 function officialCommand(action: TodayAction): string {
-  if (action.side === "hold" || action.share_delta === null || action.dollar_delta === null) {
-    return action.action === "review" ? "保持现有仓位 · 等待复核" : "维持当前仓位";
+  if (action.executable_shares !== null && action.executable_notional !== null) {
+    if (action.executable_side === "hold" || action.executable_shares === 0) return "维持当前仓位";
+    return `${action.executable_side === "buy" ? "买入" : "卖出"} ${shares.format(Math.abs(action.executable_shares))} 股 · 约 ${currency.format(Math.abs(action.executable_notional))}`;
   }
-  return `${action.side === "buy" ? "买入" : "卖出"} ${shares.format(Math.abs(action.share_delta))} 股 · 约 ${currency.format(Math.abs(action.dollar_delta))}`;
+  return action.research_target_shares === null
+    ? "研究目标待定 · 不生成执行金额"
+    : `研究目标持仓 ${shares.format(action.research_target_shares)} 股 · 当前不可执行`;
 }
 
 function evidenceLabel(state: string): string {
@@ -72,6 +75,12 @@ function OfficialDecision({ decision }: { decision: CompanyDecision }) {
   const rankLabel = action.overlay_state === "holding_overlay" ? "持仓扩展相对排名" : "正式排名";
   const factorReasons = action.factor_details?.reason_codes.map((code) => factorReasonLabels[code]) ?? [];
   const missingHistoricalFactors = action.factor_details == null && action.positive_drivers.length === 0 && action.risk_driver === null;
+  const actionable = decision.decision_readiness?.state === "manual_actionable"
+    && decision.execution_plan !== null
+    && decision.execution_plan.account_snapshot_id !== null
+    && decision.execution_plan.execution_profile_id !== null
+    && action.executable_shares !== null
+    && action.executable_notional !== null;
   return (
     <>
       <section className="company-authority-strip" aria-label="决策权威">
@@ -79,24 +88,25 @@ function OfficialDecision({ decision }: { decision: CompanyDecision }) {
         <div><span>正式策略</span><strong>{decision.authority.strategy_version_id}</strong></div>
         <div><span>LIVE 快照</span><strong>{decision.authority.snapshot_id}</strong></div>
         <div><span>生成时间</span><time dateTime={decision.authority.generated_at}>{decision.authority.session}</time></div>
+        <div><span>可执行性</span><strong>{actionable ? "手动可执行" : "仅研究"}</strong></div>
       </section>
 
       <section className={`company-official-decision action-${action.action}`} aria-labelledby="official-decision-heading">
         <div className="company-decision-main">
-          <div className="company-decision-kicker"><span>唯一正式动作 · {actionLabels[action.action]}</span><small>正式策略 + 真实持仓 + 现金 + 硬风控</small></div>
+          <div className="company-decision-kicker"><span>{actionable ? "唯一手动执行建议" : "唯一研究结论"} · {actionLabels[action.action]}</span><small>{actionable ? "账户快照 + 执行配置 + 正式策略 + 硬风控" : "未满足执行门槛，不生成订单"}</small></div>
           <h2 id="official-decision-heading">{officialCommand(action)}</h2>
-          <strong className="company-share-transition">现有 {shares.format(action.current_shares ?? 0)} 股 → 目标 {action.target_shares === null ? "待定" : `${shares.format(action.target_shares)} 股`}</strong>
+          <strong className="company-share-transition">现有 {shares.format(action.current_shares ?? 0)} 股 → 研究目标 {action.research_target_shares === null ? "待定" : `${shares.format(action.research_target_shares)} 股`}</strong>
           <p>{action.reason}</p>
           <div className="company-position-transition">
             <div><span>当前市值</span><strong>{action.current_value === null ? "待定" : currency.format(action.current_value)}</strong><small>权重 {percent(action.current_weight)}</small></div>
-            <div><span>建议调整</span><strong>{action.share_delta === null ? "复核" : `${shares.format(Math.abs(action.share_delta))} 股`}</strong><small>{action.dollar_delta === null ? "不生成金额" : currency.format(Math.abs(action.dollar_delta))}</small></div>
-            <div><span>目标持仓</span><strong>{action.target_value === null ? "待定" : currency.format(action.target_value)}</strong><small>权重 {percent(action.target_weight)}</small></div>
+            <div><span>{actionable ? "可执行调整" : "执行状态"}</span><strong>{actionable ? `${shares.format(Math.abs(action.executable_shares ?? 0))} 股` : "当前不可执行"}</strong><small>{actionable ? currency.format(Math.abs(action.executable_notional ?? 0)) : decision.decision_readiness?.reason_codes.join(" · ") || "缺少执行权威"}</small></div>
+            <div><span>研究目标持仓</span><strong>{action.research_target_notional === null ? "待定" : currency.format(action.research_target_notional)}</strong><small>权重 {percent(action.target_weight)}</small></div>
           </div>
         </div>
         <aside className="company-decision-side">
           <div><span>组合约束</span><strong>{impact.rebalance.target_position_count} 只目标组合 · 单行业最多 {impact.rebalance.sector_position_limit} 只</strong><p>目标权重和金额只由正式模型及组合边界生成。</p></div>
           <div><span>失效条件</span><strong>快照、策略、持仓或资本证据变化</strong><p>任一权威输入改变后必须重新计算，不能沿用旧股数。</p></div>
-          <div><span>执行边界</span><strong>仅供手动确认</strong><p>无券商连接、无自动订单、未计实时滑点和佣金。</p></div>
+          <div><span>执行边界</span><strong>{actionable ? "仅供手动确认" : "研究目标，不可作为订单"}</strong><p>{actionable ? "无券商连接、无自动订单；金额已按配置计入费用和现金缓冲。" : "先补齐页面列出的账户、回测、因子或执行配置，再生成精确数量。"}</p></div>
         </aside>
       </section>
 
@@ -130,12 +140,12 @@ function OfficialDecision({ decision }: { decision: CompanyDecision }) {
   );
 }
 
-export function StockDetailPage({ ticker, decisionId = null }: { ticker: string; decisionId?: string | null }) {
+export function StockDetailPage({ ticker, decisionId = null, executionPlanId = null }: { ticker: string; decisionId?: string | null; executionPlanId?: string | null }) {
   const api = useApi();
   const [range, setRange] = useState("1y");
   const load = useCallback(async (signal: AbortSignal) => {
     const companyDecision = decisionId
-      ? await api.companyDecision(decisionId, ticker, signal)
+      ? await api.companyDecision(decisionId, ticker, signal, executionPlanId)
       : await api.currentCompanyDecision(ticker, signal);
     if (!decisionId) {
       const [detail, barsResult, factors] = await Promise.all([
@@ -151,7 +161,7 @@ export function StockDetailPage({ ticker, decisionId = null }: { ticker: string;
       optionalOutsideUniverse(api.stockFactors(ticker, signal)),
     ]);
     return { detail, bars: barsResult?.bars ?? [], factors, companyDecision };
-  }, [api, decisionId, range, ticker]);
+  }, [api, decisionId, executionPlanId, range, ticker]);
   const remote = useRemote(load, [load]);
   const realtime = useQuotes([ticker]);
 

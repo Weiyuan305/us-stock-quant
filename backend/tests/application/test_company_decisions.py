@@ -212,7 +212,25 @@ def test_company_detail_uses_the_exact_persisted_official_action(company) -> Non
         "group_scores": dict(expected_details["group_scores"]),
         "reason_codes": list(expected_details["reason_codes"]),
     }
+    expected.update(
+        {
+            "research_target_shares": 12.0,
+            "research_target_notional": 2_280.0,
+            "factor_availability": {
+                "momentum": True,
+                "quality": True,
+                "value": True,
+                "risk": True,
+            },
+            "executable_shares": None,
+            "executable_notional": None,
+            "executable_side": None,
+            "execution_reason_codes": [],
+        }
+    )
     assert result["official_decision"] == expected
+    assert result["decision_readiness"] is None
+    assert result["execution_plan"] is None
     assert result["portfolio_impact"]["portfolio_summary"]["portfolio_id"] == ("portfolio-company")
     assert result["strategy_evidence"]["capital_evidence_checksum"] == CAPITAL
     assert result["strategy_evidence"]["capital_evidence_state"] == "unavailable"

@@ -15,6 +15,7 @@ import { useHoldingSync } from "../../api/useHoldingSync";
 import { ApiError } from "../../api/client";
 import { PortfolioImportPanel } from "./PortfolioImportPanel";
 import { HoldingSyncPanel } from "./HoldingSyncPanel";
+import { AccountLedgerPanel } from "./AccountLedgerPanel";
 
 function percentage(value: number) { return `${(value * 100).toFixed(1)}%`; }
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -188,6 +189,11 @@ export function PortfolioPage() {
         submitting={submitting}
         messages={messages}
         onSubmit={submit}
+      />
+
+      <AccountLedgerPanel
+        portfolioId={portfolioId ?? remote.data.portfolio?.id ?? null}
+        portfolioName={remote.data.portfolio?.name ?? "我的组合"}
       />
 
       {showSync || sync.status ? (

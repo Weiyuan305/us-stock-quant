@@ -31,6 +31,7 @@ from us_stock_quant.application.operations import (
     OperationsOrchestrator,
     OperationsSchedule,
 )
+from us_stock_quant.application.personal_accounts import PersonalAccountService
 from us_stock_quant.application.point_in_time import PointInTimePanelBuilder
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.provider_health import ProviderHealthService
@@ -40,6 +41,7 @@ from us_stock_quant.application.quant_research_adapters import (
     NorthstarResearchContextExporter,
 )
 from us_stock_quant.application.quote_hub import QuoteHub
+from us_stock_quant.application.risk_budget_research import RiskBudgetResearchService
 from us_stock_quant.application.run_manager import RunManager
 from us_stock_quant.application.sec_factor_research import SecFourFactorCandidateService
 from us_stock_quant.application.services import (
@@ -130,6 +132,7 @@ class Container:
         self,
         *,
         database: Database,
+        personal_accounts: PersonalAccountService,
         data: DataService,
         market: MarketService,
         today: TodayDecisionService,
@@ -164,10 +167,12 @@ class Container:
         market_evidence: MarketEvidenceRepository | None,
         corporate_actions: CorporateActionEvidenceService | None,
         sec_factor_candidates: SecFourFactorCandidateService | None = None,
+        risk_budget_research: RiskBudgetResearchService | None = None,
         operations: OperationsOrchestrator | None = None,
         backups: RuntimeBackupService | None = None,
     ) -> None:
         self.database = database
+        self.personal_accounts = personal_accounts
         self.data = data
         self.market = market
         self.today = today
@@ -183,6 +188,7 @@ class Container:
         self.quant_research = quant_research
         self.factor_research = factor_research
         self.sec_factor_candidates = sec_factor_candidates
+        self.risk_budget_research = risk_budget_research
         self.operations = operations
         self.backups = backups
         self.capital_reference = capital_reference
@@ -513,6 +519,11 @@ class Container:
             trial_ledger=trial_ledger,
             inline=inline_runs,
         )
+        risk_budget_research = RiskBudgetResearchService(
+            runtime_path / "research-artifacts",
+            data=data,
+            screenings=screenings,
+        )
         backtest_evidence = ResearchContextBacktestEvidenceRepository(
             database,
             store,
@@ -540,6 +551,7 @@ class Container:
         promotion = PromotionService(database)
         container = cls(
             database=database,
+            personal_accounts=PersonalAccountService(database),
             data=data,
             market=market,
             today=today,
@@ -574,6 +586,7 @@ class Container:
             market_evidence=market_evidence,
             corporate_actions=corporate_actions,
             sec_factor_candidates=sec_factor_candidates,
+            risk_budget_research=risk_budget_research,
             backups=backups,
         )
         operation_handlers = LocalResearchOperationHandlers(

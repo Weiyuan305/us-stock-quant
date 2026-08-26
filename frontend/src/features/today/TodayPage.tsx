@@ -32,14 +32,19 @@ function precisePercentage(value: number): string {
 }
 
 function tradeCommand(action: TodayAction): string {
-  if (action.side === "hold" || action.share_delta === null || action.dollar_delta === null) {
-    return action.action === "review" ? "保持当前仓位 · 不生成金额" : "无需调整";
+  if (action.executable_shares !== null && action.executable_notional !== null) {
+    if (action.executable_side === "hold" || action.executable_shares === 0) return "无需调整";
+    return `${action.executable_side === "buy" ? "买入" : "卖出"} ${shares.format(Math.abs(action.executable_shares))} 股 · 约 ${currency.format(Math.abs(action.executable_notional))}`;
   }
-  return `${action.side === "buy" ? "买入" : "卖出"} ${shares.format(Math.abs(action.share_delta))} 股 · 约 ${currency.format(Math.abs(action.dollar_delta))}`;
+  if (action.research_target_shares !== null) {
+    return `研究目标持仓 ${shares.format(action.research_target_shares)} 股 · 暂不可执行`;
+  }
+  return action.action === "review" ? "保持当前仓位 · 等待证据复核" : "研究目标待定";
 }
 
-function decisionHref(decisionId: string, ticker: string): string {
-  return `/stocks/${encodeURIComponent(ticker)}?decision=${encodeURIComponent(decisionId)}`;
+function decisionHref(decisionId: string, ticker: string, executionPlanId: string | null): string {
+  const plan = executionPlanId ? `&execution_plan=${encodeURIComponent(executionPlanId)}` : "";
+  return `/stocks/${encodeURIComponent(ticker)}?decision=${encodeURIComponent(decisionId)}${plan}`;
 }
 
 function capitalMaturity(state: NonNullable<TodayDecision["capital_evidence"]>["state"]): string {
@@ -49,15 +54,20 @@ function capitalMaturity(state: NonNullable<TodayDecision["capital_evidence"]>["
   return state === "blocked" ? "资本验证未通过" : "资本验证暂不可用";
 }
 
-function ActionCard({ action, decisionId }: { action: TodayAction; decisionId: string }) {
+function ActionCard({ action, decisionId, executionPlanId, actionable }: {
+  action: TodayAction;
+  decisionId: string;
+  executionPlanId: string | null;
+  actionable: boolean;
+}) {
   const coverage = action.coverage === null ? "覆盖待确认" : `因子覆盖 ${precisePercentage(action.coverage)}`;
   return (
     <AppLink
       className={`today-company-action action-${action.action}`}
-      to={decisionHref(decisionId, action.ticker)}
+      to={decisionHref(decisionId, action.ticker, executionPlanId)}
       label={`查看 ${action.ticker} 完整决策`}
     >
-      <div className="today-action-kind"><strong>{actionLabel[action.action]}</strong><small>{action.side === "hold" ? "先复核" : "下一交易日"}</small></div>
+      <div className="today-action-kind"><strong>{actionLabel[action.action]}</strong><small>{actionable ? "手动执行建议" : "研究目标"}</small></div>
       <div className="today-action-identity"><strong>{action.ticker}</strong><span>{action.company_name} · {action.current_holding ? "当前持仓" : "候选公司"}</span></div>
       <div className="today-action-command"><strong>{tradeCommand(action)}</strong><p>{action.reason}</p></div>
       <div className="today-action-weights"><span>当前 → 目标</span><strong>{precisePercentage(action.current_weight ?? 0)} → {action.target_weight === null ? "待定" : precisePercentage(action.target_weight)}</strong><small>{coverage}</small></div>
@@ -85,6 +95,7 @@ export function TodayPage() {
 
   const { status, market, screening, portfolio, portfolio_summary: portfolioSummary } = remote.data;
   const { decision_id: decisionId, capital_evidence: capitalEvidence, rebalance } = remote.data;
+  const { decision_readiness: readiness, execution_plan_id: executionPlanId } = remote.data;
   const candidates = screening.rows.filter((row) => row.status === "candidate").slice(0, 5);
   const actions = remote.data.actions;
   const holds = remote.data.holds;
@@ -94,6 +105,17 @@ export function TodayPage() {
       ? "优先保护资金，降低新增风险"
       : "保持均衡，等待更清晰的方向";
   const capitalReady = capitalEvidence?.state === "capital_reference_ready";
+  const actionable = readiness.state === "manual_actionable"
+    && remote.data.account_authority !== null
+    && remote.data.account_authority.account_snapshot_id !== null
+    && remote.data.account_authority.execution_profile_id !== null
+    && executionPlanId !== null;
+  const executableBuys = actions
+    .filter((item) => item.executable_side === "buy")
+    .reduce((sum, item) => sum + Math.abs(item.executable_notional ?? 0), 0);
+  const executableSells = actions
+    .filter((item) => item.executable_side === "sell")
+    .reduce((sum, item) => sum + Math.abs(item.executable_notional ?? 0), 0);
 
   return (
     <main className="page-shell today-page" id="main-content">
@@ -108,11 +130,22 @@ export function TodayPage() {
 
       <DataStatusBanner status={status} />
 
+      <section className={`today-readiness ${actionable ? "is-ready" : "is-research"}`} aria-label="决策可执行性">
+        <div>
+          <span>{actionable ? "MANUAL ACTIONABLE" : readiness.state === "unavailable" ? "UNAVAILABLE" : "RESEARCH ONLY"}</span>
+          <strong>{actionable ? "已具备可追溯的手动执行建议" : "当前只展示研究目标，不冒充可执行订单"}</strong>
+          <p>{actionable
+            ? "股数和美元金额同时绑定账户估值快照、执行配置、价格快照与就绪校验。"
+            : `阻断项：${readiness.reason_codes.join(" · ") || "当前证据不足"}${readiness.missing_factor_groups.length ? `；缺失因子：${readiness.missing_factor_groups.join("、")}` : ""}`}</p>
+        </div>
+        <code>{readiness.checksum.slice(0, 12)}</code>
+      </section>
+
       {capitalEvidence ? (
         <section className={`today-capital-boundary ${capitalReady ? "is-ready" : "is-blocked"}`} aria-label="资本参考边界">
           <div>
             <strong>{capitalMaturity(capitalEvidence.state)}</strong>
-            <p>{capitalReady ? "股数、金额与目标权重来自已持久化的正式策略、真实持仓、现金和硬风控。" : "唯一手动研究建议仍由正式策略、真实持仓、现金和硬风控计算；资本成熟度单独展示，不会生成第二套结论。"}</p>
+            <p>{capitalReady ? "资本证据已达到参考阶段；是否可执行仍以本页就绪校验和账户执行配置为准。" : "资本成熟度单独展示；未通过完整就绪校验时，研究目标不会被包装成买卖订单。"}</p>
           </div>
           <AppLink className="text-link" to="/research">查看固定 Judge 与资本证据 →</AppLink>
         </section>
@@ -121,16 +154,16 @@ export function TodayPage() {
       {decisionId && portfolio && rebalance ? (
         <>
           <section className="today-company-summary" aria-label="调仓计算摘要">
-            <div><span>今日调整</span><strong>{actions.filter((item) => item.side !== "hold").length} 笔 · {actions.filter((item) => item.side === "hold").length} 项复核</strong><small>手动研究建议 · 不会自动提交订单</small></div>
-            <div><span>建议卖出</span><strong className="negative-value">{currency.format(rebalance.recommended_sell_value)}</strong></div>
-            <div><span>建议买入</span><strong className="positive-value">{currency.format(rebalance.recommended_buy_value)}</strong></div>
-            <div><span>执行后现金</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
+            <div><span>今日调整</span><strong>{actions.filter((item) => item.side !== "hold").length} 笔 · {actions.filter((item) => item.side === "hold").length} 项复核</strong><small>{actionable ? "现金约束后的手动建议" : "研究目标 · 不可直接执行"}</small></div>
+            <div><span>{actionable ? "可执行卖出" : "研究卖出需求"}</span><strong className="negative-value">{currency.format(actionable ? executableSells : rebalance.recommended_sell_value)}</strong></div>
+            <div><span>{actionable ? "可执行买入" : "研究买入需求"}</span><strong className="positive-value">{currency.format(actionable ? executableBuys : rebalance.recommended_buy_value)}</strong></div>
+            <div><span>{actionable ? "研究估算现金" : "研究模型现金"}</span><strong>{currency.format(rebalance.projected_cash_after)}</strong></div>
             <div><span>账户总资产</span><strong>{currency.format(rebalance.account_value)}</strong></div>
           </section>
 
           <section className="priority-section today-actions-first" aria-labelledby="actions-heading">
             <div className="section-heading"><div><p className="section-kicker">ACTION REQUIRED</p><h2 id="actions-heading">需要动作与复核</h2></div><p>由风险紧急度、动作时效和证据状态排序</p></div>
-            <div className="today-company-actions">{actions.map((item) => <ActionCard action={item} decisionId={decisionId} key={item.ticker} />)}</div>
+            <div className="today-company-actions">{actions.map((item) => <ActionCard action={item} decisionId={decisionId} executionPlanId={executionPlanId} actionable={actionable} key={item.ticker} />)}</div>
             <div className="rebalance-model"><span>组合约束</span><strong>{rebalance.target_position_count} 只目标组合 · 每只上限 {precisePercentage(rebalance.target_position_weight)}</strong><small>单行业最多 {rebalance.sector_position_limit} 只 · {rebalance.fractional_shares ? "允许碎股" : "仅整股"} · 调仓容差 {precisePercentage(rebalance.weight_tolerance)}</small></div>
           </section>
         </>
@@ -147,7 +180,7 @@ export function TodayPage() {
           <button className="today-holds-toggle" type="button" aria-expanded={holdsOpen} onClick={() => setHoldsOpen((value) => !value)} aria-label={holdsOpen ? "收起继续持有公司" : "展开继续持有公司"}>
             <strong>{holds.length} 家公司今天无需调整</strong><span>{holdsOpen ? "收起" : "展开查看"}</span>
           </button>
-          {holdsOpen ? <div className="today-hold-list">{holds.map((item) => <AppLink className="today-hold-row" to={decisionHref(decisionId, item.ticker)} label={`查看 ${item.ticker} 完整决策`} key={item.ticker}><strong>{item.ticker}</strong><p>{item.reason}</p><span>{shares.format(item.current_shares ?? 0)} 股</span><em>查看详情 →</em></AppLink>)}</div> : null}
+          {holdsOpen ? <div className="today-hold-list">{holds.map((item) => <AppLink className="today-hold-row" to={decisionHref(decisionId, item.ticker, executionPlanId)} label={`查看 ${item.ticker} 完整决策`} key={item.ticker}><strong>{item.ticker}</strong><p>{item.reason}</p><span>{shares.format(item.current_shares ?? 0)} 股</span><em>查看详情 →</em></AppLink>)}</div> : null}
         </section>
       ) : null}
 

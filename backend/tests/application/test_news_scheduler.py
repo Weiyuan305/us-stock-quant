@@ -14,6 +14,7 @@ from us_stock_quant.application.news_scheduler import (
 from us_stock_quant.application.news_universe import NewsUniverseUnavailableError
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase, NewsScope, ProviderNewsItem
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 NOW = datetime(2026, 8, 7, 14, 30, tzinfo=UTC)
 PROVIDERS = (
@@ -64,6 +65,7 @@ class _Repository:
         self.circuits = circuits or {}
         self.calls: list[tuple[str, str]] = []
         self.stream_cursor: str | None = None
+        self.upserts: list[object] = []
 
     def get_cursor(self, provider: str, scope: str) -> object | None:
         self.calls.append((provider, scope))
@@ -80,6 +82,9 @@ class _Repository:
             last_success_at=self.successes[provider],
             circuit_open_until=self.circuits.get(provider),
         )
+
+    def upsert_cursor(self, cursor: object) -> None:
+        self.upserts.append(cursor)
 
 
 class _Coordinator:
@@ -419,7 +424,7 @@ async def test_start_stop_cancels_both_owned_tasks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_stop_reraises_one_child_failure_and_clears_tasks() -> None:
+async def test_stop_records_one_child_failure_and_clears_tasks() -> None:
     scheduler = _scheduler()
 
     async def fail() -> None:
@@ -428,15 +433,15 @@ async def test_stop_reraises_one_child_failure_and_clears_tasks() -> None:
     scheduler._polling_task = asyncio.create_task(fail())
     await asyncio.sleep(0)
 
-    with pytest.raises(RuntimeError, match="^poll failed$"):
-        await scheduler.stop()
+    await scheduler.stop()
 
     assert scheduler._polling_task is None
     assert scheduler._stream_task is None
+    assert scheduler.background_failures == ("unexpected_background_failure",)
 
 
 @pytest.mark.asyncio
-async def test_stop_reraises_single_failure_when_other_child_succeeded() -> None:
+async def test_stop_records_single_failure_when_other_child_succeeded() -> None:
     scheduler = _scheduler()
 
     async def fail() -> None:
@@ -449,15 +454,15 @@ async def test_stop_reraises_single_failure_when_other_child_succeeded() -> None
     scheduler._stream_task = asyncio.create_task(fail())
     await asyncio.sleep(0)
 
-    with pytest.raises(RuntimeError, match="^stream failed$"):
-        await scheduler.stop()
+    await scheduler.stop()
 
     assert scheduler._polling_task is None
     assert scheduler._stream_task is None
+    assert scheduler.background_failures == ("unexpected_background_failure",)
 
 
 @pytest.mark.asyncio
-async def test_stop_aggregates_two_child_failures() -> None:
+async def test_stop_records_two_child_failures_without_breaking_shutdown() -> None:
     scheduler = _scheduler()
 
     async def fail(message: str) -> None:
@@ -467,15 +472,40 @@ async def test_stop_aggregates_two_child_failures() -> None:
     scheduler._stream_task = asyncio.create_task(fail("stream failed"))
     await asyncio.sleep(0)
 
-    with pytest.raises(BaseExceptionGroup) as captured:
-        await scheduler.stop()
+    await scheduler.stop()
 
-    assert [str(error) for error in captured.value.exceptions] == [
-        "poll failed",
-        "stream failed",
-    ]
+    assert scheduler.background_failures == (
+        "unexpected_background_failure",
+        "unexpected_background_failure",
+    )
     assert scheduler._polling_task is None
     assert scheduler._stream_task is None
+
+
+@pytest.mark.asyncio
+async def test_alpaca_backfill_limit_opens_stream_circuit_and_shutdown_succeeds() -> None:
+    repository = _Repository()
+    scheduler = _scheduler(repository=repository)
+
+    async def fail() -> None:
+        raise ProviderError(
+            "Alpaca News backfill page limit exceeded.",
+            category="invalid_response",
+            retryable=False,
+        )
+
+    scheduler._stream_task = asyncio.create_task(fail())
+    await asyncio.sleep(0)
+
+    await scheduler.stop()
+
+    assert scheduler.background_failures == ("alpaca_backfill_limit",)
+    assert len(repository.upserts) == 1
+    cursor = repository.upserts[0]
+    assert cursor.provider == "alpaca"
+    assert cursor.scope == "stream"
+    assert cursor.consecutive_failures == 1
+    assert cursor.circuit_open_until == NOW + timedelta(minutes=15)
 
 
 @pytest.mark.asyncio

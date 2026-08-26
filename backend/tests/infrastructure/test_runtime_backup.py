@@ -5,11 +5,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.runtime_backup import RuntimeBackupService
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 NOW = datetime(2026, 8, 24, 13, tzinfo=UTC)
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_runtime_schema_revision_matches_migration_head() -> None:
+    script = ScriptDirectory.from_config(Config(str(BACKEND_ROOT / "alembic.ini")))
+
+    assert script.get_current_head() == CURRENT_SCHEMA_REVISION
 
 
 def _runtime(root: Path) -> tuple[Database, RuntimeBackupService]:
@@ -32,7 +42,7 @@ def test_online_backup_verifies_and_restores_to_a_new_runtime(tmp_path: Path) ->
         restored = service.restore(backup.backup_id, tmp_path / "restored-runtime")
         assert restored.database_integrity == "ok"
         assert restored.foreign_keys == "ok"
-        assert restored.schema_revision == "20260824_0017"
+        assert restored.schema_revision == CURRENT_SCHEMA_REVISION
         assert (restored.path / "snapshots/live/snapshot-a/manifest.json").is_file()
     finally:
         database.engine.dispose()

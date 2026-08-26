@@ -8,6 +8,13 @@ import type {
   AiResearchResult,
   AiResearchStatus,
   ActivationWarning,
+  AccountExecutionPlanSummary,
+  AccountImportPreview,
+  AccountLedger,
+  AccountPerformance,
+  AccountReconciliation,
+  AccountTransaction,
+  AccountTransactionType,
   BacktestScenario,
   BacktestSummary,
   CapitalAuthorityInput,
@@ -25,6 +32,7 @@ import type {
   EquityPoint,
   ErrorBody,
   Experiment,
+  ExecutionProfile,
   ExecutionObservation,
   ExecutionObservationInput,
   FactorEvaluation,
@@ -40,6 +48,7 @@ import type {
   HoldingSyncStage,
   HoldingSyncState,
   MarketOverview,
+  InvestmentAccount,
   PortfolioAnalysis,
   PortfolioHoldingSync,
   PortfolioInput,
@@ -471,6 +480,62 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, requiredString(item, `${label}.${key}`)]));
 }
 
+const READINESS_STATES = new Set(["manual_actionable", "research_only", "unavailable"] as const);
+const CAPITAL_STATES = new Set(["immature", "historically_qualified", "capital_reference_ready"] as const);
+const FACTOR_GROUPS = new Set(["momentum", "quality", "value", "risk"] as const);
+
+function decodeDecisionReadiness(value: unknown, label: string) {
+  requiredExactObject(value, label, new Set([
+    "policy_version", "state", "capital_state", "reason_codes", "missing_factor_groups",
+    "checksum", "authority", "created_at",
+  ]));
+  requiredObject(value.authority, `${label}.authority`);
+  return {
+    policy_version: requiredString(value.policy_version, `${label}.policy_version`),
+    state: requiredEnum(value.state, `${label}.state`, READINESS_STATES),
+    capital_state: requiredEnum(value.capital_state, `${label}.capital_state`, CAPITAL_STATES),
+    reason_codes: stringArray(value.reason_codes, `${label}.reason_codes`),
+    missing_factor_groups: requiredArray(value.missing_factor_groups, `${label}.missing_factor_groups`).map(
+      (item, index) => requiredEnum(item, `${label}.missing_factor_groups[${index}]`, FACTOR_GROUPS),
+    ),
+    checksum: checksum(value.checksum, `${label}.checksum`),
+    authority: value.authority,
+    ...(value.created_at === undefined
+      ? {}
+      : { created_at: requiredString(value.created_at, `${label}.created_at`) }),
+  };
+}
+
+function decodeExecutionPlan(value: unknown, label: string) {
+  requiredExactObject(value, label, new Set([
+    "id", "checksum", "account_id", "account_snapshot_id", "execution_profile_id",
+    "price_snapshot_id", "created_at",
+  ]));
+  return {
+    id: requiredString(value.id, `${label}.id`),
+    checksum: checksum(value.checksum, `${label}.checksum`),
+    account_id: nullableString(value.account_id, `${label}.account_id`),
+    account_snapshot_id: nullableString(value.account_snapshot_id, `${label}.account_snapshot_id`),
+    execution_profile_id: nullableString(value.execution_profile_id, `${label}.execution_profile_id`),
+    price_snapshot_id: requiredString(value.price_snapshot_id, `${label}.price_snapshot_id`),
+    ...(value.created_at === undefined
+      ? {}
+      : { created_at: requiredString(value.created_at, `${label}.created_at`) }),
+  };
+}
+
+function decodeAccountAuthority(value: unknown, label: string) {
+  requiredExactObject(value, label, new Set([
+    "account_id", "ledger_snapshot_id", "account_snapshot_id", "execution_profile_id",
+  ]));
+  return {
+    account_id: requiredString(value.account_id, `${label}.account_id`),
+    ledger_snapshot_id: requiredString(value.ledger_snapshot_id, `${label}.ledger_snapshot_id`),
+    account_snapshot_id: nullableString(value.account_snapshot_id, `${label}.account_snapshot_id`),
+    execution_profile_id: nullableString(value.execution_profile_id, `${label}.execution_profile_id`),
+  };
+}
+
 function decodeTodayAction(value: unknown, label: string): TodayDecision["actions"][number] {
   requiredExactObject(value, label, new Set([
     "ticker", "company_name", "action", "side", "reason_code", "reason", "rank", "score",
@@ -478,6 +543,8 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
     "current_price", "current_value", "target_value", "dollar_delta", "current_weight",
     "target_weight", "weight_delta", "cost_basis", "unrealized_return", "risk_share",
     "price_session", "price_source", "positive_drivers", "risk_driver", "factor_details", "overlay_state", "evidence",
+    "research_target_shares", "research_target_notional", "factor_availability",
+    "executable_shares", "executable_notional", "executable_side", "execution_reason_codes",
   ]));
   const action = requiredEnum(value.action, `${label}.action`, TODAY_ACTIONS);
   const side = requiredEnum(value.side, `${label}.side`, TODAY_SIDES);
@@ -492,6 +559,9 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
     "snapshot_id", "strategy_version_id", "capital_evidence_checksum", "news_state", "ai_state",
   ]));
   const overlayStates = new Set(["base", "holding_overlay", "syncing", "unavailable"] as const);
+  requiredExactObject(value.factor_availability, `${label}.factor_availability`, new Set([
+    "momentum", "quality", "value", "risk",
+  ]));
   return {
     ticker: requiredString(value.ticker, `${label}.ticker`),
     company_name: requiredString(value.company_name, `${label}.company_name`),
@@ -530,6 +600,20 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
       news_state: requiredEnum(value.evidence.news_state, `${label}.evidence.news_state`, EVIDENCE_STATES),
       ai_state: requiredEnum(value.evidence.ai_state, `${label}.evidence.ai_state`, EVIDENCE_STATES),
     },
+    research_target_shares: nullableNumber(value.research_target_shares, `${label}.research_target_shares`),
+    research_target_notional: nullableNumber(value.research_target_notional, `${label}.research_target_notional`),
+    factor_availability: {
+      momentum: requiredBoolean(value.factor_availability.momentum, `${label}.factor_availability.momentum`),
+      quality: requiredBoolean(value.factor_availability.quality, `${label}.factor_availability.quality`),
+      value: requiredBoolean(value.factor_availability.value, `${label}.factor_availability.value`),
+      risk: requiredBoolean(value.factor_availability.risk, `${label}.factor_availability.risk`),
+    },
+    executable_shares: nullableNumber(value.executable_shares, `${label}.executable_shares`),
+    executable_notional: nullableNumber(value.executable_notional, `${label}.executable_notional`),
+    executable_side: value.executable_side === null
+      ? null
+      : requiredEnum(value.executable_side, `${label}.executable_side`, TODAY_SIDES),
+    execution_reason_codes: stringArray(value.execution_reason_codes, `${label}.execution_reason_codes`),
   };
 }
 
@@ -579,6 +663,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
   requiredExactObject(value, "company decision", new Set([
     "authority", "company", "official_decision", "portfolio_impact", "price_and_factors",
     "strategy_evidence", "news_evidence", "ai_research_evidence", "history", "data_health",
+    "decision_readiness", "execution_plan",
   ]));
   const authority = value.authority === null ? null : (() => {
     requiredExactObject(value.authority, "company decision.authority", new Set([
@@ -654,6 +739,12 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
   });
   return {
     authority,
+    decision_readiness: value.decision_readiness === null
+      ? null
+      : decodeDecisionReadiness(value.decision_readiness, "company decision.decision_readiness"),
+    execution_plan: value.execution_plan === null
+      ? null
+      : decodeExecutionPlan(value.execution_plan, "company decision.execution_plan"),
     company: {
       ticker: requiredString(value.company.ticker, "company decision.company.ticker"),
       name: requiredString(value.company.name, "company decision.company.name"),
@@ -694,6 +785,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
     "decision_id", "snapshot_id", "strategy_version_id", "portfolio_checksum", "capital_evidence",
     "mode", "session", "generated_at", "status", "market", "screening", "portfolio",
     "portfolio_summary", "rebalance", "actions", "holds", "unavailable_positions",
+    "execution_plan_id", "decision_readiness", "account_authority",
   ]));
   requiredExactObject(value.status, "today decision.status", new Set([
     "snapshot_id", "mode", "state", "latest_session", "created_at", "provider", "symbol_count",
@@ -827,6 +919,11 @@ function decodeTodayDecision(value: unknown): TodayDecision {
   });
   return {
     decision_id: nullableString(value.decision_id, "today decision.decision_id"),
+    execution_plan_id: nullableString(value.execution_plan_id, "today decision.execution_plan_id"),
+    decision_readiness: decodeDecisionReadiness(value.decision_readiness, "today decision.decision_readiness"),
+    account_authority: value.account_authority === null
+      ? null
+      : decodeAccountAuthority(value.account_authority, "today decision.account_authority"),
     snapshot_id: requiredString(value.snapshot_id, "today decision.snapshot_id"),
     strategy_version_id: nullableString(value.strategy_version_id, "today decision.strategy_version_id"),
     portfolio_checksum: value.portfolio_checksum === null ? null : checksum(value.portfolio_checksum, "today decision.portfolio_checksum"),
@@ -3801,6 +3898,199 @@ function decodeExecutionObservation(value: unknown): ExecutionObservation {
   };
 }
 
+function decodeInvestmentAccount(value: unknown, label: string): InvestmentAccount {
+  requiredExactObject(value, label, new Set([
+    "id", "name", "currency", "portfolio_id", "activated_at", "created_at",
+  ]));
+  return {
+    id: requiredString(value.id, `${label}.id`),
+    name: requiredString(value.name, `${label}.name`),
+    currency: requiredEnum(value.currency, `${label}.currency`, new Set(["USD"] as const)),
+    portfolio_id: nullableString(value.portfolio_id, `${label}.portfolio_id`),
+    activated_at: requiredString(value.activated_at, `${label}.activated_at`),
+    created_at: requiredString(value.created_at, `${label}.created_at`),
+  };
+}
+
+const ACCOUNT_TRANSACTION_TYPES = new Set([
+  "opening_cash", "opening_position", "buy", "sell", "deposit", "withdrawal",
+  "dividend", "fee", "refund", "tax", "split_adjustment", "reversal",
+] as const);
+
+function decodeAccountTransaction(value: unknown, label: string): AccountTransaction {
+  requiredExactObject(value, label, new Set([
+    "id", "account_id", "sequence", "occurred_at", "type", "ticker", "quantity",
+    "price", "amount", "currency", "reversal_of", "idempotency_key", "metadata", "created_at",
+  ]));
+  requiredObject(value.metadata, `${label}.metadata`);
+  return {
+    id: requiredString(value.id, `${label}.id`),
+    account_id: requiredString(value.account_id, `${label}.account_id`),
+    sequence: requiredInteger(value.sequence, `${label}.sequence`),
+    occurred_at: requiredString(value.occurred_at, `${label}.occurred_at`),
+    type: requiredEnum(value.type, `${label}.type`, ACCOUNT_TRANSACTION_TYPES),
+    ticker: nullableString(value.ticker, `${label}.ticker`),
+    quantity: nullableString(value.quantity, `${label}.quantity`),
+    price: nullableString(value.price, `${label}.price`),
+    amount: nullableString(value.amount, `${label}.amount`),
+    currency: requiredEnum(value.currency, `${label}.currency`, new Set(["USD"] as const)),
+    reversal_of: nullableString(value.reversal_of, `${label}.reversal_of`),
+    idempotency_key: requiredString(value.idempotency_key, `${label}.idempotency_key`),
+    metadata: value.metadata,
+    created_at: requiredString(value.created_at, `${label}.created_at`),
+  };
+}
+
+function decodeAccountLedger(value: unknown): AccountLedger {
+  requiredExactObject(value, "account ledger", new Set([
+    "account_id", "snapshot_id", "checksum", "cash", "positions", "realized_profit",
+    "fees", "taxes", "reversed_transaction_ids", "transaction_count",
+  ]));
+  return {
+    account_id: requiredString(value.account_id, "account ledger.account_id"),
+    snapshot_id: requiredString(value.snapshot_id, "account ledger.snapshot_id"),
+    checksum: checksum(value.checksum, "account ledger.checksum"),
+    cash: requiredString(value.cash, "account ledger.cash"),
+    positions: requiredArray(value.positions, "account ledger.positions").map((item, index) => {
+      const label = `account ledger.positions[${index}]`;
+      requiredExactObject(item, label, new Set(["ticker", "quantity", "average_cost"]));
+      return {
+        ticker: requiredString(item.ticker, `${label}.ticker`),
+        quantity: requiredString(item.quantity, `${label}.quantity`),
+        average_cost: requiredString(item.average_cost, `${label}.average_cost`),
+      };
+    }),
+    realized_profit: requiredString(value.realized_profit, "account ledger.realized_profit"),
+    fees: requiredString(value.fees, "account ledger.fees"),
+    taxes: requiredString(value.taxes, "account ledger.taxes"),
+    reversed_transaction_ids: stringArray(value.reversed_transaction_ids, "account ledger.reversed_transaction_ids"),
+    transaction_count: requiredInteger(value.transaction_count, "account ledger.transaction_count"),
+  };
+}
+
+function decodeExecutionProfile(value: unknown): ExecutionProfile {
+  requiredExactObject(value, "execution profile", new Set([
+    "id", "account_id", "version", "share_mode", "quantity_increment",
+    "minimum_order_notional", "cash_buffer_ratio", "rebalance_band_ratio", "fee_fixed",
+    "fee_rate", "allow_unsettled_sale_proceeds", "checksum", "created_at",
+  ]));
+  return {
+    id: requiredString(value.id, "execution profile.id"),
+    account_id: requiredString(value.account_id, "execution profile.account_id"),
+    version: requiredInteger(value.version, "execution profile.version"),
+    share_mode: requiredEnum(value.share_mode, "execution profile.share_mode", new Set(["whole", "fractional"] as const)),
+    quantity_increment: requiredString(value.quantity_increment, "execution profile.quantity_increment"),
+    minimum_order_notional: requiredString(value.minimum_order_notional, "execution profile.minimum_order_notional"),
+    cash_buffer_ratio: requiredString(value.cash_buffer_ratio, "execution profile.cash_buffer_ratio"),
+    rebalance_band_ratio: requiredString(value.rebalance_band_ratio, "execution profile.rebalance_band_ratio"),
+    fee_fixed: requiredString(value.fee_fixed, "execution profile.fee_fixed"),
+    fee_rate: requiredString(value.fee_rate, "execution profile.fee_rate"),
+    allow_unsettled_sale_proceeds: requiredBoolean(value.allow_unsettled_sale_proceeds, "execution profile.allow_unsettled_sale_proceeds"),
+    checksum: checksum(value.checksum, "execution profile.checksum"),
+    created_at: requiredString(value.created_at, "execution profile.created_at"),
+  };
+}
+
+function decodeAccountPerformance(value: unknown): AccountPerformance {
+  requiredExactObject(value, "account performance", new Set([
+    "account_id", "state", "cash", "realized_profit", "fees", "taxes",
+    "time_weighted_return", "money_weighted_return", "benchmark_return", "snapshot_count", "limitations",
+  ]));
+  return {
+    account_id: requiredString(value.account_id, "account performance.account_id"),
+    state: requiredEnum(value.state, "account performance.state", new Set(["available", "insufficient_history"] as const)),
+    cash: requiredString(value.cash, "account performance.cash"),
+    realized_profit: requiredString(value.realized_profit, "account performance.realized_profit"),
+    fees: requiredString(value.fees, "account performance.fees"),
+    taxes: requiredString(value.taxes, "account performance.taxes"),
+    time_weighted_return: nullableNumber(value.time_weighted_return, "account performance.time_weighted_return"),
+    money_weighted_return: nullableNumber(value.money_weighted_return, "account performance.money_weighted_return"),
+    benchmark_return: nullableNumber(value.benchmark_return, "account performance.benchmark_return"),
+    snapshot_count: requiredInteger(value.snapshot_count, "account performance.snapshot_count"),
+    limitations: stringArray(value.limitations, "account performance.limitations"),
+  };
+}
+
+function decodeAccountExecutionPlan(value: unknown, label: string): AccountExecutionPlanSummary {
+  requiredExactObject(value, label, new Set([
+    "id", "decision_id", "checksum", "created_at", "recommendations",
+  ]));
+  return {
+    id: requiredString(value.id, `${label}.id`),
+    decision_id: requiredString(value.decision_id, `${label}.decision_id`),
+    checksum: checksum(value.checksum, `${label}.checksum`),
+    created_at: requiredString(value.created_at, `${label}.created_at`),
+    recommendations: requiredArray(value.recommendations, `${label}.recommendations`).map((item, index) => {
+      const recommendationLabel = `${label}.recommendations[${index}]`;
+      requiredExactObject(item, recommendationLabel, new Set(["ticker", "side", "quantity", "notional"]));
+      return {
+        ticker: requiredString(item.ticker, `${recommendationLabel}.ticker`),
+        side: item.side === null ? null : requiredEnum(item.side, `${recommendationLabel}.side`, new Set(["buy", "sell", "hold"] as const)),
+        quantity: nullableString(item.quantity, `${recommendationLabel}.quantity`),
+        notional: nullableString(item.notional, `${recommendationLabel}.notional`),
+      };
+    }),
+  };
+}
+
+function decodeAccountReconciliation(value: unknown): AccountReconciliation {
+  requiredExactObject(value, "account reconciliation", new Set([
+    "account_id", "bound_trade_count", "unbound_trade_count", "items",
+  ]));
+  return {
+    account_id: requiredString(value.account_id, "account reconciliation.account_id"),
+    bound_trade_count: requiredInteger(value.bound_trade_count, "account reconciliation.bound_trade_count"),
+    unbound_trade_count: requiredInteger(value.unbound_trade_count, "account reconciliation.unbound_trade_count"),
+    items: requiredArray(value.items, "account reconciliation.items").map((item, index) => {
+      const label = `account reconciliation.items[${index}]`;
+      requiredExactObject(item, label, new Set([
+        "execution_plan_id", "decision_id", "ticker", "side", "recommended_quantity",
+        "recommended_notional", "actual_quantity", "actual_notional", "quantity_variance",
+        "notional_variance", "transaction_ids",
+      ]));
+      return {
+        execution_plan_id: requiredString(item.execution_plan_id, `${label}.execution_plan_id`),
+        decision_id: requiredString(item.decision_id, `${label}.decision_id`),
+        ticker: requiredString(item.ticker, `${label}.ticker`),
+        side: requiredEnum(item.side, `${label}.side`, new Set(["buy", "sell"] as const)),
+        recommended_quantity: requiredString(item.recommended_quantity, `${label}.recommended_quantity`),
+        recommended_notional: requiredString(item.recommended_notional, `${label}.recommended_notional`),
+        actual_quantity: requiredString(item.actual_quantity, `${label}.actual_quantity`),
+        actual_notional: requiredString(item.actual_notional, `${label}.actual_notional`),
+        quantity_variance: requiredString(item.quantity_variance, `${label}.quantity_variance`),
+        notional_variance: requiredString(item.notional_variance, `${label}.notional_variance`),
+        transaction_ids: stringArray(item.transaction_ids, `${label}.transaction_ids`),
+      };
+    }),
+  };
+}
+
+function decodeAccountImportPreview(value: unknown): AccountImportPreview {
+  requiredExactObject(value, "account import preview", new Set([
+    "valid", "row_count", "rows", "errors", "checksum",
+  ]));
+  return {
+    valid: requiredBoolean(value.valid, "account import preview.valid"),
+    row_count: requiredInteger(value.row_count, "account import preview.row_count"),
+    rows: requiredArray(value.rows, "account import preview.rows").map((row, index) => {
+      requiredObject(row, `account import preview.rows[${index}]`);
+      return Object.fromEntries(Object.entries(row).map(([key, item]) => [
+        key,
+        item === null ? null : requiredString(item, `account import preview.rows[${index}].${key}`),
+      ]));
+    }),
+    errors: requiredArray(value.errors, "account import preview.errors").map((error, index) => {
+      const label = `account import preview.errors[${index}]`;
+      requiredExactObject(error, label, new Set(["row", "message"]));
+      return {
+        row: requiredInteger(error.row, `${label}.row`),
+        message: requiredString(error.message, `${label}.message`),
+      };
+    }),
+    checksum: checksum(value.checksum, "account import preview.checksum"),
+  };
+}
+
 export class ApiClient {
   private dataMode: DataMode = "live";
 
@@ -4363,9 +4653,10 @@ export class ApiClient {
     );
   }
   stockFactors(ticker: string, signal?: AbortSignal) { return this.request<ScreeningRow>(this.modePath(`/api/v1/stocks/${ticker}/factors`), { signal }); }
-  async companyDecision(decisionId: string, ticker: string, signal?: AbortSignal): Promise<CompanyDecision> {
+  async companyDecision(decisionId: string, ticker: string, signal?: AbortSignal, executionPlanId?: string | null): Promise<CompanyDecision> {
+    const params = executionPlanId ? `?execution_plan=${encodeURIComponent(executionPlanId)}` : "";
     return decodeCompanyDecision(await this.request<unknown>(
-      `/api/v1/today/decisions/${encodeURIComponent(decisionId)}/companies/${encodeURIComponent(ticker)}`,
+      `/api/v1/today/decisions/${encodeURIComponent(decisionId)}/companies/${encodeURIComponent(ticker)}${params}`,
       { signal },
     ));
   }
@@ -4402,6 +4693,103 @@ export class ApiClient {
     return { run_id: requiredString(value.run_id, "holding sync retry.run_id"), state };
   }
   portfolioAnalysis(id: string, signal?: AbortSignal) { return this.request<PortfolioAnalysis>(this.modePath(`/api/v1/portfolio/${id}/analysis`), { signal }); }
+  async accounts(signal?: AbortSignal): Promise<{ items: InvestmentAccount[] }> {
+    const value = await this.request<unknown>("/api/v1/accounts", { signal });
+    requiredExactObject(value, "accounts", new Set(["items"]));
+    return {
+      items: requiredArray(value.items, "accounts.items").map((item, index) =>
+        decodeInvestmentAccount(item, `accounts.items[${index}]`)),
+    };
+  }
+  async createAccount(input: { name: string; portfolio_id: string | null; activate_legacy: boolean }): Promise<InvestmentAccount> {
+    return decodeInvestmentAccount(await this.post<unknown>("/api/v1/accounts", input), "account");
+  }
+  async accountTransactions(accountId: string, signal?: AbortSignal): Promise<{ items: AccountTransaction[] }> {
+    const value = await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/transactions`, { signal });
+    requiredExactObject(value, "account transactions", new Set(["items"]));
+    return {
+      items: requiredArray(value.items, "account transactions.items").map((item, index) =>
+        decodeAccountTransaction(item, `account transactions.items[${index}]`)),
+    };
+  }
+  async appendAccountTransaction(accountId: string, input: {
+    type: AccountTransactionType;
+    occurred_at: string;
+    idempotency_key: string;
+    ticker?: string | null;
+    quantity?: string | null;
+    price?: string | null;
+    amount?: string | null;
+    execution_plan_id?: string | null;
+  }): Promise<AccountTransaction> {
+    return decodeAccountTransaction(
+      await this.post<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/transactions`, input),
+      "account transaction",
+    );
+  }
+  async reverseAccountTransaction(accountId: string, transactionId: string): Promise<AccountTransaction> {
+    return decodeAccountTransaction(
+      await this.post<unknown>(
+        `/api/v1/accounts/${encodeURIComponent(accountId)}/transactions/${encodeURIComponent(transactionId)}/reverse`,
+        { idempotency_key: `reverse:${transactionId}:${Date.now()}` },
+      ),
+      "account reversal",
+    );
+  }
+  async accountLedger(accountId: string, signal?: AbortSignal): Promise<AccountLedger> {
+    return decodeAccountLedger(await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/ledger`, { signal }));
+  }
+  async accountPerformance(accountId: string, signal?: AbortSignal): Promise<AccountPerformance> {
+    return decodeAccountPerformance(await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/performance`, { signal }));
+  }
+  async accountExecutionPlans(accountId: string, signal?: AbortSignal): Promise<{ items: AccountExecutionPlanSummary[] }> {
+    const value = await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/execution-plans`, { signal });
+    requiredExactObject(value, "account execution plans", new Set(["items"]));
+    return {
+      items: requiredArray(value.items, "account execution plans.items").map((item, index) =>
+        decodeAccountExecutionPlan(item, `account execution plans.items[${index}]`)),
+    };
+  }
+  async accountReconciliation(accountId: string, signal?: AbortSignal): Promise<AccountReconciliation> {
+    return decodeAccountReconciliation(await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/reconciliation`, { signal }));
+  }
+  async accountImportPreview(accountId: string, source: "csv" | "paste", content: string): Promise<AccountImportPreview> {
+    return decodeAccountImportPreview(await this.post<unknown>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/imports/preview`,
+      { source, content },
+    ));
+  }
+  async confirmAccountImport(accountId: string, source: "csv" | "paste", content: string, previewChecksum: string): Promise<void> {
+    await this.post<unknown>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/imports/confirm`,
+      { source, content, preview_checksum: previewChecksum },
+    );
+  }
+  async executionProfile(accountId: string, signal?: AbortSignal): Promise<ExecutionProfile> {
+    return decodeExecutionProfile(await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/execution-profile`, { signal }));
+  }
+  async executionProfiles(accountId: string, signal?: AbortSignal): Promise<{ items: ExecutionProfile[] }> {
+    const value = await this.request<unknown>(`/api/v1/accounts/${encodeURIComponent(accountId)}/execution-profiles`, { signal });
+    requiredExactObject(value, "execution profiles", new Set(["items"]));
+    return {
+      items: requiredArray(value.items, "execution profiles.items").map((item) => decodeExecutionProfile(item)),
+    };
+  }
+  async saveExecutionProfile(accountId: string, input: {
+    share_mode: "whole" | "fractional";
+    quantity_increment: string;
+    minimum_order_notional: string;
+    cash_buffer_ratio: string;
+    rebalance_band_ratio: string;
+    fee_fixed: string;
+    fee_rate: string;
+    allow_unsettled_sale_proceeds: boolean;
+  }): Promise<ExecutionProfile> {
+    return decodeExecutionProfile(await this.request<unknown>(
+      `/api/v1/accounts/${encodeURIComponent(accountId)}/execution-profile`,
+      { method: "PUT", body: JSON.stringify(input) },
+    ));
+  }
   run(id: string) { return this.request<Run>(`/api/v1/runs/${id}`); }
   createBacktest(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/backtests", { mode }); }
   backtests(signal?: AbortSignal) { return this.request<{ items: BacktestSummary[] }>(this.modePath("/api/v1/backtests"), { signal }); }

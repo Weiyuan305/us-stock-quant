@@ -36,7 +36,7 @@ def test_massive_current_endpoints_normalize_complete_dividend_economics() -> No
     assert len(requests) == 2
     assert all(request.url.host == "api.massive.com" for request in requests)
     assert all(request.url.path.startswith("/stocks/v1/") for request in requests)
-    assert all("ticker" not in request.url.params for request in requests)
+    assert all(request.url.params["ticker.any_of"] == "AAPL,NVDA" for request in requests)
     assert all(
         request.headers["Authorization"] == "Bearer test-massive-key" for request in requests
     )

@@ -9,6 +9,22 @@ async function fillIntcPortfolio(page: Page): Promise<void> {
   await page.getByRole("button", { name: "保存并分析" }).click();
 }
 
+async function activateAccountAndExecutionProfile(page: Page): Promise<void> {
+  const activation = page.getByRole("heading", { name: "启用账户流水" });
+  const ledger = page.getByRole("heading", { name: "账户流水与成本基础" });
+  await expect(activation.or(ledger)).toBeVisible();
+  if (await activation.isVisible()) {
+    await page.getByRole("checkbox", { name: /作为期初余额/ }).check();
+    await page.getByRole("button", { name: "确认启用账户流水" }).click();
+  }
+  await expect(ledger).toBeVisible();
+  const activeProfile = page.getByText(/执行配置 v\d+ 已启用/);
+  if (!await activeProfile.isVisible()) {
+    await page.getByRole("button", { name: "保存执行配置" }).click();
+  }
+  await expect(activeProfile).toBeVisible();
+}
+
 function stableScreening(page: Page) {
   return page.locator(".screening-table tbody tr").evaluateAll((rows) => rows.map((row) =>
     Array.from(row.querySelectorAll("td"))
@@ -17,7 +33,7 @@ function stableScreening(page: Page) {
   ));
 }
 
-test("@desktop INTC holding retries, reaches news and Today, and leaves fixed screening unchanged", async ({ page }) => {
+test("@desktop INTC holding reaches news and fail-closed Today without formal backtest evidence", async ({ page }) => {
   const consoleErrors: string[] = [];
   const failedResponses: Array<{ path: string; status: number }> = [];
   page.on("console", (message) => {
@@ -42,6 +58,7 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   await expect(page.getByText("INTC 数据可用")).toBeVisible({ timeout: 90_000 });
   await expect(page.getByText("Yahoo · SEC EDGAR")).toBeVisible();
   await expect(page.getByText("持仓专项分析").first()).toBeVisible();
+  await activateAccountAndExecutionProfile(page);
 
   await page.getByRole("link", { name: "新闻事件" }).first().click();
   await expect(page.getByRole("heading", { name: "新闻与事件" })).toBeVisible();
@@ -55,13 +72,14 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   const decision = page.getByRole("link", { name: "查看 INTC 完整决策" });
   await expect(decision).toBeVisible();
   await expect(decision).toContainText("降低仓位");
-  await expect(decision).toContainText(/卖出 [\d,.]+ 股 · 约 \$[\d,.]+/);
+  await expect(decision).toContainText(/研究目标持仓 [\d,.]+ 股 · 暂不可执行/);
   await expect(decision).not.toContainText("专项复核");
 
   await decision.click();
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
-  await expect(page.getByText("唯一正式动作 · 降低仓位")).toBeVisible();
-  await expect(page.getByRole("heading", { level: 2, name: /卖出 [\d,.]+ 股 · 约 \$[\d,.]+/ })).toBeVisible();
+  await expect(page.getByText("唯一研究结论 · 降低仓位")).toBeVisible();
+  await expect(page.getByRole("heading", { level: 2, name: /研究目标持仓 [\d,.]+ 股 · 当前不可执行/ })).toBeVisible();
+  await expect(page.getByText("formal_backtest_missing · promotion_gates_incomplete")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
@@ -74,11 +92,16 @@ test("@desktop INTC holding retries, reaches news and Today, and leaves fixed sc
   await page.getByRole("link", { name: "筛选股票" }).first().click();
   await expect(rows).toHaveCount(60);
   expect(await stableScreening(page)).toEqual(before);
-  expect(failedResponses.sort((left, right) => left.path.localeCompare(right.path))).toEqual([
+  const normalizedFailures = failedResponses.map(({ path, status }) => ({
+    path: path.replace(/\/api\/v1\/accounts\/[^/]+\/execution-profile$/, "/api/v1/accounts/:id/execution-profile"),
+    status,
+  })).sort((left, right) => left.path.localeCompare(right.path));
+  expect(normalizedFailures).toEqual([
+    { path: "/api/v1/accounts/:id/execution-profile", status: 404 },
     { path: "/api/v1/stocks/INTC", status: 404 },
     { path: "/api/v1/stocks/INTC/factors", status: 404 },
   ]);
-  expect(consoleErrors).toEqual(Array(2).fill(
+  expect(consoleErrors).toEqual(Array(3).fill(
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
   ));
 });
@@ -92,6 +115,7 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   if (await retry.isVisible()) await retry.click();
   await expect(ready).toBeVisible({ timeout: 90_000 });
   await expect(page.getByText("持仓专项分析").first()).toBeVisible();
+  await activateAccountAndExecutionProfile(page);
   expect(await page.evaluate(
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
   )).toBe(false);
@@ -108,10 +132,11 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   await mobileNavigation.getByRole("link", { name: "决策" }).click();
   const decision = page.getByRole("link", { name: "查看 INTC 完整决策" });
   await expect(decision).toContainText("降低仓位");
-  await expect(decision).toContainText(/卖出 [\d,.]+ 股 · 约 \$[\d,.]+/);
+  await expect(decision).toContainText(/研究目标持仓 [\d,.]+ 股 · 暂不可执行/);
   await expect(decision).not.toContainText("专项复核");
   await decision.click();
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
+  await expect(page.getByText("formal_backtest_missing · promotion_gates_incomplete")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();

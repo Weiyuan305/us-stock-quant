@@ -20,6 +20,10 @@ from us_stock_quant.infrastructure.factor_research_schema_v0011 import (
     prepare_absent_factor_research_schema_v0011,
 )
 from us_stock_quant.infrastructure.orm import Base
+from us_stock_quant.infrastructure.personal_account_schema import (
+    assert_personal_account_schema,
+    install_personal_account_triggers,
+)
 from us_stock_quant.infrastructure.personal_runtime_schema_v0017 import (
     assert_personal_runtime_schema_v0017,
     install_personal_runtime_triggers_v0017,
@@ -790,6 +794,7 @@ class Database:
             # a global foreign-key check and would otherwise mask that cause.
             assert_capital_readiness_schema_v0015(connection, require_triggers=False)
             assert_personal_runtime_schema_v0017(connection, require_triggers=False)
+            assert_personal_account_schema(connection, require_triggers=False)
             connection.execute(text("PRAGMA journal_mode=WAL"))
         with self.engine.begin() as connection:
             Base.metadata.create_all(connection)
@@ -806,9 +811,11 @@ class Database:
         install_news_triggers(self.engine)
         with self.engine.begin() as connection:
             install_personal_runtime_triggers_v0017(connection)
+            install_personal_account_triggers(connection)
         with self.engine.connect() as connection:
             assert_current_factor_research_runtime_schema_v0013(connection)
             assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
             assert_capital_readiness_schema_v0015(connection, require_triggers=True)
             assert_today_decision_schema_v0016(connection, require_triggers=True)
             assert_personal_runtime_schema_v0017(connection, require_triggers=True)
+            assert_personal_account_schema(connection, require_triggers=True)

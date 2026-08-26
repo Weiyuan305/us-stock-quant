@@ -837,6 +837,129 @@ export interface PortfolioAnalysis {
   };
 }
 
+export interface InvestmentAccount {
+  id: string;
+  name: string;
+  currency: "USD";
+  portfolio_id: string | null;
+  activated_at: string;
+  created_at: string;
+}
+
+export type AccountTransactionType =
+  | "opening_cash"
+  | "opening_position"
+  | "buy"
+  | "sell"
+  | "deposit"
+  | "withdrawal"
+  | "dividend"
+  | "fee"
+  | "refund"
+  | "tax"
+  | "split_adjustment"
+  | "reversal";
+
+export interface AccountTransaction {
+  id: string;
+  account_id: string;
+  sequence: number;
+  occurred_at: string;
+  type: AccountTransactionType;
+  ticker: string | null;
+  quantity: string | null;
+  price: string | null;
+  amount: string | null;
+  currency: "USD";
+  reversal_of: string | null;
+  idempotency_key: string;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AccountLedger {
+  account_id: string;
+  snapshot_id: string;
+  checksum: string;
+  cash: string;
+  positions: Array<{ ticker: string; quantity: string; average_cost: string }>;
+  realized_profit: string;
+  fees: string;
+  taxes: string;
+  reversed_transaction_ids: string[];
+  transaction_count: number;
+}
+
+export interface ExecutionProfile {
+  id: string;
+  account_id: string;
+  version: number;
+  share_mode: "whole" | "fractional";
+  quantity_increment: string;
+  minimum_order_notional: string;
+  cash_buffer_ratio: string;
+  rebalance_band_ratio: string;
+  fee_fixed: string;
+  fee_rate: string;
+  allow_unsettled_sale_proceeds: boolean;
+  checksum: string;
+  created_at: string;
+}
+
+export interface AccountImportPreview {
+  valid: boolean;
+  row_count: number;
+  rows: Array<Record<string, string | null>>;
+  errors: Array<{ row: number; message: string }>;
+  checksum: string;
+}
+
+export interface AccountPerformance {
+  account_id: string;
+  state: "available" | "insufficient_history";
+  cash: string;
+  realized_profit: string;
+  fees: string;
+  taxes: string;
+  time_weighted_return: number | null;
+  money_weighted_return: number | null;
+  benchmark_return: number | null;
+  snapshot_count: number;
+  limitations: string[];
+}
+
+export interface AccountExecutionPlanSummary {
+  id: string;
+  decision_id: string;
+  checksum: string;
+  created_at: string;
+  recommendations: Array<{
+    ticker: string;
+    side: "buy" | "sell" | "hold" | null;
+    quantity: string | null;
+    notional: string | null;
+  }>;
+}
+
+export interface AccountReconciliation {
+  account_id: string;
+  bound_trade_count: number;
+  unbound_trade_count: number;
+  items: Array<{
+    execution_plan_id: string;
+    decision_id: string;
+    ticker: string;
+    side: "buy" | "sell";
+    recommended_quantity: string;
+    recommended_notional: string;
+    actual_quantity: string;
+    actual_notional: string;
+    quantity_variance: string;
+    notional_variance: string;
+    transaction_ids: string[];
+  }>;
+}
+
 export interface TodayPortfolio {
   id: string;
   name: string;
@@ -917,6 +1040,46 @@ export interface TodayAction {
   factor_details?: TodayFactorDetails | null;
   overlay_state: "base" | "holding_overlay" | "syncing" | "unavailable";
   evidence: TodayActionEvidence;
+  research_target_shares: number | null;
+  research_target_notional: number | null;
+  factor_availability: {
+    momentum: boolean;
+    quality: boolean;
+    value: boolean;
+    risk: boolean;
+  };
+  executable_shares: number | null;
+  executable_notional: number | null;
+  executable_side: "buy" | "sell" | "hold" | null;
+  execution_reason_codes: string[];
+}
+
+export interface DecisionReadiness {
+  policy_version: string;
+  state: "manual_actionable" | "research_only" | "unavailable";
+  capital_state: "immature" | "historically_qualified" | "capital_reference_ready";
+  reason_codes: string[];
+  missing_factor_groups: Array<"momentum" | "quality" | "value" | "risk">;
+  checksum: string;
+  authority: Record<string, unknown>;
+  created_at?: string;
+}
+
+export interface TodayExecutionPlan {
+  id: string;
+  checksum: string;
+  account_id: string | null;
+  account_snapshot_id: string | null;
+  execution_profile_id: string | null;
+  price_snapshot_id: string;
+  created_at?: string;
+}
+
+export interface AccountAuthority {
+  account_id: string;
+  ledger_snapshot_id: string;
+  account_snapshot_id: string | null;
+  execution_profile_id: string | null;
 }
 
 export interface TodayRebalance {
@@ -949,6 +1112,9 @@ export interface TodayDecision {
     checksum: string;
     limitations: string[];
   } | null;
+  execution_plan_id: string | null;
+  decision_readiness: DecisionReadiness;
+  account_authority: AccountAuthority | null;
   mode: DataMode;
   session: string;
   generated_at: string;
@@ -996,6 +1162,8 @@ export interface CompanyDecisionHistory {
 
 export interface CompanyDecision {
   authority: CompanyDecisionAuthority | null;
+  decision_readiness: DecisionReadiness | null;
+  execution_plan: TodayExecutionPlan | null;
   company: {
     ticker: string;
     name: string;

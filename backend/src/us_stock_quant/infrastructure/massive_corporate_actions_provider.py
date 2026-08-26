@@ -68,6 +68,7 @@ class MassiveCorporateActionsProvider:
                 for kind in ("splits", "dividends"):
                     url = f"{_BASE}/{kind}"
                     params: dict[str, str] | None = {
+                        "ticker.any_of": ",".join(request.symbols),
                         "execution_date.gte"
                         if kind == "splits"
                         else "ex_dividend_date.gte": start.isoformat(),

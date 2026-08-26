@@ -22,6 +22,23 @@ from us_stock_quant.domain.models import DataMode
 router = APIRouter(prefix="/api/v1/research", tags=["research"])
 
 
+@router.get("/sizing-challengers")
+def sizing_challengers(
+    container: Container = Depends(get_container),
+) -> dict[str, object]:
+    if container.risk_budget_research is None:
+        raise ApiError(503, "service_unavailable", "Sizing research is not configured.")
+    try:
+        return container.risk_budget_research.latest()
+    except (KeyError, ValueError) as error:
+        raise ApiError(
+            409,
+            "data_unavailable",
+            "LIVE point-in-time evidence is insufficient for the sizing challenger.",
+            details={"reason": str(error)},
+        ) from error
+
+
 @router.get("/strategy-evidence", response_model=StrategyEvidenceRead)
 def strategy_evidence(
     mode: DataMode = DataMode.LIVE,
