@@ -208,6 +208,125 @@ class PositionORM(Base):
     cost_basis: Mapped[float | None] = mapped_column(Float, nullable=True)
 
 
+class InvestmentAccountORM(Base):
+    __tablename__ = "investment_accounts"
+    __table_args__ = (
+        CheckConstraint("currency = 'USD'", name="ck_investment_account_currency"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100))
+    currency: Mapped[str] = mapped_column(String(3), default="USD")
+    portfolio_id: Mapped[str | None] = mapped_column(
+        ForeignKey("portfolios.id", ondelete="RESTRICT"), nullable=True
+    )
+    activated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AccountTransactionORM(Base):
+    __tablename__ = "account_transactions"
+    __table_args__ = (
+        UniqueConstraint("account_id", "sequence", name="uq_account_transaction_sequence"),
+        UniqueConstraint(
+            "account_id", "idempotency_key", name="uq_account_transaction_idempotency"
+        ),
+        CheckConstraint("sequence >= 1", name="ck_account_transaction_sequence"),
+        CheckConstraint("currency = 'USD'", name="ck_account_transaction_currency"),
+        Index("ix_account_transactions_account_occurred", "account_id", "occurred_at"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("investment_accounts.id", ondelete="RESTRICT")
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    type: Mapped[str] = mapped_column(String(32))
+    ticker: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    quantity: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    price: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    amount: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    currency: Mapped[str] = mapped_column(String(3), default="USD")
+    reversal_of: Mapped[str | None] = mapped_column(
+        ForeignKey("account_transactions.id", ondelete="RESTRICT"), nullable=True
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TransactionImportORM(Base):
+    __tablename__ = "transaction_imports"
+    __table_args__ = (
+        UniqueConstraint("account_id", "checksum", name="uq_transaction_import_checksum"),
+        CheckConstraint("row_count >= 1", name="ck_transaction_import_row_count"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("investment_accounts.id", ondelete="RESTRICT")
+    )
+    source: Mapped[str] = mapped_column(String(24))
+    checksum: Mapped[str] = mapped_column(String(64))
+    row_count: Mapped[int] = mapped_column(Integer)
+    transaction_ids_json: Mapped[list[str]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AccountDailySnapshotORM(Base):
+    __tablename__ = "account_daily_snapshots"
+    __table_args__ = (
+        UniqueConstraint(
+            "account_id", "session", "ledger_sequence", name="uq_account_daily_snapshot"
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("investment_accounts.id", ondelete="RESTRICT")
+    )
+    session: Mapped[date] = mapped_column(Date)
+    ledger_sequence: Mapped[int] = mapped_column(Integer)
+    state_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ExecutionProfileORM(Base):
+    __tablename__ = "execution_profiles"
+    __table_args__ = (
+        UniqueConstraint("account_id", "version", name="uq_execution_profile_version"),
+        UniqueConstraint("account_id", "checksum", name="uq_execution_profile_checksum"),
+        CheckConstraint("version >= 1", name="ck_execution_profile_version"),
+        CheckConstraint(
+            "share_mode IN ('whole','fractional')", name="ck_execution_profile_share_mode"
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("investment_accounts.id", ondelete="RESTRICT")
+    )
+    version: Mapped[int] = mapped_column(Integer)
+    share_mode: Mapped[str] = mapped_column(String(16))
+    quantity_increment: Mapped[str] = mapped_column(String(64))
+    minimum_order_notional: Mapped[str] = mapped_column(String(64))
+    cash_buffer_ratio: Mapped[str] = mapped_column(String(64))
+    rebalance_band_ratio: Mapped[str] = mapped_column(String(64))
+    fee_fixed: Mapped[str] = mapped_column(String(64))
+    fee_rate: Mapped[str] = mapped_column(String(64))
+    allow_unsettled_sale_proceeds: Mapped[bool] = mapped_column(Boolean)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class AccountActiveExecutionProfileORM(Base):
+    __tablename__ = "account_active_execution_profiles"
+    account_id: Mapped[str] = mapped_column(
+        ForeignKey("investment_accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    profile_id: Mapped[str] = mapped_column(
+        ForeignKey("execution_profiles.id", ondelete="RESTRICT"), unique=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class HoldingInstrumentORM(Base):
     __tablename__ = "holding_instruments"
     __table_args__ = (
@@ -1284,6 +1403,38 @@ class TodayDecisionORM(Base):
     )
     portfolio_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
     capital_evidence_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class DecisionReadinessAssessmentORM(Base):
+    __tablename__ = "decision_readiness_assessments"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_decision_readiness_checksum"),
+        CheckConstraint(
+            "state IN ('manual_actionable','research_only','unavailable')",
+            name="ck_decision_readiness_state",
+        ),
+        CheckConstraint("length(checksum) = 64", name="ck_decision_readiness_checksum_length"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    checksum: Mapped[str] = mapped_column(String(64))
+    policy_version: Mapped[str] = mapped_column(String(40))
+    state: Mapped[str] = mapped_column(String(24))
+    capital_state: Mapped[str] = mapped_column(String(32))
+    reason_codes_json: Mapped[list[str]] = mapped_column(JSON)
+    missing_factor_groups_json: Mapped[list[str]] = mapped_column(JSON)
+    authority_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TodayDecisionReadinessLinkORM(Base):
+    __tablename__ = "today_decision_readiness_links"
+    decision_id: Mapped[str] = mapped_column(
+        ForeignKey("today_decisions.id", ondelete="RESTRICT"), primary_key=True
+    )
+    assessment_id: Mapped[str] = mapped_column(
+        ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT"), unique=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class MarketEvidenceReceiptORM(Base):

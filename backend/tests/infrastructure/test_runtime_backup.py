@@ -32,7 +32,7 @@ def test_online_backup_verifies_and_restores_to_a_new_runtime(tmp_path: Path) ->
         restored = service.restore(backup.backup_id, tmp_path / "restored-runtime")
         assert restored.database_integrity == "ok"
         assert restored.foreign_keys == "ok"
-        assert restored.schema_revision == "20260824_0017"
+        assert restored.schema_revision == "20260826_0020"
         assert (restored.path / "snapshots/live/snapshot-a/manifest.json").is_file()
     finally:
         database.engine.dispose()
