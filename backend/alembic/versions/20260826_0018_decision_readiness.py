@@ -39,20 +39,30 @@ def upgrade() -> None:
     if "today_decision_readiness_links" not in tables:
         op.create_table(
         "today_decision_readiness_links",
+        sa.Column("id", sa.String(64), primary_key=True),
         sa.Column(
             "decision_id",
             sa.String(64),
             sa.ForeignKey("today_decisions.id", ondelete="RESTRICT"),
-            primary_key=True,
+            nullable=False,
         ),
         sa.Column(
             "assessment_id",
             sa.String(64),
             sa.ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT"),
             nullable=False,
-            unique=True,
         ),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint(
+            "decision_id",
+            "assessment_id",
+            name="uq_today_decision_readiness_link",
+        ),
+        )
+        op.create_index(
+            "ix_today_decision_readiness_created",
+            "today_decision_readiness_links",
+            ["decision_id", "created_at"],
         )
     for sql in immutable_trigger_sql(
         ("decision_readiness_assessments", "today_decision_readiness_links")
@@ -61,5 +71,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_index(
+        "ix_today_decision_readiness_created",
+        table_name="today_decision_readiness_links",
+    )
     op.drop_table("today_decision_readiness_links")
     op.drop_table("decision_readiness_assessments")

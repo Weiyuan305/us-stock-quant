@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from us_stock_quant.domain.decision_readiness import DecisionReadinessState
 from us_stock_quant.domain.execution_profile import ExecutionProfile, ShareMode
 from us_stock_quant.domain.execution_sizing import PositionInput, SizingRequest, size_manual_actions
@@ -79,3 +81,18 @@ def test_sizing_sells_above_band_before_buying_and_honors_fractional_increment()
     assert result.orders[0].side == "sell"
     assert result.orders[1].side == "buy"
     assert all(order.quantity.as_tuple().exponent >= -3 for order in result.orders)
+
+
+def test_sizing_rejects_an_unpriced_current_position_instead_of_omitting_it() -> None:
+    with pytest.raises(ValueError, match="current-position price"):
+        size_manual_actions(
+            SizingRequest(
+                readiness=DecisionReadinessState.MANUAL_ACTIONABLE,
+                settled_cash=Decimal("100"),
+                positions=(PositionInput("INTC", Decimal("10")),),
+                prices={"AAPL": Decimal("200")},
+                target_weights={"AAPL": Decimal("1")},
+                sectors={"AAPL": "Technology", "INTC": "Technology"},
+                profile=_profile(),
+            )
+        )

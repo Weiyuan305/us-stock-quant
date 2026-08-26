@@ -122,6 +122,22 @@ class QuantResearchState(TypedDict, total=False):
 class QuantResearchService:
     """Durable LangGraph runtime for bounded, LIVE-only quantitative research."""
 
+    _SIZING_CHALLENGER_GATES = (
+        "walk_forward",
+        "point_in_time",
+        "transaction_costs",
+        "five_scenarios",
+        "dsr_pbo",
+        "shadow_observation",
+        "human_activation",
+    )
+
+    @classmethod
+    def sizing_challenger_gates(cls) -> tuple[str, ...]:
+        """Return the complete gate sequence; computation alone never promotes a policy."""
+
+        return cls._SIZING_CHALLENGER_GATES
+
     def __init__(
         self,
         database: Database,

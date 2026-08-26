@@ -73,8 +73,12 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
         raise ValueError("target weights cannot be negative")
     if sum(request.target_weights.values(), Decimal("0")) > Decimal("1.0000001"):
         raise ValueError("target weights exceed one")
-    if any(ticker not in request.prices or request.prices[ticker] <= 0 for ticker in tickers):
-        raise ValueError("target price is unavailable")
+    required_prices = tickers | {item.ticker for item in request.positions}
+    if any(
+        ticker not in request.prices or request.prices[ticker] <= 0
+        for ticker in required_prices
+    ):
+        raise ValueError("target or current-position price is unavailable")
     current_quantities = {item.ticker: item.quantity for item in request.positions}
     equity = request.settled_cash + sum(
         (
@@ -122,6 +126,9 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
             )
             notional = quantity * price
             if quantity > 0 and notional >= request.profile.minimum_order_notional:
+                fee = _fee(request.profile, notional)
+                if fee > request.settled_cash + notional:
+                    continue
                 sells.append(
                     ManualOrder(
                         ticker,
@@ -129,7 +136,7 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
                         quantity,
                         price,
                         notional,
-                        _fee(request.profile, notional),
+                        fee,
                     )
                 )
         else:

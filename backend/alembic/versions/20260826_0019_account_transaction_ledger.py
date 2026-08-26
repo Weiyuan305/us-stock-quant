@@ -32,6 +32,7 @@ def upgrade() -> None:
         ),
         sa.Column("activated_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint("portfolio_id", name="uq_investment_account_portfolio"),
         sa.CheckConstraint("currency = 'USD'", name="ck_investment_account_currency"),
         )
     if "account_transactions" not in tables:
@@ -106,9 +107,7 @@ def upgrade() -> None:
         sa.Column("state_json", sa.JSON(), nullable=False),
         sa.Column("checksum", sa.String(64), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint(
-            "account_id", "session", "ledger_sequence", name="uq_account_daily_snapshot"
-        ),
+        sa.UniqueConstraint("checksum", name="uq_account_daily_snapshot_checksum"),
         )
     for sql in immutable_trigger_sql(
         ("account_transactions", "transaction_imports", "account_daily_snapshots")

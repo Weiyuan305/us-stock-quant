@@ -211,6 +211,7 @@ class PositionORM(Base):
 class InvestmentAccountORM(Base):
     __tablename__ = "investment_accounts"
     __table_args__ = (
+        UniqueConstraint("portfolio_id", name="uq_investment_account_portfolio"),
         CheckConstraint("currency = 'USD'", name="ck_investment_account_currency"),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -274,9 +275,7 @@ class TransactionImportORM(Base):
 class AccountDailySnapshotORM(Base):
     __tablename__ = "account_daily_snapshots"
     __table_args__ = (
-        UniqueConstraint(
-            "account_id", "session", "ledger_sequence", name="uq_account_daily_snapshot"
-        ),
+        UniqueConstraint("checksum", name="uq_account_daily_snapshot_checksum"),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[str] = mapped_column(
@@ -1428,13 +1427,51 @@ class DecisionReadinessAssessmentORM(Base):
 
 class TodayDecisionReadinessLinkORM(Base):
     __tablename__ = "today_decision_readiness_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "decision_id", "assessment_id", name="uq_today_decision_readiness_link"
+        ),
+        Index("ix_today_decision_readiness_created", "decision_id", "created_at"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
     decision_id: Mapped[str] = mapped_column(
-        ForeignKey("today_decisions.id", ondelete="RESTRICT"), primary_key=True
+        ForeignKey("today_decisions.id", ondelete="RESTRICT")
     )
     assessment_id: Mapped[str] = mapped_column(
-        ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT"), unique=True
+        ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT")
     )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class TodayDecisionExecutionPlanORM(Base):
+    __tablename__ = "today_decision_execution_plans"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_today_execution_plan_checksum"),
+        CheckConstraint("length(checksum) = 64", name="ck_today_execution_plan_checksum"),
+        Index("ix_today_execution_plan_decision_created", "decision_id", "created_at"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    decision_id: Mapped[str] = mapped_column(
+        ForeignKey("today_decisions.id", ondelete="RESTRICT")
+    )
+    readiness_assessment_id: Mapped[str] = mapped_column(
+        ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT")
+    )
+    account_id: Mapped[str | None] = mapped_column(
+        ForeignKey("investment_accounts.id", ondelete="RESTRICT"), nullable=True
+    )
+    account_snapshot_id: Mapped[str | None] = mapped_column(
+        ForeignKey("account_daily_snapshots.id", ondelete="RESTRICT"), nullable=True
+    )
+    execution_profile_id: Mapped[str | None] = mapped_column(
+        ForeignKey("execution_profiles.id", ondelete="RESTRICT"), nullable=True
+    )
+    price_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT")
+    )
+    recommendations_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
 class MarketEvidenceReceiptORM(Base):

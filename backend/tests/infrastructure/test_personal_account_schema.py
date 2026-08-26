@@ -36,11 +36,12 @@ def test_head_migration_installs_account_readiness_and_execution_authorities(
         "account_daily_snapshots",
         "execution_profiles",
         "account_active_execution_profiles",
+        "today_decision_execution_plans",
     } <= tables
     with database.engine.connect() as connection:
         assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "20260826_0020"
+            "20260826_0021"
         )
 
 
@@ -128,4 +129,59 @@ def test_execution_profile_versions_are_immutable_but_active_pointer_can_move(
                     "UPDATE execution_profiles SET minimum_order_notional='10' "
                     "WHERE id='profile-1'"
                 )
+            )
+
+
+def test_today_execution_plans_are_append_only(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    now = "2026-08-26 00:00:00+00:00"
+    with database.engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO decision_readiness_assessments "
+                "(id,checksum,policy_version,state,capital_state,reason_codes_json,"
+                "missing_factor_groups_json,authority_json,created_at) VALUES "
+                "('ready-1',:checksum,'decision-readiness-v1','research_only','immature',"
+                "'[]','[]','{}',:now)"
+            ),
+            {"checksum": "a" * 64, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO data_snapshots "
+                "(id,mode,state,latest_session,manifest_json,checksum,active,created_at) VALUES "
+                "('snapshot-1','live','fresh','2026-08-26','{}',:checksum,1,:now)"
+            ),
+            {"checksum": "b" * 64, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO today_decisions "
+                "(id,snapshot_id,strategy_version_id,mode,session,decision_json,checksum,"
+                "created_at,schema_version,portfolio_id,portfolio_checksum,"
+                "capital_evidence_checksum) VALUES "
+                "('today-1','snapshot-1','strategy-price-baseline-v2','live','2026-08-26','{}',:checksum,"
+                ":now,1,NULL,NULL,NULL)"
+            ),
+            {"checksum": "d" * 64, "now": now},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO today_decision_execution_plans "
+                "(id,decision_id,readiness_assessment_id,account_id,account_snapshot_id,"
+                "execution_profile_id,price_snapshot_id,recommendations_json,checksum,created_at) "
+                "VALUES ('plan-1','today-1','ready-1',NULL,NULL,NULL,'snapshot-1','{}',"
+                ":checksum,:now)"
+            ),
+            {"checksum": "e" * 64, "now": now},
+        )
+    with pytest.raises(IntegrityError, match="immutable"):
+        with database.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE today_decision_execution_plans "
+                    "SET recommendations_json=:payload WHERE id='plan-1'"
+                ),
+                {"payload": '{"changed":true}'},
             )

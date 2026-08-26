@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import hashlib
+import json
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from uuid import uuid4
 
@@ -16,9 +18,11 @@ from us_stock_quant.domain.execution_profile import ExecutionProfile, ShareMode
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     AccountActiveExecutionProfileORM,
+    AccountDailySnapshotORM,
     AccountTransactionORM,
     ExecutionProfileORM,
     InvestmentAccountORM,
+    TodayDecisionExecutionPlanORM,
 )
 
 
@@ -56,6 +60,15 @@ class AccountRepository:
             ).all()
         return tuple(self._account_json(row) for row in rows)
 
+    def account_for_portfolio(self, portfolio_id: str) -> dict[str, object] | None:
+        with self.database.session_factory() as session:
+            row = session.scalar(
+                select(InvestmentAccountORM).where(
+                    InvestmentAccountORM.portfolio_id == portfolio_id
+                )
+            )
+        return None if row is None else self._account_json(row)
+
     @staticmethod
     def _account_json(row: InvestmentAccountORM) -> dict[str, object]:
         return {
@@ -89,11 +102,32 @@ class AccountRepository:
             if existing is not None:
                 if existing.id != transaction.id:
                     raise ValueError("idempotency key is already used by another transaction")
+                if not self._same_transaction(existing, transaction):
+                    raise ValueError(
+                        "idempotency key payload does not match the stored transaction"
+                    )
                 return self._transaction_json(existing)
             if transaction.reversal_of is not None:
                 target = session.get(AccountTransactionORM, transaction.reversal_of)
                 if target is None or target.account_id != transaction.account_id:
                     raise ValueError("reversal target must belong to the same account")
+                already_reversed = session.scalar(
+                    select(AccountTransactionORM.id).where(
+                        AccountTransactionORM.account_id == transaction.account_id,
+                        AccountTransactionORM.reversal_of == transaction.reversal_of,
+                    )
+                )
+                if already_reversed is not None:
+                    raise ValueError("transaction was already reversed")
+            current_rows = session.scalars(
+                select(AccountTransactionORM).where(
+                    AccountTransactionORM.account_id == transaction.account_id
+                )
+            ).all()
+            replay_ledger(
+                tuple(self._domain_transaction(item) for item in current_rows)
+                + (transaction,)
+            )
             row = AccountTransactionORM(
                 id=transaction.id,
                 account_id=transaction.account_id,
@@ -112,6 +146,51 @@ class AccountRepository:
             )
             session.add(row)
         return self._transaction_json(row)
+
+    @staticmethod
+    def _same_transaction(
+        row: AccountTransactionORM, transaction: AccountTransaction
+    ) -> bool:
+        stored = AccountRepository._domain_transaction(row)
+        return (
+            stored.id,
+            stored.account_id,
+            stored.occurred_at,
+            stored.type,
+            stored.ticker,
+            stored.quantity,
+            stored.price,
+            stored.amount,
+            stored.currency,
+            stored.reversal_of,
+        ) == (
+            transaction.id,
+            transaction.account_id,
+            _aware(transaction.occurred_at),
+            transaction.type,
+            transaction.ticker,
+            transaction.quantity,
+            transaction.price,
+            transaction.amount,
+            transaction.currency,
+            transaction.reversal_of,
+        )
+
+    @staticmethod
+    def _domain_transaction(row: AccountTransactionORM) -> AccountTransaction:
+        return AccountTransaction(
+            id=row.id,
+            account_id=row.account_id,
+            sequence=row.sequence,
+            occurred_at=_aware(row.occurred_at),
+            type=TransactionType(row.type),
+            ticker=row.ticker,
+            quantity=None if row.quantity is None else Decimal(row.quantity),
+            price=None if row.price is None else Decimal(row.price),
+            amount=None if row.amount is None else Decimal(row.amount),
+            currency=row.currency,
+            reversal_of=row.reversal_of,
+        )
 
     def next_sequence(self, account_id: str) -> int:
         with self.database.session_factory() as session:
@@ -151,25 +230,118 @@ class AccountRepository:
         }
 
     def ledger(self, account_id: str) -> LedgerState:
-        transactions = tuple(
-            AccountTransaction(
-                id=str(item["id"]),
-                account_id=str(item["account_id"]),
-                sequence=int(item["sequence"]),
-                occurred_at=item["occurred_at"],  # type: ignore[arg-type]
-                type=TransactionType(str(item["type"])),
-                ticker=item["ticker"],  # type: ignore[arg-type]
-                quantity=None
-                if item["quantity"] is None
-                else Decimal(str(item["quantity"])),
-                price=None if item["price"] is None else Decimal(str(item["price"])),
-                amount=None if item["amount"] is None else Decimal(str(item["amount"])),
-                currency=str(item["currency"]),
-                reversal_of=item["reversal_of"],  # type: ignore[arg-type]
-            )
-            for item in self.list_transactions(account_id)
-        )
+        with self.database.session_factory() as session:
+            rows = session.scalars(
+                select(AccountTransactionORM).where(
+                    AccountTransactionORM.account_id == account_id
+                )
+            ).all()
+        transactions = tuple(self._domain_transaction(row) for row in rows)
         return replay_ledger(transactions)
+
+    def save_daily_snapshot(
+        self,
+        account_id: str,
+        session_date: date,
+        state: dict[str, object],
+    ) -> dict[str, object]:
+        canonical = {
+            "account_id": account_id,
+            "session": session_date.isoformat(),
+            "state": state,
+        }
+        checksum = hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        with self.database.session_factory.begin() as session:
+            if session.get(InvestmentAccountORM, account_id) is None:
+                raise ValueError("account was not found")
+            sequence = int(
+                session.scalar(
+                    select(func.max(AccountTransactionORM.sequence)).where(
+                        AccountTransactionORM.account_id == account_id
+                    )
+                )
+                or 0
+            )
+            existing = session.scalar(
+                select(AccountDailySnapshotORM).where(
+                    AccountDailySnapshotORM.checksum == checksum
+                )
+            )
+            if existing is not None:
+                return self._daily_snapshot_json(existing)
+            row = AccountDailySnapshotORM(
+                id=f"account-snapshot-{checksum[:24]}",
+                account_id=account_id,
+                session=session_date,
+                ledger_sequence=sequence,
+                state_json=state,
+                checksum=checksum,
+                created_at=datetime.now(UTC),
+            )
+            session.add(row)
+        return self._daily_snapshot_json(row)
+
+    def list_daily_snapshots(self, account_id: str) -> tuple[dict[str, object], ...]:
+        with self.database.session_factory() as session:
+            rows = session.scalars(
+                select(AccountDailySnapshotORM)
+                .where(AccountDailySnapshotORM.account_id == account_id)
+                .order_by(AccountDailySnapshotORM.session, AccountDailySnapshotORM.created_at)
+            ).all()
+        return tuple(self._daily_snapshot_json(row) for row in rows)
+
+    def list_execution_plans(
+        self, account_id: str, *, limit: int = 20
+    ) -> tuple[dict[str, object], ...]:
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("execution plan limit is invalid")
+        with self.database.session_factory() as session:
+            rows = session.scalars(
+                select(TodayDecisionExecutionPlanORM)
+                .where(TodayDecisionExecutionPlanORM.account_id == account_id)
+                .order_by(TodayDecisionExecutionPlanORM.created_at.desc())
+                .limit(limit)
+            ).all()
+        return tuple(
+            {
+                "id": row.id,
+                "decision_id": row.decision_id,
+                "checksum": row.checksum,
+                "created_at": _aware(row.created_at),
+                "recommendations": [
+                    {
+                        "ticker": str(item.get("ticker", "")),
+                        "side": item.get("executable_side"),
+                        "quantity": (
+                            None
+                            if item.get("executable_shares") is None
+                            else str(item["executable_shares"])
+                        ),
+                        "notional": (
+                            None
+                            if item.get("executable_notional") is None
+                            else str(item["executable_notional"])
+                        ),
+                    }
+                    for item in row.recommendations_json
+                ],
+            }
+            for row in rows
+        )
+
+    @staticmethod
+    def _daily_snapshot_json(row: AccountDailySnapshotORM) -> dict[str, object]:
+        return {
+            "id": row.id,
+            "account_id": row.account_id,
+            "session": row.session,
+            "ledger_sequence": row.ledger_sequence,
+            "state": row.state_json,
+            "checksum": row.checksum,
+            "created_at": _aware(row.created_at),
+        }
 
     def save_execution_profile(self, profile: ExecutionProfile) -> dict[str, object]:
         now = datetime.now(UTC)
@@ -271,4 +443,3 @@ class AccountRepository:
             "checksum": row.checksum,
             "created_at": _aware(row.created_at),
         }
-

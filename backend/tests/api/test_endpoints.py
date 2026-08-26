@@ -275,6 +275,18 @@ def _company_decision_payload() -> dict[str, object]:
             "news_state": "available",
             "ai_state": "partial",
         },
+        "research_target_shares": 12.0,
+        "research_target_notional": 2_280.0,
+        "factor_availability": {
+            "momentum": True,
+            "quality": True,
+            "value": True,
+            "risk": True,
+        },
+        "executable_shares": None,
+        "executable_notional": None,
+        "executable_side": None,
+        "execution_reason_codes": ["formal_backtest_missing"],
     }
     return {
         "authority": {
@@ -290,6 +302,8 @@ def _company_decision_payload() -> dict[str, object]:
             "generated_at": "2026-08-20T20:00:00+00:00",
             "checksum": "d" * 64,
         },
+        "decision_readiness": None,
+        "execution_plan": None,
         "company": {
             "ticker": "AAPL",
             "name": "Apple Inc.",
@@ -361,7 +375,7 @@ def test_company_decision_routes_return_the_same_strict_record(
 ) -> None:
     payload = _company_decision_payload()
     company = client.app.state.container.company_decisions
-    monkeypatch.setattr(company, "get", lambda decision_id, ticker: payload)
+    monkeypatch.setattr(company, "get", lambda decision_id, ticker, **kwargs: payload)
     monkeypatch.setattr(company, "current", lambda ticker: payload)
 
     historical = client.get("/api/v1/today/decisions/decision-company/companies/AAPL")
@@ -392,7 +406,7 @@ def test_company_decision_route_preserves_a_review_history_without_a_target(
         }
     ]
     company = client.app.state.container.company_decisions
-    monkeypatch.setattr(company, "get", lambda decision_id, ticker: payload)
+    monkeypatch.setattr(company, "get", lambda decision_id, ticker, **kwargs: payload)
 
     response = client.get("/api/v1/today/decisions/decision-company/companies/AAPL")
 

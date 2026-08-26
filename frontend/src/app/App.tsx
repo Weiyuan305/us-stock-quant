@@ -129,6 +129,9 @@ export function App() {
   const stockDecisionId = stockTicker
     ? new URLSearchParams(window.location.search).get("decision")
     : null;
+  const stockExecutionPlanId = stockTicker
+    ? new URLSearchParams(window.location.search).get("execution_plan")
+    : null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -189,7 +192,7 @@ export function App() {
       {page === "/news" && <NewsPage />}
       {page === "/ai-research" && <AiResearchPage />}
       {page === "/more" && <MorePage />}
-      {stockTicker && <StockDetailPage key={`${stockTicker}-${stockDecisionId ?? "current"}`} ticker={stockTicker} decisionId={stockDecisionId} />}
+      {stockTicker && <StockDetailPage key={`${stockTicker}-${stockDecisionId ?? "current"}-${stockExecutionPlanId ?? "latest"}`} ticker={stockTicker} decisionId={stockDecisionId} executionPlanId={stockExecutionPlanId} />}
 
       <Navigation mobile />
     </div>

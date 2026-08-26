@@ -50,6 +50,13 @@ function action(
     risk_driver: "财报风险窗",
     overlay_state: kind === "review" ? "holding_overlay" : "base",
     evidence: actionEvidence,
+    research_target_shares: hold ? (kind === "hold" ? 4 : null) : buy ? 8 : 3,
+    research_target_notional: hold ? null : buy ? 1_600 : 600,
+    factor_availability: { momentum: true, quality: true, value: true, risk: true },
+    executable_shares: hold ? 0 : 2,
+    executable_notional: hold ? 0 : buy ? 600 : 400,
+    executable_side: hold ? "hold" : buy ? "buy" : "sell",
+    execution_reason_codes: [],
     ...overrides,
   };
 }
@@ -60,6 +67,16 @@ const decision = {
   strategy_version_id: "strategy-1",
   portfolio_checksum: "a".repeat(64),
   capital_evidence: { state: "capital_reference_ready", checksum: "c".repeat(64), limitations: [] },
+  execution_plan_id: "execution-plan-1",
+  decision_readiness: {
+    policy_version: "decision-readiness-v1", state: "manual_actionable",
+    capital_state: "capital_reference_ready", reason_codes: [], missing_factor_groups: [],
+    checksum: "e".repeat(64), authority: {},
+  },
+  account_authority: {
+    account_id: "account-1", ledger_snapshot_id: "ledger-1",
+    account_snapshot_id: "account-snapshot-1", execution_profile_id: "profile-1",
+  },
   mode: "live",
   session: "2026-08-20",
   generated_at: "2026-08-21T00:30:00Z",
@@ -150,10 +167,10 @@ it("puts every action and review company before market context and links the exa
   expect(screen.getByText("降低仓位")).toBeInTheDocument();
   expect(screen.getByText("专项复核")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "查看 NVDA 完整决策" })).toHaveAttribute(
-    "href", "/stocks/NVDA?decision=decision-live-1",
+    "href", "/stocks/NVDA?decision=decision-live-1&execution_plan=execution-plan-1",
   );
   expect(screen.getByRole("link", { name: "查看 INTC 完整决策" })).toHaveAttribute(
-    "href", "/stocks/INTC?decision=decision-live-1",
+    "href", "/stocks/INTC?decision=decision-live-1&execution_plan=execution-plan-1",
   );
   expect(screen.queryByText("保留现金")).not.toBeInTheDocument();
 });
@@ -162,9 +179,9 @@ it("uses persisted capital evidence and exact portfolio amounts", async () => {
   render(<ApiProvider client={makeClient()}><TodayPage /></ApiProvider>);
 
   expect(await screen.findByRole("region", { name: "资本参考边界" })).toHaveTextContent("资本验证完成");
-  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("建议买入$600.00");
-  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("建议卖出$400.00");
-  expect(screen.getByText("买入 3 股 · 约 $600.00")).toBeInTheDocument();
+  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("可执行买入$600.00");
+  expect(screen.getByLabelText("调仓计算摘要")).toHaveTextContent("可执行卖出$400.00");
+  expect(screen.getByText("买入 2 股 · 约 $600.00")).toBeInTheDocument();
 });
 
 it("keeps one manual recommendation while capital evidence is still maturing", async () => {
@@ -181,9 +198,9 @@ it("keeps one manual recommendation while capital evidence is still maturing", a
 
   expect(await screen.findByRole("region", { name: "资本参考边界" })).toHaveTextContent("影子观察中");
   const summary = await screen.findByRole("region", { name: "调仓计算摘要" });
-  expect(summary).toHaveTextContent("建议买入$949.63");
-  expect(summary).toHaveTextContent("执行后现金$50.37");
-  expect(summary).toHaveTextContent("手动研究建议");
+  expect(summary).toHaveTextContent("可执行买入$600.00");
+  expect(summary).toHaveTextContent("研究估算现金$50.37");
+  expect(summary).toHaveTextContent("现金约束后的手动建议");
 });
 
 it("keeps stable holdings collapsed until the user asks to inspect them", async () => {
@@ -194,14 +211,20 @@ it("keeps stable holdings collapsed until the user asks to inspect them", async 
   fireEvent.click(screen.getByRole("button", { name: "展开继续持有公司" }));
   expect(screen.getByText("MSFT")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "查看 MSFT 完整决策" })).toHaveAttribute(
-    "href", "/stocks/MSFT?decision=decision-live-1",
+    "href", "/stocks/MSFT?decision=decision-live-1&execution_plan=execution-plan-1",
   );
 });
 
 it("does not fabricate personalized actions when no persisted decision exists", async () => {
   const payload = {
     ...decision, decision_id: null, portfolio: null, portfolio_summary: null, rebalance: null,
-    actions: [], holds: [], capital_evidence: null,
+    actions: [], holds: [], capital_evidence: null, execution_plan_id: null,
+    account_authority: null,
+    decision_readiness: {
+      ...decision.decision_readiness,
+      state: "unavailable",
+      reason_codes: ["data_snapshot_missing"],
+    },
   } as unknown as TodayDecision;
   render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
 

@@ -23,6 +23,16 @@ const companyDecision = {
     mode: "live", session: "2026-08-20", generated_at: "2026-08-21T00:30:00Z",
     checksum: "d".repeat(64),
   },
+  decision_readiness: {
+    policy_version: "decision-readiness-v1", state: "manual_actionable",
+    capital_state: "capital_reference_ready", reason_codes: [], missing_factor_groups: [],
+    checksum: "e".repeat(64), authority: {}, created_at: "2026-08-21T00:31:00Z",
+  },
+  execution_plan: {
+    id: "execution-plan-1", checksum: "f".repeat(64), account_id: "account-1",
+    account_snapshot_id: "account-snapshot-1", execution_profile_id: "profile-1",
+    price_snapshot_id: "live-1", created_at: "2026-08-21T00:31:00Z",
+  },
   company: { ticker: "AAPL", name: "Apple", sector: "Technology", current_holding: true },
   official_decision: {
     ticker: "AAPL", company_name: "Apple", action: "reduce", side: "sell",
@@ -42,6 +52,10 @@ const companyDecision = {
       snapshot_id: "live-1", strategy_version_id: "strategy-1",
       capital_evidence_checksum: "c".repeat(64), news_state: "partial", ai_state: "available",
     },
+    research_target_shares: 8, research_target_notional: 1_760,
+    factor_availability: { momentum: true, quality: true, value: true, risk: true },
+    executable_shares: 2, executable_notional: 440, executable_side: "sell",
+    execution_reason_codes: [],
   },
   portfolio_impact: {
     portfolio_summary: {
@@ -120,15 +134,15 @@ it("shows the exact persisted official action before supporting market evidence"
   );
 
   expect(await screen.findByRole("heading", { name: /Apple/ })).toBeInTheDocument();
-  expect(screen.getByText("唯一正式动作 · 降低仓位")).toBeInTheDocument();
+  expect(screen.getByText("唯一手动执行建议 · 降低仓位")).toBeInTheDocument();
   expect(screen.getByRole("heading", { level: 2, name: "卖出 2 股 · 约 $440.00" })).toBeInTheDocument();
-  expect(screen.getByText("现有 10 股 → 目标 8 股")).toBeInTheDocument();
+  expect(screen.getByText("现有 10 股 → 研究目标 8 股")).toBeInTheDocument();
   expect(screen.getByText("总览与详情共享决策 decision-live-1")).toBeInTheDocument();
   expect(screen.getByText("组合影响")).toBeInTheDocument();
   expect(screen.getByText("AI 仅解释，不参与股数计算")).toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "决策历史" })).toBeInTheDocument();
   const content = document.body.textContent ?? "";
-  expect(content.indexOf("唯一正式动作")).toBeLessThan(content.indexOf("K 线与成交量"));
+  expect(content.indexOf("唯一手动执行建议")).toBeLessThan(content.indexOf("K 线与成交量"));
 });
 
 it("keeps the existing price, factor, and data-integrity evidence below the decision", async () => {
@@ -215,6 +229,13 @@ it("keeps a portfolio-only company decision usable outside the screening univers
         group_scores: { momentum: 62, quality: null, value: 48, risk: 71 },
         reason_codes: ["low_factor_coverage"],
       },
+      research_target_shares: null,
+      research_target_notional: null,
+      factor_availability: { momentum: true, quality: false, value: true, risk: true },
+      executable_shares: null,
+      executable_notional: null,
+      executable_side: null,
+      execution_reason_codes: ["factor_groups_incomplete"],
     },
     price_and_factors: {
       ...companyDecision.price_and_factors,
@@ -240,7 +261,7 @@ it("keeps a portfolio-only company decision usable outside the screening univers
   render(<ApiProvider client={client}><StockDetailPage ticker="INTC" decisionId="decision-live-1" /></ApiProvider>);
 
   expect(await screen.findByRole("heading", { name: /Intel/ })).toBeInTheDocument();
-  expect(screen.getByText("唯一正式动作 · 专项复核")).toBeInTheDocument();
+  expect(screen.getByText("唯一研究结论 · 专项复核")).toBeInTheDocument();
   expect(screen.getByText("K 线与成交量")).toBeInTheDocument();
   expect(screen.getByText("MA20")).toBeInTheDocument();
   expect(screen.getByText("持仓扩展因子画像")).toBeInTheDocument();
@@ -278,6 +299,13 @@ it("does not relabel an eligible portfolio-only action as pending review", async
         group_scores: { momentum: 61.2, quality: 82.4, value: 45.1, risk: 70 },
         reason_codes: [],
       },
+      research_target_shares: 2,
+      research_target_notional: 80,
+      factor_availability: { momentum: true, quality: true, value: true, risk: true },
+      executable_shares: 8,
+      executable_notional: 320,
+      executable_side: "sell",
+      execution_reason_codes: [],
     },
     price_and_factors: {
       ...companyDecision.price_and_factors,
@@ -302,7 +330,7 @@ it("does not relabel an eligible portfolio-only action as pending review", async
 
   render(<ApiProvider client={client}><StockDetailPage ticker="INTC" decisionId="decision-live-1" /></ApiProvider>);
 
-  expect(await screen.findByText("唯一正式动作 · 降低仓位")).toBeInTheDocument();
+  expect(await screen.findByText("唯一手动执行建议 · 降低仓位")).toBeInTheDocument();
   expect(screen.getByText("持仓扩展通过")).toBeInTheDocument();
   expect(screen.getByText("持仓扩展相对排名 #29")).toBeInTheDocument();
   expect(screen.getByText("质量 82 · 风险 70")).toBeInTheDocument();

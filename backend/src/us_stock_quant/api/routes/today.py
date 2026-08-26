@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import CompanyDecisionResponse
@@ -13,7 +13,7 @@ def decision(
     mode: DataMode = DataMode.LIVE,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
-    return container.today.get(mode)
+    return container.personal_accounts.enrich_today(container.today.get(mode))
 
 
 @router.get(
@@ -23,10 +23,15 @@ def decision(
 def company_decision(
     decision_id: str,
     ticker: str,
+    execution_plan_id: str | None = Query(None, alias="execution_plan"),
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     try:
-        return container.company_decisions.get(decision_id, ticker)
+        return container.company_decisions.get(
+            decision_id,
+            ticker,
+            execution_plan_id=execution_plan_id,
+        )
     except KeyError as error:
         from us_stock_quant.api.routes.stocks import not_found
 

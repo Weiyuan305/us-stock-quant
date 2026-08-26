@@ -13,7 +13,10 @@ PERSONAL_ACCOUNT_TABLES = (
     "account_daily_snapshots",
     "execution_profiles",
     "account_active_execution_profiles",
+    "today_decision_execution_plans",
 )
+
+PERSONAL_ACCOUNT_TABLES_V0020 = PERSONAL_ACCOUNT_TABLES[:-1]
 
 IMMUTABLE_PERSONAL_ACCOUNT_TABLES = (
     "decision_readiness_assessments",
@@ -22,6 +25,7 @@ IMMUTABLE_PERSONAL_ACCOUNT_TABLES = (
     "transaction_imports",
     "account_daily_snapshots",
     "execution_profiles",
+    "today_decision_execution_plans",
 )
 
 
@@ -52,7 +56,8 @@ def install_personal_account_triggers(connection: Connection) -> None:
 def assert_personal_account_schema(connection: Connection, *, require_triggers: bool) -> None:
     tables = set(inspect(connection).get_table_names())
     present = tables.intersection(PERSONAL_ACCOUNT_TABLES)
-    if present and present != set(PERSONAL_ACCOUNT_TABLES):
+    supported = {frozenset(PERSONAL_ACCOUNT_TABLES_V0020), frozenset(PERSONAL_ACCOUNT_TABLES)}
+    if present and frozenset(present) not in supported:
         raise RuntimeError("partial personal account schema is unsupported")
     if not present or not require_triggers:
         return
@@ -65,4 +70,3 @@ def assert_personal_account_schema(connection: Connection, *, require_triggers: 
     expected = set(immutable_trigger_sql(IMMUTABLE_PERSONAL_ACCOUNT_TABLES))
     if not expected <= triggers:
         raise RuntimeError("personal account schema triggers are incomplete")
-

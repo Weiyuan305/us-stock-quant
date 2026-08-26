@@ -23,7 +23,11 @@ from us_stock_quant.application.news_universe import (
 )
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase, NewsScope
-from us_stock_quant.infrastructure.news_repositories import NewsRepository
+from us_stock_quant.infrastructure.news_repositories import (
+    NewsRepository,
+    ProviderCursorRecord,
+)
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _TRADING_SLOTS = (
@@ -180,6 +184,11 @@ class NewsIncrementalScheduler:
         self._lock = asyncio.Lock()
         self._polling_task: asyncio.Task[None] | None = None
         self._stream_task: asyncio.Task[None] | None = None
+        self._background_failures: list[str] = []
+
+    @property
+    def background_failures(self) -> tuple[str, ...]:
+        return tuple(self._background_failures)
 
     async def start(self) -> None:
         if not self.background_enabled:
@@ -198,22 +207,23 @@ class NewsIncrementalScheduler:
         finally:
             self._polling_task = None
             self._stream_task = None
-        failures = [
-            result
-            for result in results
-            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
-        ]
-        if len(failures) == 1:
-            raise failures[0]
-        if failures:
-            raise BaseExceptionGroup("news scheduler task failures", failures)
+        for result in results:
+            if isinstance(result, BaseException) and not isinstance(
+                result, asyncio.CancelledError
+            ):
+                self._record_background_failure(result)
 
     def _now(self) -> datetime:
         return _aware_utc(self.clock(), "clock")
 
     async def _poll_loop(self) -> None:
         while True:
-            await self._poll_once()
+            try:
+                await self._poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self._record_background_failure(error)
             await self.sleep(self.poll_interval)
 
     async def _poll_once(self) -> None:
@@ -274,8 +284,54 @@ class NewsIncrementalScheduler:
 
     async def _stream_loop(self) -> None:
         while True:
-            await self._consume_stream()
+            try:
+                await self._consume_stream()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self._record_background_failure(error)
             await self.sleep(self.poll_interval)
+
+    def _record_background_failure(self, error: BaseException) -> None:
+        if isinstance(error, ProviderError):
+            reason = (
+                "alpaca_backfill_limit"
+                if str(error) == "Alpaca News backfill page limit exceeded."
+                else "provider_background_failure"
+            )
+            self._background_failures.append(reason)
+            self._open_stream_circuit()
+            return
+        self._background_failures.append("unexpected_background_failure")
+
+    def _open_stream_circuit(self) -> None:
+        upsert = getattr(self.repository, "upsert_cursor", None)
+        if not callable(upsert):
+            return
+        now = self._now()
+        try:
+            current = self.repository.get_cursor("alpaca", "stream")
+            upsert(
+                ProviderCursorRecord(
+                    provider="alpaca",
+                    scope="stream",
+                    cursor=None if current is None else current.cursor,
+                    last_success_at=None if current is None else current.last_success_at,
+                    budget_date=None if current is None else getattr(current, "budget_date", None),
+                    requests_used=(
+                        0 if current is None else int(getattr(current, "requests_used", 0))
+                    ),
+                    consecutive_failures=(
+                        1
+                        if current is None
+                        else int(getattr(current, "consecutive_failures", 0)) + 1
+                    ),
+                    circuit_open_until=now + timedelta(minutes=15),
+                    updated_at=now,
+                )
+            )
+        except Exception:
+            self._background_failures.append("provider_failure_recording_failed")
 
     async def _consume_stream(self) -> bool:
         if self.stream_provider is None:

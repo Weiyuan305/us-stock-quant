@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -79,6 +79,79 @@ def test_repository_rejects_idempotency_collision_and_cross_account_reversal(
         repository.append_transaction(reversal, idempotency_key="reverse-1")
 
 
+def test_repository_rejects_transactions_that_would_poison_ledger_replay(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path / "quant.sqlite3")
+    account = repository.create_account("Valid ledger")
+    impossible_sell = AccountTransaction(
+        id="tx-impossible",
+        account_id=str(account["id"]),
+        sequence=1,
+        occurred_at=datetime(2026, 8, 26, tzinfo=UTC),
+        type=TransactionType.SELL,
+        ticker="AAPL",
+        quantity=Decimal("1"),
+        price=Decimal("100"),
+        currency="USD",
+    )
+
+    with pytest.raises(ValueError, match="insufficient shares"):
+        repository.append_transaction(impossible_sell, idempotency_key="bad-sell")
+
+    assert repository.list_transactions(str(account["id"])) == ()
+
+
+def test_repository_rejects_changed_payload_and_duplicate_reversal(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path / "quant.sqlite3")
+    account = repository.create_account("Idempotent")
+    opening = AccountTransaction(
+        id="tx-opening",
+        account_id=str(account["id"]),
+        sequence=1,
+        occurred_at=datetime(2026, 8, 26, tzinfo=UTC),
+        type=TransactionType.OPENING_CASH,
+        amount=Decimal("1000"),
+        currency="USD",
+    )
+    repository.append_transaction(opening, idempotency_key="same")
+    changed = AccountTransaction(
+        id="tx-opening",
+        account_id=str(account["id"]),
+        sequence=2,
+        occurred_at=opening.occurred_at,
+        type=TransactionType.OPENING_CASH,
+        amount=Decimal("2000"),
+        currency="USD",
+    )
+    with pytest.raises(ValueError, match="payload"):
+        repository.append_transaction(changed, idempotency_key="same")
+
+    first_reversal = AccountTransaction(
+        id="tx-reversal-1",
+        account_id=str(account["id"]),
+        sequence=2,
+        occurred_at=datetime(2026, 8, 27, tzinfo=UTC),
+        type=TransactionType.REVERSAL,
+        reversal_of=opening.id,
+        currency="USD",
+    )
+    repository.append_transaction(first_reversal, idempotency_key="reverse-1")
+    duplicate_reversal = AccountTransaction(
+        id="tx-reversal-2",
+        account_id=str(account["id"]),
+        sequence=3,
+        occurred_at=datetime(2026, 8, 28, tzinfo=UTC),
+        type=TransactionType.REVERSAL,
+        reversal_of=opening.id,
+        currency="USD",
+    )
+    with pytest.raises(ValueError, match="already reversed"):
+        repository.append_transaction(duplicate_reversal, idempotency_key="reverse-2")
+
+
 def test_repository_versions_and_activates_execution_profiles(tmp_path: Path) -> None:
     repository = _repository(tmp_path / "quant.sqlite3")
     account = repository.create_account("Primary")
@@ -94,3 +167,41 @@ def test_repository_versions_and_activates_execution_profiles(tmp_path: Path) ->
     assert repository.active_execution_profile(account["id"]).id == profile.id
     assert repository.list_execution_profiles(account["id"])[0]["checksum"] == profile.checksum
 
+
+def test_repository_records_daily_valuation_idempotently(tmp_path: Path) -> None:
+    repository = _repository(tmp_path / "quant.sqlite3")
+    account = repository.create_account("Valued")
+    repository.append_transaction(
+        AccountTransaction(
+            id="tx-opening",
+            account_id=str(account["id"]),
+            sequence=1,
+            occurred_at=datetime(2026, 8, 26, tzinfo=UTC),
+            type=TransactionType.OPENING_CASH,
+            amount=Decimal("1000"),
+            currency="USD",
+        ),
+        idempotency_key="opening",
+    )
+    state = {
+        "total_value": "1000",
+        "cash": "1000",
+        "positions": [],
+        "benchmark_price": "650",
+        "valuation_state": "complete",
+    }
+
+    first = repository.save_daily_snapshot(str(account["id"]), date(2026, 8, 26), state)
+    repeated = repository.save_daily_snapshot(str(account["id"]), date(2026, 8, 26), state)
+
+    assert repeated == first
+    assert first["ledger_sequence"] == 1
+    assert repository.list_daily_snapshots(str(account["id"])) == (first,)
+
+    revised = repository.save_daily_snapshot(
+        str(account["id"]),
+        date(2026, 8, 26),
+        {**state, "total_value": "1001"},
+    )
+    assert revised["id"] != first["id"]
+    assert len(repository.list_daily_snapshots(str(account["id"]))) == 2

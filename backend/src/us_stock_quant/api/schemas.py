@@ -43,6 +43,69 @@ class PortfolioImportRequest(BaseModel):
         return validate_cash_balance_usd(value)
 
 
+class AccountCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=100)
+    portfolio_id: str | None = Field(default=None, min_length=1, max_length=64)
+    activate_legacy: bool = False
+
+
+class AccountTransactionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal[
+        "opening_position",
+        "opening_cash",
+        "buy",
+        "sell",
+        "deposit",
+        "withdrawal",
+        "dividend",
+        "fee",
+        "refund",
+        "tax",
+        "split_adjustment",
+    ]
+    occurred_at: datetime
+    ticker: str | None = Field(default=None, max_length=16)
+    quantity: Decimal | None = None
+    price: Decimal | None = None
+    amount: Decimal | None = None
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    execution_plan_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class AccountReversalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class AccountImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source: Literal["csv", "paste"]
+    content: str = Field(min_length=1, max_length=1_000_000)
+
+
+class AccountImportConfirmRequest(AccountImportRequest):
+    preview_checksum: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$")
+
+
+class ExecutionProfileRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    share_mode: Literal["whole", "fractional"]
+    quantity_increment: Decimal
+    minimum_order_notional: Decimal = Decimal("0")
+    cash_buffer_ratio: Decimal = Decimal("0")
+    rebalance_band_ratio: Decimal = Decimal("0")
+    fee_fixed: Decimal = Decimal("0")
+    fee_rate: Decimal = Decimal("0")
+    allow_unsettled_sale_proceeds: bool = False
+
+
 class BacktestCreateRequest(BaseModel):
     mode: DataMode = DataMode.LIVE
     cost_bps: float = Field(default=15.0, ge=0, le=100)
@@ -241,6 +304,34 @@ class CompanyFactorDetailsResponse(CompanyDecisionStrictModel):
     ]
 
 
+class DecisionReadinessResponse(CompanyDecisionStrictModel):
+    policy_version: str
+    state: Literal["manual_actionable", "research_only", "unavailable"]
+    capital_state: Literal["immature", "historically_qualified", "capital_reference_ready"]
+    reason_codes: list[str]
+    missing_factor_groups: list[Literal["momentum", "quality", "value", "risk"]]
+    checksum: str
+    authority: dict[str, object]
+    created_at: str
+
+
+class TodayExecutionPlanResponse(CompanyDecisionStrictModel):
+    id: str
+    checksum: str
+    account_id: str | None
+    account_snapshot_id: str | None
+    execution_profile_id: str | None
+    price_snapshot_id: str
+    created_at: str
+
+
+class CompanyFactorAvailabilityResponse(CompanyDecisionStrictModel):
+    momentum: bool
+    quality: bool
+    value: bool
+    risk: bool
+
+
 class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     ticker: str
     company_name: str
@@ -273,6 +364,13 @@ class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     factor_details: CompanyFactorDetailsResponse | None = None
     overlay_state: Literal["base", "holding_overlay", "syncing", "unavailable"]
     evidence: CompanyDecisionEvidenceResponse
+    research_target_shares: float | None
+    research_target_notional: float | None
+    factor_availability: CompanyFactorAvailabilityResponse
+    executable_shares: float | None
+    executable_notional: float | None
+    executable_side: Literal["buy", "sell", "hold"] | None
+    execution_reason_codes: list[str]
 
 
 class CompanyPortfolioSummaryResponse(CompanyDecisionStrictModel):
@@ -363,6 +461,8 @@ class CompanyDecisionHealthResponse(CompanyDecisionStrictModel):
 
 class CompanyDecisionResponse(CompanyDecisionStrictModel):
     authority: CompanyDecisionAuthorityResponse | None
+    decision_readiness: DecisionReadinessResponse | None
+    execution_plan: TodayExecutionPlanResponse | None
     company: CompanyIdentityResponse
     official_decision: CompanyOfficialDecisionResponse | None
     portfolio_impact: CompanyPortfolioImpactResponse | None

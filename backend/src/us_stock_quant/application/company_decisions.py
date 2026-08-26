@@ -12,6 +12,8 @@ from us_stock_quant.infrastructure.orm import (
     ActiveStrategyORM,
     CapitalReadinessAssessmentORM,
     DataSnapshotORM,
+    DecisionReadinessAssessmentORM,
+    TodayDecisionExecutionPlanORM,
 )
 from us_stock_quant.infrastructure.repositories import ResearchUnitOfWork
 from us_stock_quant.infrastructure.research_repositories import TodayDecisionRecord
@@ -110,11 +112,55 @@ class CompanyDecisionService:
         self,
         record: TodayDecisionRecord,
         action: Mapping[str, object],
+        *,
+        execution_plan_id: str | None = None,
     ) -> dict[str, object]:
         decision = record.decision_json
         evidence = action["evidence"]
         assert isinstance(evidence, Mapping)
         official = _plain(action)
+        readiness, execution_plan, recommendation = self._execution_authority(
+            record.id,
+            str(action["ticker"]),
+            execution_plan_id=execution_plan_id,
+        )
+        factor_details = official.get("factor_details")
+        group_scores = (
+            factor_details.get("group_scores")
+            if isinstance(factor_details, dict)
+            else None
+        )
+        official.update(
+            {
+                "research_target_shares": official.get("target_shares"),
+                "research_target_notional": official.get("target_value"),
+                "factor_availability": {
+                    group: isinstance(group_scores, dict)
+                    and group_scores.get(group) is not None
+                    for group in ("momentum", "quality", "value", "risk")
+                },
+                "executable_shares": (
+                    None
+                    if recommendation is None
+                    else recommendation.get("executable_shares")
+                ),
+                "executable_notional": (
+                    None
+                    if recommendation is None
+                    else recommendation.get("executable_notional")
+                ),
+                "executable_side": (
+                    None
+                    if recommendation is None
+                    else recommendation.get("executable_side")
+                ),
+                "execution_reason_codes": (
+                    []
+                    if recommendation is None
+                    else list(recommendation.get("execution_reason_codes") or [])
+                ),
+            }
+        )
         portfolio_summary = _plain(decision["portfolio_summary"])
         rebalance = _plain(decision["rebalance"])
         evidence_states = (evidence["news_state"], evidence["ai_state"])
@@ -141,6 +187,8 @@ class CompanyDecisionService:
                 "generated_at": record.created_at.isoformat(),
                 "checksum": record.checksum,
             },
+            "decision_readiness": readiness,
+            "execution_plan": execution_plan,
             "company": {
                 "ticker": action["ticker"],
                 "name": action["company_name"],
@@ -185,13 +233,81 @@ class CompanyDecisionService:
             },
         }
 
-    def get(self, decision_id: str, ticker: str) -> dict[str, object]:
+    def _execution_authority(
+        self,
+        decision_id: str,
+        ticker: str,
+        *,
+        execution_plan_id: str | None,
+    ) -> tuple[
+        dict[str, object] | None,
+        dict[str, object] | None,
+        dict[str, object] | None,
+    ]:
+        query = (
+            select(TodayDecisionExecutionPlanORM, DecisionReadinessAssessmentORM)
+            .join(
+                DecisionReadinessAssessmentORM,
+                DecisionReadinessAssessmentORM.id
+                == TodayDecisionExecutionPlanORM.readiness_assessment_id,
+            )
+            .where(TodayDecisionExecutionPlanORM.decision_id == decision_id)
+        )
+        if execution_plan_id is not None:
+            query = query.where(TodayDecisionExecutionPlanORM.id == execution_plan_id)
+        else:
+            query = query.order_by(TodayDecisionExecutionPlanORM.created_at.desc()).limit(1)
+        with self.database.session_factory() as session:
+            selected = session.execute(query).first()
+        if selected is None:
+            if execution_plan_id is not None:
+                raise KeyError("execution_plan")
+            return None, None, None
+        plan, assessment = selected
+        recommendation = next(
+            (
+                item
+                for item in plan.recommendations_json
+                if isinstance(item, dict) and item.get("ticker") == ticker
+            ),
+            None,
+        )
+        readiness = {
+            "policy_version": assessment.policy_version,
+            "state": assessment.state,
+            "capital_state": assessment.capital_state,
+            "reason_codes": list(assessment.reason_codes_json),
+            "missing_factor_groups": list(assessment.missing_factor_groups_json),
+            "checksum": assessment.checksum,
+            "authority": _plain(assessment.authority_json),
+            "created_at": assessment.created_at.isoformat(),
+        }
+        authority = {
+            "id": plan.id,
+            "checksum": plan.checksum,
+            "account_id": plan.account_id,
+            "account_snapshot_id": plan.account_snapshot_id,
+            "execution_profile_id": plan.execution_profile_id,
+            "price_snapshot_id": plan.price_snapshot_id,
+            "created_at": plan.created_at.isoformat(),
+        }
+        return readiness, authority, recommendation
+
+    def get(
+        self,
+        decision_id: str,
+        ticker: str,
+        *,
+        execution_plan_id: str | None = None,
+    ) -> dict[str, object]:
         normalized = _ticker(ticker)
         record = self._record(decision_id)
         action = self._action(record, normalized)
         if action is None:
             raise KeyError(normalized)
-        return self._read_model(record, action)
+        return self._read_model(
+            record, action, execution_plan_id=execution_plan_id
+        )
 
     def current(self, ticker: str) -> dict[str, object]:
         normalized = _ticker(ticker)
@@ -227,6 +343,8 @@ class CompanyDecisionService:
         screening = detail.get("screening")
         return {
             "authority": None,
+            "decision_readiness": None,
+            "execution_plan": None,
             "company": {
                 "ticker": normalized,
                 "name": detail["name"],
