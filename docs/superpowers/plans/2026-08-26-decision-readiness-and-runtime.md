@@ -107,4 +107,3 @@
 - [ ] Run `npm test -- --run src/features/today/TodayPage.test.tsx src/features/stocks/StockDetailPage.test.tsx src/features/research/ResearchPage.test.tsx` in `frontend`.
 - [ ] Run `git diff --check`.
 - [ ] Record any provider-entitlement or evidence-maturity limitation as an external state; never replace it with demo data.
-

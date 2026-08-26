@@ -26,9 +26,7 @@ class Data:
         assert (snapshot_id, mode) == ("live-snapshot-1", DataMode.LIVE)
         return {"snapshot_id": snapshot_id, "checksum": "a" * 64}
 
-    def read_frame_for_snapshot(
-        self, name: str, snapshot_id: str, mode: DataMode
-    ) -> pd.DataFrame:
+    def read_frame_for_snapshot(self, name: str, snapshot_id: str, mode: DataMode) -> pd.DataFrame:
         assert (name, snapshot_id, mode) == ("bars", "live-snapshot-1", DataMode.LIVE)
         return self.frame.copy()
 
@@ -108,9 +106,7 @@ def test_risk_budget_challenger_rejects_non_point_in_time_screening(tmp_path: Pa
             value["snapshot_id"] = "other-snapshot"
             return value
 
-    service = RiskBudgetResearchService(
-        tmp_path, data=Data(_bars()), screenings=StaleScreenings()
-    )
+    service = RiskBudgetResearchService(tmp_path, data=Data(_bars()), screenings=StaleScreenings())
 
     with pytest.raises(ValueError, match="snapshot identity"):
         service.latest()

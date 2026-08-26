@@ -106,4 +106,3 @@ class ExecutionProfile:
             "allow_unsettled_sale_proceeds": self.allow_unsettled_sale_proceeds,
             "checksum": self.checksum,
         }
-

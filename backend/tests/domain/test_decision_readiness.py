@@ -14,6 +14,7 @@ def _inputs(**updates: object) -> DecisionReadinessInputs:
         "data_snapshot_id": "snapshot-1",
         "primary_evidence_fresh": True,
         "available_factor_groups": ("momentum", "quality", "risk", "value"),
+        "target_weights_complete": True,
         "formal_strategy_version_id": "strategy-1",
         "formal_backtest_id": "backtest-1",
         "promotion_gates_passed": True,
@@ -52,6 +53,14 @@ def test_missing_formal_authorities_are_research_only_with_explicit_reasons() ->
     assert assessment.missing_factor_groups == ("quality", "value")
 
 
+def test_missing_target_weights_can_never_become_manual_actions() -> None:
+    assessment = assess_decision_readiness(_inputs(target_weights_complete=False))
+
+    assert assessment.state is DecisionReadinessState.RESEARCH_ONLY
+    assert assessment.reason_codes == ("target_weights_incomplete",)
+    assert assessment.authority["target_weights_complete"] is False
+
+
 def test_no_live_data_is_unavailable_and_demo_is_never_actionable() -> None:
     no_data = assess_decision_readiness(
         _inputs(data_snapshot_id=None, primary_evidence_fresh=False)
@@ -73,4 +82,3 @@ def test_checksum_is_order_stable_and_covers_every_authority_dimension() -> None
 
     assert first.checksum == same.checksum
     assert changed.checksum != same.checksum
-

@@ -37,9 +37,8 @@ def shrinkage_inverse_volatility_weights(
     target = mean_variance * np.eye(assets)
     delta = float(np.square(covariance - target).sum()) / assets
     squared = np.square(centered)
-    beta_estimate = (
-        float((squared.T @ squared / observations - np.square(covariance)).sum())
-        / (assets * observations)
+    beta_estimate = float((squared.T @ squared / observations - np.square(covariance)).sum()) / (
+        assets * observations
     )
     beta = min(max(beta_estimate, 0.0), delta)
     shrinkage = 0.0 if delta <= np.finfo(float).eps else beta / delta

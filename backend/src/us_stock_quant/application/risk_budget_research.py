@@ -32,8 +32,7 @@ def _bounded_sector_weights(
     for symbol in base:
         grouped[sectors[symbol]].append(symbol)
     capacity = sum(
-        min(maximum_sector_weight, len(symbols) * maximum_weight)
-        for symbols in grouped.values()
+        min(maximum_sector_weight, len(symbols) * maximum_weight) for symbols in grouped.values()
     )
     if capacity < 1 - 1e-12:
         raise ValueError("sector and position limits cannot produce a fully invested portfolio")
@@ -55,9 +54,7 @@ def _bounded_sector_weights(
         if not eligible:
             raise ValueError("risk-budget limits exhausted before full investment")
         denominator = sum(base[symbol] for symbol in eligible)
-        proposed = {
-            symbol: remaining * base[symbol] / denominator for symbol in eligible
-        }
+        proposed = {symbol: remaining * base[symbol] / denominator for symbol in eligible}
         scale = 1.0
         for symbol, allocation in proposed.items():
             scale = min(scale, (maximum_weight - weights[symbol]) / allocation)
@@ -93,9 +90,7 @@ def _policy_metrics(
     covariance = np.cov(returns, rowvar=False, ddof=1)
     variance = float(vector @ covariance @ vector)
     marginal = covariance @ vector
-    contributions = (
-        np.zeros_like(vector) if variance <= 0 else vector * marginal / variance
-    )
+    contributions = np.zeros_like(vector) if variance <= 0 else vector * marginal / variance
     difference = vector - equal_vector
     tracking_variance = float(difference @ covariance @ difference)
     turnover = float(np.abs(difference).sum() / 2.0)
@@ -103,14 +98,11 @@ def _policy_metrics(
         "concentration": float(np.square(vector).sum()),
         "expected_volatility": float(np.sqrt(max(variance, 0.0) * 252.0)),
         "risk_contributions": {
-            symbol: float(contributions[index])
-            for index, symbol in enumerate(symbols)
+            symbol: float(contributions[index]) for index, symbol in enumerate(symbols)
         },
         "turnover_vs_equal": turnover,
         "estimated_cost_ratio": turnover * cost_bps / 10_000.0,
-        "tracking_error_vs_equal": float(
-            np.sqrt(max(tracking_variance, 0.0) * 252.0)
-        ),
+        "tracking_error_vs_equal": float(np.sqrt(max(tracking_variance, 0.0) * 252.0)),
     }
 
 
@@ -157,8 +149,7 @@ class RiskBudgetResearchService:
         rows.sort(key=lambda item: (int(item.get("rank", 10**9)), str(item.get("ticker", ""))))
         candidates = tuple(str(item["ticker"]).upper() for item in rows[:20])
         sectors = {
-            str(item["ticker"]).upper(): str(item.get("sector") or "Unknown")
-            for item in rows[:20]
+            str(item["ticker"]).upper(): str(item.get("sector") or "Unknown") for item in rows[:20]
         }
         required = {"session", "ticker", "adjusted_close"}
         if not required <= set(bars.columns):
@@ -188,9 +179,7 @@ class RiskBudgetResearchService:
             raise ValueError("return variance is insufficient")
         raw_inverse = 1.0 / volatility
         raw_inverse /= raw_inverse.sum()
-        inverse = {
-            symbol: float(raw_inverse[index]) for index, symbol in enumerate(symbols)
-        }
+        inverse = {symbol: float(raw_inverse[index]) for index, symbol in enumerate(symbols)}
         challenger = shrinkage_inverse_volatility_weights(
             returns,
             symbols=symbols,

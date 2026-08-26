@@ -26,6 +26,7 @@ class DecisionReadinessInputs:
     data_snapshot_id: str | None
     primary_evidence_fresh: bool
     available_factor_groups: tuple[str, ...]
+    target_weights_complete: bool
     formal_strategy_version_id: str | None
     formal_backtest_id: str | None
     promotion_gates_passed: bool
@@ -51,7 +52,7 @@ class DecisionReadinessAssessment:
     missing_factor_groups: tuple[str, ...]
     checksum: str
     authority: dict[str, object]
-    policy_version: str = "decision-readiness-v1"
+    policy_version: str = "decision-readiness-v2"
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -78,6 +79,8 @@ def assess_decision_readiness(
         reasons.append("live_mode_required")
     if missing_groups:
         reasons.append("factor_groups_incomplete")
+    if not inputs.target_weights_complete:
+        reasons.append("target_weights_incomplete")
     if inputs.formal_strategy_version_id is None:
         reasons.append("formal_strategy_missing")
     if inputs.formal_backtest_id is None:
@@ -94,6 +97,7 @@ def assess_decision_readiness(
         "data_snapshot_id": inputs.data_snapshot_id,
         "primary_evidence_fresh": inputs.primary_evidence_fresh,
         "available_factor_groups": list(inputs.available_factor_groups),
+        "target_weights_complete": inputs.target_weights_complete,
         "formal_strategy_version_id": inputs.formal_strategy_version_id,
         "formal_backtest_id": inputs.formal_backtest_id,
         "promotion_gates_passed": inputs.promotion_gates_passed,
@@ -118,4 +122,3 @@ def assess_decision_readiness(
         checksum=checksum,
         authority=authority,
     )
-

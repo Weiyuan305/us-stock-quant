@@ -75,8 +75,7 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
         raise ValueError("target weights exceed one")
     required_prices = tickers | {item.ticker for item in request.positions}
     if any(
-        ticker not in request.prices or request.prices[ticker] <= 0
-        for ticker in required_prices
+        ticker not in request.prices or request.prices[ticker] <= 0 for ticker in required_prices
     ):
         raise ValueError("target or current-position price is unavailable")
     current_quantities = {item.ticker: item.quantity for item in request.positions}
@@ -155,9 +154,7 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
         if request.profile.fee_rate > 0:
             maximum_before_fee /= Decimal("1") + request.profile.fee_rate
         notional_budget = min(desired, maximum_before_fee)
-        quantity = _round_quantity(
-            notional_budget / price, request.profile.quantity_increment
-        )
+        quantity = _round_quantity(notional_budget / price, request.profile.quantity_increment)
         notional = quantity * price
         fee = _fee(request.profile, notional) if quantity > 0 else Decimal("0")
         if quantity <= 0 or notional < request.profile.minimum_order_notional:

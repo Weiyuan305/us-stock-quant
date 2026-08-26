@@ -126,8 +126,7 @@ def test_execution_profile_versions_are_immutable_but_active_pointer_can_move(
         with database.engine.begin() as connection:
             connection.execute(
                 text(
-                    "UPDATE execution_profiles SET minimum_order_notional='10' "
-                    "WHERE id='profile-1'"
+                    "UPDATE execution_profiles SET minimum_order_notional='10' WHERE id='profile-1'"
                 )
             )
 

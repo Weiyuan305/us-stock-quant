@@ -117,12 +117,23 @@ def replay_ledger(transactions: tuple[AccountTransaction, ...]) -> LedgerState:
     sequences = [item.sequence for item in ordered]
     if len(sequences) != len(set(sequences)):
         raise ValueError("transaction sequence must be unique")
-    identifiers = {item.id for item in ordered}
-    reversed_ids = frozenset(
+    by_id = {item.id: item for item in ordered}
+    if len(by_id) != len(ordered):
+        raise ValueError("transaction id must be unique")
+    if len({item.account_id for item in ordered}) > 1:
+        raise ValueError("ledger transactions must belong to one account")
+    reversal_targets = tuple(
         item.reversal_of for item in ordered if item.type is TransactionType.REVERSAL
     )
-    if any(identifier not in identifiers for identifier in reversed_ids):
-        raise ValueError("reversal target was not found")
+    if len(reversal_targets) != len(set(reversal_targets)):
+        raise ValueError("transaction was already reversed")
+    for identifier in reversal_targets:
+        target = by_id.get(identifier)
+        if target is None:
+            raise ValueError("reversal target was not found")
+        if target.type is TransactionType.REVERSAL:
+            raise ValueError("reversal transaction cannot be reversed")
+    reversed_ids = frozenset(reversal_targets)
     lots: dict[str, list[_Lot]] = {}
     cash = Decimal("0")
     realized = Decimal("0")

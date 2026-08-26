@@ -108,4 +108,3 @@
 - [ ] Run focused frontend tests plus `npm run typecheck`.
 - [ ] Create a temporary runtime, migrate from schema 0017 to head, activate a legacy portfolio, append a buy and a partial sell, restart the app, and prove the reconstructed cash/positions/P&L are unchanged.
 - [ ] Run `git diff --check` and confirm no account-derived value appears in generated agent context fixtures/logs.
-

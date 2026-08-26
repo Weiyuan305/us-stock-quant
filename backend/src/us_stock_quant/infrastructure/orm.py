@@ -274,9 +274,7 @@ class TransactionImportORM(Base):
 
 class AccountDailySnapshotORM(Base):
     __tablename__ = "account_daily_snapshots"
-    __table_args__ = (
-        UniqueConstraint("checksum", name="uq_account_daily_snapshot_checksum"),
-    )
+    __table_args__ = (UniqueConstraint("checksum", name="uq_account_daily_snapshot_checksum"),)
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[str] = mapped_column(
         ForeignKey("investment_accounts.id", ondelete="RESTRICT")
@@ -1428,15 +1426,11 @@ class DecisionReadinessAssessmentORM(Base):
 class TodayDecisionReadinessLinkORM(Base):
     __tablename__ = "today_decision_readiness_links"
     __table_args__ = (
-        UniqueConstraint(
-            "decision_id", "assessment_id", name="uq_today_decision_readiness_link"
-        ),
+        UniqueConstraint("decision_id", "assessment_id", name="uq_today_decision_readiness_link"),
         Index("ix_today_decision_readiness_created", "decision_id", "created_at"),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    decision_id: Mapped[str] = mapped_column(
-        ForeignKey("today_decisions.id", ondelete="RESTRICT")
-    )
+    decision_id: Mapped[str] = mapped_column(ForeignKey("today_decisions.id", ondelete="RESTRICT"))
     assessment_id: Mapped[str] = mapped_column(
         ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT")
     )
@@ -1451,9 +1445,7 @@ class TodayDecisionExecutionPlanORM(Base):
         Index("ix_today_execution_plan_decision_created", "decision_id", "created_at"),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    decision_id: Mapped[str] = mapped_column(
-        ForeignKey("today_decisions.id", ondelete="RESTRICT")
-    )
+    decision_id: Mapped[str] = mapped_column(ForeignKey("today_decisions.id", ondelete="RESTRICT"))
     readiness_assessment_id: Mapped[str] = mapped_column(
         ForeignKey("decision_readiness_assessments.id", ondelete="RESTRICT")
     )

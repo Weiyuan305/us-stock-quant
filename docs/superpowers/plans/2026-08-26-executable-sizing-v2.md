@@ -106,4 +106,3 @@
 - [ ] Repeat with no profile and verify exact executable quantities disappear while research targets remain.
 - [ ] Restart the application and verify account replay, readiness, Today decisions, news scheduler shutdown, and historical pages survive persistence.
 - [ ] Run `git diff --check`, scan tracked files for secrets/runtime databases, review the complete diff, push to `us-stock`, and create a PR against `main` only after every local gate passes.
-

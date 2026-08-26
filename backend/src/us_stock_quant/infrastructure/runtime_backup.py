@@ -15,8 +15,8 @@ from sqlalchemy import select
 from us_stock_quant.domain.operations import BackupManifest, BackupMember
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import RuntimeBackupORM
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
-_SCHEMA_REVISION = "20260824_0017"
 _ALLOWED_ROOTS = (
     "snapshots",
     "quant-research",
@@ -317,7 +317,7 @@ class RuntimeBackupService:
                 kind=kind,
                 created_at=created_at,
                 members=tuple(members),
-                schema_revision=_SCHEMA_REVISION,
+                schema_revision=CURRENT_SCHEMA_REVISION,
             )
             _write_exclusive(staging / "manifest.json", _canonical(_manifest_value(manifest)))
             self._fsync_tree(staging)
@@ -441,7 +441,7 @@ class RuntimeBackupService:
                 or row.manifest_checksum != manifest.checksum
                 or row.manifest_json != _manifest_value(manifest)
                 or row.relative_path != f"backups/{backup_id}"
-                or row.schema_revision != _SCHEMA_REVISION
+                or row.schema_revision != CURRENT_SCHEMA_REVISION
             ):
                 raise ValueError("backup integrity validation failed")
         return manifest
@@ -482,7 +482,7 @@ class RuntimeBackupService:
                 restored_database.engine.dispose()
             os.replace(staging, target)
             _fsync_directory(parent)
-            return RestoreResult(target, "ok", "ok", _SCHEMA_REVISION)
+            return RestoreResult(target, "ok", "ok", CURRENT_SCHEMA_REVISION)
         finally:
             if staging.exists():
                 _remove_tree(staging)

@@ -172,29 +172,23 @@ class AccountImportService:
                         type=TransactionType(str(item["type"])),
                         ticker=item["ticker"],  # type: ignore[arg-type]
                         quantity=(
-                            None
-                            if item["quantity"] is None
-                            else Decimal(str(item["quantity"]))
+                            None if item["quantity"] is None else Decimal(str(item["quantity"]))
                         ),
-                        price=(
-                            None if item["price"] is None else Decimal(str(item["price"]))
-                        ),
-                        amount=(
-                            None if item["amount"] is None else Decimal(str(item["amount"]))
-                        ),
+                        price=(None if item["price"] is None else Decimal(str(item["price"]))),
+                        amount=(None if item["amount"] is None else Decimal(str(item["amount"]))),
                         currency=str(item["currency"]),
                         reversal_of=item["reversal_of"],  # type: ignore[arg-type]
                     )
                 )
             existing_rows = session.scalars(
-                select(AccountTransactionORM).where(
-                    AccountTransactionORM.account_id == account_id
-                )
+                select(AccountTransactionORM).where(AccountTransactionORM.account_id == account_id)
             ).all()
-            replay_ledger(
+            projected = replay_ledger(
                 tuple(AccountRepository._domain_transaction(item) for item in existing_rows)
                 + tuple(imported_transactions)
             )
+            if projected.cash < 0:
+                raise ValueError("insufficient cash")
             for transaction, item, transaction_id in zip(
                 imported_transactions, rows, transaction_ids, strict=True
             ):

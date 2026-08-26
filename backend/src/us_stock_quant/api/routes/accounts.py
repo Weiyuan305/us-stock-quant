@@ -69,11 +69,7 @@ def list_transactions(
     account_id: str,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
-    return {
-        "items": list(
-            container.personal_accounts.repository.list_transactions(account_id)
-        )
-    }
+    return {"items": list(container.personal_accounts.repository.list_transactions(account_id))}
 
 
 @router.post("/{account_id}/transactions/{transaction_id}/reverse", status_code=201)
@@ -112,11 +108,7 @@ def daily_snapshots(
     account_id: str,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
-    return {
-        "items": list(
-            container.personal_accounts.repository.list_daily_snapshots(account_id)
-        )
-    }
+    return {"items": list(container.personal_accounts.repository.list_daily_snapshots(account_id))}
 
 
 @router.get("/{account_id}/execution-plans")
@@ -124,11 +116,7 @@ def execution_plans(
     account_id: str,
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
-    return {
-        "items": list(
-            container.personal_accounts.repository.list_execution_plans(account_id)
-        )
-    }
+    return {"items": list(container.personal_accounts.repository.list_execution_plans(account_id))}
 
 
 @router.get("/{account_id}/reconciliation")
@@ -181,9 +169,7 @@ def save_execution_profile(
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     try:
-        return container.personal_accounts.save_execution_profile(
-            account_id, request.model_dump()
-        )
+        return container.personal_accounts.save_execution_profile(account_id, request.model_dump())
     except ValueError as error:
         raise _validation(error) from error
 
@@ -206,7 +192,5 @@ def execution_profile_versions(
     container: Container = Depends(get_container),
 ) -> dict[str, object]:
     return {
-        "items": list(
-            container.personal_accounts.repository.list_execution_profiles(account_id)
-        )
+        "items": list(container.personal_accounts.repository.list_execution_profiles(account_id))
     }

@@ -102,6 +102,43 @@ def test_repository_rejects_transactions_that_would_poison_ledger_replay(
     assert repository.list_transactions(str(account["id"])) == ()
 
 
+def test_repository_rejects_transactions_that_would_make_cash_negative(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path / "quant.sqlite3")
+    account = repository.create_account("Cash constrained")
+    account_id = str(account["id"])
+    repository.append_transaction(
+        AccountTransaction(
+            id="tx-opening",
+            account_id=account_id,
+            sequence=1,
+            occurred_at=datetime(2026, 8, 26, tzinfo=UTC),
+            type=TransactionType.OPENING_CASH,
+            amount=Decimal("100"),
+            currency="USD",
+        ),
+        idempotency_key="opening",
+    )
+    unaffordable_buy = AccountTransaction(
+        id="tx-unaffordable",
+        account_id=account_id,
+        sequence=2,
+        occurred_at=datetime(2026, 8, 27, tzinfo=UTC),
+        type=TransactionType.BUY,
+        ticker="AAPL",
+        quantity=Decimal("2"),
+        price=Decimal("60"),
+        currency="USD",
+    )
+
+    with pytest.raises(ValueError, match="insufficient cash"):
+        repository.append_transaction(unaffordable_buy, idempotency_key="bad-buy")
+
+    assert repository.ledger(account_id).cash == Decimal("100")
+    assert len(repository.list_transactions(account_id)) == 1
+
+
 def test_repository_rejects_changed_payload_and_duplicate_reversal(
     tmp_path: Path,
 ) -> None:

@@ -46,4 +46,3 @@ def test_fractional_profile_validates_ratios_and_money() -> None:
             quantity_increment=Decimal("0.001"),
             minimum_order_notional=Decimal("-1"),
         )
-

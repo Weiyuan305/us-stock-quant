@@ -26,6 +26,7 @@ from us_stock_quant.infrastructure.orm import (
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
 )
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _SCHEDULE_POLICY = "northstar-local-operations-v1"
@@ -228,7 +229,7 @@ class LocalResearchOperationHandlers:
         del target, identity
         self.database.initialize()
         return OperationPhaseOutcome.succeeded(
-            canonical_checksum({"schema_revision": "20260824_0017"})
+            canonical_checksum({"schema_revision": CURRENT_SCHEMA_REVISION})
         )
 
     def backup_phase(self, kind: str, target: date, identity: str) -> OperationPhaseOutcome:

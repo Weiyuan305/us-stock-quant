@@ -126,33 +126,24 @@ class CompanyDecisionService:
         )
         factor_details = official.get("factor_details")
         group_scores = (
-            factor_details.get("group_scores")
-            if isinstance(factor_details, dict)
-            else None
+            factor_details.get("group_scores") if isinstance(factor_details, dict) else None
         )
         official.update(
             {
                 "research_target_shares": official.get("target_shares"),
                 "research_target_notional": official.get("target_value"),
                 "factor_availability": {
-                    group: isinstance(group_scores, dict)
-                    and group_scores.get(group) is not None
+                    group: isinstance(group_scores, dict) and group_scores.get(group) is not None
                     for group in ("momentum", "quality", "value", "risk")
                 },
                 "executable_shares": (
-                    None
-                    if recommendation is None
-                    else recommendation.get("executable_shares")
+                    None if recommendation is None else recommendation.get("executable_shares")
                 ),
                 "executable_notional": (
-                    None
-                    if recommendation is None
-                    else recommendation.get("executable_notional")
+                    None if recommendation is None else recommendation.get("executable_notional")
                 ),
                 "executable_side": (
-                    None
-                    if recommendation is None
-                    else recommendation.get("executable_side")
+                    None if recommendation is None else recommendation.get("executable_side")
                 ),
                 "execution_reason_codes": (
                     []
@@ -305,9 +296,7 @@ class CompanyDecisionService:
         action = self._action(record, normalized)
         if action is None:
             raise KeyError(normalized)
-        return self._read_model(
-            record, action, execution_plan_id=execution_plan_id
-        )
+        return self._read_model(record, action, execution_plan_id=execution_plan_id)
 
     def current(self, ticker: str) -> dict[str, object]:
         normalized = _ticker(ticker)

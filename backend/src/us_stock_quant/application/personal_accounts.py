@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -30,6 +30,9 @@ from us_stock_quant.domain.execution_sizing import (
 from us_stock_quant.infrastructure.account_repositories import AccountRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    BacktestORM,
+    BacktestScenarioORM,
+    BacktestScenarioPartitionORM,
     DecisionReadinessAssessmentORM,
     PortfolioORM,
     PositionORM,
@@ -39,6 +42,26 @@ from us_stock_quant.infrastructure.orm import (
     TodayDecisionORM,
     TodayDecisionReadinessLinkORM,
 )
+
+
+def _promotion_gates_passed(gates: object, expected_checksum: str) -> bool:
+    if not isinstance(gates, list) or not gates:
+        return False
+    if any(not isinstance(gate, dict) or gate.get("state") != "passed" for gate in gates):
+        return False
+    try:
+        checksum = hashlib.sha256(
+            json.dumps(
+                gates,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+    except (TypeError, ValueError):
+        return False
+    return checksum == expected_checksum
 
 
 class PersonalAccountService:
@@ -175,11 +198,7 @@ class PersonalAccountService:
             idempotency_key=idempotency_key,
             metadata={
                 "source": "manual",
-                **(
-                    {}
-                    if execution_binding is None
-                    else {"execution_binding": execution_binding}
-                ),
+                **({} if execution_binding is None else {"execution_binding": execution_binding}),
             },
         )
 
@@ -200,9 +219,7 @@ class PersonalAccountService:
             plan = session.get(TodayDecisionExecutionPlanORM, execution_plan_id)
             if plan is None or plan.account_id != account_id:
                 raise ValueError("execution plan does not belong to this account")
-            readiness = session.get(
-                DecisionReadinessAssessmentORM, plan.readiness_assessment_id
-            )
+            readiness = session.get(DecisionReadinessAssessmentORM, plan.readiness_assessment_id)
             if (
                 readiness is None
                 or readiness.state != DecisionReadinessState.MANUAL_ACTIONABLE.value
@@ -249,9 +266,7 @@ class PersonalAccountService:
             if item["id"] in reversed_ids or item["type"] not in {"buy", "sell"}:
                 continue
             metadata = item.get("metadata")
-            binding = (
-                metadata.get("execution_binding") if isinstance(metadata, dict) else None
-            )
+            binding = metadata.get("execution_binding") if isinstance(metadata, dict) else None
             if not isinstance(binding, dict):
                 unbound += 1
                 continue
@@ -267,12 +282,8 @@ class PersonalAccountService:
                     "decision_id": str(binding["decision_id"]),
                     "ticker": key[1],
                     "side": key[2],
-                    "recommended_quantity": Decimal(
-                        str(binding["recommended_quantity"])
-                    ),
-                    "recommended_notional": Decimal(
-                        str(binding["recommended_notional"])
-                    ),
+                    "recommended_quantity": Decimal(str(binding["recommended_quantity"])),
+                    "recommended_notional": Decimal(str(binding["recommended_notional"])),
                     "actual_quantity": Decimal("0"),
                     "actual_notional": Decimal("0"),
                     "transaction_ids": [],
@@ -346,11 +357,7 @@ class PersonalAccountService:
             "account_id": account_id,
             "transactions": [
                 {
-                    key: (
-                        value.isoformat()
-                        if isinstance(value, datetime)
-                        else value
-                    )
+                    key: (value.isoformat() if isinstance(value, datetime) else value)
                     for key, value in item.items()
                     if key != "created_at"
                 }
@@ -404,6 +411,16 @@ class PersonalAccountService:
                 current_state = current["state"]
                 assert isinstance(previous_state, dict)
                 assert isinstance(current_state, dict)
+                beginning_value = Decimal(str(previous_state["total_value"]))
+                ending_value = Decimal(str(current_state["total_value"]))
+                if beginning_value <= 0:
+                    if "non_positive_beginning_value" not in limitations:
+                        limitations.append("non_positive_beginning_value")
+                    continue
+                if ending_value < 0:
+                    if "negative_ending_value" not in limitations:
+                        limitations.append("negative_ending_value")
+                    continue
                 external_flow = self._external_flow_between(
                     transactions,
                     previous["session"],  # type: ignore[arg-type]
@@ -411,15 +428,13 @@ class PersonalAccountService:
                 )
                 periods.append(
                     ValuationPeriod(
-                        beginning_value=Decimal(str(previous_state["total_value"])),
+                        beginning_value=beginning_value,
                         external_flow=external_flow,
-                        ending_value=Decimal(str(current_state["total_value"])),
+                        ending_value=ending_value,
                     )
                 )
-            if periods and all(item.beginning_value > 0 for item in periods):
+            if len(periods) == len(complete) - 1:
                 twr = time_weighted_return(periods)
-            else:
-                limitations.append("non_positive_beginning_value")
             first_state = complete[0]["state"]
             last_state = complete[-1]["state"]
             assert isinstance(first_state, dict)
@@ -440,7 +455,7 @@ class PersonalAccountService:
             mwr = money_weighted_return(mwr_flows)
             if mwr is None:
                 limitations.append("money_weighted_return_unavailable")
-        state = "available" if len(complete) >= 2 else "insufficient_history"
+        state = "available" if twr is not None else "insufficient_history"
         return {
             "account_id": account_id,
             "state": state,
@@ -471,9 +486,7 @@ class PersonalAccountService:
             if item["type"] in {"opening_cash", "deposit"}:
                 total += amount
             elif item["type"] == "opening_position":
-                total += Decimal(str(item["quantity"] or "0")) * Decimal(
-                    str(item["price"] or "0")
-                )
+                total += Decimal(str(item["quantity"] or "0")) * Decimal(str(item["price"] or "0"))
             elif item["type"] == "withdrawal":
                 total -= amount
         return total
@@ -543,8 +556,7 @@ class PersonalAccountService:
         prices = {
             str(item["ticker"]): Decimal(str(item["current_price"]))
             for item in actions
-            if item.get("ticker") not in {None, "CASH"}
-            and item.get("current_price") is not None
+            if item.get("ticker") not in {None, "CASH"} and item.get("current_price") is not None
         }
         account_snapshot = (
             None
@@ -556,6 +568,7 @@ class PersonalAccountService:
             None if strategy_version_id is None else str(strategy_version_id)
         )
         available_groups = self._available_factor_groups(result, actions)
+        target_weights_complete = self._target_weights_complete(actions)
         status = result.get("status")
         data_state = status.get("state") if isinstance(status, dict) else None
         capital = result.get("capital_evidence")
@@ -575,6 +588,7 @@ class PersonalAccountService:
                 ),
                 primary_evidence_fresh=data_state in {"fresh", "partial"},
                 available_factor_groups=available_groups,
+                target_weights_complete=target_weights_complete,
                 formal_strategy_version_id=(
                     None if strategy_version_id is None else str(strategy_version_id)
                 ),
@@ -590,9 +604,7 @@ class PersonalAccountService:
                 capital_state=capital_state,
             )
         )
-        readiness_assessment_id = self._persist_readiness(
-            result.get("decision_id"), assessment
-        )
+        readiness_assessment_id = self._persist_readiness(result.get("decision_id"), assessment)
         orders_by_ticker: dict[str, object] = {}
         sizing_reasons: tuple[str, ...] = ()
         if (
@@ -601,7 +613,7 @@ class PersonalAccountService:
             and assessment.state is DecisionReadinessState.MANUAL_ACTIONABLE
         ):
             targets = {
-                str(item["ticker"]): Decimal(str(item.get("target_weight") or 0))
+                str(item["ticker"]): Decimal(str(item["target_weight"]))
                 for item in actions
                 if item.get("ticker") not in {None, "CASH"}
             }
@@ -615,9 +627,7 @@ class PersonalAccountService:
                     readiness=assessment.state,
                     settled_cash=Decimal(str(ledger["cash"])),
                     positions=tuple(
-                        PositionInput(
-                            str(item["ticker"]), Decimal(str(item["quantity"]))
-                        )
+                        PositionInput(str(item["ticker"]), Decimal(str(item["quantity"])))
                         for item in ledger["positions"]  # type: ignore[union-attr]
                     ),
                     prices=prices,
@@ -662,9 +672,7 @@ class PersonalAccountService:
             assessment_id=readiness_assessment_id,
             assessment_checksum=assessment.checksum,
             account_id=None if account is None else str(account["id"]),
-            account_snapshot_id=(
-                None if account_snapshot is None else str(account_snapshot["id"])
-            ),
+            account_snapshot_id=(None if account_snapshot is None else str(account_snapshot["id"])),
             execution_profile_id=None if profile is None else profile.id,
             actions=actions,
         )
@@ -706,18 +714,14 @@ class PersonalAccountService:
             else:
                 market_value = quantity * price
                 holdings_value += market_value
-                unrealized_profit = market_value - quantity * Decimal(
-                    str(item["average_cost"])
-                )
+                unrealized_profit = market_value - quantity * Decimal(str(item["average_cost"]))
             positions.append(
                 {
                     "ticker": ticker,
                     "quantity": str(quantity),
                     "average_cost": str(item["average_cost"]),
                     "price": None if price is None else str(price),
-                    "market_value": (
-                        None if market_value is None else str(market_value)
-                    ),
+                    "market_value": (None if market_value is None else str(market_value)),
                     "unrealized_profit": (
                         None if unrealized_profit is None else str(unrealized_profit)
                     ),
@@ -734,15 +738,9 @@ class PersonalAccountService:
             "positions": positions,
             "holdings_value": str(holdings_value),
             "total_value": str(cash + holdings_value),
-            "benchmark_price": (
-                None if benchmark_price is None else str(benchmark_price)
-            ),
+            "benchmark_price": (None if benchmark_price is None else str(benchmark_price)),
             "valuation_state": (
-                "invalid"
-                if cash < 0
-                else "complete"
-                if not missing_prices
-                else "partial"
+                "invalid" if cash < 0 else "complete" if not missing_prices else "partial"
             ),
             "missing_prices": missing_prices,
             "limitations": ["negative_settled_cash"] if cash < 0 else [],
@@ -827,8 +825,8 @@ class PersonalAccountService:
         if strategy_version_id is None:
             return None
         with self.database.session_factory() as session:
-            return session.scalar(
-                select(StrategyBacktestTrialORM.id)
+            rows = session.execute(
+                select(StrategyBacktestTrialORM, StrategyBacktestTrialCompletionORM)
                 .join(
                     StrategyBacktestTrialCompletionORM,
                     StrategyBacktestTrialCompletionORM.trial_id == StrategyBacktestTrialORM.id,
@@ -836,30 +834,72 @@ class PersonalAccountService:
                 .where(
                     StrategyBacktestTrialORM.strategy_version_id == strategy_version_id,
                     StrategyBacktestTrialCompletionORM.status == "completed",
+                    StrategyBacktestTrialCompletionORM.reason_code.is_(None),
                 )
                 .order_by(StrategyBacktestTrialCompletionORM.completed_at.desc())
-                .limit(1)
-            )
+            ).all()
+            for trial, completion in rows:
+                if completion.strategy_content_checksum != trial.strategy_content_checksum:
+                    continue
+                backtest = session.scalar(
+                    select(BacktestORM)
+                    .join(
+                        BacktestScenarioORM,
+                        BacktestScenarioORM.backtest_id == BacktestORM.id,
+                    )
+                    .join(
+                        BacktestScenarioPartitionORM,
+                        BacktestScenarioPartitionORM.scenario_id == BacktestScenarioORM.id,
+                    )
+                    .where(
+                        BacktestScenarioPartitionORM.trial_id == trial.id,
+                        BacktestScenarioORM.protocol == "promotion",
+                        BacktestORM.strategy_version_id == strategy_version_id,
+                    )
+                    .limit(1)
+                )
+                metrics = None if backtest is None else backtest.metrics_json
+                gates = metrics.get("gates") if isinstance(metrics, dict) else None
+                if _promotion_gates_passed(gates, completion.gates_checksum):
+                    return trial.id
+        return None
 
     @staticmethod
     def _available_factor_groups(
         result: dict[str, object], actions: list[dict[str, object]]
     ) -> tuple[str, ...]:
-        screening = result.get("screening")
-        rows = screening.get("rows") if isinstance(screening, dict) else None
-        candidates = [item for item in rows or [] if isinstance(item, dict)]
-        groups = {
-            group
-            for group in ("momentum", "quality", "value", "risk")
-            if any(item.get(f"{group}_score") is not None for item in candidates)
-        }
-        if not groups:
-            for item in actions:
-                details = item.get("factor_details")
-                scores = details.get("group_scores") if isinstance(details, dict) else None
-                if isinstance(scores, dict):
-                    groups.update(group for group, value in scores.items() if value is not None)
-        return tuple(sorted(groups))
+        del result
+        if not actions:
+            return ()
+        required = {"momentum", "quality", "value", "risk"}
+        available = set(required)
+        for item in actions:
+            details = item.get("factor_details")
+            scores = details.get("group_scores") if isinstance(details, dict) else None
+            if not isinstance(scores, dict):
+                return ()
+            available.intersection_update(
+                group for group in required if scores.get(group) is not None
+            )
+        return tuple(sorted(available))
+
+    @staticmethod
+    def _target_weights_complete(actions: list[dict[str, object]]) -> bool:
+        if not actions:
+            return False
+        total = Decimal("0")
+        for item in actions:
+            value = item.get("target_weight")
+            if value is None:
+                return False
+            try:
+                weight = Decimal(str(value))
+            except (InvalidOperation, ValueError):
+                return False
+            if not weight.is_finite() or weight < 0 or weight > 1:
+                return False
+            total += weight
+        return total <= Decimal("1.0000001")
 
     def _persist_readiness(self, decision_id: object, assessment) -> str | None:  # type: ignore[no-untyped-def]
         if not isinstance(decision_id, str):
@@ -894,9 +934,7 @@ class PersonalAccountService:
                 )
             )
             if link is None:
-                link_checksum = hashlib.sha256(
-                    f"{decision_id}:{row.id}".encode()
-                ).hexdigest()
+                link_checksum = hashlib.sha256(f"{decision_id}:{row.id}".encode()).hexdigest()
                 session.add(
                     TodayDecisionReadinessLinkORM(
                         id=f"readiness-link-{link_checksum[:24]}",

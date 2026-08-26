@@ -208,9 +208,7 @@ class NewsIncrementalScheduler:
             self._polling_task = None
             self._stream_task = None
         for result in results:
-            if isinstance(result, BaseException) and not isinstance(
-                result, asyncio.CancelledError
-            ):
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 self._record_background_failure(result)
 
     def _now(self) -> datetime:

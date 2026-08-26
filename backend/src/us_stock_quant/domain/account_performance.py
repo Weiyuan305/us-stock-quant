@@ -32,16 +32,18 @@ def money_weighted_return(
     cash_flows: Sequence[tuple[date, Decimal]],
 ) -> float | None:
     flows = tuple(sorted(cash_flows, key=lambda item: item[0]))
-    if len(flows) < 2 or not any(value < 0 for _, value in flows) or not any(
-        value > 0 for _, value in flows
+    if (
+        len(flows) < 2
+        or flows[-1][0] <= flows[0][0]
+        or not any(value < 0 for _, value in flows)
+        or not any(value > 0 for _, value in flows)
     ):
         return None
     first = flows[0][0]
 
     def npv(rate: float) -> float:
         return sum(
-            float(value) / (1.0 + rate) ** ((day - first).days / 365.0)
-            for day, value in flows
+            float(value) / (1.0 + rate) ** ((day - first).days / 365.0) for day, value in flows
         )
 
     low = -0.999999
@@ -64,4 +66,3 @@ def money_weighted_return(
             low = middle
             low_value = value
     return (low + high) / 2
-

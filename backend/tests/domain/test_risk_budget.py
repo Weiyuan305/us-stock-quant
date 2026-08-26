@@ -40,4 +40,3 @@ def test_risk_budget_rejects_insufficient_or_nonfinite_history() -> None:
     values[5, 1] = np.nan
     with pytest.raises(ValueError, match="finite"):
         shrinkage_inverse_volatility_weights(values, symbols=("A", "B"), maximum_weight=0.60)
-

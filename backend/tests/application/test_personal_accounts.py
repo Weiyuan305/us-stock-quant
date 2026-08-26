@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
-from us_stock_quant.application.personal_accounts import PersonalAccountService
+from us_stock_quant.application.personal_accounts import (
+    PersonalAccountService,
+    _promotion_gates_passed,
+)
 from us_stock_quant.domain.account_ledger import TransactionType
 from us_stock_quant.domain.execution_profile import ShareMode
 from us_stock_quant.infrastructure.database import Database
@@ -23,6 +28,69 @@ def _service(path: Path) -> PersonalAccountService:
     database = Database.from_path(path)
     database.initialize()
     return PersonalAccountService(database)
+
+
+def test_promotion_gate_authority_requires_all_passed_and_exact_checksum() -> None:
+    gates = [
+        {
+            "code": "walk_forward",
+            "state": "passed",
+            "actual": 0.8,
+            "threshold": 0.6,
+            "reason": "passed",
+        },
+        {
+            "code": "stress_cost",
+            "state": "passed",
+            "actual": 0.02,
+            "threshold": 0.0,
+            "reason": "passed",
+        },
+    ]
+    checksum = hashlib.sha256(
+        json.dumps(gates, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+    assert _promotion_gates_passed(gates, checksum) is True
+    failed = [*gates[:-1], {**gates[-1], "state": "failed"}]
+    assert _promotion_gates_passed(failed, checksum) is False
+    assert _promotion_gates_passed(gates, "0" * 64) is False
+    assert _promotion_gates_passed([], checksum) is False
+
+
+def test_factor_readiness_requires_every_action_to_have_all_groups() -> None:
+    full = {
+        "factor_details": {
+            "group_scores": {
+                "momentum": 1.0,
+                "quality": 2.0,
+                "value": 3.0,
+                "risk": 4.0,
+            }
+        }
+    }
+    incomplete = {
+        "factor_details": {
+            "group_scores": {
+                "momentum": 1.0,
+                "quality": None,
+                "value": 3.0,
+                "risk": 4.0,
+            }
+        }
+    }
+
+    assert PersonalAccountService._available_factor_groups({}, [full]) == (
+        "momentum",
+        "quality",
+        "risk",
+        "value",
+    )
+    assert PersonalAccountService._available_factor_groups({}, [full, incomplete]) == (
+        "momentum",
+        "risk",
+        "value",
+    )
 
 
 def test_performance_uses_latest_revision_per_session_and_ignores_future_flows(
@@ -86,6 +154,40 @@ def test_performance_uses_latest_revision_per_session_and_ignores_future_flows(
     assert result["time_weighted_return"] == pytest.approx(10 / 1010)
     assert result["benchmark_return"] == pytest.approx(510 / 505 - 1)
     assert result["money_weighted_return"] is not None
+
+
+def test_performance_reports_zero_beginning_value_as_insufficient_history(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path / "quant.sqlite3")
+    account = service.create_account("Funded later")
+    account_id = str(account["id"])
+    service.repository.save_daily_snapshot(
+        account_id,
+        date(2026, 1, 1),
+        {"total_value": "0", "valuation_state": "complete"},
+    )
+    service.append_transaction(
+        account_id,
+        transaction_type=TransactionType.DEPOSIT,
+        occurred_at=datetime(2026, 1, 2, tzinfo=UTC),
+        amount=Decimal("1000"),
+        idempotency_key="first-funding",
+    )
+    service.repository.save_daily_snapshot(
+        account_id,
+        date(2026, 1, 2),
+        {"total_value": "1000", "valuation_state": "complete"},
+    )
+
+    result = service.performance(account_id)
+
+    assert result["state"] == "insufficient_history"
+    assert result["time_weighted_return"] is None
+    assert result["limitations"] == [
+        "non_positive_beginning_value",
+        "money_weighted_return_unavailable",
+    ]
 
 
 def test_opening_position_is_an_external_flow_between_valuations() -> None:

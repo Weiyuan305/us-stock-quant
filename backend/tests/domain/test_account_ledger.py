@@ -72,6 +72,20 @@ def test_opening_position_split_and_reversal_are_auditable() -> None:
     assert state.reversed_transaction_ids == frozenset({original.id})
 
 
+def test_reversal_transactions_cannot_themselves_be_reversed() -> None:
+    original = _tx(1, TransactionType.OPENING_CASH, amount="1000")
+    reversal = _tx(2, TransactionType.REVERSAL, reversal_of=original.id)
+
+    with pytest.raises(ValueError, match="reversal transaction cannot be reversed"):
+        replay_ledger(
+            (
+                original,
+                reversal,
+                _tx(3, TransactionType.REVERSAL, reversal_of=reversal.id),
+            )
+        )
+
+
 def test_ledger_rejects_invalid_signs_duplicate_sequences_and_impossible_sell() -> None:
     with pytest.raises(ValueError, match="positive"):
         _tx(1, TransactionType.BUY, ticker="AAPL", quantity="0", price="100")

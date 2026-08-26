@@ -34,9 +34,7 @@ class AccountRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def create_account(
-        self, name: str, *, portfolio_id: str | None = None
-    ) -> dict[str, object]:
+    def create_account(self, name: str, *, portfolio_id: str | None = None) -> dict[str, object]:
         normalized_name = name.strip()
         if not normalized_name:
             raise ValueError("account name is required")
@@ -124,10 +122,11 @@ class AccountRepository:
                     AccountTransactionORM.account_id == transaction.account_id
                 )
             ).all()
-            replay_ledger(
-                tuple(self._domain_transaction(item) for item in current_rows)
-                + (transaction,)
+            projected = replay_ledger(
+                tuple(self._domain_transaction(item) for item in current_rows) + (transaction,)
             )
+            if projected.cash < 0:
+                raise ValueError("insufficient cash")
             row = AccountTransactionORM(
                 id=transaction.id,
                 account_id=transaction.account_id,
@@ -148,9 +147,7 @@ class AccountRepository:
         return self._transaction_json(row)
 
     @staticmethod
-    def _same_transaction(
-        row: AccountTransactionORM, transaction: AccountTransaction
-    ) -> bool:
+    def _same_transaction(row: AccountTransactionORM, transaction: AccountTransaction) -> bool:
         stored = AccountRepository._domain_transaction(row)
         return (
             stored.id,
@@ -232,9 +229,7 @@ class AccountRepository:
     def ledger(self, account_id: str) -> LedgerState:
         with self.database.session_factory() as session:
             rows = session.scalars(
-                select(AccountTransactionORM).where(
-                    AccountTransactionORM.account_id == account_id
-                )
+                select(AccountTransactionORM).where(AccountTransactionORM.account_id == account_id)
             ).all()
         transactions = tuple(self._domain_transaction(row) for row in rows)
         return replay_ledger(transactions)
@@ -265,9 +260,7 @@ class AccountRepository:
                 or 0
             )
             existing = session.scalar(
-                select(AccountDailySnapshotORM).where(
-                    AccountDailySnapshotORM.checksum == checksum
-                )
+                select(AccountDailySnapshotORM).where(AccountDailySnapshotORM.checksum == checksum)
             )
             if existing is not None:
                 return self._daily_snapshot_json(existing)

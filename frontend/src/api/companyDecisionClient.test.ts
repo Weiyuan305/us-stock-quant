@@ -7,6 +7,8 @@ function response(payload: unknown): Response {
 
 const current = {
   authority: null,
+  decision_readiness: null,
+  execution_plan: null,
   company: { ticker: "AAPL", name: "Apple", sector: "Technology", current_holding: false },
   official_decision: null,
   portfolio_impact: null,

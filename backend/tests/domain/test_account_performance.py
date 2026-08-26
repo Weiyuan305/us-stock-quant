@@ -36,6 +36,15 @@ def test_time_weighted_return_removes_external_deposit() -> None:
 
 def test_performance_is_unavailable_without_sufficient_valid_evidence() -> None:
     assert money_weighted_return(((date(2026, 1, 1), Decimal("100")),)) is None
+    assert (
+        money_weighted_return(
+            (
+                (date(2026, 1, 1), Decimal("-100")),
+                (date(2026, 1, 1), Decimal("100")),
+            )
+        )
+        is None
+    )
     assert time_weighted_return(()) is None
     with pytest.raises(ValueError, match="beginning value"):
         time_weighted_return((ValuationPeriod(Decimal("0"), Decimal("0"), Decimal("1")),))

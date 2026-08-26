@@ -126,15 +126,11 @@ def test_transaction_import_requires_preview_checksum_and_is_idempotent(
     assert confirmed.status_code == 201
     assert repeated.status_code == 200
     assert repeated.json()["id"] == confirmed.json()["id"]
-    assert len(
-        client.get(f"/api/v1/accounts/{account_id}/transactions").json()["items"]
-    ) == 2
+    assert len(client.get(f"/api/v1/accounts/{account_id}/transactions").json()["items"]) == 2
 
 
 def test_invalid_import_is_atomic_and_reports_rows(client: TestClient) -> None:
-    account_id = client.post("/api/v1/accounts", json={"name": "Invalid import"}).json()[
-        "id"
-    ]
+    account_id = client.post("/api/v1/accounts", json={"name": "Invalid import"}).json()["id"]
     content = (
         "occurred_at,type,ticker,quantity,price,amount,currency,idempotency_key\n"
         "2026-08-26T00:00:00+00:00,opening_cash,,,,1000,USD,valid\n"
@@ -149,15 +145,11 @@ def test_invalid_import_is_atomic_and_reports_rows(client: TestClient) -> None:
     assert preview.status_code == 200
     assert preview.json()["valid"] is False
     assert preview.json()["errors"][0]["row"] == 3
-    assert client.get(f"/api/v1/accounts/{account_id}/transactions").json() == {
-        "items": []
-    }
+    assert client.get(f"/api/v1/accounts/{account_id}/transactions").json() == {"items": []}
 
 
 def test_import_that_cannot_replay_is_rejected_atomically(client: TestClient) -> None:
-    account_id = client.post("/api/v1/accounts", json={"name": "Replay guard"}).json()[
-        "id"
-    ]
+    account_id = client.post("/api/v1/accounts", json={"name": "Replay guard"}).json()["id"]
     content = (
         "occurred_at,type,ticker,quantity,price,amount,currency,idempotency_key\n"
         "2026-08-26T14:00:00+00:00,sell,AAPL,2,100,,USD,impossible-sell\n"
@@ -179,9 +171,36 @@ def test_import_that_cannot_replay_is_rejected_atomically(client: TestClient) ->
 
     assert confirmed.status_code == 422
     assert "insufficient shares" in confirmed.json()["error"]["message"]
-    assert client.get(f"/api/v1/accounts/{account_id}/transactions").json() == {
-        "items": []
-    }
+    assert client.get(f"/api/v1/accounts/{account_id}/transactions").json() == {"items": []}
+
+
+def test_import_that_would_make_cash_negative_is_rejected_atomically(
+    client: TestClient,
+) -> None:
+    account_id = client.post("/api/v1/accounts", json={"name": "Cash constrained"}).json()["id"]
+    content = (
+        "occurred_at,type,ticker,quantity,price,amount,currency,idempotency_key\n"
+        "2026-08-26T00:00:00+00:00,opening_cash,,,,100,USD,opening\n"
+        "2026-08-27T14:00:00+00:00,buy,AAPL,2,60,,USD,unaffordable-buy\n"
+    )
+    preview = client.post(
+        f"/api/v1/accounts/{account_id}/imports/preview",
+        json={"source": "csv", "content": content},
+    ).json()
+    assert preview["valid"] is True
+
+    confirmed = client.post(
+        f"/api/v1/accounts/{account_id}/imports/confirm",
+        json={
+            "source": "csv",
+            "content": content,
+            "preview_checksum": preview["checksum"],
+        },
+    )
+
+    assert confirmed.status_code == 422
+    assert "insufficient cash" in confirmed.json()["error"]["message"]
+    assert client.get(f"/api/v1/accounts/{account_id}/transactions").json() == {"items": []}
 
 
 def test_today_separates_research_targets_from_executable_recommendations(
@@ -231,9 +250,7 @@ def test_legacy_activation_rejects_missing_cost_basis_without_creating_account(
 def test_account_daily_snapshots_and_insufficient_performance_are_explicit(
     client: TestClient,
 ) -> None:
-    account_id = client.post("/api/v1/accounts", json={"name": "No history"}).json()[
-        "id"
-    ]
+    account_id = client.post("/api/v1/accounts", json={"name": "No history"}).json()["id"]
 
     snapshots = client.get(f"/api/v1/accounts/{account_id}/snapshots")
     performance = client.get(f"/api/v1/accounts/{account_id}/performance")
@@ -243,9 +260,7 @@ def test_account_daily_snapshots_and_insufficient_performance_are_explicit(
     assert performance.status_code == 200
     assert performance.json()["state"] == "insufficient_history"
     assert performance.json()["time_weighted_return"] is None
-    assert performance.json()["limitations"] == [
-        "daily_valuation_history_insufficient"
-    ]
+    assert performance.json()["limitations"] == ["daily_valuation_history_insufficient"]
 
 
 def test_sizing_challenger_endpoint_never_claims_activation(client: TestClient) -> None:
