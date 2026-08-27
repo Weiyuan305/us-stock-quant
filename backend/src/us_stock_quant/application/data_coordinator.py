@@ -16,7 +16,6 @@ from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import membership_frame
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore, StagedSnapshot
 
@@ -40,7 +39,7 @@ class DailySnapshotCoordinator:
         self,
         database: Database,
         store: SnapshotStore,
-        seed_provider: DemoProvider,
+        seed_provider: Any,
         bars_provider: Any,
         universe_provider: Any,
         fundamental_provider: Any | None,
@@ -61,13 +60,31 @@ class DailySnapshotCoordinator:
         self.historical_universe_provider = historical_universe_provider
         self.clock = clock
 
-    def _seed(self) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
-        symbols = sorted(
-            self.seed_provider.seed_payload["symbols"], key=lambda item: item["ticker"]
-        )
+    def _seed(
+        self,
+    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], dict[str, object]]:
+        load_symbols = getattr(self.seed_provider, "symbols", None)
+        if callable(load_symbols):
+            raw_symbols = load_symbols()
+        else:
+            payload = getattr(self.seed_provider, "seed_payload", None)
+            if type(payload) is not dict or type(payload.get("symbols")) is not list:
+                raise ValueError("research universe provider is invalid")
+            raw_symbols = payload["symbols"]
+        symbols = sorted(raw_symbols, key=lambda item: item["ticker"])
         sectors = {str(item["ticker"]): str(item["sector"]) for item in symbols}
         names = {str(item["ticker"]): str(item["name"]) for item in symbols}
-        return symbols, sectors, names
+        identity_method = getattr(self.seed_provider, "identity", None)
+        identity = (
+            dict(identity_method())
+            if callable(identity_method)
+            else {
+                "schema_version": 0,
+                "source": "injected-test-universe",
+                "checksum": canonical_checksum(symbols),
+            }
+        )
+        return symbols, sectors, names, identity
 
     @staticmethod
     def _placeholder_fundamentals(tickers: list[str], observed_at: datetime) -> pd.DataFrame:
@@ -150,7 +167,7 @@ class DailySnapshotCoordinator:
         now = self.clock()
         if now.tzinfo is None:
             raise ValueError("coordinator clock must be timezone-aware")
-        symbols, sectors, names = self._seed()
+        symbols, sectors, names, research_universe_identity = self._seed()
         requested = [str(item["ticker"]) for item in symbols]
         listing_frame = self.universe_provider.current()
         active = set(listing_frame.loc[listing_frame["active"].astype(bool), "ticker"].astype(str))
@@ -303,6 +320,7 @@ class DailySnapshotCoordinator:
             "fundamental_coverage": fundamental_coverage,
             "macro_latest_date": macro_latest,
             "universe_source_timestamp": source_timestamp,
+            "research_universe_identity": research_universe_identity,
             "latest_session": latest_session,
             "symbol_count": len(usable),
             "requested_symbol_count": len(requested),

@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 from sqlalchemy import func, select
 
+from us_stock_quant.application.container import Container
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.models import DataMode, DataState
@@ -12,6 +13,9 @@ from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.orm import DataSnapshotORM
 from us_stock_quant.infrastructure.provider_errors import ProviderError
+from us_stock_quant.infrastructure.research_universe_provider import (
+    ResearchUniverseProvider,
+)
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
 
@@ -321,3 +325,17 @@ def test_historical_membership_failure_keeps_screening_snapshot_partial(
     assert "universe_history" not in manifest["files"]
     assert manifest["metadata"]["historical_universe_state"] == "unavailable"
     assert "fixture unavailable" not in str(manifest)
+
+
+def test_container_live_coordinator_uses_the_reference_universe(tmp_path: Path) -> None:
+    project_root = Path(__file__).parents[3]
+    container = Container.for_demo(tmp_path, project_root=project_root)
+    try:
+        provider = container.live_publication.coordinator.seed_provider
+
+        assert isinstance(provider, ResearchUniverseProvider)
+        assert provider.seed_path == (
+            project_root / "data" / "reference" / "research-universe.json"
+        )
+    finally:
+        container.close()

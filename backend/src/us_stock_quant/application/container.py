@@ -111,6 +111,9 @@ from us_stock_quant.infrastructure.repositories import (
     UnitOfWork,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
+from us_stock_quant.infrastructure.research_universe_provider import (
+    ResearchUniverseProvider,
+)
 from us_stock_quant.infrastructure.runtime_backup import RuntimeBackupService
 from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
@@ -270,10 +273,13 @@ class Container:
         if twelve_data is not None:
             close_providers.append(("twelve-data", twelve_data))
         close_validator = CloseValidatorCascade(*close_providers) if close_providers else None
+        research_universe = ResearchUniverseProvider(
+            root / "data" / "reference" / "research-universe.json"
+        )
         live_coordinator = DailySnapshotCoordinator(
             database,
             store,
-            demo_provider,
+            research_universe,
             YahooProvider(),
             NasdaqUniverseProvider(),
             sec_provider,

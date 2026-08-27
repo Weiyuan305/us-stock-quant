@@ -21,6 +21,15 @@ class UniverseCoverage:
     missing_tickers: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PointInTimeUniverseCoverage:
+    expected_pairs: int
+    available_pairs: int
+    ratio: float
+    missing_pairs: tuple[tuple[date, str], ...]
+    exited_tickers: tuple[str, ...]
+
+
 def _ticker(value: object) -> str:
     ticker = str(value).strip().upper().replace(".", "-")
     if not ticker:
@@ -110,4 +119,57 @@ def assess_membership_coverage(
         available_ticker_dates=present,
         ratio=(present / expected if expected else 0.0),
         missing_tickers=tuple(missing),
+    )
+
+
+def expand_membership_by_session(
+    history: Mapping[date, AbstractSet[str]],
+    sessions: tuple[date, ...],
+) -> dict[date, frozenset[str]]:
+    changes: list[tuple[date, frozenset[str]]] = []
+    for effective, tickers in history.items():
+        if type(effective) is not date:
+            raise ValueError("historical universe effective date is invalid")
+        normalized = frozenset(_ticker(ticker) for ticker in tickers)
+        if not normalized:
+            raise ValueError("historical universe membership must be nonempty")
+        changes.append((effective, normalized))
+    changes.sort(key=lambda item: item[0])
+
+    result: dict[date, frozenset[str]] = {}
+    change_index = 0
+    current: frozenset[str] | None = None
+    for session in tuple(sorted(set(sessions))):
+        if type(session) is not date:
+            raise ValueError("historical universe session is invalid")
+        while change_index < len(changes) and changes[change_index][0] <= session:
+            current = changes[change_index][1]
+            change_index += 1
+        if current is not None:
+            result[session] = current
+    return result
+
+
+def assess_point_in_time_price_coverage(
+    history: Mapping[date, AbstractSet[str]],
+    sessions: tuple[date, ...],
+    available_pairs: AbstractSet[tuple[date, str]],
+) -> PointInTimeUniverseCoverage:
+    expanded = expand_membership_by_session(history, sessions)
+    expected = {(session, ticker) for session, members in expanded.items() for ticker in members}
+    normalized_available: set[tuple[date, str]] = set()
+    for session, ticker in available_pairs:
+        if type(session) is not date:
+            raise ValueError("price coverage session is invalid")
+        normalized_available.add((session, _ticker(ticker)))
+    available = expected.intersection(normalized_available)
+    missing = tuple(sorted(expected.difference(normalized_available)))
+    latest = expanded[max(expanded)] if expanded else frozenset()
+    historical = set().union(*expanded.values()) if expanded else set()
+    return PointInTimeUniverseCoverage(
+        expected_pairs=len(expected),
+        available_pairs=len(available),
+        ratio=(len(available) / len(expected) if expected else 0.0),
+        missing_pairs=missing,
+        exited_tickers=tuple(sorted(historical.difference(latest))),
     )

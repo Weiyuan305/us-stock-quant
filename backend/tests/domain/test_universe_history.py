@@ -5,6 +5,8 @@ import pytest
 
 from us_stock_quant.domain.universe_history import (
     assess_membership_coverage,
+    assess_point_in_time_price_coverage,
+    expand_membership_by_session,
     membership_by_session,
     membership_frame,
 )
@@ -109,3 +111,45 @@ def test_membership_coverage_includes_the_last_state_before_the_price_window() -
     assert coverage.expected_ticker_dates == 2
     assert coverage.available_ticker_dates == 1
     assert coverage.missing_tickers == ("OLD",)
+
+
+def test_point_in_time_coverage_counts_exited_tickers() -> None:
+    history = {
+        date(2020, 1, 2): {"AAPL", "OLD"},
+        date(2020, 1, 6): {"AAPL", "MSFT"},
+    }
+    sessions = (date(2020, 1, 2), date(2020, 1, 3), date(2020, 1, 6))
+    available = {
+        (date(2020, 1, 2), "AAPL"),
+        (date(2020, 1, 2), "OLD"),
+        (date(2020, 1, 3), "AAPL"),
+        (date(2020, 1, 6), "AAPL"),
+        (date(2020, 1, 6), "MSFT"),
+    }
+
+    coverage = assess_point_in_time_price_coverage(history, sessions, available)
+
+    assert coverage.expected_pairs == 6
+    assert coverage.available_pairs == 5
+    assert coverage.missing_pairs == ((date(2020, 1, 3), "OLD"),)
+    assert coverage.exited_tickers == ("OLD",)
+
+
+def test_membership_expansion_uses_only_information_effective_by_session() -> None:
+    expanded = expand_membership_by_session(
+        {
+            date(2020, 1, 2): {"BRK.B", "OLD"},
+            date(2020, 1, 6): {"BRK.B", "NEW"},
+        },
+        (
+            date(2020, 1, 1),
+            date(2020, 1, 3),
+            date(2020, 1, 6),
+            date(2020, 1, 3),
+        ),
+    )
+
+    assert expanded == {
+        date(2020, 1, 3): frozenset({"BRK-B", "OLD"}),
+        date(2020, 1, 6): frozenset({"BRK-B", "NEW"}),
+    }
