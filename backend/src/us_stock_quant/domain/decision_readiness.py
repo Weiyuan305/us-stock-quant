@@ -5,8 +5,6 @@ import json
 from dataclasses import dataclass
 from enum import StrEnum
 
-_REQUIRED_FACTOR_GROUPS = frozenset({"momentum", "quality", "risk", "value"})
-
 
 class DecisionReadinessState(StrEnum):
     MANUAL_ACTIONABLE = "manual_actionable"
@@ -25,6 +23,7 @@ class DecisionReadinessInputs:
     mode: str
     data_snapshot_id: str | None
     primary_evidence_fresh: bool
+    required_factor_groups: tuple[str, ...]
     available_factor_groups: tuple[str, ...]
     target_weights_complete: bool
     formal_strategy_version_id: str | None
@@ -37,11 +36,15 @@ class DecisionReadinessInputs:
     def __post_init__(self) -> None:
         if self.mode not in {"live", "demo"}:
             raise ValueError("decision readiness mode is invalid")
-        groups = tuple(sorted(set(self.available_factor_groups)))
-        unknown = set(groups) - _REQUIRED_FACTOR_GROUPS
-        if unknown:
+        raw_groups = (*self.required_factor_groups, *self.available_factor_groups)
+        if any(type(group) is not str or not group.strip() for group in raw_groups):
             raise ValueError("decision readiness factor groups are invalid")
-        object.__setattr__(self, "available_factor_groups", groups)
+        required = tuple(sorted(set(self.required_factor_groups)))
+        available = tuple(sorted(set(self.available_factor_groups)))
+        if not required:
+            raise ValueError("decision readiness requires formal factor groups")
+        object.__setattr__(self, "required_factor_groups", required)
+        object.__setattr__(self, "available_factor_groups", available)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,7 +55,7 @@ class DecisionReadinessAssessment:
     missing_factor_groups: tuple[str, ...]
     checksum: str
     authority: dict[str, object]
-    policy_version: str = "decision-readiness-v2"
+    policy_version: str = "decision-readiness-v3"
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -69,7 +72,9 @@ class DecisionReadinessAssessment:
 def assess_decision_readiness(
     inputs: DecisionReadinessInputs,
 ) -> DecisionReadinessAssessment:
-    missing_groups = tuple(sorted(_REQUIRED_FACTOR_GROUPS - set(inputs.available_factor_groups)))
+    missing_groups = tuple(
+        sorted(set(inputs.required_factor_groups) - set(inputs.available_factor_groups))
+    )
     reasons: list[str] = []
     if inputs.data_snapshot_id is None:
         reasons.append("data_snapshot_missing")
@@ -96,6 +101,7 @@ def assess_decision_readiness(
         "mode": inputs.mode,
         "data_snapshot_id": inputs.data_snapshot_id,
         "primary_evidence_fresh": inputs.primary_evidence_fresh,
+        "required_factor_groups": list(inputs.required_factor_groups),
         "available_factor_groups": list(inputs.available_factor_groups),
         "target_weights_complete": inputs.target_weights_complete,
         "formal_strategy_version_id": inputs.formal_strategy_version_id,

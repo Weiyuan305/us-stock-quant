@@ -214,7 +214,7 @@ const OPERATIONS_LIMITATIONS = new Set([
   "observations_immature",
 ] as const);
 const OPERATIONS_PHASES = new Set([
-  "schema_audit", "pre_backup", "live_publication", "holding_overlay", "news",
+  "schema_audit", "pre_backup", "live_publication", "strategy_validation", "holding_overlay", "news",
   "evidence", "capital_readiness", "health", "post_backup",
 ]);
 
@@ -482,8 +482,6 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
 
 const READINESS_STATES = new Set(["manual_actionable", "research_only", "unavailable"] as const);
 const CAPITAL_STATES = new Set(["immature", "historically_qualified", "capital_reference_ready"] as const);
-const FACTOR_GROUPS = new Set(["momentum", "quality", "value", "risk"] as const);
-
 function decodeDecisionReadiness(value: unknown, label: string) {
   requiredExactObject(value, label, new Set([
     "policy_version", "state", "capital_state", "reason_codes", "missing_factor_groups",
@@ -495,9 +493,7 @@ function decodeDecisionReadiness(value: unknown, label: string) {
     state: requiredEnum(value.state, `${label}.state`, READINESS_STATES),
     capital_state: requiredEnum(value.capital_state, `${label}.capital_state`, CAPITAL_STATES),
     reason_codes: stringArray(value.reason_codes, `${label}.reason_codes`),
-    missing_factor_groups: requiredArray(value.missing_factor_groups, `${label}.missing_factor_groups`).map(
-      (item, index) => requiredEnum(item, `${label}.missing_factor_groups[${index}]`, FACTOR_GROUPS),
-    ),
+    missing_factor_groups: stringArray(value.missing_factor_groups, `${label}.missing_factor_groups`),
     checksum: checksum(value.checksum, `${label}.checksum`),
     authority: value.authority,
     ...(value.created_at === undefined

@@ -79,7 +79,7 @@ test("@desktop INTC holding reaches news and fail-closed Today without formal ba
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
   await expect(page.getByText("唯一研究结论 · 降低仓位")).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: /研究目标持仓 [\d,.]+ 股 · 当前不可执行/ })).toBeVisible();
-  await expect(page.getByText("formal_backtest_missing · promotion_gates_incomplete")).toBeVisible();
+  await expect(page.getByText("当前快照还没有绑定正式回测；正式验证门槛尚未全部通过")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
@@ -136,7 +136,7 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   await expect(decision).not.toContainText("专项复核");
   await decision.click();
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
-  await expect(page.getByText("formal_backtest_missing · promotion_gates_incomplete")).toBeVisible();
+  await expect(page.getByText("当前快照还没有绑定正式回测；正式验证门槛尚未全部通过")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();

@@ -1059,7 +1059,7 @@ export interface DecisionReadiness {
   state: "manual_actionable" | "research_only" | "unavailable";
   capital_state: "immature" | "historically_qualified" | "capital_reference_ready";
   reason_codes: string[];
-  missing_factor_groups: Array<"momentum" | "quality" | "value" | "risk">;
+  missing_factor_groups: string[];
   checksum: string;
   authority: Record<string, unknown>;
   created_at?: string;

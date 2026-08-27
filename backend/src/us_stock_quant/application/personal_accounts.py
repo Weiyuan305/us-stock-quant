@@ -34,10 +34,13 @@ from us_stock_quant.infrastructure.orm import (
     BacktestScenarioORM,
     BacktestScenarioPartitionORM,
     DecisionReadinessAssessmentORM,
+    FactorVersionORM,
     PortfolioORM,
     PositionORM,
     StrategyBacktestTrialCompletionORM,
     StrategyBacktestTrialORM,
+    StrategyEvidenceORM,
+    StrategyVersionFactorORM,
     TodayDecisionExecutionPlanORM,
     TodayDecisionORM,
     TodayDecisionReadinessLinkORM,
@@ -564,7 +567,12 @@ class PersonalAccountService:
             else self._record_daily_snapshot(result, account, ledger, prices)
         )
         strategy_version_id = result.get("strategy_version_id")
-        backtest_id = self._completed_backtest_id(
+        snapshot_id = None if result.get("snapshot_id") is None else str(result["snapshot_id"])
+        backtest_id, formal_validation_passed = self._formal_backtest_authority(
+            None if strategy_version_id is None else str(strategy_version_id),
+            snapshot_id,
+        )
+        required_groups = self._required_factor_groups(
             None if strategy_version_id is None else str(strategy_version_id)
         )
         available_groups = self._available_factor_groups(result, actions)
@@ -583,17 +591,16 @@ class PersonalAccountService:
         assessment = assess_decision_readiness(
             DecisionReadinessInputs(
                 mode=str(result.get("mode", "live")),
-                data_snapshot_id=(
-                    None if result.get("snapshot_id") is None else str(result["snapshot_id"])
-                ),
+                data_snapshot_id=snapshot_id,
                 primary_evidence_fresh=data_state in {"fresh", "partial"},
+                required_factor_groups=required_groups,
                 available_factor_groups=available_groups,
                 target_weights_complete=target_weights_complete,
                 formal_strategy_version_id=(
                     None if strategy_version_id is None else str(strategy_version_id)
                 ),
                 formal_backtest_id=backtest_id,
-                promotion_gates_passed=backtest_id is not None,
+                promotion_gates_passed=formal_validation_passed,
                 account_snapshot_id=(
                     None
                     if account_snapshot is None
@@ -863,6 +870,53 @@ class PersonalAccountService:
                 if _promotion_gates_passed(gates, completion.gates_checksum):
                     return trial.id
         return None
+
+    def _formal_backtest_authority(
+        self,
+        strategy_version_id: str | None,
+        snapshot_id: str | None,
+    ) -> tuple[str | None, bool]:
+        promoted_trial_id = self._completed_backtest_id(strategy_version_id)
+        if promoted_trial_id is not None:
+            return promoted_trial_id, True
+        if strategy_version_id != "strategy-price-baseline-v2" or snapshot_id is None:
+            return None, False
+        with self.database.session_factory() as session:
+            row = session.execute(
+                select(BacktestORM.id, StrategyEvidenceORM.status)
+                .join(
+                    StrategyEvidenceORM,
+                    StrategyEvidenceORM.backtest_id == BacktestORM.id,
+                )
+                .where(
+                    BacktestORM.snapshot_id == snapshot_id,
+                    BacktestORM.mode == "live",
+                    BacktestORM.strategy == "price-baseline-v2",
+                    StrategyEvidenceORM.mode == "live",
+                    StrategyEvidenceORM.strategy == "price-baseline-v2",
+                )
+                .order_by(StrategyEvidenceORM.created_at.desc())
+                .limit(1)
+            ).first()
+        if row is None:
+            return None, False
+        return str(row.id), row.status == "paper_ready"
+
+    def _required_factor_groups(self, strategy_version_id: str | None) -> tuple[str, ...]:
+        if strategy_version_id is None:
+            return ("momentum", "quality", "risk", "value")
+        with self.database.session_factory() as session:
+            families = session.scalars(
+                select(FactorVersionORM.family)
+                .join(
+                    StrategyVersionFactorORM,
+                    StrategyVersionFactorORM.factor_version_id == FactorVersionORM.id,
+                )
+                .where(StrategyVersionFactorORM.strategy_version_id == strategy_version_id)
+                .distinct()
+                .order_by(FactorVersionORM.family)
+            ).all()
+        return tuple(families) or ("momentum", "quality", "risk", "value")
 
     @staticmethod
     def _available_factor_groups(

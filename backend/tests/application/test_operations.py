@@ -10,6 +10,7 @@ from us_stock_quant.application.operations import (
     OperationsOrchestrator,
     OperationsSchedule,
 )
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.operations import OperationFailure
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
@@ -197,6 +198,46 @@ def test_sip_entitlement_failure_does_not_skip_corporate_action_collection() -> 
     assert result.status == "partial"
     assert result.failure == OperationFailure("evidence_entitlement_unavailable", False)
     assert result.output_checksum is not None
+
+
+def test_strategy_validation_materializes_a_backtest_for_the_published_snapshot() -> None:
+    calls: list[object] = []
+
+    class Backtests:
+        def create(self, mode):  # type: ignore[no-untyped-def]
+            calls.append(mode)
+            return "backtest-live-1"
+
+        def get(self, backtest_id: str):  # type: ignore[no-untyped-def]
+            assert backtest_id == "backtest-live-1"
+            return {"id": backtest_id, "snapshot_id": "live-1", "mode": "live"}
+
+    class Data:
+        def active_snapshot(self, mode):  # type: ignore[no-untyped-def]
+            calls.append(mode)
+            return SimpleNamespace(id="live-1")
+
+    handlers = LocalResearchOperationHandlers(
+        database=None,
+        live_publication=None,
+        portfolios=None,
+        holding_sync=None,
+        news=None,
+        data=Data(),
+        market_evidence=None,
+        corporate_actions=None,
+        capital_reference=None,
+        health=lambda: True,
+        backtests=Backtests(),
+    )
+
+    result = handlers.strategy_validation(date(2026, 8, 26), "input")
+
+    assert result.status == "succeeded"
+    assert calls == [DataMode.LIVE, DataMode.LIVE]
+    assert result.output_checksum == canonical_checksum(
+        {"backtest_id": "backtest-live-1", "snapshot_id": "live-1"}
+    )
 
 
 def test_retryable_fatal_step_resumes_same_run_without_repeating_successes(tmp_path: Path) -> None:

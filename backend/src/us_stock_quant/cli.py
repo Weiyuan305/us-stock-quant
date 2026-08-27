@@ -10,6 +10,7 @@ from typing import Any
 
 import uvicorn
 from alembic.config import Config
+from sqlalchemy import inspect
 
 from alembic import command
 from us_stock_quant.api.app import create_app
@@ -18,6 +19,8 @@ from us_stock_quant.application.news_universe import NewsUniverseUnavailableErro
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 
 class _CliValidationError(ValueError):
@@ -98,11 +101,20 @@ def _parser() -> argparse.ArgumentParser:
 
 def _upgrade(runtime: Path) -> None:
     runtime.mkdir(parents=True, exist_ok=True)
+    database_path = runtime / "quant.sqlite3"
     backend_root = _project_root() / "backend"
     config = Config(str(backend_root / "alembic.ini"))
-    config.cmd_opts = argparse.Namespace(
-        x=[f"db_url=sqlite:///{(runtime / 'quant.sqlite3').resolve()}"]
-    )
+    config.cmd_opts = argparse.Namespace(x=[f"db_url=sqlite:///{database_path.resolve()}"])
+    database = Database.from_path(database_path)
+    try:
+        tables = set(inspect(database.engine).get_table_names())
+        unmanaged_runtime = bool(tables) and "alembic_version" not in tables
+        if unmanaged_runtime:
+            database.initialize()
+    finally:
+        database.engine.dispose()
+    if unmanaged_runtime:
+        command.stamp(config, CURRENT_SCHEMA_REVISION)
     command.upgrade(config, "head")
 
 

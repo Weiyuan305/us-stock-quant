@@ -199,6 +199,7 @@ class LocalResearchOperationHandlers:
         capital_reference: Any,
         health: Callable[[], bool],
         backup: BackupPort | None = None,
+        backtests: Any | None = None,
     ) -> None:
         self.database = database
         self.live_publication = live_publication
@@ -209,6 +210,7 @@ class LocalResearchOperationHandlers:
         self.market_evidence = market_evidence
         self.corporate_actions = corporate_actions
         self.capital_reference = capital_reference
+        self.backtests = backtests
         self.health = health
         self.backup = backup or _UnavailableBackupPort()
 
@@ -217,6 +219,7 @@ class LocalResearchOperationHandlers:
             "schema_audit": self.schema_audit,
             "pre_backup": lambda target, identity: self.backup_phase("daily", target, identity),
             "live_publication": self.live_refresh,
+            "strategy_validation": self.strategy_validation,
             "holding_overlay": self.holding_overlay,
             "news": self.news_refresh,
             "evidence": self.evidence,
@@ -264,6 +267,23 @@ class LocalResearchOperationHandlers:
             return OperationPhaseOutcome.skipped("holding_overlay")
         run_id = self.holding_sync.sync(portfolio["id"])
         return OperationPhaseOutcome.succeeded(canonical_checksum({"holding_sync_run_id": run_id}))
+
+    def strategy_validation(self, target: date, identity: str) -> OperationPhaseOutcome:
+        del target, identity
+        if self.backtests is None:
+            return OperationPhaseOutcome.skipped("strategy_validation")
+        snapshot = self.data.active_snapshot(DataMode.LIVE)
+        backtest_id = self.backtests.create(DataMode.LIVE)
+        stored = self.backtests.get(backtest_id)
+        if (
+            not isinstance(stored, Mapping)
+            or stored.get("snapshot_id") != snapshot.id
+            or stored.get("mode") != DataMode.LIVE.value
+        ):
+            raise RuntimeError("strategy validation did not bind the active LIVE snapshot")
+        return OperationPhaseOutcome.succeeded(
+            canonical_checksum({"backtest_id": backtest_id, "snapshot_id": snapshot.id})
+        )
 
     def news_refresh(self, target: date, identity: str) -> OperationPhaseOutcome:
         del identity
@@ -405,6 +425,7 @@ class OperationsOrchestrator:
         "schema_audit",
         "pre_backup",
         "live_publication",
+        "strategy_validation",
         "holding_overlay",
         "news",
         "evidence",
@@ -418,6 +439,7 @@ class OperationsOrchestrator:
             "schema_audit": OperationFailure("schema_audit_failed", False),
             "pre_backup": OperationFailure("backup_failed", True),
             "live_publication": OperationFailure("live_refresh_failed", True),
+            "strategy_validation": OperationFailure("strategy_validation_failed", True),
             "holding_overlay": OperationFailure("holding_sync_partial", True),
             "news": OperationFailure("news_refresh_partial", True),
             "evidence": OperationFailure("evidence_conflict", False),

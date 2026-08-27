@@ -2243,6 +2243,9 @@ class BacktestService:
                     snapshot_id=snapshot.id,
                     mode=mode.value,
                     strategy="price-baseline-v2",
+                    strategy_version_id=(
+                        "strategy-price-baseline-v2" if mode is DataMode.LIVE else None
+                    ),
                     parameters_json=parameters,
                     metrics_json=metrics,
                     checksum=checksum,

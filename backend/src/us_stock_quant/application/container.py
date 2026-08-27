@@ -601,6 +601,7 @@ class Container:
             capital_reference=capital_reference,
             health=container.check_live_consistency,
             backup=backups,
+            backtests=backtests,
         )
         container.operations = OperationsOrchestrator(
             OperationsRepository(database),

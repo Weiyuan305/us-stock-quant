@@ -13,6 +13,7 @@ def _inputs(**updates: object) -> DecisionReadinessInputs:
         "mode": "live",
         "data_snapshot_id": "snapshot-1",
         "primary_evidence_fresh": True,
+        "required_factor_groups": ("momentum", "quality", "risk", "value"),
         "available_factor_groups": ("momentum", "quality", "risk", "value"),
         "target_weights_complete": True,
         "formal_strategy_version_id": "strategy-1",
@@ -50,6 +51,28 @@ def test_missing_formal_authorities_are_research_only_with_explicit_reasons() ->
         "formal_backtest_missing",
         "promotion_gates_incomplete",
     )
+    assert assessment.missing_factor_groups == ("quality", "value")
+
+
+def test_factor_gate_is_declared_by_the_formal_strategy_not_a_global_constant() -> None:
+    assessment = assess_decision_readiness(
+        _inputs(
+            required_factor_groups=("momentum", "risk"),
+            available_factor_groups=("momentum", "risk"),
+        )
+    )
+
+    assert assessment.state is DecisionReadinessState.MANUAL_ACTIONABLE
+    assert assessment.reason_codes == ()
+    assert assessment.missing_factor_groups == ()
+    assert assessment.authority["required_factor_groups"] == ["momentum", "risk"]
+
+
+def test_declared_four_factor_strategy_still_requires_all_four_groups() -> None:
+    assessment = assess_decision_readiness(_inputs(available_factor_groups=("momentum", "risk")))
+
+    assert assessment.state is DecisionReadinessState.RESEARCH_ONLY
+    assert assessment.reason_codes == ("factor_groups_incomplete",)
     assert assessment.missing_factor_groups == ("quality", "value")
 
 
