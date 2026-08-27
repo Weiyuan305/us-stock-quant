@@ -33,7 +33,9 @@ def fact(
         fiscal_year=int(end[:4]),
         fiscal_period=period,
         form="10-Q" if "Q" in frame else "10-K",
-        filed_at=datetime.fromisoformat(filed).replace(tzinfo=UTC),
+        filing_date=date.fromisoformat(filed),
+        accepted_at=datetime.fromisoformat(filed).replace(tzinfo=UTC),
+        available_at=datetime.fromisoformat(filed).replace(tzinfo=UTC),
         accession="test",
         frame=frame,
     )
@@ -49,6 +51,18 @@ def test_quarterly_resolver_derives_q4_and_excludes_late_filing() -> None:
     ]
 
     assert quarterly_values(facts, decision_time=DECISION) == [10, 11, 12, 17]
+
+
+def test_fact_is_not_usable_before_available_at() -> None:
+    future = fact("NetIncomeLoss", 10, "2025-03-31", "2026-04-30", "CY2025Q1")
+
+    result = compute_company_fundamentals(
+        [future],
+        decision_time=datetime(2026, 4, 29, 23, 59, tzinfo=UTC),
+        price=100.0,
+    )
+
+    assert result.factor_coverage == 0.0
 
 
 def test_company_fundamentals_leave_unsupported_debt_missing() -> None:

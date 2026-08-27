@@ -257,6 +257,8 @@ def _source_snapshot(
     calendar = xcals.get_calendar("XNYS")
     first_filed_session = sessions[300]
     amendment_session = sessions[340]
+    first_available = calendar.session_close(pd.Timestamp(first_filed_session))
+    amendment_available = calendar.session_close(pd.Timestamp(amendment_session))
     facts = pd.DataFrame(
         [
             {
@@ -269,7 +271,9 @@ def _source_snapshot(
                 "fiscal_year": 2023,
                 "fiscal_period": "Q1",
                 "form": "10-Q",
-                "filed_at": calendar.session_close(pd.Timestamp(first_filed_session)),
+                "filing_date": first_available.date(),
+                "accepted_at": first_available,
+                "available_at": first_available,
                 "accession": "aapl-q1-original",
             },
             {
@@ -282,7 +286,9 @@ def _source_snapshot(
                 "fiscal_year": 2023,
                 "fiscal_period": "Q1",
                 "form": "10-Q/A",
-                "filed_at": calendar.session_close(pd.Timestamp(amendment_session)),
+                "filing_date": amendment_available.date(),
+                "accepted_at": amendment_available,
+                "available_at": amendment_available,
                 "accession": "aapl-q1-amended",
             },
         ]
@@ -444,7 +450,9 @@ def test_sec_materializes_only_referenced_tag_and_preserves_period_end(
                 "fiscal_year": 2025,
                 "fiscal_period": "Q1",
                 "form": "10-Q",
-                "filed_at": datetime(2025, 5, 2, 4, tzinfo=UTC),
+                "filing_date": date(2025, 5, 2),
+                "accepted_at": datetime(2025, 5, 2, 4, tzinfo=UTC),
+                "available_at": datetime(2025, 5, 2, 4, tzinfo=UTC),
                 "accession": f"a-{tag}",
             }
             for tag, value in (("margin", 0.25), ("unusedTag", 99.0))
@@ -489,7 +497,9 @@ def test_sec_fixed_candidates_use_the_ttm_materializer(
                 "fiscal_year": 2025,
                 "fiscal_period": "Q1",
                 "form": "10-Q",
-                "filed_at": datetime(2025, 5, 1, 20, tzinfo=UTC),
+                "filing_date": date(2025, 5, 1),
+                "accepted_at": datetime(2025, 5, 1, 20, tzinfo=UTC),
+                "available_at": datetime(2025, 5, 1, 20, tzinfo=UTC),
                 "accession": "q1",
             }
         ],
@@ -536,7 +546,9 @@ def test_sec_same_availability_selects_newest_period(
                 "fiscal_year": 2025,
                 "fiscal_period": fiscal_period,
                 "form": "10-Q",
-                "filed_at": datetime(2025, 8, 2, 4, tzinfo=UTC),
+                "filing_date": date(2025, 8, 2),
+                "accepted_at": datetime(2025, 8, 2, 4, tzinfo=UTC),
+                "available_at": datetime(2025, 8, 2, 4, tzinfo=UTC),
                 "accession": f"a-{fiscal_period}",
             }
         )
@@ -569,7 +581,9 @@ def test_sec_newer_period_is_not_overridden_by_late_older_period_amendment(
                 "fiscal_year": 2025,
                 "fiscal_period": "Q2",
                 "form": "10-Q",
-                "filed_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
+                "filing_date": date(2025, 8, 1),
+                "accepted_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
+                "available_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
                 "accession": "q2",
             },
             {
@@ -582,7 +596,9 @@ def test_sec_newer_period_is_not_overridden_by_late_older_period_amendment(
                 "fiscal_year": 2025,
                 "fiscal_period": "Q1",
                 "form": "10-Q/A",
-                "filed_at": datetime(2025, 9, 1, 20, tzinfo=UTC),
+                "filing_date": date(2025, 9, 1),
+                "accepted_at": datetime(2025, 9, 1, 20, tzinfo=UTC),
+                "available_at": datetime(2025, 9, 1, 20, tzinfo=UTC),
                 "accession": "q1-amended",
             },
         ],
@@ -613,7 +629,9 @@ def test_sec_same_period_and_filed_at_with_different_accessions_fails_closed(
         "fiscal_year": 2025,
         "fiscal_period": "Q2",
         "form": "10-Q",
-        "filed_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
+        "filing_date": date(2025, 8, 1),
+        "accepted_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
+        "available_at": datetime(2025, 8, 1, 20, tzinfo=UTC),
     }
     facts = pd.DataFrame(
         [
@@ -1776,7 +1794,7 @@ def test_coverage_source_qualification_has_exact_boundaries(
                     "fiscal_year": 2020 + index // 4,
                     "fiscal_period": f"Q{index % 4 + 1}",
                     "form": "10-Q" if index % 4 < 3 else "10-K",
-                    "filed_at": datetime(2030, 1, 1, tzinfo=UTC),
+                    "available_at": datetime(2030, 1, 1, tzinfo=UTC),
                 }
                 for ticker in ("AAPL", "MSFT")
                 for index in range(sec_quarters)
@@ -1844,7 +1862,7 @@ def test_coverage_counts_missing_sessions_and_tickers_on_the_full_expected_grid(
                 "fiscal_year": 2020 + index // 4,
                 "fiscal_period": f"Q{index % 4 + 1}",
                 "form": "10-Q" if index % 4 < 3 else "10-K",
-                "filed_at": datetime(2025, 1, 1, tzinfo=UTC),
+                "available_at": datetime(2025, 1, 1, tzinfo=UTC),
             }
             for index in range(12)
         ]
@@ -1855,7 +1873,7 @@ def test_coverage_counts_missing_sessions_and_tickers_on_the_full_expected_grid(
                 "fiscal_year": 2025 + index,
                 "fiscal_period": "FY",
                 "form": "10-K",
-                "filed_at": datetime(2025, 1, 1, tzinfo=UTC),
+                "available_at": datetime(2025, 1, 1, tzinfo=UTC),
             }
             for index in range(20)
         ]

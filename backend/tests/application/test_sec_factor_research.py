@@ -43,7 +43,9 @@ def _fact(
         "fiscal_year": 2024,
         "fiscal_period": fiscal_period,
         "form": form,
-        "filed_at": filed_at,
+        "filing_date": filed_at.date(),
+        "accepted_at": filed_at,
+        "available_at": filed_at,
         "accession": accession,
     }
 
@@ -397,7 +399,9 @@ def test_missing_duration_context_and_foreign_unit_context_are_ignored() -> None
     facts = _facts()
     missing_start = facts.loc[facts["accession"].eq("NetIncomeLoss-q1")].copy()
     missing_start["period_start"] = None
-    missing_start["filed_at"] = datetime(2024, 5, 2, 19, tzinfo=UTC)
+    missing_start["filing_date"] = date(2024, 5, 2)
+    missing_start["accepted_at"] = datetime(2024, 5, 2, 19, tzinfo=UTC)
+    missing_start["available_at"] = datetime(2024, 5, 2, 19, tzinfo=UTC)
     missing_start["accession"] = "NetIncomeLoss-q1-dimension"
     foreign_debt = facts.loc[facts["accession"].eq("debt-current")].copy()
     foreign_debt["unit"] = "EUR"

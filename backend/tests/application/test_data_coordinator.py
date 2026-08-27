@@ -100,7 +100,9 @@ class FakeFundamentals:
                     "fiscal_year": 2025,
                     "fiscal_period": "Q1",
                     "form": "10-Q",
-                    "filed_at": decision_time,
+                    "filing_date": decision_time.date(),
+                    "accepted_at": decision_time,
+                    "available_at": decision_time,
                     "accession": f"{ticker}-2025-Q1",
                 }
                 for ticker in tickers
@@ -235,7 +237,9 @@ def test_coordinator_builds_auditable_multi_source_snapshot(tmp_path: Path) -> N
         "fiscal_year",
         "fiscal_period",
         "form",
-        "filed_at",
+        "filing_date",
+        "accepted_at",
+        "available_at",
         "accession",
     ]
     assert provider.calls == 1

@@ -1145,11 +1145,11 @@ class NorthstarResearchContextExporter:
         if market_features:
             feature_catalog["market"] = market_features
         if sec_facts is not None:
-            if not {"tag", "ticker", "filed_at"} <= set(sec_facts):
+            if not {"tag", "ticker", "available_at"} <= set(sec_facts):
                 raise ValueError("LIVE SEC facts are missing their causal identity")
             development_close = calendar.session_close(pd.Timestamp(expected_sessions[-1]))
             causal_facts = sec_facts.loc[
-                pd.to_datetime(sec_facts["filed_at"], utc=True, errors="raise").le(
+                pd.to_datetime(sec_facts["available_at"], utc=True, errors="raise").le(
                     development_close
                 )
             ].copy()

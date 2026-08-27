@@ -527,12 +527,12 @@ def test_agent_sec_catalog_uses_only_development_available_facts(tmp_path: Path)
                     {
                         "tag": "GrossProfit",
                         "ticker": "AAPL",
-                        "filed_at": datetime(2020, 2, 1, tzinfo=UTC),
+                        "available_at": datetime(2020, 2, 1, tzinfo=UTC),
                     },
                     {
                         "tag": "FutureOnlyMetric",
                         "ticker": "AAPL",
-                        "filed_at": datetime(2024, 12, 1, tzinfo=UTC),
+                        "available_at": datetime(2024, 12, 1, tzinfo=UTC),
                     },
                 ]
             )

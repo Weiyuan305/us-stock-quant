@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import httpx
 import pytest
@@ -117,14 +117,64 @@ def test_one_companyfacts_response_builds_current_and_complete_history() -> None
         "fiscal_year",
         "fiscal_period",
         "form",
-        "filed_at",
+        "filing_date",
+        "accepted_at",
+        "available_at",
         "accession",
     ]
     assert facts["accession"].tolist() == ["a", "b", "c", "d"]
-    assert facts["filed_at"].map(lambda value: value.tzinfo is not None).all()
-    assert facts.iloc[0]["filed_at"] == datetime(2025, 5, 2, 4, tzinfo=UTC)
+    assert facts["available_at"].map(lambda value: value.tzinfo is not None).all()
+    assert facts.iloc[0]["filing_date"] == date(2025, 5, 1)
+    assert facts.iloc[0]["accepted_at"] is None
+    assert facts.iloc[0]["available_at"] == datetime(2025, 5, 2, 4, tzinfo=UTC)
     assert "summary" not in facts.columns
     assert "raw" not in facts.columns
+
+
+def test_sec_evidence_bundle_preserves_raw_pages_and_excludes_future_facts() -> None:
+    future_payload = {
+        **COMPANY_FACTS,
+        "facts": {
+            "us-gaap": {
+                "NetIncomeLoss": {
+                    "units": {
+                        "USD": [
+                            *COMPANY_FACTS["facts"]["us-gaap"]["NetIncomeLoss"]["units"]["USD"],
+                            {
+                                "start": "2026-01-01",
+                                "end": "2026-03-31",
+                                "val": 99,
+                                "fy": 2026,
+                                "fp": "Q1",
+                                "form": "10-Q",
+                                "filed": "2026-05-01",
+                                "accn": "future",
+                                "frame": "CY2026Q1",
+                            },
+                        ]
+                    }
+                }
+            }
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = TICKERS if request.url.path.endswith("company_tickers.json") else future_payload
+        return httpx.Response(200, json=payload, request=request)
+
+    provider = SecFundamentalProvider(
+        "Northstar research@example.com",
+        transport=httpx.MockTransport(handler),
+        sleeper=lambda _: None,
+        clock=lambda: DECISION,
+    )
+    bundle = provider.fundamentals_with_evidence(["AAPL"], DECISION, {"AAPL": 200.0})
+
+    assert [page.kind for page in bundle.pages] == ["ticker_map", "company_facts"]
+    assert [page.cik for page in bundle.pages] == [None, 320193]
+    assert bundle.received_at == DECISION
+    assert "future" not in bundle.facts["accession"].tolist()
+    assert bundle.facts["available_at"].le(DECISION).all()
 
 
 def test_sec_fact_identity_deduplicates_exact_companyfacts_entries() -> None:
@@ -197,7 +247,17 @@ def test_verified_acceptance_timestamp_replaces_conservative_date_only_availabil
 
     facts = SecFundamentalProvider.map_company_facts("AAPL", payload)
 
-    assert facts[0].filed_at == datetime(2025, 5, 1, 20, 10, tzinfo=UTC)
+    assert facts[0].filing_date == date(2025, 5, 1)
+    assert facts[0].accepted_at == datetime(2025, 5, 1, 20, 10, tzinfo=UTC)
+    assert facts[0].available_at == datetime(2025, 5, 1, 20, 10, tzinfo=UTC)
+
+
+def test_missing_acceptance_uses_next_new_york_calendar_day() -> None:
+    facts = SecFundamentalProvider.map_company_facts("AAPL", COMPANY_FACTS)
+
+    assert facts[0].filing_date == date(2025, 5, 1)
+    assert facts[0].accepted_at is None
+    assert facts[0].available_at == datetime(2025, 5, 2, 4, tzinfo=UTC)
 
 
 def test_sec_provider_refuses_to_request_without_declared_user_agent() -> None:

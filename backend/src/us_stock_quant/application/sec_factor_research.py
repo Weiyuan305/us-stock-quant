@@ -78,7 +78,9 @@ _FACT_COLUMNS = (
     "fiscal_year",
     "fiscal_period",
     "form",
-    "filed_at",
+    "filing_date",
+    "accepted_at",
+    "available_at",
     "accession",
 )
 _FLOW_TAGS = {
@@ -215,6 +217,12 @@ def _as_aware(value: object, field: str) -> datetime:
     return value
 
 
+def _as_optional_aware(value: object, field: str) -> datetime | None:
+    if value is None or pd.isna(value):
+        return None
+    return _as_aware(value, field)
+
+
 def _validate_inputs(
     features: pd.DataFrame, facts: pd.DataFrame
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -231,7 +239,13 @@ def _validate_inputs(
     source["ticker"] = source["ticker"].astype(str).str.upper()
     source["period_start"] = pd.to_datetime(source["period_start"], errors="raise").dt.date
     source["period_end"] = pd.to_datetime(source["period_end"], errors="raise").dt.date
-    source["filed_at"] = source["filed_at"].map(lambda value: _as_aware(value, "filed_at"))
+    source["filing_date"] = pd.to_datetime(source["filing_date"], errors="raise").dt.date
+    source["accepted_at"] = source["accepted_at"].map(
+        lambda value: _as_optional_aware(value, "accepted_at")
+    )
+    source["available_at"] = source["available_at"].map(
+        lambda value: _as_aware(value, "available_at")
+    )
     result["decision_at"] = result["decision_at"].map(lambda value: _as_aware(value, "decision_at"))
     if source.duplicated(list(_FACT_COLUMNS)).any():
         source = source.drop_duplicates(list(_FACT_COLUMNS), keep="first")
@@ -266,8 +280,8 @@ def _preferred_tag(rows: pd.DataFrame, aliases: tuple[str, ...]) -> str | None:
 def _one_terminal(rows: pd.DataFrame, *, identity: str) -> pd.Series:
     if rows.empty:
         raise LookupError(identity)
-    latest = rows["filed_at"].max()
-    terminal = rows.loc[rows["filed_at"].eq(latest)].drop_duplicates(list(_FACT_COLUMNS))
+    latest = rows["available_at"].max()
+    terminal = rows.loc[rows["available_at"].eq(latest)].drop_duplicates(list(_FACT_COLUMNS))
     latest_period_end = terminal["period_end"].max()
     terminal = terminal.loc[terminal["period_end"].eq(latest_period_end)]
     if len(terminal) != 1:
@@ -345,8 +359,8 @@ def _flow_value(
             quarter_values[fiscal_year * 4 + number - 1] = _ObservedValue(
                 value=value,
                 available_at=max(
-                    item["filed_at"],
-                    previous["filed_at"] if previous is not None else item["filed_at"],
+                    item["available_at"],
+                    previous["available_at"] if previous is not None else item["available_at"],
                 ),
                 period_end=item["period_end"],
                 accessions=tuple(sorted(set(evidence))),
@@ -358,7 +372,7 @@ def _flow_value(
             quarter_values[fiscal_year * 4 + 3] = _ObservedValue(
                 value=float(annual["value"]) - sum(item.value for item in first_three),
                 available_at=max(
-                    annual["filed_at"],
+                    annual["available_at"],
                     *(item.available_at for item in first_three),
                 ),
                 period_end=annual["period_end"],
@@ -403,7 +417,7 @@ def _instant_value(
     item = _one_terminal(rows.loc[rows["period_end"].eq(latest_period)], identity=tag)
     return _ObservedValue(
         value=float(item["value"]),
-        available_at=item["filed_at"],
+        available_at=item["available_at"],
         period_end=item["period_end"],
         accessions=(str(item["accession"]),),
     )
@@ -447,7 +461,7 @@ def materialize_sec_four_factors(
     rows: list[dict[str, Any]] = []
     for decision in result[["session", "ticker", "decision_at", "close"]].itertuples(index=False):
         visible = source.loc[
-            source["ticker"].eq(decision.ticker) & source["filed_at"].le(decision.decision_at)
+            source["ticker"].eq(decision.ticker) & source["available_at"].le(decision.decision_at)
         ]
         revenue = _flow_value(visible, _FLOW_TAGS["revenue"])
         net_income = _flow_value(visible, _FLOW_TAGS["net_income"])
