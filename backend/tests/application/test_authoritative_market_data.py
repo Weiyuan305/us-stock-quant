@@ -1,5 +1,6 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,11 +97,13 @@ def _records(
 class Resolver:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.datasets: list[str] = []
 
     def resolve(self, *, provider, dataset, purpose, now):  # type: ignore[no-untyped-def]
-        assert dataset == "us_equity_daily_bars"
+        assert dataset in {"us_equity_daily_bars", "us_index_daily_bars"}
         assert now == AS_OF
         self.calls.append((provider, purpose))
+        self.datasets.append(dataset)
         return DataUsageGrant.create(
             provider=provider,
             dataset=dataset,
@@ -119,6 +122,7 @@ class Evidence:
         self.rows = {"alpaca_sip": rows, "massive_bars": secondary_rows or rows}
         self.requests: list[EvidenceRequest] = []
         self.receipt_rows: dict[str, tuple[MarketEvidenceRow, ...]] = {}
+        self.receipts: dict[str, EvidenceReceipt] = {}
 
     def capture(self, request: EvidenceRequest, provider=None) -> EvidenceReceipt:  # type: ignore[no-untyped-def]
         assert (request.provider == "massive_bars") is (provider is not None)
@@ -131,10 +135,17 @@ class Evidence:
             parser_version="fixture-v1",
         )
         self.receipt_rows[receipt.id] = self.rows[request.provider]
+        self.receipts[receipt.id] = receipt
         return receipt
 
     def daily_bars(self, receipt_id: str) -> tuple[MarketEvidenceRow, ...]:
         return self.receipt_rows[receipt_id]
+
+    def receipt(self, receipt_id: str):  # type: ignore[no-untyped-def]
+        return self.receipts.get(
+            receipt_id,
+            SimpleNamespace(content_checksum=receipt_id),
+        )
 
 
 class Actions:
@@ -152,6 +163,7 @@ def _service(
     coverage: CorporateActionCoverage,
     *,
     secondary_rows: tuple[MarketEvidenceRow, ...] | None = None,
+    clock=lambda: AS_OF,  # type: ignore[no-untyped-def]
 ) -> tuple[AuthoritativeMarketDataService, Resolver, Evidence, Actions]:
     resolver = Resolver()
     evidence = Evidence(rows, secondary_rows)
@@ -163,6 +175,7 @@ def _service(
             corporate_actions=actions,
             massive_provider=object(),
             reconciler=MarketEvidenceReconciler(),
+            clock=clock,
         ),
         resolver,
         evidence,
@@ -189,6 +202,11 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
             formal_available=True,
             records=(*split, *dividend),
             receipt_ids=("a" * 64, "b" * 64),
+            receipt_by_provider=(
+                ("alpaca_corporate_actions", "a" * 64),
+                ("massive_corporate_actions", "b" * 64),
+            ),
+            received_at=AS_OF,
         ),
     )
 
@@ -220,6 +238,11 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert result.bars["row_checksum"].str.fullmatch(r"[0-9a-f]{64}").all()
     assert result.secondary_provider == "massive_bars"
     assert result.reconciliation.status_by_symbol == {"ABC": "passed"}
+    assert result.evidence_as_of == AS_OF
+    assert result.corporate_action_receipts == (
+        ("alpaca_corporate_actions", "a" * 64),
+        ("massive_corporate_actions", "b" * 64),
+    )
 
 
 def test_unconfirmed_corporate_action_blocks_only_affected_symbol() -> None:
@@ -279,6 +302,34 @@ def test_future_available_bar_and_duplicate_pair_fail_closed() -> None:
         )
 
 
+def test_bar_captured_during_refresh_is_valid_at_the_completed_evidence_time() -> None:
+    captured = MarketEvidenceRow.daily_bar(
+        session=START,
+        ticker="ABC",
+        open=100.0,
+        high=101.0,
+        low=99.0,
+        close=100.0,
+        volume=1_000_000,
+        trade_count=10_000,
+        vwap=100.0,
+        available_at=AS_OF + timedelta(seconds=1),
+    )
+    no_actions = CorporateActionCoverage(
+        matches=(),
+        formal_available=True,
+        receipt_ids=("a" * 64, "b" * 64),
+    )
+
+    result = _service(
+        (captured,),
+        no_actions,
+        clock=lambda: AS_OF + timedelta(seconds=2),
+    )[0].build(symbols=("ABC",), start=START, end=END, as_of=AS_OF)
+
+    assert result.primary_latest_available_at == AS_OF + timedelta(seconds=1)
+
+
 def test_secondary_conflict_blocks_only_affected_symbol() -> None:
     primary = (
         _row(START, "ABC", open_price=100.0, close=100.0),
@@ -307,3 +358,40 @@ def test_secondary_conflict_blocks_only_affected_symbol() -> None:
         "ABC": "conflict",
         "MSFT": "passed",
     }
+
+
+def test_massive_index_history_has_its_own_dataset_authority_and_receipt() -> None:
+    index_row = MarketEvidenceRow.daily_bar(
+        session=START,
+        ticker="I:VIX",
+        open=15.0,
+        high=16.0,
+        low=14.0,
+        close=15.5,
+        volume=0.0,
+        trade_count=0,
+        vwap=15.5,
+        available_at=AS_OF,
+    )
+    service, resolver, evidence, _actions = _service(
+        (index_row,),
+        CorporateActionCoverage((), True),
+    )
+    evidence.rows["massive_bars"] = (index_row,)
+
+    result = service.build_index(
+        symbol="I:VIX",
+        start=START,
+        end=END,
+        as_of=AS_OF,
+    )
+
+    assert result.frame[["session", "series", "value"]].to_dict("records") == [
+        {"session": START, "series": "VIX", "value": 15.5}
+    ]
+    assert result.receipt_id in evidence.receipt_rows
+    assert resolver.calls[-2:] == [
+        ("massive_bars", "live_decision"),
+        ("massive_bars", "raw_storage"),
+    ]
+    assert resolver.datasets[-2:] == ["us_index_daily_bars", "us_index_daily_bars"]

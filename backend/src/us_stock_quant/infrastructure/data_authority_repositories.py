@@ -11,6 +11,7 @@ from us_stock_quant.domain.data_authority import (
     DataUsageGrant,
     SourceEvidence,
 )
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.orm import (
     DataAuthorityManifestORM,
     DataAuthoritySourceORM,
@@ -53,6 +54,10 @@ def _source_json(source: SourceEvidence) -> dict[str, object]:
         "content_checksum": source.content_checksum,
         "checksum": source.checksum,
     }
+
+
+def _source_row_id(manifest_id: str, source_checksum: str) -> str:
+    return canonical_checksum({"manifest_id": manifest_id, "source_checksum": source_checksum})
 
 
 class DataAuthorityRepository:
@@ -104,7 +109,7 @@ class DataAuthorityRepository:
         for source in manifest.sources:
             session.add(
                 DataAuthoritySourceORM(
-                    id=source.checksum,
+                    id=_source_row_id(manifest.checksum, source.checksum),
                     manifest_id=manifest.checksum,
                     usage_authority_id=source.grant.checksum,
                     provider=source.grant.provider,
@@ -198,8 +203,12 @@ class DataAuthorityRepository:
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("immutable data authority conflict") from error
+        valid_row_ids = {
+            source.checksum,
+            _source_row_id(row.manifest_id, source.checksum),
+        }
         if (
-            row.id != source.checksum
+            row.id not in valid_row_ids
             or row.checksum != source.checksum
             or row.provider != grant.provider
             or row.dataset != grant.dataset
@@ -240,7 +249,11 @@ class DataAuthorityRepository:
         if len(source_rows) != len(manifest.sources):
             return False
         return all(
-            source_row.id == source.checksum
+            source_row.id
+            in {
+                source.checksum,
+                _source_row_id(row.id, source.checksum),
+            }
             and source_row.usage_authority_id == source.grant.checksum
             and source_row.provider == source.grant.provider
             and source_row.dataset == source.grant.dataset

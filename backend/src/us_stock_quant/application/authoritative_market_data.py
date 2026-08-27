@@ -54,11 +54,33 @@ class MarketDatasetResult:
     bars: pd.DataFrame
     primary_provider: Literal["alpaca_sip"]
     primary_receipt_id: str
+    primary_content_checksum: str
+    primary_row_count: int
+    primary_latest_available_at: datetime
     secondary_provider: Literal["massive_bars"]
     secondary_receipt_id: str
+    secondary_content_checksum: str
+    secondary_row_count: int
+    secondary_latest_available_at: datetime
     reconciliation: MarketReconciliation
     corporate_action_receipt_ids: tuple[str, ...]
+    corporate_action_receipts: tuple[tuple[str, str], ...]
+    corporate_action_content_checksums: tuple[tuple[str, str], ...]
+    evidence_as_of: datetime
     exclusions: tuple[tuple[str, str], ...]
+    checksum: str
+
+
+@dataclass(frozen=True, slots=True)
+class IndexDatasetResult:
+    frame: pd.DataFrame
+    provider: Literal["massive_bars"]
+    dataset: Literal["us_index_daily_bars"]
+    receipt_id: str
+    content_checksum: str
+    row_count: int
+    latest_available_at: datetime
+    evidence_as_of: datetime
     checksum: str
 
 
@@ -71,12 +93,14 @@ class AuthoritativeMarketDataService:
         corporate_actions: object,
         massive_provider: object,
         reconciler: MarketEvidenceReconciler,
+        clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
     ) -> None:
         self.usage_authority = usage_authority
         self.market_evidence = market_evidence
         self.corporate_actions = corporate_actions
         self.massive_provider = massive_provider
         self.reconciler = reconciler
+        self.clock = clock
 
     def build(
         self,
@@ -103,25 +127,39 @@ class AuthoritativeMarketDataService:
         if not callable(capture) or not callable(load_bars) or not callable(refresh_actions):
             raise ValueError("authoritative market data dependencies are invalid")
         receipt = capture(request)
-        if receipt.received_at > observed:
-            raise ValueError("primary market evidence was received after as-of")
         rows = tuple(load_bars(receipt.id))
         secondary_receipt = capture(secondary_request, self.massive_provider)
-        if secondary_receipt.received_at > observed:
-            raise ValueError("secondary market evidence was received after as-of")
         secondary_rows = tuple(load_bars(secondary_receipt.id))
         coverage = refresh_actions(symbols=request.symbols, start=start, end=end)
         if not isinstance(coverage, CorporateActionCoverage):
             raise ValueError("corporate action coverage is invalid")
+        completed_at = _aware(self.clock())
+        evidence_times = [receipt.received_at, secondary_receipt.received_at]
+        if coverage.received_at is not None:
+            evidence_times.append(_aware(coverage.received_at))
+        if any(item > completed_at for item in evidence_times):
+            raise ValueError("market evidence receipt is in the future")
 
-        self._validate_rows(rows, request=request, as_of=observed)
-        self._validate_rows(secondary_rows, request=secondary_request, as_of=observed)
+        self._validate_rows(rows, request=request, as_of=completed_at)
+        self._validate_rows(
+            secondary_rows,
+            request=secondary_request,
+            as_of=completed_at,
+        )
+        primary_latest_available_at = max(row.available_at for row in rows)
+        secondary_latest_available_at = max(row.available_at for row in secondary_rows)
+        evidence_as_of = max(
+            observed,
+            *evidence_times,
+            primary_latest_available_at,
+            secondary_latest_available_at,
+        )
         reconciliation = self.reconciler.reconcile(
             self._reconciliation_frame(rows, receipt.id),
             self._reconciliation_frame(secondary_rows, secondary_receipt.id),
         )
         exclusions = [
-            *self._action_exclusions(request.symbols, coverage, observed),
+            *self._action_exclusions(request.symbols, coverage, evidence_as_of),
             *reconciliation.exclusions,
         ]
         excluded = {ticker for ticker, _reason in exclusions}
@@ -184,6 +222,18 @@ class AuthoritativeMarketDataService:
         bars = pd.DataFrame((item.to_record() for item in output), columns=_BAR_COLUMNS)
         ordered_exclusions = tuple(sorted(set(exclusions)))
         action_receipts = tuple(sorted(set(coverage.receipt_ids)))
+        load_receipt = getattr(self.market_evidence, "receipt", None)
+        if not callable(load_receipt):
+            raise ValueError("market evidence receipt loader is invalid")
+        action_content_checksums = tuple(
+            sorted(
+                (
+                    provider,
+                    load_receipt(receipt_id).content_checksum,
+                )
+                for provider, receipt_id in coverage.receipt_by_provider
+            )
+        )
         checksum = canonical_checksum(
             {
                 "row_checksums": bars["row_checksum"].tolist(),
@@ -210,11 +260,82 @@ class AuthoritativeMarketDataService:
             bars=bars,
             primary_provider="alpaca_sip",
             primary_receipt_id=receipt.id,
+            primary_content_checksum=receipt.content_checksum,
+            primary_row_count=len(rows),
+            primary_latest_available_at=primary_latest_available_at,
             secondary_provider="massive_bars",
             secondary_receipt_id=secondary_receipt.id,
+            secondary_content_checksum=secondary_receipt.content_checksum,
+            secondary_row_count=len(secondary_rows),
+            secondary_latest_available_at=secondary_latest_available_at,
             reconciliation=reconciliation,
             corporate_action_receipt_ids=action_receipts,
+            corporate_action_receipts=tuple(sorted(coverage.receipt_by_provider)),
+            corporate_action_content_checksums=action_content_checksums,
+            evidence_as_of=evidence_as_of,
             exclusions=ordered_exclusions,
+            checksum=checksum,
+        )
+
+    def build_index(
+        self,
+        *,
+        symbol: str,
+        start: date,
+        end: date,
+        as_of: datetime,
+        purpose: DataPurpose = "live_decision",
+    ) -> IndexDatasetResult:
+        observed = _aware(as_of)
+        if purpose not in {"live_decision", "historical_backtest"}:
+            raise ValueError("authoritative index data purpose is invalid")
+        request = EvidenceRequest.massive_daily_bars((symbol,), start, end)
+        if len(request.symbols) != 1 or not request.symbols[0].startswith("I:"):
+            raise ValueError("authoritative index symbol is invalid")
+        for permission in (purpose, "raw_storage"):
+            self._resolve_dataset(
+                "massive_bars",
+                "us_index_daily_bars",
+                permission,
+                observed,
+            )
+        capture = getattr(self.market_evidence, "capture", None)
+        load_bars = getattr(self.market_evidence, "daily_bars", None)
+        if not callable(capture) or not callable(load_bars):
+            raise ValueError("authoritative index data dependencies are invalid")
+        receipt = capture(request, self.massive_provider)
+        rows = tuple(load_bars(receipt.id))
+        completed_at = _aware(self.clock())
+        if receipt.received_at > completed_at:
+            raise ValueError("index evidence receipt is in the future")
+        self._validate_rows(rows, request=request, as_of=completed_at)
+        frame = pd.DataFrame(
+            (
+                {
+                    "session": row.session,
+                    "series": request.symbols[0].removeprefix("I:"),
+                    "value": row.close,
+                }
+                for row in rows
+            ),
+            columns=["session", "series", "value"],
+        )
+        checksum = canonical_checksum(
+            {
+                "receipt_id": receipt.id,
+                "row_checksums": [row.checksum for row in rows],
+            }
+        )
+        latest_available_at = max(row.available_at for row in rows)
+        return IndexDatasetResult(
+            frame=frame,
+            provider="massive_bars",
+            dataset="us_index_daily_bars",
+            receipt_id=receipt.id,
+            content_checksum=receipt.content_checksum,
+            row_count=len(rows),
+            latest_available_at=latest_available_at,
+            evidence_as_of=max(observed, receipt.received_at, latest_available_at),
             checksum=checksum,
         )
 
@@ -224,12 +345,26 @@ class AuthoritativeMarketDataService:
         permission: DataPermission,
         observed: datetime,
     ) -> None:
+        self._resolve_dataset(
+            provider,
+            "us_equity_daily_bars",
+            permission,
+            observed,
+        )
+
+    def _resolve_dataset(
+        self,
+        provider: Literal["alpaca_sip", "massive_bars"],
+        dataset: str,
+        permission: DataPermission,
+        observed: datetime,
+    ) -> None:
         resolve = getattr(self.usage_authority, "resolve", None)
         if not callable(resolve):
             raise ValueError("data usage authority resolver is invalid")
         resolve(
             provider=provider,
-            dataset="us_equity_daily_bars",
+            dataset=dataset,
             purpose=permission,
             now=observed,
         )
@@ -315,4 +450,4 @@ class AuthoritativeMarketDataService:
         return (previous_close - match.cash) / previous_close
 
 
-__all__ = ["AuthoritativeMarketDataService", "MarketDatasetResult"]
+__all__ = ["AuthoritativeMarketDataService", "IndexDatasetResult", "MarketDatasetResult"]

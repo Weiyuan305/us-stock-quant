@@ -10,7 +10,7 @@ from decimal import Decimal
 from typing import Literal
 
 _CHECKSUM = re.compile(r"^[0-9a-f]{64}$")
-_TICKER = re.compile(r"^[A-Z0-9-]{1,16}$")
+_TICKER = re.compile(r"^(?:I:)?[A-Z0-9-]{1,16}$")
 _PROVIDERS = frozenset(
     {
         "alpaca_sip",
@@ -37,6 +37,13 @@ def _symbol(value: object) -> str:
         raise ValueError("market evidence request is invalid")
     normalized = value.strip().upper().replace(".", "-")
     if not _TICKER.fullmatch(normalized):
+        raise ValueError("market evidence request is invalid")
+    return normalized
+
+
+def _equity_symbol(value: object) -> str:
+    normalized = _symbol(value)
+    if normalized.startswith("I:"):
         raise ValueError("market evidence request is invalid")
     return normalized
 
@@ -85,7 +92,7 @@ class EvidenceRequest:
             raise ValueError("market evidence request is invalid")
         if not isinstance(symbols, tuple) or not symbols:
             raise ValueError("market evidence request is invalid")
-        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        normalized = tuple(sorted({_equity_symbol(symbol) for symbol in symbols}))
         value = {
             "provider": "alpaca_sip",
             "kind": "daily_bars",
@@ -156,7 +163,7 @@ class EvidenceRequest:
             raise ValueError("market evidence request is invalid")
         if not isinstance(symbols, tuple) or not symbols:
             raise ValueError("market evidence request is invalid")
-        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        normalized = tuple(sorted({_equity_symbol(symbol) for symbol in symbols}))
         value = {
             "provider": provider,
             "kind": "corporate_actions",

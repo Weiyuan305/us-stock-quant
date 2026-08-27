@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
@@ -8,14 +9,18 @@ from sqlalchemy import select
 from us_stock_quant.application.active_strategy import ActiveStrategyResolver
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
+from us_stock_quant.application.authoritative_market_data import (
+    AuthoritativeMarketDataService,
+)
 from us_stock_quant.application.capital_reference import CapitalReferenceService
-from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.company_decisions import CompanyDecisionService
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
+from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
 from us_stock_quant.application.live_publication import LivePublicationService
+from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.application.monitoring import MonitoringUniverseService
 from us_stock_quant.application.news_ai import (
     AIEnrichmentService,
@@ -46,6 +51,7 @@ from us_stock_quant.application.run_manager import RunManager
 from us_stock_quant.application.sec_factor_research import SecFourFactorCandidateService
 from us_stock_quant.application.services import (
     BacktestService,
+    DataAuthorityStatusService,
     DataService,
     MarketService,
     PortfolioService,
@@ -90,7 +96,7 @@ from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsP
 from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
     MassiveCorporateActionsProvider,
 )
-from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
+from us_stock_quant.infrastructure.massive_evidence_provider import MassiveBarsEvidenceProvider
 from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
@@ -104,6 +110,7 @@ from us_stock_quant.infrastructure.orm import (
     ScreeningORM,
     TodayDecisionORM,
 )
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.qlib_adapter import QlibAdapter
 from us_stock_quant.infrastructure.repositories import (
     LatestQuoteRepository,
@@ -115,6 +122,7 @@ from us_stock_quant.infrastructure.research_universe_provider import (
     ResearchUniverseProvider,
 )
 from us_stock_quant.infrastructure.runtime_backup import RuntimeBackupService
+from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
 from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -130,6 +138,31 @@ from us_stock_quant.testing.e2e_holding_provider import (
 )
 
 
+class _UnavailableFormalMarketData:
+    def build(self, **_kwargs: object) -> None:
+        raise ProviderError(
+            "Formal market data requires Alpaca SIP and Massive configuration",
+            category="configuration",
+            retryable=False,
+        )
+
+    def build_index(self, **_kwargs: object) -> None:
+        raise ProviderError(
+            "Formal index data requires Massive configuration",
+            category="configuration",
+            retryable=False,
+        )
+
+
+class _UnavailableSecEvidenceProvider:
+    def fundamentals_with_evidence(self, *_args: object, **_kwargs: object) -> None:
+        raise ProviderError(
+            "Formal fundamentals require SEC configuration",
+            category="configuration",
+            retryable=False,
+        )
+
+
 class Container:
     def __init__(
         self,
@@ -137,6 +170,7 @@ class Container:
         database: Database,
         personal_accounts: PersonalAccountService,
         data: DataService,
+        data_authorities: DataAuthorityStatusService,
         market: MarketService,
         today: TodayDecisionService,
         company_decisions: CompanyDecisionService,
@@ -177,6 +211,7 @@ class Container:
         self.database = database
         self.personal_accounts = personal_accounts
         self.data = data
+        self.data_authorities = data_authorities
         self.market = market
         self.today = today
         self.company_decisions = company_decisions
@@ -267,31 +302,48 @@ class Container:
             if settings.twelve_data_api_key is not None
             else None
         )
-        close_providers: list[tuple[str, object]] = []
-        if settings.massive_api_key is not None:
-            close_providers.append(("massive", MassiveEodProvider(settings.massive_api_key)))
-        if twelve_data is not None:
-            close_providers.append(("twelve-data", twelve_data))
-        close_validator = CloseValidatorCascade(*close_providers) if close_providers else None
         research_universe = ResearchUniverseProvider(
             root / "data" / "reference" / "research-universe.json"
         )
+        usage_authority = DataUsageAuthorityService(
+            database,
+            clock=lambda: datetime.now(UTC),
+        )
+        if (
+            market_evidence is not None
+            and corporate_actions is not None
+            and settings.massive_api_key is not None
+        ):
+            formal_market_data: object = AuthoritativeMarketDataService(
+                usage_authority=usage_authority,
+                market_evidence=market_evidence,
+                corporate_actions=corporate_actions,
+                massive_provider=MassiveBarsEvidenceProvider(settings.massive_api_key),
+                reconciler=MarketEvidenceReconciler(),
+            )
+        else:
+            formal_market_data = _UnavailableFormalMarketData()
+        formal_sec_provider: object = sec_provider or _UnavailableSecEvidenceProvider()
         live_coordinator = DailySnapshotCoordinator(
             database,
             store,
-            research_universe,
-            YahooProvider(),
-            NasdaqUniverseProvider(),
-            sec_provider,
-            TreasuryRateProvider(),
-            close_validator,
-            Sp500Provider(root / "data" / "reference" / "sp500-source.json"),
+            research_universe=research_universe,
+            market_data=formal_market_data,
+            listing_provider=NasdaqUniverseProvider(),
+            sec_provider=formal_sec_provider,
+            treasury_provider=TreasuryRateProvider(),
+            historical_universe_provider=Sp500Provider(
+                root / "data" / "reference" / "sp500-source.json"
+            ),
+            usage_authority=usage_authority,
+            sec_evidence_store=SecEvidenceStore(runtime_path),
         )
         data = DataService(
             database,
             store,
             demo_provider,
         )
+        data_authorities = DataAuthorityStatusService(database, data)
         active_strategies = ActiveStrategyResolver(database)
         screenings = ScreeningService(
             database,
@@ -559,6 +611,7 @@ class Container:
             database=database,
             personal_accounts=PersonalAccountService(database),
             data=data,
+            data_authorities=data_authorities,
             market=market,
             today=today,
             company_decisions=company_decisions,

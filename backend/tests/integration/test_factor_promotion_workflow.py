@@ -85,7 +85,7 @@ def test_complete_manual_promotion_and_rollback_preserves_history(tmp_path: Path
         assert rollback.state == "pending"
         assert _active_state(container) == promoted_with_decision
 
-        container.live_publication.coordinator.bars_provider.shift = 1.0
+        container.live_publication.coordinator.market_data.shift = 1.0
         second_snapshot = container.live_publication.run(years=2)
         restored = _active_state(container)
         assert second_snapshot.id != first_snapshot.id
@@ -123,7 +123,7 @@ def test_failed_rollback_publication_keeps_the_complete_promoted_state(tmp_path:
             note="This rollback publication will fail atomically.",
             idempotency_key="integration-rollback-failure-boundary",
         )
-        container.live_publication.coordinator.bars_provider.shift = 2.0
+        container.live_publication.coordinator.market_data.shift = 2.0
         container.live_publication.fail_at = "today_decision"
 
         with pytest.raises(RuntimeError, match="today_decision"):

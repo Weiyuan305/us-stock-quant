@@ -35,6 +35,25 @@ def test_sip_request_requires_exact_formal_policy_and_canonical_symbols() -> Non
     assert request == EvidenceRequest.sip_daily_bars(symbols=("AAPL", "SPY"), start=START, end=END)
 
 
+def test_massive_index_request_preserves_the_official_index_identity() -> None:
+    request = EvidenceRequest.massive_daily_bars(("I:VIX",), START, END)
+
+    assert request.symbols == ("I:VIX",)
+    row = MarketEvidenceRow.daily_bar(
+        session=START,
+        ticker="I:VIX",
+        open=15.0,
+        high=16.0,
+        low=14.0,
+        close=15.5,
+        volume=0.0,
+        trade_count=0,
+        vwap=15.5,
+        available_at=RECEIVED_AT,
+    )
+    assert row.ticker == "I:VIX"
+
+
 @pytest.mark.parametrize(
     ("symbols", "start", "end"),
     [

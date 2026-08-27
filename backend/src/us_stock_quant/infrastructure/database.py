@@ -11,6 +11,7 @@ from us_stock_quant.infrastructure.capital_readiness_schema_v0015 import (
 )
 from us_stock_quant.infrastructure.data_authority_schema_v0022 import (
     assert_data_authority_schema_v0022,
+    upgrade_legacy_data_authority_source_identity,
 )
 from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
     RUNTIME_AUTHORITY_TABLES,
@@ -799,6 +800,7 @@ class Database:
             # attributed to the schema that owns it.  The v0015 audit includes
             # a global foreign-key check and would otherwise mask that cause.
             assert_capital_readiness_schema_v0015(connection, require_triggers=False)
+            upgrade_legacy_data_authority_source_identity(connection)
             assert_data_authority_schema_v0022(connection, require_triggers=False)
             assert_personal_runtime_schema_v0017(connection, require_triggers=False)
             assert_personal_account_schema(connection, require_triggers=False)

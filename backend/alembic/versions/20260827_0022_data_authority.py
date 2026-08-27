@@ -12,6 +12,7 @@ from us_stock_quant.infrastructure.data_authority_schema_v0022 import (
     TABLES,
     assert_data_authority_schema_v0022,
     data_authority_trigger_sql,
+    upgrade_legacy_data_authority_source_identity,
 )
 
 revision = "20260827_0022"
@@ -28,6 +29,7 @@ def upgrade() -> None:
     if present:
         if present != TABLES:
             raise RuntimeError("partial data authority schema is unsupported")
+        upgrade_legacy_data_authority_source_identity(bind)
         assert_data_authority_schema_v0022(bind, require_triggers=False)
         for sql in data_authority_trigger_sql().values():
             op.execute(sa.text(sql))
@@ -108,7 +110,6 @@ def upgrade() -> None:
             "dataset",
             name="uq_data_authority_source",
         ),
-        sa.UniqueConstraint("checksum", name="uq_data_authority_source_checksum"),
         sa.ForeignKeyConstraint(
             ["manifest_id"],
             ["data_authority_manifests.id"],

@@ -37,6 +37,8 @@ class CorporateActionCoverage:
     records: tuple[CorporateActionRecord, ...] = ()
     receipt_ids: tuple[str, ...] = ()
     provider_failures: tuple[CorporateActionProviderFailure, ...] = ()
+    receipt_by_provider: tuple[tuple[str, str], ...] = ()
+    received_at: datetime | None = None
 
 
 def _aware(value: datetime) -> datetime:
@@ -127,6 +129,8 @@ class CorporateActionEvidenceService:
             coverage.records,
             coverage.receipt_ids,
             tuple(failures),
+            tuple(sorted(by_provider.items())),
+            max(captured.received_at for captured in captures),
         )
 
     def persist(
@@ -259,6 +263,8 @@ class CorporateActionEvidenceService:
             and all(item.status == "confirmed" for item in ordered_matches),
             records,
             tuple(sorted(receipt_ids.values())),
+            receipt_by_provider=tuple(sorted(receipt_ids.items())),
+            received_at=cutoff,
         )
 
     def confirmed_coverage(
@@ -335,11 +341,16 @@ class CorporateActionEvidenceService:
                 raise ValueError("corporate action match authority is invalid")
             matches.append(restored)
         receipt_ids = tuple(sorted({record.receipt_id for record in records}))
+        receipt_by_provider = tuple(
+            sorted({(record.provider, record.receipt_id) for record in records})
+        )
         return CorporateActionCoverage(
             tuple(matches),
             bool(matches) and all(item.status == "confirmed" for item in matches),
             records,
             receipt_ids,
+            receipt_by_provider=receipt_by_provider,
+            received_at=cutoff,
         )
 
     @staticmethod

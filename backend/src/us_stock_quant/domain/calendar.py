@@ -52,6 +52,12 @@ class TradingCalendar:
         sessions = self._calendar.sessions_in_range(self._timestamp(older), self._timestamp(newer))
         return max(0, len(sessions) - 1)
 
+    def sessions_in_range(self, start: date, end: date) -> tuple[date, ...]:
+        if type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("session range is invalid")
+        sessions = self._calendar.sessions_in_range(self._timestamp(start), self._timestamp(end))
+        return tuple(session.date() for session in sessions)
+
     def latest_completed_session(self, now_utc: datetime) -> date:
         if now_utc.tzinfo is None:
             raise ValueError("now_utc must be timezone-aware")

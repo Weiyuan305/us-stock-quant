@@ -40,6 +40,7 @@ from us_stock_quant.domain.universe_history import (
     assess_membership_coverage,
     membership_by_session,
 )
+from us_stock_quant.infrastructure.data_authority_repositories import DataAuthorityRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.orm import (
@@ -196,6 +197,62 @@ class DataService:
         }
 
 
+class DataAuthorityStatusService:
+    def __init__(self, database: Database, data: DataService) -> None:
+        self.database = database
+        self.data = data
+        self.repository = DataAuthorityRepository()
+
+    def for_snapshot(self, snapshot_id: str):  # type: ignore[no-untyped-def]
+        with self.database.session_factory() as session:
+            return tuple(
+                manifest
+                for purpose in ("historical_backtest", "live_decision")
+                if (
+                    manifest := self.repository.for_snapshot(
+                        session,
+                        snapshot_id=snapshot_id,
+                        purpose=purpose,
+                    )
+                )
+                is not None
+            )
+
+    def active_status(self) -> dict[str, Any]:
+        snapshot = self.data.active_snapshot(DataMode.LIVE)
+        snapshot_manifest = self.data.manifest_for_snapshot(snapshot.id, DataMode.LIVE)
+        expected = snapshot_manifest.get("metadata", {}).get("authority_manifest_checksums", {})
+        authorities = {item.purpose: item for item in self.for_snapshot(snapshot.id)}
+        checksums = {purpose: item.checksum for purpose, item in authorities.items()}
+        formal = {
+            purpose: purpose in authorities and expected.get(purpose) == checksums.get(purpose)
+            for purpose in ("live_decision", "historical_backtest")
+        }
+        as_of = max((item.as_of for item in authorities.values()), default=None)
+        sources = sorted(
+            {
+                f"{source.grant.provider}/{source.grant.dataset}"
+                for authority in authorities.values()
+                for source in authority.sources
+            }
+        )
+        exclusions = sorted(
+            {
+                (ticker, code)
+                for authority in authorities.values()
+                for ticker, code in authority.exclusions
+            }
+        )
+        return {
+            "snapshot_id": snapshot.id,
+            "authority_manifest_checksums": checksums,
+            "formal_data_available": formal,
+            "as_of": as_of,
+            "sources": sources,
+            "exclusions": [{"ticker": ticker, "code": code} for ticker, code in exclusions],
+        }
+
+
 class MarketService:
     def __init__(self, data: DataService) -> None:
         self.data = data
@@ -267,6 +324,8 @@ class ScreeningService:
         }
         rows: list[dict[str, Any]] = []
         for ticker, history in bars.groupby("ticker", sort=True):
+            if ticker not in fundamentals.index:
+                continue
             history = history.sort_values("session").reset_index(drop=True)
             closes = history["adjusted_close"].astype(float)
             if len(closes) < 253:

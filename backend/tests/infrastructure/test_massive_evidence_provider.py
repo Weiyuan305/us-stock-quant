@@ -82,6 +82,36 @@ def test_provider_captures_raw_pages_without_putting_credentials_in_urls() -> No
     assert "massive-secret" not in repr(provider)
 
 
+def test_provider_normalizes_official_index_bars_without_inventing_trade_activity() -> None:
+    timestamp = int(datetime(2026, 8, 20, 20, tzinfo=UTC).timestamp() * 1000)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "I:VIX" in request.url.path
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "I:VIX",
+                "queryCount": 1,
+                "resultsCount": 1,
+                "results": [{"o": 15.0, "h": 16.0, "l": 14.0, "c": 15.5, "t": timestamp}],
+                "status": "OK",
+                "request_id": "request-vix",
+                "count": 1,
+            },
+        )
+
+    captured = MassiveBarsEvidenceProvider(
+        SecretStr("massive-secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).fetch(EvidenceRequest.massive_daily_bars(("I:VIX",), START, END))
+
+    assert captured.rows[0].ticker == "I:VIX"
+    assert captured.rows[0].volume == 0.0
+    assert captured.rows[0].trade_count == 0
+    assert captured.rows[0].vwap == 15.5
+
+
 def test_provider_rejects_cross_origin_or_credential_pagination_url() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(

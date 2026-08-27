@@ -1287,6 +1287,25 @@ class ProviderStatusResponse(BaseModel):
     generated_at: datetime
 
 
+class DataAuthorityAvailability(StrictApiModel):
+    live_decision: bool
+    historical_backtest: bool
+
+
+class DataAuthorityExclusionRead(StrictApiModel):
+    ticker: str
+    code: str
+
+
+class ActiveDataAuthorityResponse(StrictApiModel):
+    snapshot_id: str
+    authority_manifest_checksums: dict[str, str]
+    formal_data_available: DataAuthorityAvailability
+    as_of: datetime | None
+    sources: list[str]
+    exclusions: list[DataAuthorityExclusionRead]
+
+
 class QuoteRead(BaseModel):
     ticker: str
     price: float

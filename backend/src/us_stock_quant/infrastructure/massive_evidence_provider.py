@@ -39,6 +39,7 @@ _PAYLOAD_KEYS = frozenset(
 )
 _ROW_KEYS = frozenset({"o", "h", "l", "c", "v", "n", "vw", "t", "otc"})
 _REQUIRED_ROW_KEYS = frozenset({"o", "h", "l", "c", "v", "n", "vw", "t"})
+_INDEX_REQUIRED_ROW_KEYS = frozenset({"o", "h", "l", "c", "t"})
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -154,12 +155,21 @@ class MassiveBarsEvidenceProvider:
     @staticmethod
     def _payload(content: bytes, ticker: str) -> dict[str, object]:
         value = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object)
+        required = (
+            {"ticker", "status"}
+            if ticker.startswith("I:")
+            else {
+                "ticker",
+                "adjusted",
+                "status",
+            }
+        )
         if (
             not isinstance(value, dict)
-            or not {"ticker", "adjusted", "status"}.issubset(value)
+            or not required.issubset(value)
             or not set(value).issubset(_PAYLOAD_KEYS)
             or value["ticker"] != ticker
-            or value["adjusted"] is not False
+            or ("adjusted" in value and value["adjusted"] is not False)
             or value["status"] != "OK"
         ):
             raise ValueError("Massive response schema is invalid")
@@ -187,9 +197,10 @@ class MassiveBarsEvidenceProvider:
             raise ValueError("Massive results schema is invalid")
         result: list[MarketEvidenceRow] = []
         for item in values:
+            required = _INDEX_REQUIRED_ROW_KEYS if ticker.startswith("I:") else _REQUIRED_ROW_KEYS
             if (
                 not isinstance(item, dict)
-                or not _REQUIRED_ROW_KEYS.issubset(item)
+                or not required.issubset(item)
                 or not set(item).issubset(_ROW_KEYS)
             ):
                 raise ValueError("Massive bar schema is invalid")
@@ -209,9 +220,9 @@ class MassiveBarsEvidenceProvider:
                     high=item["h"],
                     low=item["l"],
                     close=item["c"],
-                    volume=item["v"],
-                    trade_count=item["n"],
-                    vwap=item["vw"],
+                    volume=item.get("v", 0),
+                    trade_count=item.get("n", 0),
+                    vwap=item.get("vw", item["c"]),
                     available_at=self._calendar.session_close(session),
                 )
             )

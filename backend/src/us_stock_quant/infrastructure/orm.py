@@ -1245,7 +1245,6 @@ class DataAuthoritySourceORM(Base):
             "dataset",
             name="uq_data_authority_source",
         ),
-        UniqueConstraint("checksum", name="uq_data_authority_source_checksum"),
     )
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     manifest_id: Mapped[str] = mapped_column(
