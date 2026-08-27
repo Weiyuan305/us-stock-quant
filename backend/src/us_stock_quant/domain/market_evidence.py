@@ -11,7 +11,14 @@ from typing import Literal
 
 _CHECKSUM = re.compile(r"^[0-9a-f]{64}$")
 _TICKER = re.compile(r"^[A-Z0-9-]{1,16}$")
-_PROVIDERS = frozenset({"alpaca_sip", "alpaca_corporate_actions", "massive_corporate_actions"})
+_PROVIDERS = frozenset(
+    {
+        "alpaca_sip",
+        "massive_bars",
+        "alpaca_corporate_actions",
+        "massive_corporate_actions",
+    }
+)
 
 
 def _checksum(value: object) -> str:
@@ -57,7 +64,12 @@ def _decimal(value: object, *, field: str) -> Decimal:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceRequest:
-    provider: Literal["alpaca_sip", "alpaca_corporate_actions", "massive_corporate_actions"]
+    provider: Literal[
+        "alpaca_sip",
+        "massive_bars",
+        "alpaca_corporate_actions",
+        "massive_corporate_actions",
+    ]
     kind: Literal["daily_bars", "splits", "dividends", "corporate_actions"]
     symbols: tuple[str, ...]
     start: date
@@ -91,6 +103,40 @@ class EvidenceRequest:
             start=start,
             end=end,
             feed="sip",
+            timeframe="1Day",
+            adjustment="raw",
+            checksum=_checksum(value),
+        )
+
+    @classmethod
+    def massive_daily_bars(
+        cls,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+    ) -> EvidenceRequest:
+        if type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("market evidence request is invalid")
+        if not isinstance(symbols, tuple) or not symbols:
+            raise ValueError("market evidence request is invalid")
+        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        value = {
+            "provider": "massive_bars",
+            "kind": "daily_bars",
+            "symbols": list(normalized),
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "feed": "massive",
+            "timeframe": "1Day",
+            "adjustment": "raw",
+        }
+        return cls(
+            provider="massive_bars",
+            kind="daily_bars",
+            symbols=normalized,
+            start=start,
+            end=end,
+            feed="massive",
             timeframe="1Day",
             adjustment="raw",
             checksum=_checksum(value),

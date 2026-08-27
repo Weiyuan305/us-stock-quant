@@ -7,6 +7,7 @@ from us_stock_quant.application.authoritative_market_data import (
     AuthoritativeMarketDataService,
 )
 from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
+from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.domain.data_authority import DataUsageGrant
 from us_stock_quant.domain.market_evidence import (
     CorporateActionMatch,
@@ -94,39 +95,46 @@ def _records(
 
 class Resolver:
     def __init__(self) -> None:
-        self.purposes: list[str] = []
+        self.calls: list[tuple[str, str]] = []
 
     def resolve(self, *, provider, dataset, purpose, now):  # type: ignore[no-untyped-def]
-        assert provider == "alpaca_sip"
         assert dataset == "us_equity_daily_bars"
         assert now == AS_OF
-        self.purposes.append(purpose)
+        self.calls.append((provider, purpose))
         return DataUsageGrant.create(
             provider=provider,
             dataset=dataset,
-            license_attestation_id="c" * 64,
+            license_attestation_id=("c" if provider == "alpaca_sip" else "d") * 64,
             permissions=("live_decision", "raw_storage", "derived_storage"),
             expires_at=datetime(2027, 1, 7, tzinfo=UTC),
         )
 
 
 class Evidence:
-    def __init__(self, rows: tuple[MarketEvidenceRow, ...]) -> None:
-        self.rows = rows
-        self.request: EvidenceRequest | None = None
+    def __init__(
+        self,
+        rows: tuple[MarketEvidenceRow, ...],
+        secondary_rows: tuple[MarketEvidenceRow, ...] | None = None,
+    ) -> None:
+        self.rows = {"alpaca_sip": rows, "massive_bars": secondary_rows or rows}
+        self.requests: list[EvidenceRequest] = []
+        self.receipt_rows: dict[str, tuple[MarketEvidenceRow, ...]] = {}
 
-    def capture(self, request: EvidenceRequest) -> EvidenceReceipt:
-        self.request = request
-        return EvidenceReceipt.create(
+    def capture(self, request: EvidenceRequest, provider=None) -> EvidenceReceipt:  # type: ignore[no-untyped-def]
+        assert (request.provider == "massive_bars") is (provider is not None)
+        self.requests.append(request)
+        receipt = EvidenceReceipt.create(
             request=request,
-            page_checksums=("d" * 64,),
-            rows=self.rows,
+            page_checksums=(("e" if request.provider == "alpaca_sip" else "f") * 64,),
+            rows=self.rows[request.provider],
             received_at=AS_OF,
             parser_version="fixture-v1",
         )
+        self.receipt_rows[receipt.id] = self.rows[request.provider]
+        return receipt
 
-    def daily_bars(self, _receipt_id: str) -> tuple[MarketEvidenceRow, ...]:
-        return self.rows
+    def daily_bars(self, receipt_id: str) -> tuple[MarketEvidenceRow, ...]:
+        return self.receipt_rows[receipt_id]
 
 
 class Actions:
@@ -142,15 +150,19 @@ class Actions:
 def _service(
     rows: tuple[MarketEvidenceRow, ...],
     coverage: CorporateActionCoverage,
+    *,
+    secondary_rows: tuple[MarketEvidenceRow, ...] | None = None,
 ) -> tuple[AuthoritativeMarketDataService, Resolver, Evidence, Actions]:
     resolver = Resolver()
-    evidence = Evidence(rows)
+    evidence = Evidence(rows, secondary_rows)
     actions = Actions(coverage)
     return (
         AuthoritativeMarketDataService(
             usage_authority=resolver,
             market_evidence=evidence,
             corporate_actions=actions,
+            massive_provider=object(),
+            reconciler=MarketEvidenceReconciler(),
         ),
         resolver,
         evidence,
@@ -193,10 +205,21 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert first["adjustment_factor"] == pytest.approx(0.495)
     assert result.primary_provider == "alpaca_sip"
     assert result.exclusions == ()
-    assert resolver.purposes == ["live_decision", "raw_storage", "derived_storage"]
-    assert evidence.request == EvidenceRequest.sip_daily_bars(("ABC",), START, END)
+    assert resolver.calls == [
+        ("alpaca_sip", "live_decision"),
+        ("alpaca_sip", "raw_storage"),
+        ("alpaca_sip", "derived_storage"),
+        ("massive_bars", "live_decision"),
+        ("massive_bars", "raw_storage"),
+    ]
+    assert evidence.requests == [
+        EvidenceRequest.sip_daily_bars(("ABC",), START, END),
+        EvidenceRequest.massive_daily_bars(("ABC",), START, END),
+    ]
     assert actions.scope == (("ABC",), START, END)
     assert result.bars["row_checksum"].str.fullmatch(r"[0-9a-f]{64}").all()
+    assert result.secondary_provider == "massive_bars"
+    assert result.reconciliation.status_by_symbol == {"ABC": "passed"}
 
 
 def test_unconfirmed_corporate_action_blocks_only_affected_symbol() -> None:
@@ -254,3 +277,33 @@ def test_future_available_bar_and_duplicate_pair_fail_closed() -> None:
         _service((row, row), no_actions)[0].build(
             symbols=("ABC",), start=START, end=END, as_of=AS_OF
         )
+
+
+def test_secondary_conflict_blocks_only_affected_symbol() -> None:
+    primary = (
+        _row(START, "ABC", open_price=100.0, close=100.0),
+        _row(START, "MSFT", open_price=200.0, close=200.0),
+    )
+    secondary = (
+        _row(START, "ABC", open_price=102.0, close=102.0),
+        _row(START, "MSFT", open_price=200.0, close=200.0),
+    )
+    no_actions = CorporateActionCoverage(
+        matches=(),
+        formal_available=True,
+        receipt_ids=("a" * 64, "b" * 64),
+    )
+
+    result = _service(primary, no_actions, secondary_rows=secondary)[0].build(
+        symbols=("ABC", "MSFT"),
+        start=START,
+        end=END,
+        as_of=AS_OF,
+    )
+
+    assert result.bars["ticker"].tolist() == ["MSFT"]
+    assert result.exclusions == (("ABC", "secondary_close_conflict"),)
+    assert result.reconciliation.status_by_symbol == {
+        "ABC": "conflict",
+        "MSFT": "passed",
+    }

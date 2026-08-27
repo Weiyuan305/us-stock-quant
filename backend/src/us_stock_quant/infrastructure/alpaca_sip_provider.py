@@ -62,7 +62,7 @@ class CapturedEvidence:
     pages: tuple[CapturedPage, ...]
     rows: tuple[MarketEvidenceRow, ...]
     received_at: datetime
-    parser_version: Literal["alpaca-sip-bars-v1"] = "alpaca-sip-bars-v1"
+    parser_version: str = "alpaca-sip-bars-v1"
 
 
 class AlpacaSipEvidenceProvider:

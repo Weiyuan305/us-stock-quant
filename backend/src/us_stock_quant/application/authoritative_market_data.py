@@ -8,6 +8,10 @@ from typing import Literal
 import pandas as pd
 
 from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
+from us_stock_quant.application.market_reconciliation import (
+    MarketEvidenceReconciler,
+    MarketReconciliation,
+)
 from us_stock_quant.domain.data_authority import DataPermission, DataPurpose
 from us_stock_quant.domain.market_evidence import (
     AuthoritativeMarketBar,
@@ -50,6 +54,9 @@ class MarketDatasetResult:
     bars: pd.DataFrame
     primary_provider: Literal["alpaca_sip"]
     primary_receipt_id: str
+    secondary_provider: Literal["massive_bars"]
+    secondary_receipt_id: str
+    reconciliation: MarketReconciliation
     corporate_action_receipt_ids: tuple[str, ...]
     exclusions: tuple[tuple[str, str], ...]
     checksum: str
@@ -62,10 +69,14 @@ class AuthoritativeMarketDataService:
         usage_authority: object,
         market_evidence: object,
         corporate_actions: object,
+        massive_provider: object,
+        reconciler: MarketEvidenceReconciler,
     ) -> None:
         self.usage_authority = usage_authority
         self.market_evidence = market_evidence
         self.corporate_actions = corporate_actions
+        self.massive_provider = massive_provider
+        self.reconciler = reconciler
 
     def build(
         self,
@@ -81,7 +92,10 @@ class AuthoritativeMarketDataService:
             raise ValueError("authoritative market data purpose is invalid")
         request = EvidenceRequest.sip_daily_bars(symbols, start, end)
         for permission in (purpose, "raw_storage", "derived_storage"):
-            self._resolve(permission, observed)
+            self._resolve("alpaca_sip", permission, observed)
+        secondary_request = EvidenceRequest.massive_daily_bars(request.symbols, start, end)
+        for permission in (purpose, "raw_storage"):
+            self._resolve("massive_bars", permission, observed)
 
         capture = getattr(self.market_evidence, "capture", None)
         load_bars = getattr(self.market_evidence, "daily_bars", None)
@@ -92,12 +106,24 @@ class AuthoritativeMarketDataService:
         if receipt.received_at > observed:
             raise ValueError("primary market evidence was received after as-of")
         rows = tuple(load_bars(receipt.id))
+        secondary_receipt = capture(secondary_request, self.massive_provider)
+        if secondary_receipt.received_at > observed:
+            raise ValueError("secondary market evidence was received after as-of")
+        secondary_rows = tuple(load_bars(secondary_receipt.id))
         coverage = refresh_actions(symbols=request.symbols, start=start, end=end)
         if not isinstance(coverage, CorporateActionCoverage):
             raise ValueError("corporate action coverage is invalid")
 
         self._validate_rows(rows, request=request, as_of=observed)
-        exclusions = self._action_exclusions(request.symbols, coverage, observed)
+        self._validate_rows(secondary_rows, request=secondary_request, as_of=observed)
+        reconciliation = self.reconciler.reconcile(
+            self._reconciliation_frame(rows, receipt.id),
+            self._reconciliation_frame(secondary_rows, secondary_receipt.id),
+        )
+        exclusions = [
+            *self._action_exclusions(request.symbols, coverage, observed),
+            *reconciliation.exclusions,
+        ]
         excluded = {ticker for ticker, _reason in exclusions}
         by_ticker = {
             ticker: tuple(
@@ -162,6 +188,8 @@ class AuthoritativeMarketDataService:
             {
                 "row_checksums": bars["row_checksum"].tolist(),
                 "primary_receipt_id": receipt.id,
+                "secondary_receipt_id": secondary_receipt.id,
+                "reconciliation_checksum": reconciliation.checksum,
                 "corporate_action_receipt_ids": list(action_receipts),
                 "corporate_action_match_checksums": [
                     item.checksum
@@ -182,20 +210,46 @@ class AuthoritativeMarketDataService:
             bars=bars,
             primary_provider="alpaca_sip",
             primary_receipt_id=receipt.id,
+            secondary_provider="massive_bars",
+            secondary_receipt_id=secondary_receipt.id,
+            reconciliation=reconciliation,
             corporate_action_receipt_ids=action_receipts,
             exclusions=ordered_exclusions,
             checksum=checksum,
         )
 
-    def _resolve(self, permission: DataPermission, observed: datetime) -> None:
+    def _resolve(
+        self,
+        provider: Literal["alpaca_sip", "massive_bars"],
+        permission: DataPermission,
+        observed: datetime,
+    ) -> None:
         resolve = getattr(self.usage_authority, "resolve", None)
         if not callable(resolve):
             raise ValueError("data usage authority resolver is invalid")
         resolve(
-            provider="alpaca_sip",
+            provider=provider,
             dataset="us_equity_daily_bars",
             purpose=permission,
             now=observed,
+        )
+
+    @staticmethod
+    def _reconciliation_frame(
+        rows: tuple[MarketEvidenceRow, ...],
+        receipt_id: str,
+    ) -> pd.DataFrame:
+        return pd.DataFrame(
+            (
+                {
+                    "ticker": row.ticker,
+                    "session": row.session,
+                    "close": row.close,
+                    "receipt_id": receipt_id,
+                }
+                for row in rows
+            ),
+            columns=["ticker", "session", "close", "receipt_id"],
         )
 
     @staticmethod
