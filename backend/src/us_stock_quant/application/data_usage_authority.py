@@ -7,7 +7,6 @@ from sqlalchemy import select
 
 from us_stock_quant.domain.data_authority import (
     DataPermission,
-    DataPurpose,
     DataUsageGrant,
 )
 from us_stock_quant.infrastructure.database import Database
@@ -85,7 +84,7 @@ class DataUsageAuthorityService:
         *,
         provider: str,
         dataset: str,
-        purpose: DataPurpose,
+        purpose: DataPermission,
         now: datetime,
     ) -> DataUsageGrant:
         observed = _aware(now, "data usage authority resolution time")

@@ -204,6 +204,105 @@ class MarketEvidenceRow:
 
 
 @dataclass(frozen=True, slots=True)
+class AuthoritativeMarketBar:
+    session: date
+    ticker: str
+    open: float
+    high: float
+    low: float
+    close: float
+    adjustment_factor: float
+    adjusted_open: float
+    adjusted_high: float
+    adjusted_low: float
+    adjusted_close: float
+    volume: float
+    trade_count: int
+    vwap: float
+    available_at: datetime
+    receipt_id: str
+    action_checksum: str
+    row_checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        row: MarketEvidenceRow,
+        receipt_id: str,
+        adjustment_factor: Decimal,
+        action_checksum: str,
+    ) -> AuthoritativeMarketBar:
+        if not isinstance(row, MarketEvidenceRow):
+            raise ValueError("authoritative market row is invalid")
+        receipt = _sha256(receipt_id, field="market evidence receipt")
+        action = _sha256(action_checksum, field="corporate action checksum")
+        factor = _decimal(adjustment_factor, field="market adjustment factor")
+
+        def adjusted(value: float) -> float:
+            result = float(Decimal(str(value)) * factor)
+            if not math.isfinite(result) or result <= 0:
+                raise ValueError("authoritative market row is invalid")
+            return result
+
+        values = {
+            "adjusted_open": adjusted(row.open),
+            "adjusted_high": adjusted(row.high),
+            "adjusted_low": adjusted(row.low),
+            "adjusted_close": adjusted(row.close),
+        }
+        content = {
+            "raw_row_checksum": row.checksum,
+            "receipt_id": receipt,
+            "adjustment_factor": str(factor),
+            **values,
+            "action_checksum": action,
+        }
+        return cls(
+            session=row.session,
+            ticker=row.ticker,
+            open=row.open,
+            high=row.high,
+            low=row.low,
+            close=row.close,
+            adjustment_factor=float(factor),
+            adjusted_open=values["adjusted_open"],
+            adjusted_high=values["adjusted_high"],
+            adjusted_low=values["adjusted_low"],
+            adjusted_close=values["adjusted_close"],
+            volume=row.volume,
+            trade_count=row.trade_count,
+            vwap=row.vwap,
+            available_at=row.available_at,
+            receipt_id=receipt,
+            action_checksum=action,
+            row_checksum=_checksum(content),
+        )
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "session": self.session,
+            "ticker": self.ticker,
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "adjustment_factor": self.adjustment_factor,
+            "adjusted_open": self.adjusted_open,
+            "adjusted_high": self.adjusted_high,
+            "adjusted_low": self.adjusted_low,
+            "adjusted_close": self.adjusted_close,
+            "volume": self.volume,
+            "trade_count": self.trade_count,
+            "vwap": self.vwap,
+            "available_at": self.available_at,
+            "receipt_id": self.receipt_id,
+            "action_checksum": self.action_checksum,
+            "row_checksum": self.row_checksum,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class EvidenceReceipt:
     id: str
     request_checksum: str
