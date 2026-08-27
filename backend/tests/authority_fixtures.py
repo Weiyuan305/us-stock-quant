@@ -26,13 +26,13 @@ TEST_EXPIRY = datetime(2027, 8, 27, 12, tzinfo=UTC)
 AUTHORITATIVE_DATASETS = (
     ("alpaca_sip", "us_equity_daily_bars"),
     ("massive_bars", "us_equity_daily_bars"),
-    ("massive_bars", "us_index_daily_bars"),
+    ("cboe_indices", "us_index_daily_bars"),
     ("alpaca_corporate_actions", "us_equity_corporate_actions"),
     ("massive_corporate_actions", "us_equity_corporate_actions"),
     ("nasdaq_trader", "us_equity_listings"),
     ("sec_edgar", "company_facts"),
     ("sp500_reference", "historical_membership"),
-    ("us_treasury", "daily_rates"),
+    ("federal_reserve_fred", "daily_rates"),
 )
 
 
@@ -222,6 +222,9 @@ class FakeAuthoritativeMarketData:
                 )
                 for provider, _receipt_id in action_receipts
             ),
+            corporate_action_row_counts=tuple(
+                (provider, 0) for provider, _receipt_id in action_receipts
+            ),
             evidence_as_of=as_of,
             exclusions=reconciliation.exclusions,
             checksum=canonical_checksum(
@@ -245,7 +248,7 @@ class FakeAuthoritativeMarketData:
         assert symbol == "I:VIX"
         assert purpose == "historical_backtest"
         receipt = canonical_checksum(
-            {"provider": "massive_bars", "symbol": symbol, "start": start, "end": end}
+            {"provider": "cboe_indices", "symbol": symbol, "start": start, "end": end}
         )
         frame = pd.DataFrame(
             [
@@ -255,7 +258,7 @@ class FakeAuthoritativeMarketData:
         )
         return IndexDatasetResult(
             frame=frame,
-            provider="massive_bars",
+            provider="cboe_indices",
             dataset="us_index_daily_bars",
             receipt_id=receipt,
             content_checksum=canonical_checksum({"content": "I:VIX"}),
@@ -331,7 +334,7 @@ class FakeSecEvidenceProvider:
         )
 
 
-class FakeTreasuryProvider:
+class FakeFredRateProvider:
     def rates(self, year: int) -> pd.DataFrame:
         return pd.DataFrame(
             [
@@ -339,14 +342,14 @@ class FakeTreasuryProvider:
                     "observation_date": date(year, 1, 2),
                     "term": "3M",
                     "value": 4.1,
-                    "provider": "us-treasury",
+                    "provider": "federal-reserve-fred",
                     "fetched_at": TEST_NOW,
                 },
                 {
                     "observation_date": date(year, 1, 2),
                     "term": "10Y",
                     "value": 3.9,
-                    "provider": "us-treasury",
+                    "provider": "federal-reserve-fred",
                     "fetched_at": TEST_NOW,
                 },
             ]
@@ -375,7 +378,7 @@ def make_authoritative_coordinator(
         market_data=market_data or FakeAuthoritativeMarketData(),
         listing_provider=FakeListingProvider(symbols),
         sec_provider=sec_provider or FakeSecEvidenceProvider(),
-        treasury_provider=FakeTreasuryProvider(),
+        treasury_provider=FakeFredRateProvider(),
         historical_universe_provider=historical_universe or FakeHistoricalUniverse(symbols),
         usage_authority=authority,
         sec_evidence_store=SecEvidenceStore(runtime_path),

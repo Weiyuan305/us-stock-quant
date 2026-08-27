@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -110,6 +111,18 @@ def _cleanup(path: Path) -> None:
         os.unlink(path)
 
 
+def _timestamp(value: object) -> datetime:
+    if type(value) is not str:
+        raise ValueError("SEC evidence integrity validation failed")
+    try:
+        observed = datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError("SEC evidence integrity validation failed") from None
+    if observed.tzinfo is None or observed.utcoffset() is None:
+        raise ValueError("SEC evidence integrity validation failed")
+    return observed.astimezone(UTC)
+
+
 def _manifest(bundle: SecEvidenceBundle, raw_stored: bool) -> dict[str, object]:
     return {
         "schema_version": 1,
@@ -208,6 +221,15 @@ class SecEvidenceStore:
     def verify(self, bundle: SecEvidenceBundle) -> Path:
         self._validate_bundle(bundle)
         relative = self.path_for(bundle.content_checksum)
+        value = self.verify_identity(bundle.content_checksum)
+        raw_stored = value.get("raw_stored")
+        if type(raw_stored) is not bool or value != _manifest(bundle, raw_stored):
+            raise ValueError("SEC evidence integrity validation failed")
+        return relative
+
+    def verify_identity(self, content_checksum: str) -> dict[str, object]:
+        identity = self._identity(content_checksum)
+        relative = self.path_for(identity)
         root = self.runtime_root / relative
         _require_directory(root)
         raw = _read(root / "manifest.json", _MAX_MANIFEST_BYTES)
@@ -215,26 +237,91 @@ class SecEvidenceStore:
             value = json.loads(raw)
         except (UnicodeError, json.JSONDecodeError):
             raise ValueError("SEC evidence integrity validation failed") from None
-        if raw != _canonical(value) or not isinstance(value, dict):
+        if (
+            raw != _canonical(value)
+            or not isinstance(value, dict)
+            or set(value)
+            != {
+                "schema_version",
+                "content_checksum",
+                "received_at",
+                "fundamentals_checksum",
+                "facts_checksum",
+                "raw_stored",
+                "pages",
+            }
+            or value["schema_version"] != 1
+            or value["content_checksum"] != identity
+            or _SHA256.fullmatch(str(value["fundamentals_checksum"])) is None
+            or _SHA256.fullmatch(str(value["facts_checksum"])) is None
+            or type(value["raw_stored"]) is not bool
+            or not isinstance(value["pages"], list)
+            or not 0 < len(value["pages"]) <= _MAX_PAGES
+        ):
             raise ValueError("SEC evidence integrity validation failed")
-        raw_stored = value.get("raw_stored")
-        if type(raw_stored) is not bool or value != _manifest(bundle, raw_stored):
-            raise ValueError("SEC evidence integrity validation failed")
+        received_at = _timestamp(value["received_at"])
+        page_identity = []
         expected_members = {"manifest.json"}
-        if raw_stored:
-            for sequence, page in enumerate(bundle.pages, start=1):
+        for sequence, page in enumerate(value["pages"], start=1):
+            if (
+                not isinstance(page, dict)
+                or set(page) != {"sequence", "endpoint", "sha256", "size", "received_at"}
+                or page["sequence"] != sequence
+                or not isinstance(page["endpoint"], dict)
+                or set(page["endpoint"]) != {"kind", "cik"}
+                or page["endpoint"]["kind"] not in {"ticker_map", "company_facts"}
+                or (
+                    page["endpoint"]["kind"] == "ticker_map" and page["endpoint"]["cik"] is not None
+                )
+                or (
+                    page["endpoint"]["kind"] == "company_facts"
+                    and (type(page["endpoint"]["cik"]) is not int or page["endpoint"]["cik"] <= 0)
+                )
+                or _SHA256.fullmatch(str(page["sha256"])) is None
+                or type(page["size"]) is not int
+                or not 0 < page["size"] <= _MAX_PAGE_BYTES
+            ):
+                raise ValueError("SEC evidence integrity validation failed")
+            page_received_at = _timestamp(page["received_at"])
+            if page_received_at > received_at:
+                raise ValueError("SEC evidence integrity validation failed")
+            page_identity.append(
+                {
+                    "sequence": sequence,
+                    "kind": page["endpoint"]["kind"],
+                    "cik": page["endpoint"]["cik"],
+                    "sha256": page["sha256"],
+                    "received_at": page_received_at.isoformat(),
+                }
+            )
+            if value["raw_stored"]:
                 name = f"page-{sequence:04d}.json"
                 expected_members.add(name)
                 payload = _read(root / name, _MAX_PAGE_BYTES)
-                if hashlib.sha256(payload).hexdigest() != page.sha256:
+                if (
+                    len(payload) != page["size"]
+                    or hashlib.sha256(payload).hexdigest() != page["sha256"]
+                ):
                     raise ValueError("SEC evidence integrity validation failed")
+        computed = hashlib.sha256(
+            _canonical(
+                {
+                    "pages": page_identity,
+                    "received_at": received_at.isoformat(),
+                    "fundamentals_checksum": value["fundamentals_checksum"],
+                    "facts_checksum": value["facts_checksum"],
+                }
+            )
+        ).hexdigest()
+        if computed != identity:
+            raise ValueError("SEC evidence artifact members are invalid")
         try:
             members = {entry.name for entry in os.scandir(root)}
         except OSError:
             raise ValueError("SEC evidence integrity validation failed") from None
         if members != expected_members:
             raise ValueError("SEC evidence artifact members are invalid")
-        return relative
+        return value
 
 
 __all__ = ["SecEvidenceStore"]

@@ -15,6 +15,7 @@ _PROVIDERS = frozenset(
     {
         "alpaca_sip",
         "massive_bars",
+        "cboe_indices",
         "alpaca_corporate_actions",
         "massive_corporate_actions",
     }
@@ -74,6 +75,7 @@ class EvidenceRequest:
     provider: Literal[
         "alpaca_sip",
         "massive_bars",
+        "cboe_indices",
         "alpaca_corporate_actions",
         "massive_corporate_actions",
     ]
@@ -144,6 +146,32 @@ class EvidenceRequest:
             start=start,
             end=end,
             feed="massive",
+            timeframe="1Day",
+            adjustment="raw",
+            checksum=_checksum(value),
+        )
+
+    @classmethod
+    def cboe_vix_daily_bars(cls, start: date, end: date) -> EvidenceRequest:
+        if type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("market evidence request is invalid")
+        value = {
+            "provider": "cboe_indices",
+            "kind": "daily_bars",
+            "symbols": ["I:VIX"],
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "feed": "cboe_official_history",
+            "timeframe": "1Day",
+            "adjustment": "raw",
+        }
+        return cls(
+            provider="cboe_indices",
+            kind="daily_bars",
+            symbols=("I:VIX",),
+            start=start,
+            end=end,
+            feed="cboe_official_history",
             timeframe="1Day",
             adjustment="raw",
             checksum=_checksum(value),
@@ -474,7 +502,7 @@ class CorporateActionCandidate:
         ):
             raise ValueError("corporate action candidate is invalid")
         dates = (declaration_date, effective_date, record_date, payable_date)
-        if any(type(item) is not date for item in dates) or declaration_date > effective_date:
+        if any(type(item) is not date for item in dates):
             raise ValueError("corporate action candidate is invalid")
         normalized = _symbol(ticker)
         if action_type == "split":
@@ -494,6 +522,8 @@ class CorporateActionCandidate:
             normalized_ratio = None
             normalized_currency = currency
         observed = _aware(received_at)
+        if declaration_date > observed.date():
+            raise ValueError("corporate action candidate is invalid")
         content = {
             "provider": provider,
             "provider_event_id": provider_event_id.strip(),
@@ -622,12 +652,13 @@ class CorporateActionRecord:
             or type(effective) is not date
             or type(record) is not date
             or type(payable) is not date
-            or declaration > effective
         ):
             raise ValueError("corporate action is invalid")
         normalized = _symbol(value["ticker"])
         receipt = _sha256(value["receipt_id"], field="corporate action receipt")
         observed = _aware(value["received_at"])
+        if declaration > observed.date():
+            raise ValueError("corporate action is invalid")
         content = {
             "provider": provider,
             "provider_event_id": event_id.strip(),
@@ -705,7 +736,6 @@ class CorporateActionMatch:
             or first.ticker != second.ticker
             or first.action_type != second.action_type
             or first.effective_date != second.effective_date
-            or first.declaration_date != second.declaration_date
             or first.record_date != second.record_date
             or first.payable_date != second.payable_date
             or first.ratio != second.ratio

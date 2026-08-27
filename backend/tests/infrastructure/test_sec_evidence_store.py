@@ -54,6 +54,9 @@ def test_raw_pages_are_persisted_only_with_exact_storage_authority(tmp_path: Pat
     }
     assert (raw_root / "page-0001.json").read_bytes() == TICKER_PAGE
     assert raw_store.verify(BUNDLE) == raw_relative
+    identity = raw_store.verify_identity(BUNDLE.content_checksum)
+    assert identity["facts_checksum"] == BUNDLE.facts_checksum
+    assert identity["raw_stored"] is True
 
     manifest_store = SecEvidenceStore(tmp_path / "manifest")
     manifest_relative = manifest_store.publish(BUNDLE, allow_raw_storage=False)
@@ -65,6 +68,7 @@ def test_raw_pages_are_persisted_only_with_exact_storage_authority(tmp_path: Pat
         {"kind": "company_facts", "cik": 320193},
     ]
     assert manifest_store.verify(BUNDLE) == manifest_relative
+    assert manifest_store.verify_identity(BUNDLE.content_checksum)["raw_stored"] is False
 
 
 def test_sec_evidence_detects_raw_tampering_and_link_substitution(tmp_path: Path) -> None:

@@ -13,12 +13,12 @@ const providers: ProviderHealth[] = [
     usage: { streaming_symbols: 18, streaming_limit: 30 },
   },
   {
-    provider: "yahoo-finance",
-    role: "daily_bars",
+    provider: "alpaca-sip",
+    role: "formal_primary_bars",
     configured: true,
     state: "healthy",
     last_success_at: "2026-08-07T14:30:00Z",
-    message: "Active live snapshot",
+    message: "Verified in the active formal live snapshot",
     usage: {},
   },
   {
@@ -40,9 +40,14 @@ it("shows source boundaries without rendering credential values", () => {
   expect(screen.getByRole("dialog", { name: "数据源状态" })).toBeInTheDocument();
   expect(screen.getAllByText("已有成功数据")).toHaveLength(2);
   expect(screen.getByText("IEX 实时行情")).toBeInTheDocument();
-  expect(screen.getByText("当前多来源快照正常")).toBeInTheDocument();
+  expect(screen.getByText("当前正式 LIVE 快照已验证")).toBeInTheDocument();
+  expect(screen.getByText("正式股票日线主证据")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /Alpaca SIP/ })).toHaveAttribute(
+    "href",
+    "https://docs.alpaca.markets/docs/about-market-data-api",
+  );
   expect(screen.getByText("配置说明：docs/operations.md")).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: /Alpaca/ })).toHaveAttribute(
+  expect(screen.getByRole("link", { name: "打开 Alpaca 官方网站" })).toHaveAttribute(
     "href",
     "https://alpaca.markets/",
   );

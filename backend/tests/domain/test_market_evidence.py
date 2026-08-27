@@ -137,6 +137,7 @@ def test_receipt_binds_request_pages_and_rows() -> None:
 
 
 def test_corporate_action_match_uses_exact_decimal_economics() -> None:
+    received_at = datetime(2024, 6, 11, 12, tzinfo=UTC)
     alpaca = CorporateActionRecord.split(
         provider="alpaca_corporate_actions",
         provider_event_id="alpaca-1",
@@ -146,7 +147,7 @@ def test_corporate_action_match_uses_exact_decimal_economics() -> None:
         record_date=date(2024, 6, 7),
         payable_date=date(2024, 6, 7),
         ratio=Decimal("10"),
-        received_at=RECEIVED_AT,
+        received_at=received_at,
         receipt_id="a" * 64,
     )
     massive = CorporateActionRecord.split(
@@ -158,7 +159,7 @@ def test_corporate_action_match_uses_exact_decimal_economics() -> None:
         record_date=date(2024, 6, 7),
         payable_date=date(2024, 6, 7),
         ratio=Decimal("10"),
-        received_at=RECEIVED_AT,
+        received_at=received_at,
         receipt_id="b" * 64,
     )
 
@@ -168,6 +169,22 @@ def test_corporate_action_match_uses_exact_decimal_economics() -> None:
     assert match.ticker == "NVDA"
     assert match.ratio == Decimal("10")
     assert match.source_event_checksums == tuple(sorted((alpaca.checksum, massive.checksum)))
+
+
+def test_corporate_action_record_rejects_a_declaration_after_receipt() -> None:
+    with pytest.raises(ValueError, match="corporate action is invalid"):
+        CorporateActionRecord.split(
+            provider="alpaca_corporate_actions",
+            provider_event_id="future-declaration",
+            ticker="NVDA",
+            declaration_date=date(2024, 5, 22),
+            effective_date=date(2024, 6, 10),
+            record_date=date(2024, 6, 7),
+            payable_date=date(2024, 6, 7),
+            ratio=Decimal("10"),
+            received_at=RECEIVED_AT,
+            receipt_id="a" * 64,
+        )
 
 
 def test_confirmed_match_rejects_different_economics() -> None:

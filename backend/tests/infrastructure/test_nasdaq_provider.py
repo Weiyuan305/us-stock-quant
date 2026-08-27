@@ -37,4 +37,6 @@ def test_nasdaq_maps_rate_limit_without_leaking_body() -> None:
         provider.current()
     assert captured.value.category == "rate_limited"
     assert captured.value.status_code == 429
+    assert captured.value.provider == "nasdaq_trader"
+    assert captured.value.dataset == "us_equity_listings"
     assert "internal details" not in str(captured.value)

@@ -8,8 +8,10 @@ const providerLinks: Record<string, string> = {
   "twelve-data": "https://twelvedata.com/",
   "sec-edgar": "https://www.sec.gov/edgar/sec-api-documentation",
   "nasdaq-trader": "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs",
-  "us-treasury": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates",
-  "yahoo-finance": "https://finance.yahoo.com/",
+  "alpaca-sip": "https://docs.alpaca.markets/docs/about-market-data-api",
+  "massive-bars": "https://massive.com/docs/rest/stocks/aggregates",
+  "cboe-indices": "https://www.cboe.com/tradable_products/vix/vix_historical_data/",
+  "federal-reserve-fred": "https://fred.stlouisfed.org/series/DGS10",
 };
 
 const providerNames: Record<string, string> = {
@@ -19,8 +21,10 @@ const providerNames: Record<string, string> = {
   "twelve-data": "Twelve Data",
   "sec-edgar": "SEC EDGAR",
   "nasdaq-trader": "Nasdaq Trader",
-  "us-treasury": "U.S. Treasury",
-  "yahoo-finance": "Yahoo Finance",
+  "alpaca-sip": "Alpaca SIP",
+  "massive-bars": "Massive 股票日线",
+  "cboe-indices": "CBOE 指数",
+  "federal-reserve-fred": "Federal Reserve FRED",
 };
 
 const roleLabels: Record<string, string> = {
@@ -30,7 +34,9 @@ const roleLabels: Record<string, string> = {
   daily_close_validation: "收盘价批量校验",
   fundamentals: "公司基本面",
   universe: "股票上市状态",
-  daily_bars: "日线价格",
+  formal_primary_bars: "正式股票日线主证据",
+  formal_secondary_bars: "正式股票日线独立核验",
+  volatility_index: "VIX 官方历史",
   macro_rates: "利率与宏观",
 };
 
@@ -45,6 +51,10 @@ const stateLabels = {
 const messageLabels: Record<string, string> = {
   "Active live snapshot": "当前多来源快照正常",
   "No successful live snapshot is active yet": "尚无已完成的免费行情快照",
+  "Verified in the active formal live snapshot": "当前正式 LIVE 快照已验证",
+  "Configured; no verified formal live snapshot is active yet":
+    "来源已配置，但尚无通过权威校验的正式 LIVE 快照",
+  "Required credentials are not configured": "正式数据凭据尚未配置",
   "Add a declared SEC user agent": "填写 SEC User-Agent 后启用公司基本面",
   "Add a declared SEC user agent to enable company facts":
     "填写 SEC User-Agent 后启用公司基本面",

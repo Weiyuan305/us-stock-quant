@@ -15,9 +15,11 @@ def test_provider_status_quotes_and_alerts_have_stable_safe_shapes(client: TestC
     assert response.status_code == 200
     assert {item["provider"] for item in response.json()["providers"]} >= {
         "nasdaq-trader",
-        "yahoo-finance",
+        "alpaca-sip",
+        "massive-bars",
+        "cboe-indices",
         "sec-edgar",
-        "us-treasury",
+        "federal-reserve-fred",
         "alpaca",
         "twelve-data",
     }

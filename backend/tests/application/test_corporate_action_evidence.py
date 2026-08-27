@@ -28,14 +28,18 @@ NOW = datetime(2024, 6, 12, 12, tzinfo=UTC)
 
 
 def split(
-    provider: str, ratio: str = "10", *, received_at: datetime = NOW
+    provider: str,
+    ratio: str = "10",
+    *,
+    received_at: datetime = NOW,
+    declaration_date: date = date(2024, 5, 22),
 ) -> CorporateActionCandidate:
     return CorporateActionCandidate.create(
         provider=provider,
         provider_event_id=f"{provider}-split-{ratio}",
         ticker="NVDA",
         action_type="split",
-        declaration_date=date(2024, 5, 22),
+        declaration_date=declaration_date,
         effective_date=date(2024, 6, 10),
         record_date=date(2024, 6, 7),
         payable_date=date(2024, 6, 7),
@@ -128,6 +132,26 @@ def test_two_exact_sources_confirm_split_and_dividend_atomically(tmp_path: Path)
         as_of=NOW,
     )
     assert restored == result
+
+
+def test_sources_can_confirm_economics_with_different_processing_dates(tmp_path: Path) -> None:
+    result = service(tmp_path).persist(
+        alpaca=(
+            split(
+                "alpaca_corporate_actions",
+                declaration_date=date(2024, 6, 12),
+            ),
+        ),
+        massive=(split("massive_corporate_actions"),),
+        receipt_ids={
+            "alpaca_corporate_actions": "a" * 64,
+            "massive_corporate_actions": "b" * 64,
+        },
+        as_of=NOW,
+    )
+
+    assert result.formal_available is True
+    assert result.matches[0].status == "confirmed"
 
 
 @pytest.mark.parametrize(

@@ -66,6 +66,7 @@ class MarketDatasetResult:
     corporate_action_receipt_ids: tuple[str, ...]
     corporate_action_receipts: tuple[tuple[str, str], ...]
     corporate_action_content_checksums: tuple[tuple[str, str], ...]
+    corporate_action_row_counts: tuple[tuple[str, int], ...]
     evidence_as_of: datetime
     exclusions: tuple[tuple[str, str], ...]
     checksum: str
@@ -74,7 +75,7 @@ class MarketDatasetResult:
 @dataclass(frozen=True, slots=True)
 class IndexDatasetResult:
     frame: pd.DataFrame
-    provider: Literal["massive_bars"]
+    provider: Literal["cboe_indices"]
     dataset: Literal["us_index_daily_bars"]
     receipt_id: str
     content_checksum: str
@@ -92,6 +93,7 @@ class AuthoritativeMarketDataService:
         market_evidence: object,
         corporate_actions: object,
         massive_provider: object,
+        index_provider: object,
         reconciler: MarketEvidenceReconciler,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
     ) -> None:
@@ -99,6 +101,7 @@ class AuthoritativeMarketDataService:
         self.market_evidence = market_evidence
         self.corporate_actions = corporate_actions
         self.massive_provider = massive_provider
+        self.index_provider = index_provider
         self.reconciler = reconciler
         self.clock = clock
 
@@ -120,6 +123,14 @@ class AuthoritativeMarketDataService:
         secondary_request = EvidenceRequest.massive_daily_bars(request.symbols, start, end)
         for permission in (purpose, "raw_storage"):
             self._resolve("massive_bars", permission, observed)
+        for provider in ("alpaca_corporate_actions", "massive_corporate_actions"):
+            for permission in (purpose, "raw_storage"):
+                self._resolve_dataset(
+                    provider,
+                    "us_equity_corporate_actions",
+                    permission,
+                    observed,
+                )
 
         capture = getattr(self.market_evidence, "capture", None)
         load_bars = getattr(self.market_evidence, "daily_bars", None)
@@ -234,6 +245,13 @@ class AuthoritativeMarketDataService:
                 for provider, receipt_id in coverage.receipt_by_provider
             )
         )
+        action_row_counts = tuple(
+            (
+                provider,
+                sum(record.provider == provider for record in coverage.records),
+            )
+            for provider, _receipt_id in sorted(coverage.receipt_by_provider)
+        )
         checksum = canonical_checksum(
             {
                 "row_checksums": bars["row_checksum"].tolist(),
@@ -241,6 +259,7 @@ class AuthoritativeMarketDataService:
                 "secondary_receipt_id": secondary_receipt.id,
                 "reconciliation_checksum": reconciliation.checksum,
                 "corporate_action_receipt_ids": list(action_receipts),
+                "corporate_action_row_counts": [list(item) for item in action_row_counts],
                 "corporate_action_match_checksums": [
                     item.checksum
                     for item in sorted(
@@ -272,6 +291,7 @@ class AuthoritativeMarketDataService:
             corporate_action_receipt_ids=action_receipts,
             corporate_action_receipts=tuple(sorted(coverage.receipt_by_provider)),
             corporate_action_content_checksums=action_content_checksums,
+            corporate_action_row_counts=action_row_counts,
             evidence_as_of=evidence_as_of,
             exclusions=ordered_exclusions,
             checksum=checksum,
@@ -289,12 +309,12 @@ class AuthoritativeMarketDataService:
         observed = _aware(as_of)
         if purpose not in {"live_decision", "historical_backtest"}:
             raise ValueError("authoritative index data purpose is invalid")
-        request = EvidenceRequest.massive_daily_bars((symbol,), start, end)
-        if len(request.symbols) != 1 or not request.symbols[0].startswith("I:"):
+        if symbol != "I:VIX":
             raise ValueError("authoritative index symbol is invalid")
+        request = EvidenceRequest.cboe_vix_daily_bars(start, end)
         for permission in (purpose, "raw_storage"):
             self._resolve_dataset(
-                "massive_bars",
+                "cboe_indices",
                 "us_index_daily_bars",
                 permission,
                 observed,
@@ -303,7 +323,7 @@ class AuthoritativeMarketDataService:
         load_bars = getattr(self.market_evidence, "daily_bars", None)
         if not callable(capture) or not callable(load_bars):
             raise ValueError("authoritative index data dependencies are invalid")
-        receipt = capture(request, self.massive_provider)
+        receipt = capture(request, self.index_provider)
         rows = tuple(load_bars(receipt.id))
         completed_at = _aware(self.clock())
         if receipt.received_at > completed_at:
@@ -329,7 +349,7 @@ class AuthoritativeMarketDataService:
         latest_available_at = max(row.available_at for row in rows)
         return IndexDatasetResult(
             frame=frame,
-            provider="massive_bars",
+            provider="cboe_indices",
             dataset="us_index_daily_bars",
             receipt_id=receipt.id,
             content_checksum=receipt.content_checksum,
@@ -354,7 +374,7 @@ class AuthoritativeMarketDataService:
 
     def _resolve_dataset(
         self,
-        provider: Literal["alpaca_sip", "massive_bars"],
+        provider: str,
         dataset: str,
         permission: DataPermission,
         observed: datetime,

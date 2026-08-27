@@ -17,10 +17,10 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
                  │
  SQLite metadata/latest quotes + immutable Parquet snapshots
                  │
- ┌──────────── daily snapshot ────────────┐  ┌── intraday ──┐
- Yahoo bars · Nasdaq listings · SEC facts   Alpaca IEX stream
- US Treasury · Massive/Twelve close check   Alpaca IEX · Finnhub streams
-                                             Twelve REST fallback
+ ┌────────── formal daily authority ──────────┐  ┌── intraday ──┐
+ Alpaca SIP + Massive bars · dual corp actions   Alpaca IEX stream
+ Nasdaq listings · SEC PIT · CBOE VIX · FRED     Finnhub stream
+ fixed historical membership + immutable grants  Twelve REST fallback
 
  fixed slots / online incremental ──> nine news adapters
                  │
@@ -54,7 +54,7 @@ SQLite 中的 active 快照是读取的权威依据，`active.json` 只是可修
 
 ## 两条数据时间线
 
-`DailySnapshotCoordinator` 负责可复现的研究快照。Yahoo 提供复权日线，Nasdaq Trader 提供当前上市名单，SEC 提供带申报时间的可选基本面，美国财政部提供官方利率；Massive 优先批量校验最近完成交易日收盘，缺失部分再由 Twelve Data 补齐。只要关键日线失败，本次候选快照就不会提升；可选来源失败会记录为 `partial`，不会伪装为成功。
+`DailySnapshotCoordinator` 负责可复现的正式研究快照。Alpaca SIP 提供未复权股票日线主证据，Massive 逐标的逐交易日独立核验，Alpaca 与 Massive 公司行动共同确认后才生成调整序列；Nasdaq Trader 提供当前上市名单，SEC 提供按 `available_at` 生效的点时事实，CBOE 提供 VIX，FRED 提供 3M/10Y 官方序列，固定提交提供历史成员关系。每项来源都绑定用户确认的用途授权与内容校验值；任一正式来源、权限或完整性失败都不会提升候选快照，也不会转用 Demo/Yahoo/IEX 补洞。
 
 `QuoteHub` 负责易失的盘中观察。Alpaca 订阅优先的前 30 只，Finnhub 独立订阅其余最多 50 只；任一流断线不会取消另一条流，Twelve Data 只补没有可用流报价的代码。最新报价与风险提醒写入 SQLite，WebSocket 将同一标准合同推给网页和未来客户端。盘中行情不会写回日线因子或改动已发布排名，避免把不同可得时点的数据混为一谈。
 

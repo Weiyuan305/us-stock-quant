@@ -2,6 +2,8 @@ from datetime import UTC, datetime
 
 from fastapi.testclient import TestClient
 
+from us_stock_quant.domain.data_authority import DataUsageGrant
+
 
 def test_active_data_authority_endpoint_reads_only_persisted_status(
     client: TestClient,
@@ -37,4 +39,54 @@ def test_active_data_authority_endpoint_reads_only_persisted_status(
     )
     assert response.json()["formal_data_available"] == payload["formal_data_available"]
     assert response.json()["exclusions"] == payload["exclusions"]
+    assert "secret" not in response.text.lower()
+
+
+def test_data_usage_grant_requires_explicit_attestation_and_returns_no_secret(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    expected = DataUsageGrant.create(
+        provider="alpaca_sip",
+        dataset="us_equity_daily_bars",
+        license_attestation_id="a" * 64,
+        permissions=("historical_backtest", "live_decision", "raw_storage"),
+        expires_at=datetime(2027, 8, 27, tzinfo=UTC),
+    )
+
+    class UsageAuthorityStub:
+        def register(self, **kwargs: object) -> DataUsageGrant:
+            assert kwargs == {
+                "provider": "alpaca_sip",
+                "dataset": "us_equity_daily_bars",
+                "license_attestation_id": "a" * 64,
+                "permissions": (
+                    "historical_backtest",
+                    "live_decision",
+                    "raw_storage",
+                ),
+            }
+            return expected
+
+    monkeypatch.setattr(client.app.state.container, "usage_authority", UsageAuthorityStub())
+
+    response = client.post(
+        "/api/v1/providers/data-authority/grants",
+        json={
+            "provider": "alpaca_sip",
+            "dataset": "us_equity_daily_bars",
+            "license_attestation_id": "a" * 64,
+            "permissions": ["live_decision", "historical_backtest", "raw_storage"],
+        },
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json() == {
+        "provider": "alpaca_sip",
+        "dataset": "us_equity_daily_bars",
+        "license_attestation_id": "a" * 64,
+        "permissions": ["historical_backtest", "live_decision", "raw_storage"],
+        "expires_at": "2027-08-27T00:00:00Z",
+        "checksum": expected.checksum,
+    }
     assert "secret" not in response.text.lower()

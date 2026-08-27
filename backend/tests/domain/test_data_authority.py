@@ -75,6 +75,41 @@ def test_source_rejects_a_purpose_not_present_in_the_grant() -> None:
         )
 
 
+def test_source_preserves_a_verified_empty_event_result() -> None:
+    source = SourceEvidence.create(
+        grant=_grant("alpaca_corporate_actions", "us_equity_corporate_actions"),
+        purpose="live_decision",
+        evidence_ids=("b" * 64,),
+        row_count=0,
+        latest_available_at=NOW,
+        content_checksum="c" * 64,
+    )
+
+    assert source.row_count == 0
+
+    with pytest.raises(ValueError, match="source evidence is invalid"):
+        SourceEvidence.create(
+            grant=_grant("alpaca_corporate_actions", "us_equity_corporate_actions"),
+            purpose="live_decision",
+            evidence_ids=("b" * 64,),
+            row_count=-1,
+            latest_available_at=NOW,
+            content_checksum="c" * 64,
+        )
+
+
+def test_source_rejects_an_empty_non_event_dataset() -> None:
+    with pytest.raises(ValueError, match="source evidence is invalid"):
+        SourceEvidence.create(
+            grant=_grant("alpaca_sip", "us_equity_daily_bars"),
+            purpose="live_decision",
+            evidence_ids=("b" * 64,),
+            row_count=0,
+            latest_available_at=NOW,
+            content_checksum="c" * 64,
+        )
+
+
 def test_manifest_rejects_a_grant_expired_at_its_as_of_time() -> None:
     source = SourceEvidence.create(
         grant=DataUsageGrant.create(

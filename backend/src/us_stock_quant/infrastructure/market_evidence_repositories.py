@@ -83,6 +83,8 @@ def _request_from_json(value: object) -> EvidenceRequest:
         request = EvidenceRequest.sip_daily_bars(symbols, start, end)
     elif value["provider"] == "massive_bars" and value["kind"] == "daily_bars":
         request = EvidenceRequest.massive_daily_bars(symbols, start, end)
+    elif value["provider"] == "cboe_indices" and value["kind"] == "daily_bars":
+        request = EvidenceRequest.cboe_vix_daily_bars(start, end)
     elif (
         value["provider"]
         in {

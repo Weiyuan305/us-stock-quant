@@ -37,12 +37,13 @@ def test_live_publication_binds_authority_in_the_same_transaction(tmp_path: Path
         assert {source.grant.provider for source in authorities["live_decision"].sources} == {
             "alpaca_corporate_actions",
             "alpaca_sip",
+            "cboe_indices",
             "massive_bars",
             "massive_corporate_actions",
             "nasdaq_trader",
             "sec_edgar",
             "sp500_reference",
-            "us_treasury",
+            "federal_reserve_fred",
         }
         assert "yahoo" not in str(authorities).lower()
         assert "demo" not in str(authorities).lower()

@@ -100,7 +100,11 @@ class Resolver:
         self.datasets: list[str] = []
 
     def resolve(self, *, provider, dataset, purpose, now):  # type: ignore[no-untyped-def]
-        assert dataset in {"us_equity_daily_bars", "us_index_daily_bars"}
+        assert dataset in {
+            "us_equity_daily_bars",
+            "us_index_daily_bars",
+            "us_equity_corporate_actions",
+        }
         assert now == AS_OF
         self.calls.append((provider, purpose))
         self.datasets.append(dataset)
@@ -119,13 +123,17 @@ class Evidence:
         rows: tuple[MarketEvidenceRow, ...],
         secondary_rows: tuple[MarketEvidenceRow, ...] | None = None,
     ) -> None:
-        self.rows = {"alpaca_sip": rows, "massive_bars": secondary_rows or rows}
+        self.rows = {
+            "alpaca_sip": rows,
+            "massive_bars": secondary_rows or rows,
+            "cboe_indices": rows,
+        }
         self.requests: list[EvidenceRequest] = []
         self.receipt_rows: dict[str, tuple[MarketEvidenceRow, ...]] = {}
         self.receipts: dict[str, EvidenceReceipt] = {}
 
     def capture(self, request: EvidenceRequest, provider=None) -> EvidenceReceipt:  # type: ignore[no-untyped-def]
-        assert (request.provider == "massive_bars") is (provider is not None)
+        assert (request.provider != "alpaca_sip") is (provider is not None)
         self.requests.append(request)
         receipt = EvidenceReceipt.create(
             request=request,
@@ -174,6 +182,7 @@ def _service(
             market_evidence=evidence,
             corporate_actions=actions,
             massive_provider=object(),
+            index_provider=object(),
             reconciler=MarketEvidenceReconciler(),
             clock=clock,
         ),
@@ -229,6 +238,10 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
         ("alpaca_sip", "derived_storage"),
         ("massive_bars", "live_decision"),
         ("massive_bars", "raw_storage"),
+        ("alpaca_corporate_actions", "live_decision"),
+        ("alpaca_corporate_actions", "raw_storage"),
+        ("massive_corporate_actions", "live_decision"),
+        ("massive_corporate_actions", "raw_storage"),
     ]
     assert evidence.requests == [
         EvidenceRequest.sip_daily_bars(("ABC",), START, END),
@@ -242,6 +255,10 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert result.corporate_action_receipts == (
         ("alpaca_corporate_actions", "a" * 64),
         ("massive_corporate_actions", "b" * 64),
+    )
+    assert result.corporate_action_row_counts == (
+        ("alpaca_corporate_actions", 2),
+        ("massive_corporate_actions", 2),
     )
 
 
@@ -360,7 +377,7 @@ def test_secondary_conflict_blocks_only_affected_symbol() -> None:
     }
 
 
-def test_massive_index_history_has_its_own_dataset_authority_and_receipt() -> None:
+def test_cboe_index_history_has_its_own_dataset_authority_and_receipt() -> None:
     index_row = MarketEvidenceRow.daily_bar(
         session=START,
         ticker="I:VIX",
@@ -377,7 +394,7 @@ def test_massive_index_history_has_its_own_dataset_authority_and_receipt() -> No
         (index_row,),
         CorporateActionCoverage((), True),
     )
-    evidence.rows["massive_bars"] = (index_row,)
+    evidence.rows["cboe_indices"] = (index_row,)
 
     result = service.build_index(
         symbol="I:VIX",
@@ -391,7 +408,7 @@ def test_massive_index_history_has_its_own_dataset_authority_and_receipt() -> No
     ]
     assert result.receipt_id in evidence.receipt_rows
     assert resolver.calls[-2:] == [
-        ("massive_bars", "live_decision"),
-        ("massive_bars", "raw_storage"),
+        ("cboe_indices", "live_decision"),
+        ("cboe_indices", "raw_storage"),
     ]
     assert resolver.datasets[-2:] == ["us_index_daily_bars", "us_index_daily_bars"]

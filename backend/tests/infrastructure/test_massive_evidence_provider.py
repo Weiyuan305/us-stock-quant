@@ -13,6 +13,7 @@ from us_stock_quant.infrastructure.massive_evidence_provider import (
 START = date(2026, 8, 20)
 END = date(2026, 8, 21)
 NOW = datetime(2026, 8, 22, 12, tzinfo=UTC)
+TEST_TOKEN = "TEST_PLACEHOLDER_MASSIVE"
 
 
 def test_massive_request_is_raw_and_content_addressed() -> None:
@@ -28,18 +29,21 @@ def test_massive_request_is_raw_and_content_addressed() -> None:
     assert len(request.checksum) == 64
 
 
-def test_provider_captures_raw_pages_without_putting_credentials_in_urls() -> None:
+@pytest.mark.parametrize("response_status", ["OK", "DELAYED"])
+def test_provider_captures_raw_pages_without_putting_credentials_in_urls(
+    response_status: str,
+) -> None:
     timestamp = int(datetime(2026, 8, 20, 20, tzinfo=UTC).timestamp() * 1000)
     calls: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         ticker = request.url.path.split("/")[4]
-        assert request.headers["Authorization"] == "Bearer massive-secret"
+        assert request.headers["Authorization"] == f"Bearer {TEST_TOKEN}"
         assert request.url.params["adjusted"] == "false"
         assert request.url.params["sort"] == "asc"
         assert request.url.params["limit"] == "50000"
-        assert "massive-secret" not in str(request.url)
+        assert TEST_TOKEN not in str(request.url)
         return httpx.Response(
             200,
             json={
@@ -59,14 +63,14 @@ def test_provider_captures_raw_pages_without_putting_credentials_in_urls() -> No
                         "t": timestamp,
                     }
                 ],
-                "status": "OK",
+                "status": response_status,
                 "request_id": f"request-{ticker}",
                 "count": 1,
             },
         )
 
     provider = MassiveBarsEvidenceProvider(
-        SecretStr("massive-secret"),
+        SecretStr(TEST_TOKEN),
         transport=httpx.MockTransport(handler),
         clock=lambda: NOW,
     )
@@ -79,7 +83,7 @@ def test_provider_captures_raw_pages_without_putting_credentials_in_urls() -> No
     assert [row.ticker for row in captured.rows] == ["AAPL", "MSFT"]
     assert len(captured.pages) == 2
     assert len(calls) == 2
-    assert "massive-secret" not in repr(provider)
+    assert TEST_TOKEN not in repr(provider)
 
 
 def test_provider_normalizes_official_index_bars_without_inventing_trade_activity() -> None:
@@ -101,7 +105,7 @@ def test_provider_normalizes_official_index_bars_without_inventing_trade_activit
         )
 
     captured = MassiveBarsEvidenceProvider(
-        SecretStr("massive-secret"),
+        SecretStr(TEST_TOKEN),
         transport=httpx.MockTransport(handler),
         clock=lambda: NOW,
     ).fetch(EvidenceRequest.massive_daily_bars(("I:VIX",), START, END))
@@ -125,12 +129,12 @@ def test_provider_rejects_cross_origin_or_credential_pagination_url() -> None:
                 "status": "OK",
                 "request_id": "request-aapl",
                 "count": 0,
-                "next_url": "https://evil.example/path?api_key=stolen",
+                "next_url": "https://evil.example/path?api_key=TEST_PLACEHOLDER",
             },
         )
 
     provider = MassiveBarsEvidenceProvider(
-        SecretStr("massive-secret"),
+        SecretStr(TEST_TOKEN),
         transport=httpx.MockTransport(handler),
         clock=lambda: NOW,
     )
@@ -139,3 +143,23 @@ def test_provider_rejects_cross_origin_or_credential_pagination_url() -> None:
         provider.fetch(EvidenceRequest.massive_daily_bars(("AAPL",), START, END))
     assert captured.value.code == "evidence_invalid_response"
     assert captured.value.retryable is False
+    assert captured.value.provider == "massive_bars"
+    assert captured.value.dataset == "us_equity_daily_bars"
+
+
+def test_provider_preserves_exact_source_for_network_failures() -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    provider = MassiveBarsEvidenceProvider(
+        SecretStr(TEST_TOKEN),
+        transport=httpx.MockTransport(fail),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(EvidenceRequest.massive_daily_bars(("AAPL",), START, END))
+
+    assert captured.value.code == "evidence_provider_unavailable"
+    assert captured.value.provider == "massive_bars"
+    assert captured.value.dataset == "us_equity_daily_bars"

@@ -208,7 +208,6 @@ class CorporateActionEvidenceService:
             providers = [item.provider for item in group]
             economics = {
                 (
-                    item.declaration_date,
                     item.record_date,
                     item.payable_date,
                     item.ratio,
@@ -219,10 +218,7 @@ class CorporateActionEvidenceService:
             }
             if len(providers) != len(set(providers)) or len(group) > 2:
                 status = "ambiguous"
-            elif any(
-                item.received_at > cutoff or item.declaration_date >= item.effective_date
-                for item in group
-            ):
+            elif any(item.received_at > cutoff for item in group):
                 status = "late"
             elif len(group) == 1:
                 status = "single_source"

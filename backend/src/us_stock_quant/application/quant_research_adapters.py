@@ -1428,13 +1428,9 @@ class NorthstarResearchContextExporter:
             except KeyError:
                 raise ValueError("corporate action evidence records are incomplete") from None
             first, second = sources
-            if (
-                first.declaration_date != second.declaration_date
-                or first.record_date != second.record_date
-                or first.payable_date != second.payable_date
-            ):
+            if first.record_date != second.record_date or first.payable_date != second.payable_date:
                 raise ValueError("corporate action source dates disagree")
-            declaration_session = first.declaration_date
+            declaration_session = max(first.declaration_date, second.declaration_date)
             if not calendar.is_session(declaration_session):
                 declaration_session = calendar.next_session(declaration_session)
             if not calendar.is_session(first.record_date):

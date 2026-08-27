@@ -25,15 +25,46 @@ _ERRORS = MappingProxyType(
         "evidence_invalid_response": False,
     }
 )
+_EVIDENCE_SOURCES = frozenset(
+    {
+        ("alpaca_sip", "us_equity_daily_bars"),
+        ("massive_bars", "us_equity_daily_bars"),
+        ("cboe_indices", "us_index_daily_bars"),
+        ("alpaca_corporate_actions", "us_equity_corporate_actions"),
+        ("massive_corporate_actions", "us_equity_corporate_actions"),
+    }
+)
 
 
 class EvidenceProviderError(RuntimeError):
-    def __init__(self, code: str, retryable: bool) -> None:
-        if _ERRORS.get(code) is not retryable:
+    def __init__(
+        self,
+        code: str,
+        retryable: bool,
+        *,
+        provider: str | None = None,
+        dataset: str | None = None,
+    ) -> None:
+        source = (provider, dataset)
+        if _ERRORS.get(code) is not retryable or (
+            source != (None, None) and source not in _EVIDENCE_SOURCES
+        ):
             raise ValueError("market evidence provider error is invalid") from None
         self.code = code
         self.retryable = retryable
+        self.provider = provider
+        self.dataset = dataset
         super().__init__("Market evidence request could not be completed.")
+
+    def for_source(self, provider: str, dataset: str) -> EvidenceProviderError:
+        if self.provider is not None and (self.provider, self.dataset) != (provider, dataset):
+            raise ValueError("market evidence provider error source conflicts")
+        return EvidenceProviderError(
+            self.code,
+            self.retryable,
+            provider=provider,
+            dataset=dataset,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,17 +194,37 @@ class AlpacaSipEvidenceProvider:
                     token = next_token
                 else:
                     raise EvidenceProviderError("evidence_invalid_response", False)
-        except EvidenceProviderError:
-            raise
+        except EvidenceProviderError as error:
+            raise error.for_source("alpaca_sip", "us_equity_daily_bars") from error
         except httpx.HTTPError as error:
-            raise EvidenceProviderError("evidence_provider_unavailable", True) from error
+            raise EvidenceProviderError(
+                "evidence_provider_unavailable",
+                True,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            ) from error
         except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
-            raise EvidenceProviderError("evidence_invalid_response", False) from None
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            ) from None
         if not rows or {row.ticker for row in rows} != set(request.symbols):
-            raise EvidenceProviderError("evidence_invalid_response", False)
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
         grid = [(row.ticker, row.session) for row in rows]
         if len(grid) != len(set(grid)):
-            raise EvidenceProviderError("evidence_invalid_response", False)
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
         ordered = tuple(sorted(rows, key=lambda row: (row.ticker, row.session)))
         return CapturedEvidence(request, tuple(pages), ordered, self._clock().astimezone(UTC))
 

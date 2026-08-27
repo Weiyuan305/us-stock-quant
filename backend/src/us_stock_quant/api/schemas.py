@@ -1306,6 +1306,26 @@ class ActiveDataAuthorityResponse(StrictApiModel):
     exclusions: list[DataAuthorityExclusionRead]
 
 
+class DataUsageGrantRequest(StrictApiModel):
+    provider: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    dataset: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    license_attestation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    permissions: list[
+        Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
+    ] = Field(min_length=1, max_length=4)
+
+
+class DataUsageGrantRead(StrictApiModel):
+    provider: str
+    dataset: str
+    license_attestation_id: str
+    permissions: list[
+        Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
+    ]
+    expires_at: datetime
+    checksum: str
+
+
 class QuoteRead(BaseModel):
     ticker: str
     price: float

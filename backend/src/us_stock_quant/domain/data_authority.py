@@ -119,7 +119,13 @@ class SourceEvidence:
         if type(evidence_ids) is not tuple:
             raise ValueError("source evidence is invalid")
         identities = tuple(sorted({_sha(value, "evidence identity") for value in evidence_ids}))
-        if not identities or type(row_count) is not int or row_count <= 0:
+        empty_event_result = grant.dataset == "us_equity_corporate_actions" and row_count == 0
+        if (
+            not identities
+            or type(row_count) is not int
+            or row_count < 0
+            or (row_count == 0 and not empty_event_result)
+        ):
             raise ValueError("source evidence is invalid")
 
         available = _aware(latest_available_at, "latest available time")

@@ -11,6 +11,8 @@ from us_stock_quant.application.operations import (
 )
 from us_stock_quant.cli import main
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 
 class _Operations:
@@ -102,6 +104,94 @@ def test_operations_cli_failure_never_exposes_raw_exception(monkeypatch, tmp_pat
     output = capsys.readouterr().out
     assert "super-secret" not in output
     assert json.loads(output)["error"]["code"] == "cli_validation_failed"
+
+
+def test_refresh_live_reports_sip_entitlement_without_exposing_provider_payload(
+    monkeypatch, tmp_path, capsys
+) -> None:  # type: ignore[no-untyped-def]
+    publication = SimpleNamespace(
+        run=lambda **_kwargs: (_ for _ in ()).throw(
+            EvidenceProviderError(
+                "evidence_entitlement_unavailable",
+                False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        )
+    )
+    container = SimpleNamespace(live_publication=publication, close=lambda: None)
+    monkeypatch.setattr("us_stock_quant.cli.Container.for_demo", lambda _runtime: container)
+
+    assert main(["--runtime", str(tmp_path), "refresh-live", "--years", "10"]) == 2
+    output = capsys.readouterr().out
+    assert "credential" not in output.lower()
+    assert json.loads(output)["error"] == {
+        "code": "evidence_entitlement_unavailable",
+        "message": "The command could not be completed.",
+        "details": {
+            "dataset": "us_equity_daily_bars",
+            "provider": "alpaca_sip",
+        },
+        "retryable": False,
+    }
+
+
+def test_refresh_live_reports_the_exact_non_sip_evidence_source(
+    monkeypatch, tmp_path, capsys
+) -> None:  # type: ignore[no-untyped-def]
+    publication = SimpleNamespace(
+        run=lambda **_kwargs: (_ for _ in ()).throw(
+            EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="cboe_indices",
+                dataset="us_index_daily_bars",
+            )
+        )
+    )
+    container = SimpleNamespace(live_publication=publication, close=lambda: None)
+    monkeypatch.setattr("us_stock_quant.cli.Container.for_demo", lambda _runtime: container)
+
+    assert main(["--runtime", str(tmp_path), "refresh-live", "--years", "10"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == {
+        "code": "evidence_invalid_response",
+        "message": "The command could not be completed.",
+        "details": {
+            "dataset": "us_index_daily_bars",
+            "provider": "cboe_indices",
+        },
+        "retryable": False,
+    }
+
+
+def test_refresh_live_reports_the_exact_structured_provider_source(
+    monkeypatch, tmp_path, capsys
+) -> None:  # type: ignore[no-untyped-def]
+    publication = SimpleNamespace(
+        run=lambda **_kwargs: (_ for _ in ()).throw(
+            ProviderError(
+                "safe",
+                category="network",
+                retryable=True,
+                provider="federal_reserve_fred",
+                dataset="daily_rates",
+            )
+        )
+    )
+    container = SimpleNamespace(live_publication=publication, close=lambda: None)
+    monkeypatch.setattr("us_stock_quant.cli.Container.for_demo", lambda _runtime: container)
+
+    assert main(["--runtime", str(tmp_path), "refresh-live", "--years", "10"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == {
+        "code": "formal_provider_network_unavailable",
+        "message": "The command could not be completed.",
+        "details": {
+            "category": "network",
+            "dataset": "daily_rates",
+            "provider": "federal_reserve_fred",
+        },
+        "retryable": True,
+    }
 
 
 class _Backups:

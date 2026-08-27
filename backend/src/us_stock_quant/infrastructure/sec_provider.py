@@ -163,6 +163,8 @@ class SecFundamentalProvider:
                 "SEC_USER_AGENT is required before SEC requests",
                 category="authentication",
                 retryable=False,
+                provider="sec_edgar",
+                dataset="company_facts",
             )
         self.user_agent = user_agent.strip()
         self.transport = transport
@@ -206,14 +208,24 @@ class SecFundamentalProvider:
                 category=categories.get(status, "unavailable"),
                 retryable=status == 429 or status >= 500,
                 status_code=status,
+                provider="sec_edgar",
+                dataset="company_facts",
             ) from error
         except httpx.HTTPError as error:
             raise ProviderError(
-                "SEC network request failed", category="network", retryable=True
+                "SEC network request failed",
+                category="network",
+                retryable=True,
+                provider="sec_edgar",
+                dataset="company_facts",
             ) from error
         except (ValueError, TypeError) as error:
             raise ProviderError(
-                "SEC response schema changed", category="schema_changed", retryable=False
+                "SEC response schema changed",
+                category="schema_changed",
+                retryable=False,
+                provider="sec_edgar",
+                dataset="company_facts",
             ) from error
 
     @staticmethod

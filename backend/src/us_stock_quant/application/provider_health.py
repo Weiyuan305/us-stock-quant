@@ -61,49 +61,77 @@ class ProviderHealthService:
         )
         close_providers = set(str(live_providers.get("close_check", "")).split("+"))
 
-        def daily(provider: str, role: str, metadata_key: str, expected: str) -> dict[str, Any]:
+        def daily(
+            provider: str,
+            role: str,
+            metadata_key: str,
+            expected: str,
+            *,
+            configured: bool = True,
+        ) -> dict[str, Any]:
             healthy = live_providers.get(metadata_key) == expected
             return {
                 "provider": provider,
                 "role": role,
-                "configured": True,
-                "state": "healthy" if healthy else "unavailable",
+                "configured": configured,
+                "state": "healthy" if healthy else "pending" if configured else "unconfigured",
                 "last_success_at": live_at if healthy else None,
                 "message": (
-                    "Active live snapshot"
+                    "Verified in the active formal live snapshot"
                     if healthy
-                    else "No successful live snapshot is active yet"
+                    else "Configured; no verified formal live snapshot is active yet"
+                    if configured
+                    else "Required credentials are not configured"
                 ),
                 "usage": {},
             }
 
         providers = [
-            daily("nasdaq-trader", "universe", "universe", "nasdaq-trader"),
-            daily("yahoo-finance", "daily_bars", "bars", "yahoo-finance-free"),
+            daily("nasdaq-trader", "universe", "universe", "nasdaq_trader"),
+            daily(
+                "alpaca-sip",
+                "formal_primary_bars",
+                "bars_primary",
+                "alpaca_sip",
+                configured=alpaca_configured,
+            ),
+            daily(
+                "massive-bars",
+                "formal_secondary_bars",
+                "bars_secondary",
+                "massive_bars",
+                configured=massive_configured,
+            ),
+            daily("cboe-indices", "volatility_index", "index", "cboe_indices"),
             {
                 "provider": "sec-edgar",
                 "role": "fundamentals",
                 "configured": sec_configured,
                 "state": (
                     "healthy"
-                    if live_providers.get("fundamentals") == "sec-edgar"
+                    if live_providers.get("fundamentals") == "sec_edgar"
                     else "unconfigured"
                     if not sec_configured
                     else "pending"
                 ),
                 "last_success_at": (
-                    live_at if live_providers.get("fundamentals") == "sec-edgar" else None
+                    live_at if live_providers.get("fundamentals") == "sec_edgar" else None
                 ),
                 "message": (
                     "SEC company facts available in active snapshot"
-                    if live_providers.get("fundamentals") == "sec-edgar"
+                    if live_providers.get("fundamentals") == "sec_edgar"
                     else "Add a declared SEC user agent to enable company facts"
                     if not sec_configured
                     else "SEC user agent configured; no company facts recorded yet"
                 ),
                 "usage": {},
             },
-            daily("us-treasury", "macro_rates", "macro", "us-treasury"),
+            daily(
+                "federal-reserve-fred",
+                "macro_rates",
+                "macro",
+                "federal_reserve_fred",
+            ),
             {
                 "provider": "alpaca",
                 "role": "realtime_quotes",

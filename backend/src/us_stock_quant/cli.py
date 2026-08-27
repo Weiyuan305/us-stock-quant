@@ -19,7 +19,9 @@ from us_stock_quant.application.news_universe import NewsUniverseUnavailableErro
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 
@@ -47,7 +49,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("db-upgrade", help="upgrade the local SQLite schema")
     commands.add_parser("seed-demo", help="install the deterministic offline data snapshot")
-    refresh = commands.add_parser("refresh-live", help="refresh the optional free Yahoo snapshot")
+    refresh = commands.add_parser("refresh-live", help="refresh the formal licensed LIVE snapshot")
     refresh.add_argument("--years", type=int, default=10)
     for name in ("screen", "backtest"):
         action = commands.add_parser(name)
@@ -365,13 +367,46 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                 }
     except Exception as error:
-        code = error.code if isinstance(error, DomainError) else "cli_validation_failed"
+        details: dict[str, Any] = {}
+        retryable = False
+        if isinstance(error, EvidenceProviderError):
+            code = error.code
+            retryable = error.retryable
+            if error.provider is not None and error.dataset is not None:
+                details = {
+                    "provider": error.provider,
+                    "dataset": error.dataset,
+                }
+        elif isinstance(error, ProviderError):
+            code = {
+                "configuration": "formal_provider_configuration_missing",
+                "network": "formal_provider_network_unavailable",
+                "rate_limited": "formal_provider_rate_limited",
+                "schema_changed": "formal_provider_schema_changed",
+                "unavailable": "formal_provider_unavailable",
+            }.get(error.category, "formal_provider_unavailable")
+            retryable = error.retryable
+            details = {"category": error.category}
+            if error.provider is not None and error.dataset is not None:
+                details.update(
+                    {
+                        "provider": error.provider,
+                        "dataset": error.dataset,
+                    }
+                )
+        elif args.command == "refresh-live" and isinstance(error, LookupError):
+            code = "data_usage_authority_missing"
+        elif isinstance(error, DomainError):
+            code = error.code
+            details = error.details
+        else:
+            code = "cli_validation_failed"
         output = {
             "error": {
                 "code": code,
                 "message": "The command could not be completed.",
-                "details": {},
-                "retryable": False,
+                "details": details,
+                "retryable": retryable,
             }
         }
         exit_code = 2

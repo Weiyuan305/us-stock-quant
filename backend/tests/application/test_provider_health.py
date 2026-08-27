@@ -15,10 +15,12 @@ class ExistingSnapshotWithoutOptionalData:
         return {
             "created_at": NOW,
             "providers": {
-                "universe": "nasdaq-trader",
-                "bars": "yahoo-finance-free",
+                "universe": "nasdaq_trader",
+                "bars_primary": "alpaca_sip",
+                "bars_secondary": "massive_bars",
+                "index": "cboe_indices",
                 "fundamentals": "unavailable",
-                "macro": "us-treasury",
+                "macro": "federal_reserve_fred",
             },
         }
 
@@ -62,6 +64,10 @@ def test_configured_optional_providers_without_data_are_pending_not_failed() -> 
         "message": "SEC user agent configured; no company facts recorded yet",
         "usage": {},
     }
+    assert providers["alpaca-sip"]["state"] == "healthy"
+    assert providers["massive-bars"]["state"] == "healthy"
+    assert providers["cboe-indices"]["state"] == "healthy"
+    assert providers["federal-reserve-fred"]["state"] == "healthy"
     assert providers["alpaca"]["state"] == "pending"
     assert providers["alpaca"]["message"] == ("Credentials configured; no IEX quote recorded yet")
     assert providers["twelve-data"]["state"] == "pending"

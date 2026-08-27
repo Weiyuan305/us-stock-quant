@@ -84,10 +84,16 @@ class NasdaqUniverseProvider:
                 category=category,
                 retryable=status >= 429,
                 status_code=status,
+                provider="nasdaq_trader",
+                dataset="us_equity_listings",
             ) from error
         except httpx.HTTPError as error:
             raise ProviderError(
-                "Nasdaq listing network request failed", category="network", retryable=True
+                "Nasdaq listing network request failed",
+                category="network",
+                retryable=True,
+                provider="nasdaq_trader",
+                dataset="us_equity_listings",
             ) from error
         try:
             return self.map_files(responses[0].text, responses[1].text)
@@ -96,6 +102,8 @@ class NasdaqUniverseProvider:
                 "Nasdaq listing response schema changed",
                 category="schema_changed",
                 retryable=False,
+                provider="nasdaq_trader",
+                dataset="us_equity_listings",
             ) from error
 
     def historical(self) -> dict:  # Current listing validation has no historical membership.

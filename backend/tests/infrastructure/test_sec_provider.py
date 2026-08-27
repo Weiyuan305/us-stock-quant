@@ -261,5 +261,8 @@ def test_missing_acceptance_uses_next_new_york_calendar_day() -> None:
 
 
 def test_sec_provider_refuses_to_request_without_declared_user_agent() -> None:
-    with pytest.raises(ProviderError, match="SEC_USER_AGENT"):
+    with pytest.raises(ProviderError, match="SEC_USER_AGENT") as captured:
         SecFundamentalProvider("")
+
+    assert captured.value.provider == "sec_edgar"
+    assert captured.value.dataset == "company_facts"

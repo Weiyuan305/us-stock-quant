@@ -58,9 +58,9 @@ def test_coordinator_builds_auditable_authoritative_snapshot(tmp_path: Path) -> 
     assert manifest["metadata"]["providers"] == {
         "bars_primary": "alpaca_sip",
         "bars_secondary": "massive_bars",
-        "index": "massive_bars",
+        "index": "cboe_indices",
         "fundamentals": "sec_edgar",
-        "macro": "us_treasury",
+        "macro": "federal_reserve_fred",
         "universe": "nasdaq_trader",
         "historical_universe": "sp500_reference",
     }
@@ -72,19 +72,24 @@ def test_coordinator_builds_auditable_authoritative_snapshot(tmp_path: Path) -> 
     assert {source.grant.provider for source in authorities["live_decision"].sources} == {
         "alpaca_corporate_actions",
         "alpaca_sip",
+        "cboe_indices",
         "massive_bars",
         "massive_corporate_actions",
         "nasdaq_trader",
         "sec_edgar",
         "sp500_reference",
-        "us_treasury",
+        "federal_reserve_fred",
     }
     assert "demo" not in str(candidate.authorities).lower()
     assert "yahoo" not in str(candidate.authorities).lower()
 
     bars = coordinator.store.read_frame(manifest, "bars")
     facts = coordinator.store.read_frame(manifest, "sec_facts")
+    listings = coordinator.store.read_frame(manifest, "listings")
+    rates = coordinator.store.read_frame(manifest, "rates")
     assert {"receipt_id", "row_checksum", "action_checksum"} <= set(bars)
+    assert {"ticker", "active"} <= set(listings)
+    assert set(rates["series"]) == {"3M", "TNX"}
     assert facts.columns.tolist() == [
         "ticker",
         "tag",
@@ -172,6 +177,7 @@ def test_coordinator_snapshots_pinned_historical_membership(tmp_path: Path) -> N
     assert manifest["metadata"]["historical_universe_version"] == "b" * 40
     assert manifest["metadata"]["historical_universe_checksum"] == "c" * 64
     assert manifest["metadata"]["historical_coverage"]["ratio"] == 1.0
+    assert manifest["metadata"]["reconciliation"]["maximum_difference"] == 0.0
 
 
 def test_historical_membership_failure_fails_closed_without_snapshot(tmp_path: Path) -> None:

@@ -161,17 +161,17 @@ class DailySnapshotCoordinator:
             exclusions=exclusions,
         )
 
-    def _treasury(self, start: date, end: date) -> tuple[pd.DataFrame, datetime]:
+    def _treasury(self, start: date, end: date) -> tuple[pd.DataFrame, datetime, str]:
         rates_method = getattr(self.treasury_provider, "rates", None)
         if not callable(rates_method):
-            raise ValueError("Treasury provider is invalid")
+            raise ValueError("official rate provider is invalid")
         frames = [rates_method(year).copy() for year in range(start.year, end.year + 1)]
         if not frames or any(frame.empty for frame in frames):
-            raise ProviderError("Treasury returned incomplete historical rates", retryable=True)
+            raise ProviderError("official rates are historically incomplete", retryable=True)
         rates = pd.concat(frames, ignore_index=True)
         required = {"observation_date", "term", "value", "provider", "fetched_at"}
         if not required <= set(rates):
-            raise ProviderError("Treasury evidence schema is invalid", retryable=False)
+            raise ProviderError("official rate evidence schema is invalid", retryable=False)
         rates["fetched_at"] = pd.to_datetime(rates["fetched_at"], utc=True, errors="raise")
         fetched_at = rates["fetched_at"].max().to_pydatetime()
         rates["series"] = rates["term"].map({"3M": "3M", "10Y": "TNX"})
@@ -181,8 +181,15 @@ class DailySnapshotCoordinator:
         result["session"] = pd.to_datetime(result["session"], errors="raise").dt.date
         result = result.drop_duplicates(["session", "series"], keep="last")
         if set(result["series"]) != {"3M", "TNX"}:
-            raise ProviderError("Treasury term coverage is incomplete", retryable=True)
-        return result.sort_values(["session", "series"], ignore_index=True), fetched_at
+            raise ProviderError("official rate term coverage is incomplete", retryable=True)
+        providers = set(rates["provider"].astype(str))
+        if providers != {"federal-reserve-fred"}:
+            raise ProviderError("official rate provider identity is invalid", retryable=False)
+        return (
+            result.sort_values(["session", "series"], ignore_index=True),
+            fetched_at,
+            "federal_reserve_fred",
+        )
 
     def stage(self, *, years: int = 10) -> SnapshotCandidate:
         if not 2 <= years <= 20:
@@ -305,7 +312,7 @@ class DailySnapshotCoordinator:
             fundamentals["factor_coverage"], errors="coerce"
         ).fillna(0.0)
 
-        rates, treasury_received_at = self._treasury(start, latest_expected)
+        rates, treasury_received_at, rate_provider = self._treasury(start, latest_expected)
         benchmark = bars.loc[bars["ticker"].isin({"SPY", "QQQ"})].rename(
             columns={"ticker": "series", "adjusted_close": "value"}
         )[["session", "series", "value"]]
@@ -367,6 +374,8 @@ class DailySnapshotCoordinator:
         frames = {
             "bars": bars.sort_values(["session", "ticker"], ignore_index=True),
             "fundamentals": fundamentals,
+            "listings": listing.reset_index(drop=True),
+            "rates": rates.reset_index(drop=True),
             "sec_facts": facts,
             "universe": universe,
             "universe_history": history_frame,
@@ -375,6 +384,7 @@ class DailySnapshotCoordinator:
 
         action_receipts = dict(market_result.corporate_action_receipts)
         action_content_checksums = dict(market_result.corporate_action_content_checksums)
+        action_row_counts = dict(market_result.corporate_action_row_counts)
         required_action_providers = {
             "alpaca_corporate_actions",
             "massive_corporate_actions",
@@ -382,6 +392,7 @@ class DailySnapshotCoordinator:
         if (
             set(action_receipts) != required_action_providers
             or set(action_content_checksums) != required_action_providers
+            or set(action_row_counts) != required_action_providers
         ):
             raise ProviderError("corporate action evidence receipts are incomplete", retryable=True)
         action_latest = market_result.evidence_as_of
@@ -403,7 +414,7 @@ class DailySnapshotCoordinator:
                 market_result.secondary_content_checksum,
             ),
             _SourceDescriptor(
-                "massive_bars",
+                vix_result.provider,
                 "us_index_daily_bars",
                 (vix_result.receipt_id,),
                 vix_result.row_count,
@@ -415,7 +426,7 @@ class DailySnapshotCoordinator:
                     provider,
                     "us_equity_corporate_actions",
                     (action_receipts[provider],),
-                    1,
+                    action_row_counts[provider],
                     action_latest,
                     action_content_checksums[provider],
                 )
@@ -446,7 +457,7 @@ class DailySnapshotCoordinator:
                 _frame_hash(history_frame),
             ),
             _SourceDescriptor(
-                "us_treasury",
+                rate_provider,
                 "daily_rates",
                 (_frame_hash(rates),),
                 len(rates),
@@ -477,9 +488,9 @@ class DailySnapshotCoordinator:
             "providers": {
                 "bars_primary": "alpaca_sip",
                 "bars_secondary": "massive_bars",
-                "index": "massive_bars",
+                "index": "cboe_indices",
                 "fundamentals": "sec_edgar",
-                "macro": "us_treasury",
+                "macro": rate_provider,
                 "universe": "nasdaq_trader",
                 "historical_universe": "sp500_reference",
             },
@@ -505,6 +516,16 @@ class DailySnapshotCoordinator:
             },
             "reconciliation": {
                 "coverage_ratio": market_result.reconciliation.coverage_ratio,
+                "maximum_difference": max(
+                    (
+                        value
+                        for value in (
+                            market_result.reconciliation.maximum_difference_by_symbol.values()
+                        )
+                        if value is not None
+                    ),
+                    default=0.0,
+                ),
                 "checksum": market_result.reconciliation.checksum,
             },
             "sec_evidence_path": str(sec_relative),

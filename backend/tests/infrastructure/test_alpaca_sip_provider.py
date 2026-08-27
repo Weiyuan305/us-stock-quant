@@ -159,7 +159,28 @@ def test_fetch_rejects_wrong_scope_or_schema(payload: dict[str, object]) -> None
         provider.fetch(REQUEST)
 
     assert captured.value.code == "evidence_invalid_response"
+    assert captured.value.provider == "alpaca_sip"
+    assert captured.value.dataset == "us_equity_daily_bars"
     assert "secret" not in str(captured.value)
+
+
+def test_fetch_preserves_exact_source_for_network_failures() -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(fail),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(REQUEST)
+
+    assert captured.value.code == "evidence_provider_unavailable"
+    assert captured.value.provider == "alpaca_sip"
+    assert captured.value.dataset == "us_equity_daily_bars"
 
 
 def test_fetch_rejects_pagination_cycle_without_repeating_request() -> None:

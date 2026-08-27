@@ -122,17 +122,37 @@ class MassiveBarsEvidenceProvider:
                         url = next_url
                     else:
                         raise ValueError("Massive pagination exceeds page limit")
-        except EvidenceProviderError:
-            raise
+        except EvidenceProviderError as error:
+            raise error.for_source("massive_bars", "us_equity_daily_bars") from error
         except httpx.HTTPError as error:
-            raise EvidenceProviderError("evidence_provider_unavailable", True) from error
+            raise EvidenceProviderError(
+                "evidence_provider_unavailable",
+                True,
+                provider="massive_bars",
+                dataset="us_equity_daily_bars",
+            ) from error
         except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
-            raise EvidenceProviderError("evidence_invalid_response", False) from None
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="massive_bars",
+                dataset="us_equity_daily_bars",
+            ) from None
         if not rows:
-            raise EvidenceProviderError("evidence_invalid_response", False)
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="massive_bars",
+                dataset="us_equity_daily_bars",
+            )
         identities = [(row.ticker, row.session) for row in rows]
         if len(identities) != len(set(identities)):
-            raise EvidenceProviderError("evidence_invalid_response", False)
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="massive_bars",
+                dataset="us_equity_daily_bars",
+            )
         ordered = tuple(sorted(rows, key=lambda row: (row.ticker, row.session)))
         return CapturedEvidence(
             request=request,
@@ -170,7 +190,7 @@ class MassiveBarsEvidenceProvider:
             or not set(value).issubset(_PAYLOAD_KEYS)
             or value["ticker"] != ticker
             or ("adjusted" in value and value["adjusted"] is not False)
-            or value["status"] != "OK"
+            or value["status"] not in {"OK", "DELAYED"}
         ):
             raise ValueError("Massive response schema is invalid")
         results = value.get("results", [])

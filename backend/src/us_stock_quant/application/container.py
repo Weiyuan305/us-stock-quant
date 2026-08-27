@@ -79,6 +79,7 @@ from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVanta
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
+from us_stock_quant.infrastructure.cboe_index_provider import CboeVixEvidenceProvider
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_news_provider import DemoNewsProvider
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
@@ -86,6 +87,7 @@ from us_stock_quant.infrastructure.e2e_quote_provider import E2EQuoteProvider
 from us_stock_quant.infrastructure.federal_reserve_news_provider import FederalReserveNewsProvider
 from us_stock_quant.infrastructure.finnhub_news_provider import FinnhubNewsProvider
 from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuoteProvider
+from us_stock_quant.infrastructure.fred_rate_provider import FredRateProvider
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
 from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
 from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
@@ -128,7 +130,6 @@ from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
-from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
@@ -171,6 +172,7 @@ class Container:
         personal_accounts: PersonalAccountService,
         data: DataService,
         data_authorities: DataAuthorityStatusService,
+        usage_authority: DataUsageAuthorityService,
         market: MarketService,
         today: TodayDecisionService,
         company_decisions: CompanyDecisionService,
@@ -212,6 +214,7 @@ class Container:
         self.personal_accounts = personal_accounts
         self.data = data
         self.data_authorities = data_authorities
+        self.usage_authority = usage_authority
         self.market = market
         self.today = today
         self.company_decisions = company_decisions
@@ -319,6 +322,7 @@ class Container:
                 market_evidence=market_evidence,
                 corporate_actions=corporate_actions,
                 massive_provider=MassiveBarsEvidenceProvider(settings.massive_api_key),
+                index_provider=CboeVixEvidenceProvider(),
                 reconciler=MarketEvidenceReconciler(),
             )
         else:
@@ -331,7 +335,7 @@ class Container:
             market_data=formal_market_data,
             listing_provider=NasdaqUniverseProvider(),
             sec_provider=formal_sec_provider,
-            treasury_provider=TreasuryRateProvider(),
+            treasury_provider=FredRateProvider(),
             historical_universe_provider=Sp500Provider(
                 root / "data" / "reference" / "sp500-source.json"
             ),
@@ -612,6 +616,7 @@ class Container:
             personal_accounts=PersonalAccountService(database),
             data=data,
             data_authorities=data_authorities,
+            usage_authority=usage_authority,
             market=market,
             today=today,
             company_decisions=company_decisions,
