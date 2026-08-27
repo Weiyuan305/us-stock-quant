@@ -1191,6 +1191,75 @@ class DataLicenseAttestationORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class DataUsageAuthorityORM(Base):
+    __tablename__ = "data_usage_authorities"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_data_usage_authority_checksum"),
+        UniqueConstraint(
+            "provider",
+            "dataset",
+            "license_attestation_id",
+            "checksum",
+            name="uq_data_usage_authority_identity",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    dataset: Mapped[str] = mapped_column(String(128), index=True)
+    license_attestation_id: Mapped[str] = mapped_column(
+        ForeignKey("data_license_attestations.id", ondelete="RESTRICT")
+    )
+    permissions_json: Mapped[list[str]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DataAuthorityManifestORM(Base):
+    __tablename__ = "data_authority_manifests"
+    __table_args__ = (
+        UniqueConstraint(
+            "snapshot_id",
+            "purpose",
+            name="uq_data_authority_snapshot_purpose",
+        ),
+        UniqueConstraint("checksum", name="uq_data_authority_manifest_checksum"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    purpose: Mapped[str] = mapped_column(String(32))
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    universe_checksum: Mapped[str] = mapped_column(String(64))
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DataAuthoritySourceORM(Base):
+    __tablename__ = "data_authority_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "manifest_id",
+            "provider",
+            "dataset",
+            name="uq_data_authority_source",
+        ),
+        UniqueConstraint("checksum", name="uq_data_authority_source_checksum"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    manifest_id: Mapped[str] = mapped_column(
+        ForeignKey("data_authority_manifests.id", ondelete="RESTRICT"), index=True
+    )
+    usage_authority_id: Mapped[str] = mapped_column(
+        ForeignKey("data_usage_authorities.id", ondelete="RESTRICT")
+    )
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    dataset: Mapped[str] = mapped_column(String(128))
+    source_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+
+
 class ExecutionObservationORM(Base):
     __tablename__ = "execution_observations"
     __table_args__ = (

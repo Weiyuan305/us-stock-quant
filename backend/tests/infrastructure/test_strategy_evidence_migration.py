@@ -9,7 +9,7 @@ from alembic import command
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260811_0005"
-HEAD_REVISION = "20260826_0021"
+HEAD_REVISION = "20260827_0022"
 
 
 def config(path: Path) -> Config:
