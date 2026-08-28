@@ -16,6 +16,7 @@ from us_stock_quant.application.capital_reference import CapitalReferenceService
 from us_stock_quant.application.company_decisions import CompanyDecisionService
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.data_authority_onboarding import DataAuthorityOnboardingService
+from us_stock_quant.application.data_bootstrap import DataBootstrapService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
@@ -81,6 +82,8 @@ from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
 from us_stock_quant.infrastructure.cboe_index_provider import CboeVixEvidenceProvider
+from us_stock_quant.infrastructure.data_bootstrap_evidence_store import DataBootstrapEvidenceStore
+from us_stock_quant.infrastructure.data_bootstrap_repositories import DataBootstrapRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_news_provider import DemoNewsProvider
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
@@ -132,6 +135,7 @@ from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
 from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
+from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
@@ -176,6 +180,7 @@ class Container:
         data_authorities: DataAuthorityStatusService,
         usage_authority: DataUsageAuthorityService,
         data_authority_onboarding: DataAuthorityOnboardingService,
+        data_bootstrap: DataBootstrapService | None,
         market: MarketService,
         today: TodayDecisionService,
         company_decisions: CompanyDecisionService,
@@ -219,6 +224,7 @@ class Container:
         self.data_authorities = data_authorities
         self.usage_authority = usage_authority
         self.data_authority_onboarding = data_authority_onboarding
+        self.data_bootstrap = data_bootstrap
         self.market = market
         self.today = today
         self.company_decisions = company_decisions
@@ -319,6 +325,17 @@ class Container:
         data_authority_onboarding = DataAuthorityOnboardingService(
             usage_authority,
             TermsDocumentStore(runtime_path, clock=lambda: datetime.now(UTC)),
+        )
+        data_bootstrap = (
+            DataBootstrapService(
+                DataBootstrapRepository(database),
+                TwelveDataHistoryProvider(settings.twelve_data_api_key),
+                usage_authority,
+                DataBootstrapEvidenceStore(runtime_path),
+                clock=lambda: datetime.now(UTC),
+            )
+            if settings.twelve_data_api_key is not None
+            else None
         )
         if (
             market_evidence is not None
@@ -626,6 +643,7 @@ class Container:
             data_authorities=data_authorities,
             usage_authority=usage_authority,
             data_authority_onboarding=data_authority_onboarding,
+            data_bootstrap=data_bootstrap,
             market=market,
             today=today,
             company_decisions=company_decisions,

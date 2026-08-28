@@ -243,10 +243,19 @@ class DataBootstrapRepository:
             row = session.get(DataBootstrapTaskORM, task_id)
             if row is None or row.state == "ready":
                 raise LookupError("data bootstrap task was not found")
-            row.state = "rate_limited"
-            row.next_retry_at = retry
-            row.last_reason_code = "rate_limited"
-            row.updated_at = observed
+            affected = tuple(
+                session.scalars(
+                    select(DataBootstrapTaskORM).where(
+                        DataBootstrapTaskORM.provider == row.provider,
+                        DataBootstrapTaskORM.state.not_in(("ready", "blocked")),
+                    )
+                )
+            )
+            for item in affected:
+                item.state = "rate_limited"
+                item.next_retry_at = retry
+                item.last_reason_code = "rate_limited"
+                item.updated_at = observed
 
     def mark_failed(
         self,
