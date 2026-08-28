@@ -7,32 +7,32 @@ from pathlib import Path
 import pandas as pd
 
 from us_stock_quant.application.authoritative_market_data import (
-    IndexDatasetResult,
     MarketDatasetResult,
 )
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.data_bootstrap_repositories import DataBootstrapRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import DataLicenseAttestationORM
 from us_stock_quant.infrastructure.research_universe_provider import ResearchUniverseProvider
 from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
 from us_stock_quant.infrastructure.sec_provider import SecEvidenceBundle, SecEvidencePage
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
+from us_stock_quant.infrastructure.treasury_provider import TreasuryRateCapture
+from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaMembershipEvidence
 
 TEST_NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
 
 AUTHORITATIVE_DATASETS = (
     ("alpaca_sip", "us_equity_daily_bars"),
-    ("massive_bars", "us_equity_daily_bars"),
-    ("cboe_indices", "us_index_daily_bars"),
+    ("twelve_data_bars", "us_equity_daily_bars"),
     ("alpaca_corporate_actions", "us_equity_corporate_actions"),
-    ("massive_corporate_actions", "us_equity_corporate_actions"),
     ("nasdaq_trader", "us_equity_listings"),
     ("sec_edgar", "company_facts"),
-    ("sp500_reference", "historical_membership"),
-    ("federal_reserve_fred", "daily_rates"),
+    ("wikimedia_sp500", "historical_membership"),
+    ("us_treasury", "daily_rates"),
 )
 
 
@@ -90,20 +90,27 @@ class FakeHistoricalUniverse:
         self.symbols = symbols
         self.fail = fail
 
-    def identity(self) -> dict[str, str]:
-        return {
-            "repository": "https://github.com/example/sp500",
-            "git_commit": "b" * 40,
-            "file": "sp500.csv",
-            "sha256": "c" * 64,
-        }
-
-    def historical(self) -> dict[date, set[str]]:
+    def historical(
+        self, start: date, end: date, as_of: datetime
+    ) -> WikimediaMembershipEvidence:
         if self.fail:
             raise RuntimeError("fixture historical membership unavailable")
-        return {
-            date(2020, 1, 2): {str(item["ticker"]) for item in self.symbols},
-        }
+        members = frozenset(str(item["ticker"]) for item in self.symbols)
+        return WikimediaMembershipEvidence(
+            revision_id=123456,
+            revision_timestamp=as_of,
+            page_title="List of S&P 500 companies",
+            content_sha256="d" * 64,
+            normalized_members_sha256="c" * 64,
+            attribution="Wikipedia contributors",
+            license_url="https://creativecommons.org/licenses/by-sa/4.0/",
+            license="CC-BY-SA-4.0",
+            parser_version="wikimedia-sp500-v1",
+            membership={start: members},
+            anchor_checksums={start: canonical_checksum(sorted(members))},
+            raw_content=b"fixture wikimedia membership",
+            checksum="e" * 64,
+        )
 
 
 class FakeAuthoritativeMarketData:
@@ -126,7 +133,7 @@ class FakeAuthoritativeMarketData:
             {"provider": "alpaca_sip", "shift": self.shift, "start": start, "end": end}
         )
         secondary_receipt = canonical_checksum(
-            {"provider": "massive_bars", "shift": self.shift, "start": start, "end": end}
+            {"provider": "twelve_data_bars", "shift": self.shift, "start": start, "end": end}
         )
         excluded = set(self.excluded_tickers)
         rows: list[dict[str, object]] = []
@@ -140,6 +147,12 @@ class FakeAuthoritativeMarketData:
                         "ticker": ticker,
                         "session": session,
                         "close": price + 0.2,
+                        "open": price,
+                        "high": price + 1.0,
+                        "low": price - 1.0,
+                        "volume": 2_000_000,
+                        "currency": "USD",
+                        "adjustment": "raw",
                         "receipt_id": primary_receipt,
                     }
                 )
@@ -149,6 +162,12 @@ class FakeAuthoritativeMarketData:
                             "ticker": ticker,
                             "session": session,
                             "close": price + 0.2,
+                            "open": price,
+                            "high": price + 1.0,
+                            "low": price - 1.0,
+                            "volume": 2_000_000,
+                            "currency": "USD",
+                            "adjustment": "raw",
                             "receipt_id": secondary_receipt,
                         }
                     )
@@ -193,24 +212,27 @@ class FakeAuthoritativeMarketData:
                 "alpaca_corporate_actions",
                 canonical_checksum({"provider": "alpaca_corporate_actions"}),
             ),
-            (
-                "massive_corporate_actions",
-                canonical_checksum({"provider": "massive_corporate_actions"}),
-            ),
         )
         return MarketDatasetResult(
             bars=bars,
             primary_provider="alpaca_sip",
             primary_receipt_id=primary_receipt,
+            primary_raw_checksum=canonical_checksum({"raw": "alpaca_sip"}),
+            primary_parser_version="alpaca-sip-fixture-v1",
+            primary_received_at=as_of,
             primary_content_checksum=canonical_checksum(
                 {"content": "alpaca_sip", "shift": self.shift}
             ),
             primary_row_count=len(primary_crosscheck),
             primary_latest_available_at=as_of,
-            secondary_provider="massive_bars",
+            secondary_provider="twelve_data_bars",
             secondary_receipt_id=secondary_receipt,
+            secondary_receipt_ids=(secondary_receipt,),
+            secondary_raw_checksum=canonical_checksum({"raw": "twelve_data_bars"}),
+            secondary_parser_version="twelve-daily-fixture-v1",
+            secondary_received_at=as_of,
             secondary_content_checksum=canonical_checksum(
-                {"content": "massive_bars", "shift": self.shift}
+                {"content": "twelve_data_bars", "shift": self.shift}
             ),
             secondary_row_count=len(secondary_crosscheck),
             secondary_latest_available_at=as_of,
@@ -224,9 +246,18 @@ class FakeAuthoritativeMarketData:
                 )
                 for provider, _receipt_id in action_receipts
             ),
+            corporate_action_raw_checksums=tuple(
+                (provider, canonical_checksum({"raw": provider}))
+                for provider, _receipt_id in action_receipts
+            ),
+            corporate_action_parser_versions=tuple(
+                (provider, "alpaca-corporate-actions-fixture-v1")
+                for provider, _receipt_id in action_receipts
+            ),
             corporate_action_row_counts=tuple(
                 (provider, 0) for provider, _receipt_id in action_receipts
             ),
+            corporate_action_received_at=as_of,
             evidence_as_of=as_of,
             exclusions=reconciliation.exclusions,
             checksum=canonical_checksum(
@@ -237,39 +268,6 @@ class FakeAuthoritativeMarketData:
                 }
             ),
         )
-
-    def build_index(
-        self,
-        *,
-        symbol: str,
-        start: date,
-        end: date,
-        as_of: datetime,
-        purpose: str,
-    ) -> IndexDatasetResult:
-        assert symbol == "I:VIX"
-        assert purpose == "historical_backtest"
-        receipt = canonical_checksum(
-            {"provider": "cboe_indices", "symbol": symbol, "start": start, "end": end}
-        )
-        frame = pd.DataFrame(
-            [
-                {"session": item.date(), "series": "VIX", "value": 18.0}
-                for item in pd.bdate_range(start=start, end=end)
-            ]
-        )
-        return IndexDatasetResult(
-            frame=frame,
-            provider="cboe_indices",
-            dataset="us_index_daily_bars",
-            receipt_id=receipt,
-            content_checksum=canonical_checksum({"content": "I:VIX"}),
-            row_count=len(frame),
-            latest_available_at=as_of,
-            evidence_as_of=as_of,
-            checksum=canonical_checksum({"receipt": receipt, "rows": len(frame)}),
-        )
-
 
 class FakeSecEvidenceProvider:
     def __init__(self, *, future_fact: bool = False) -> None:
@@ -336,25 +334,32 @@ class FakeSecEvidenceProvider:
         )
 
 
-class FakeFredRateProvider:
-    def rates(self, year: int) -> pd.DataFrame:
-        return pd.DataFrame(
+class FakeTreasuryRateProvider:
+    def capture(self, year: int) -> TreasuryRateCapture:
+        frame = pd.DataFrame(
             [
                 {
                     "observation_date": date(year, 1, 2),
                     "term": "3M",
                     "value": 4.1,
-                    "provider": "federal-reserve-fred",
+                    "provider": "us_treasury",
                     "fetched_at": TEST_NOW,
                 },
                 {
                     "observation_date": date(year, 1, 2),
                     "term": "10Y",
                     "value": 3.9,
-                    "provider": "federal-reserve-fred",
+                    "provider": "us_treasury",
                     "fetched_at": TEST_NOW,
                 },
             ]
+        )
+        return TreasuryRateCapture(
+            frame=frame,
+            provider="us_treasury",
+            raw_sha256=canonical_checksum({"year": year, "source": "us_treasury"}),
+            source_urls=(f"https://home.treasury.gov/{year}",),
+            received_at=TEST_NOW,
         )
 
 
@@ -382,9 +387,10 @@ def make_authoritative_coordinator(
         market_data=market_data or FakeAuthoritativeMarketData(),
         listing_provider=FakeListingProvider(symbols),
         sec_provider=sec_provider or FakeSecEvidenceProvider(),
-        treasury_provider=FakeFredRateProvider(),
+        treasury_provider=FakeTreasuryRateProvider(),
         historical_universe_provider=historical_universe or FakeHistoricalUniverse(symbols),
         usage_authority=authority,
         sec_evidence_store=SecEvidenceStore(runtime_path),
+        receipt_repository=DataBootstrapRepository(database),
         clock=resolved_clock,
     )

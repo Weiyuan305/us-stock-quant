@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import SecretStr
 
+from us_stock_quant.application.authoritative_market_data import AuthoritativeMarketDataService
 from us_stock_quant.application.container import Container
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
@@ -19,8 +20,8 @@ from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
+from us_stock_quant.infrastructure.data_bootstrap_repositories import DataBootstrapRepository
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
-from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.orm import (
     FactorEvaluationORM,
     FactorVersionORM,
@@ -61,7 +62,7 @@ def test_container_wires_sip_evidence_only_with_complete_credentials(tmp_path: P
         unconfigured.close()
 
 
-def test_container_wires_dual_source_corporate_action_authority(tmp_path: Path) -> None:
+def test_container_wires_alpaca_primary_corporate_action_authority(tmp_path: Path) -> None:
     configured = Container.for_demo(
         tmp_path / "configured-actions",
         inline_runs=True,
@@ -72,7 +73,7 @@ def test_container_wires_dual_source_corporate_action_authority(tmp_path: Path) 
             news_background_enabled=False,
         ),
     )
-    missing_secondary = Container.for_demo(
+    alpaca_only = Container.for_demo(
         tmp_path / "missing-actions",
         inline_runs=True,
         provider_settings=ProviderSettings(
@@ -84,27 +85,38 @@ def test_container_wires_dual_source_corporate_action_authority(tmp_path: Path) 
     try:
         assert isinstance(configured.corporate_actions, CorporateActionEvidenceService)
         assert configured.corporate_actions.alpaca_provider is not None
-        assert configured.corporate_actions.massive_provider is not None
-        assert missing_secondary.corporate_actions is None
+        assert configured.corporate_actions.massive_provider is None
+        assert isinstance(alpaca_only.corporate_actions, CorporateActionEvidenceService)
+        assert alpaca_only.corporate_actions.alpaca_provider is not None
     finally:
         configured.close()
-        missing_secondary.close()
+        alpaca_only.close()
 
 
-def test_container_wires_massive_holding_provider_and_recovers_interrupted_sync(
+def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
     tmp_path: Path,
 ) -> None:
     container = Container.for_demo(
         tmp_path / "runtime",
         inline_runs=True,
         provider_settings=ProviderSettings(
-            massive_api_key=SecretStr("configured-test-key"),
+            alpaca_api_key=SecretStr("test-alpaca-key"),
+            alpaca_secret_key=SecretStr("test-alpaca-secret"),
+            twelve_data_api_key=SecretStr("test-twelve-key"),
             news_background_enabled=False,
         ),
     )
     now = datetime(2026, 8, 14, 12, tzinfo=UTC)
     try:
-        assert isinstance(container.holding_sync.provider.massive_history, MassiveHistoryProvider)
+        assert isinstance(
+            container.holding_sync.provider.authoritative_history,
+            AuthoritativeMarketDataService,
+        )
+        assert isinstance(
+            container.holding_sync.provider.secondary_history,
+            DataBootstrapRepository,
+        )
+        assert container.holding_sync.provider.massive_history is None
         assert isinstance(container.portfolio_backtests, PortfolioBacktestApplication)
         assert isinstance(
             container.portfolio_backtests.evidence_repository,

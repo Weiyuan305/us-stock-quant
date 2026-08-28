@@ -272,10 +272,10 @@ class SourceReceipt:
             normalized = _sha(normalized_sha256, "normalized checksum")
             parser = _identifier(parser_version, "parser version")
             license_checksum = _sha(license_ref, "license reference")
-            rows = _positive_integer(row_count, "row count")
+            rows = _non_negative_integer(row_count, "row count")
         except ValueError as error:
             raise ValueError("source receipt is invalid") from error
-        if available > received:
+        if available > received or (rows == 0 and task.dataset != "us_equity_corporate_actions"):
             raise ValueError("source receipt is invalid")
         payload = {
             "provider": task.provider,

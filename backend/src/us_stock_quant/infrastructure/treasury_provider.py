@@ -92,7 +92,7 @@ class TreasuryRateProvider:
                 provider="us_treasury",
                 dataset="daily_rates",
             ) from error
-        except (httpx.HTTPError, ElementTree.ParseError) as error:
+        except (httpx.HTTPError, ElementTree.ParseError, TypeError, ValueError) as error:
             category = (
                 "provider_unavailable"
                 if isinstance(error, httpx.HTTPError)

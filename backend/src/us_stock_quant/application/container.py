@@ -81,7 +81,6 @@ from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVanta
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
-from us_stock_quant.infrastructure.cboe_index_provider import CboeVixEvidenceProvider
 from us_stock_quant.infrastructure.data_bootstrap_evidence_store import DataBootstrapEvidenceStore
 from us_stock_quant.infrastructure.data_bootstrap_repositories import DataBootstrapRepository
 from us_stock_quant.infrastructure.database import Database
@@ -91,7 +90,6 @@ from us_stock_quant.infrastructure.e2e_quote_provider import E2EQuoteProvider
 from us_stock_quant.infrastructure.federal_reserve_news_provider import FederalReserveNewsProvider
 from us_stock_quant.infrastructure.finnhub_news_provider import FinnhubNewsProvider
 from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuoteProvider
-from us_stock_quant.infrastructure.fred_rate_provider import FredRateProvider
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
 from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
 from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
@@ -99,11 +97,6 @@ from us_stock_quant.infrastructure.macos_notifications import MacOSNotificationS
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
-from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
-    MassiveCorporateActionsProvider,
-)
-from us_stock_quant.infrastructure.massive_evidence_provider import MassiveBarsEvidenceProvider
-from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
@@ -134,11 +127,11 @@ from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
+from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
-from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
 from us_stock_quant.testing.e2e_holding_provider import (
     E2EHoldingDataProvider,
     E2EHoldingNewsProvider,
@@ -148,18 +141,10 @@ from us_stock_quant.testing.e2e_holding_provider import (
 class _UnavailableFormalMarketData:
     def build(self, **_kwargs: object) -> None:
         raise ProviderError(
-            "Formal market data requires Alpaca SIP and Massive configuration",
+            "Formal market data requires Alpaca SIP and Twelve Data configuration",
             category="configuration",
             retryable=False,
         )
-
-    def build_index(self, **_kwargs: object) -> None:
-        raise ProviderError(
-            "Formal index data requires Massive configuration",
-            category="configuration",
-            retryable=False,
-        )
-
 
 class _UnavailableSecEvidenceProvider:
     def fundamentals_with_evidence(self, *_args: object, **_kwargs: object) -> None:
@@ -293,7 +278,7 @@ class Container:
                 ),
             )
         corporate_actions = None
-        if market_evidence is not None and settings.massive_api_key is not None:
+        if market_evidence is not None:
             assert settings.alpaca_api_key is not None
             assert settings.alpaca_secret_key is not None
             corporate_actions = CorporateActionEvidenceService(
@@ -303,7 +288,6 @@ class Container:
                     settings.alpaca_api_key,
                     settings.alpaca_secret_key,
                 ),
-                massive_provider=MassiveCorporateActionsProvider(settings.massive_api_key),
             )
         sec_provider = (
             SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
@@ -326,12 +310,14 @@ class Container:
             usage_authority,
             TermsDocumentStore(runtime_path, clock=lambda: datetime.now(UTC)),
         )
+        bootstrap_repository = DataBootstrapRepository(database)
+        bootstrap_evidence_store = DataBootstrapEvidenceStore(runtime_path)
         data_bootstrap = (
             DataBootstrapService(
-                DataBootstrapRepository(database),
+                bootstrap_repository,
                 TwelveDataHistoryProvider(settings.twelve_data_api_key),
                 usage_authority,
-                DataBootstrapEvidenceStore(runtime_path),
+                bootstrap_evidence_store,
                 clock=lambda: datetime.now(UTC),
             )
             if settings.twelve_data_api_key is not None
@@ -340,15 +326,15 @@ class Container:
         if (
             market_evidence is not None
             and corporate_actions is not None
-            and settings.massive_api_key is not None
+            and data_bootstrap is not None
         ):
             formal_market_data: object = AuthoritativeMarketDataService(
                 usage_authority=usage_authority,
                 market_evidence=market_evidence,
                 corporate_actions=corporate_actions,
-                massive_provider=MassiveBarsEvidenceProvider(settings.massive_api_key),
-                index_provider=CboeVixEvidenceProvider(),
                 reconciler=MarketEvidenceReconciler(),
+                bootstrap_repository=bootstrap_repository,
+                bootstrap_evidence_store=bootstrap_evidence_store,
             )
         else:
             formal_market_data = _UnavailableFormalMarketData()
@@ -360,10 +346,11 @@ class Container:
             market_data=formal_market_data,
             listing_provider=NasdaqUniverseProvider(),
             sec_provider=formal_sec_provider,
-            treasury_provider=FredRateProvider(),
+            treasury_provider=TreasuryRateProvider(),
             historical_universe_provider=WikimediaSp500Provider(),
             usage_authority=usage_authority,
             sec_evidence_store=SecEvidenceStore(runtime_path),
+            receipt_repository=bootstrap_repository,
         )
         data = DataService(
             database,
@@ -385,11 +372,6 @@ class Container:
             screenings=screenings,
         )
         holding_repository = HoldingRepository(database)
-        massive_history = (
-            MassiveHistoryProvider(settings.massive_api_key)
-            if settings.massive_api_key is not None
-            else None
-        )
         e2e_holdings = os.environ.get("NORTHSTAR_E2E_HOLDINGS") == "1"
         holding_provider = (
             E2EHoldingDataProvider(
@@ -399,8 +381,8 @@ class Container:
             if e2e_holdings
             else HoldingDataProvider(
                 NasdaqUniverseProvider(),
-                YahooProvider(),
-                massive_history=massive_history,
+                formal_market_data,
+                secondary_history=bootstrap_repository,
                 fundamental_provider=sec_provider,
             )
         )
@@ -425,6 +407,7 @@ class Container:
             screenings,
             portfolios,
             runs=runs,
+            bootstrap=data_bootstrap,
         )
         portfolios.holding_sync_submit = holding_sync.submit
         latest_quotes = LatestQuoteRepository(database)

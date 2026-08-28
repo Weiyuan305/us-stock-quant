@@ -13,6 +13,7 @@ from tests.authority_fixtures import (
 )
 from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode, DataState
+from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import DataSnapshotORM
 from us_stock_quant.infrastructure.provider_errors import ProviderError
@@ -57,12 +58,13 @@ def test_coordinator_builds_auditable_authoritative_snapshot(tmp_path: Path) -> 
     assert manifest["metadata"]["provider"] == "licensed-multi-source"
     assert manifest["metadata"]["providers"] == {
         "bars_primary": "alpaca_sip",
-        "bars_secondary": "massive_bars",
-        "index": "cboe_indices",
+        "bars_secondary": "twelve_data_bars",
+        "corporate_actions": "alpaca_corporate_actions",
         "fundamentals": "sec_edgar",
-        "macro": "federal_reserve_fred",
-        "universe": "nasdaq_trader",
-        "historical_universe": "sp500_reference",
+        "macro": "us_treasury",
+        "listings": "nasdaq_trader",
+        "historical_universe": "wikimedia_sp500",
+        "market_risk": "spy_rv20",
     }
     authorities = {item.purpose: item for item in candidate.authorities}
     assert set(authorities) == {"historical_backtest", "live_decision"}
@@ -72,14 +74,23 @@ def test_coordinator_builds_auditable_authoritative_snapshot(tmp_path: Path) -> 
     assert {source.grant.provider for source in authorities["live_decision"].sources} == {
         "alpaca_corporate_actions",
         "alpaca_sip",
-        "cboe_indices",
-        "massive_bars",
-        "massive_corporate_actions",
+        "twelve_data_bars",
         "nasdaq_trader",
         "sec_edgar",
-        "sp500_reference",
-        "federal_reserve_fred",
+        "wikimedia_sp500",
+        "us_treasury",
     }
+    assert {item.schema_version for item in candidate.authorities} == {2}
+    live_receipts = {
+        (item.provider, item.dataset): item
+        for item in authorities["live_decision"].receipts
+    }
+    assert live_receipts[("alpaca_sip", "us_equity_daily_bars")].raw_sha256 == (
+        canonical_checksum({"raw": "alpaca_sip"})
+    )
+    assert live_receipts[("twelve_data_bars", "us_equity_daily_bars")].raw_sha256 == (
+        canonical_checksum({"raw": "twelve_data_bars"})
+    )
     assert "demo" not in str(candidate.authorities).lower()
     assert "yahoo" not in str(candidate.authorities).lower()
 
@@ -108,6 +119,31 @@ def test_coordinator_builds_auditable_authoritative_snapshot(tmp_path: Path) -> 
     assert sec.calls == 1
 
 
+def test_v2_coordinator_uses_exactly_the_allowed_formal_sources(tmp_path: Path) -> None:
+    coordinator = _coordinator(tmp_path)
+
+    candidate = coordinator.stage(years=2)
+    providers = {source.grant.provider for source in candidate.authorities[0].sources}
+
+    assert providers == {
+        "alpaca_sip",
+        "twelve_data_bars",
+        "alpaca_corporate_actions",
+        "nasdaq_trader",
+        "sec_edgar",
+        "wikimedia_sp500",
+        "us_treasury",
+    }
+    assert not {
+        "massive_bars",
+        "massive_corporate_actions",
+        "cboe_indices",
+        "federal_reserve_fred",
+        "sp500_reference",
+        "yahoo",
+    } & providers
+
+
 def test_secondary_evidence_gap_excludes_only_the_affected_symbol(tmp_path: Path) -> None:
     coordinator = _coordinator(
         tmp_path,
@@ -121,10 +157,10 @@ def test_secondary_evidence_gap_excludes_only_the_affected_symbol(tmp_path: Path
     assert candidate.snapshot.state is DataState.PARTIAL
     assert "AAPL" not in set(bars["ticker"])
     assert {(item["ticker"], item["code"]) for item in manifest["metadata"]["exclusions"]} >= {
-        ("AAPL", "secondary_close_missing")
+        ("AAPL", "secondary_market_data_missing")
     }
     assert any(
-        item == ("AAPL", "secondary_close_missing")
+        item == ("AAPL", "secondary_market_data_missing")
         for authority in candidate.authorities
         for item in authority.exclusions
     )
@@ -173,8 +209,8 @@ def test_coordinator_snapshots_pinned_historical_membership(tmp_path: Path) -> N
     history = coordinator.store.read_frame(manifest, "universe_history")
 
     assert not history.empty
-    assert history["source"].eq("sp500-reference").all()
-    assert manifest["metadata"]["historical_universe_version"] == "b" * 40
+    assert history["source"].eq("wikimedia_sp500").all()
+    assert manifest["metadata"]["historical_universe_version"] == "123456"
     assert manifest["metadata"]["historical_universe_checksum"] == "c" * 64
     assert manifest["metadata"]["historical_coverage"]["ratio"] == 1.0
     assert manifest["metadata"]["reconciliation"]["maximum_difference"] == 0.0

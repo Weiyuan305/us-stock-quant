@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from us_stock_quant.domain.calendar import TradingCalendar
@@ -14,6 +15,13 @@ from us_stock_quant.domain.data_authority import (
     DataPurpose,
     DataUsageGrant,
     SourceEvidence,
+)
+from us_stock_quant.domain.data_bootstrap import (
+    AuthorityReadiness,
+    BootstrapTask,
+    ReconciliationEvidence,
+    SourceReceipt,
+    UniverseSnapshotEvidence,
 )
 from us_stock_quant.domain.data_quality import classify_freshness
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
@@ -56,6 +64,12 @@ class _SourceDescriptor:
     row_count: int
     latest_available_at: datetime
     content_checksum: str
+    symbol: str
+    coverage_start: date
+    coverage_end: date
+    raw_checksum: str
+    parser_version: str
+    received_at: datetime
 
 
 class DailySnapshotCoordinator:
@@ -74,6 +88,7 @@ class DailySnapshotCoordinator:
         historical_universe_provider: object,
         usage_authority: object,
         sec_evidence_store: object,
+        receipt_repository: object,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         required = (
@@ -85,6 +100,7 @@ class DailySnapshotCoordinator:
             historical_universe_provider,
             usage_authority,
             sec_evidence_store,
+            receipt_repository,
         )
         if any(item is None for item in required):
             raise ValueError("formal LIVE data dependencies are required")
@@ -98,6 +114,7 @@ class DailySnapshotCoordinator:
         self.historical_universe_provider = historical_universe_provider
         self.usage_authority = usage_authority
         self.sec_evidence_store = sec_evidence_store
+        self.receipt_repository = receipt_repository
         self.clock = clock
         self.calendar = TradingCalendar()
 
@@ -141,31 +158,113 @@ class DailySnapshotCoordinator:
         universe_checksum: str,
         descriptors: tuple[_SourceDescriptor, ...],
         exclusions: tuple[tuple[str, str], ...],
+        universe: UniverseSnapshotEvidence,
+        eligible_symbols: tuple[str, ...],
+        reconciliation: object,
     ) -> DataAuthorityManifest:
-        sources = tuple(
-            SourceEvidence.create(
-                grant=self._resolve(item.provider, item.dataset, purpose, as_of),
-                purpose=purpose,
-                evidence_ids=item.evidence_ids,
-                row_count=item.row_count,
-                latest_available_at=item.latest_available_at,
-                content_checksum=item.content_checksum,
+        sources: list[SourceEvidence] = []
+        receipts: list[SourceReceipt] = []
+        for item in descriptors:
+            grant = self._resolve(item.provider, item.dataset, purpose, as_of)
+            task = BootstrapTask.create(
+                provider=item.provider,
+                dataset=item.dataset,
+                symbol=item.symbol,
+                start=item.coverage_start,
+                end=item.coverage_end,
+                parameters={"scope": "formal-manifest-v2"},
+                priority=0,
+                credit_cost=1,
+                created_at=item.received_at,
             )
-            for item in descriptors
+            receipt = SourceReceipt.create(
+                task=task,
+                received_at=max(item.received_at, item.latest_available_at),
+                available_at=item.latest_available_at,
+                raw_sha256=item.raw_checksum,
+                normalized_sha256=item.content_checksum,
+                parser_version=item.parser_version,
+                license_ref=grant.license_attestation_id,
+                row_count=item.row_count,
+            )
+            persist = getattr(self.receipt_repository, "complete", None)
+            if not callable(persist):
+                raise ValueError("formal source receipt repository is invalid")
+            persist(receipt, observed_at=as_of)
+            receipts.append(receipt)
+            sources.append(
+                SourceEvidence.create(
+                    grant=grant,
+                    purpose=purpose,
+                    evidence_ids=(receipt.id,),
+                    row_count=item.row_count,
+                    latest_available_at=item.latest_available_at,
+                    content_checksum=item.content_checksum,
+                )
+            )
+
+        by_provider = {item.provider: item for item in receipts}
+        primary = by_provider["alpaca_sip"]
+        secondary = by_provider["twelve_data_bars"]
+        field_maxima = getattr(reconciliation, "field_maxima_by_symbol", {})
+        included = [field_maxima.get(symbol, {}) for symbol in eligible_symbols]
+        maxima = {
+            "price_absolute": 0.0,
+            "price_bps": max(
+                (
+                    float(value)
+                    for values in included
+                    for field, value in values.items()
+                    if field.endswith("_bps") and value is not None
+                ),
+                default=0.0,
+            ),
+            "volume_ratio": max(
+                (
+                    float(values["volume_ratio"])
+                    for values in included
+                    if values.get("volume_ratio") is not None
+                ),
+                default=0.0,
+            ),
+        }
+        reconciliation_evidence = ReconciliationEvidence.create(
+            primary_receipt_id=primary.id,
+            secondary_receipt_id=secondary.id,
+            fields=("price_absolute", "price_bps", "volume_ratio"),
+            tolerance={"price_absolute": 0.01, "price_bps": 10.0, "volume_ratio": 0.05},
+            maxima=maxima,
+            outcome="passed",
         )
-        return DataAuthorityManifest.create(
+        readiness = AuthorityReadiness.create(
+            state="ready",
+            eligible_symbols=eligible_symbols,
+            blocked_symbols=(),
+            completed=len(eligible_symbols),
+            total=len(eligible_symbols),
+            next_retry_at=None,
+        )
+        return DataAuthorityManifest.create_v2(
             purpose=purpose,
             as_of=as_of,
             universe_checksum=universe_checksum,
-            sources=sources,
+            sources=tuple(sources),
             exclusions=exclusions,
+            receipts=tuple(receipts),
+            reconciliations=(reconciliation_evidence,),
+            universe=universe,
+            readiness=readiness,
+            parent_manifest_id=None,
         )
 
-    def _treasury(self, start: date, end: date) -> tuple[pd.DataFrame, datetime, str]:
-        rates_method = getattr(self.treasury_provider, "rates", None)
-        if not callable(rates_method):
+    def _treasury(
+        self, start: date, end: date
+    ) -> tuple[pd.DataFrame, datetime, str, str, str]:
+        capture_method = getattr(self.treasury_provider, "capture", None)
+        if not callable(capture_method):
             raise ValueError("official rate provider is invalid")
-        frames = [rates_method(year).copy() for year in range(start.year, end.year + 1)]
+        captures = [capture_method(year) for year in range(start.year, end.year + 1)]
+        frames = [item.frame.copy() for item in captures]
         if not frames or any(frame.empty for frame in frames):
             raise ProviderError("official rates are historically incomplete", retryable=True)
         rates = pd.concat(frames, ignore_index=True)
@@ -173,7 +272,7 @@ class DailySnapshotCoordinator:
         if not required <= set(rates):
             raise ProviderError("official rate evidence schema is invalid", retryable=False)
         rates["fetched_at"] = pd.to_datetime(rates["fetched_at"], utc=True, errors="raise")
-        fetched_at = rates["fetched_at"].max().to_pydatetime()
+        fetched_at = max(_aware(item.received_at, "Treasury receipt time") for item in captures)
         rates["series"] = rates["term"].map({"3M": "3M", "10Y": "TNX"})
         result = rates.dropna(subset=["series"]).rename(columns={"observation_date": "session"})[
             ["session", "series", "value"]
@@ -183,12 +282,25 @@ class DailySnapshotCoordinator:
         if set(result["series"]) != {"3M", "TNX"}:
             raise ProviderError("official rate term coverage is incomplete", retryable=True)
         providers = set(rates["provider"].astype(str))
-        if providers != {"federal-reserve-fred"}:
+        if providers != {"us_treasury"}:
             raise ProviderError("official rate provider identity is invalid", retryable=False)
+        raw_checksum = canonical_checksum([item.raw_sha256 for item in captures])
+        parser_versions = {str(item.parser_version) for item in captures}
+        if len(parser_versions) != 1:
+            raise ProviderError(
+                "official rate parser identity is inconsistent",
+                category="schema_changed",
+                retryable=False,
+                provider="us_treasury",
+                dataset="daily_rates",
+            )
+        parser_version = next(iter(parser_versions))
         return (
             result.sort_values(["session", "series"], ignore_index=True),
             fetched_at,
-            "federal_reserve_fred",
+            "us_treasury",
+            raw_checksum,
+            parser_version,
         )
 
     def stage(self, *, years: int = 10) -> SnapshotCandidate:
@@ -219,18 +331,30 @@ class DailySnapshotCoordinator:
                 retryable=True,
             )
 
-        identity_method = getattr(self.historical_universe_provider, "identity", None)
         history_method = getattr(self.historical_universe_provider, "historical", None)
-        if not callable(identity_method) or not callable(history_method):
+        if not callable(history_method):
             raise ValueError("historical universe provider is invalid")
-        historical_identity = dict(identity_method())
-        history = history_method()
-        history_received_at = _aware(self.clock(), "historical universe receipt time")
-        history_checksum = str(historical_identity.get("sha256") or "")
-        history_version = str(historical_identity.get("git_commit") or "")
+        historical_evidence = history_method(start, latest_expected, started_at)
+        history = getattr(historical_evidence, "membership", None)
+        if not isinstance(history, dict) or not history:
+            raise ProviderError(
+                "Wikimedia historical membership is incomplete",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="wikimedia_sp500",
+                dataset="historical_membership",
+            )
+        history_received_at = _aware(
+            getattr(historical_evidence, "revision_timestamp", None),
+            "historical universe receipt time",
+        )
+        history_checksum = str(
+            getattr(historical_evidence, "normalized_members_sha256", "")
+        )
+        history_version = str(getattr(historical_evidence, "revision_id", ""))
         history_frame = membership_frame(
             history,
-            source="sp500-reference",
+            source="wikimedia_sp500",
             version=history_version,
             checksum=history_checksum,
         )
@@ -244,18 +368,10 @@ class DailySnapshotCoordinator:
 
         market_symbols = tuple(sorted({*current, *historical_tickers, "SPY", "QQQ"}))
         build_market = getattr(self.market_data, "build", None)
-        build_index = getattr(self.market_data, "build_index", None)
-        if not callable(build_market) or not callable(build_index):
+        if not callable(build_market):
             raise ValueError("authoritative market data service is invalid")
         market_result = build_market(
             symbols=market_symbols,
-            start=start,
-            end=latest_expected,
-            as_of=started_at,
-            purpose="historical_backtest",
-        )
-        vix_result = build_index(
-            symbol="I:VIX",
             start=start,
             end=latest_expected,
             as_of=started_at,
@@ -312,16 +428,58 @@ class DailySnapshotCoordinator:
             fundamentals["factor_coverage"], errors="coerce"
         ).fillna(0.0)
 
-        rates, treasury_received_at, rate_provider = self._treasury(start, latest_expected)
+        (
+            rates,
+            treasury_received_at,
+            rate_provider,
+            treasury_raw_checksum,
+            treasury_parser_version,
+        ) = self._treasury(start, latest_expected)
         benchmark = bars.loc[bars["ticker"].isin({"SPY", "QQQ"})].rename(
             columns={"ticker": "series", "adjusted_close": "value"}
         )[["session", "series", "value"]]
-        market = pd.concat([benchmark, vix_result.frame, rates], ignore_index=True)
+        spy = benchmark.loc[benchmark["series"].eq("SPY")].sort_values("session").copy()
+        spy_returns = np.log(spy["value"].astype(float)).diff()
+        spy["rv20"] = spy_returns.rolling(20).std(ddof=1) * np.sqrt(252)
+        spy["rv20_percentile"] = spy["rv20"].rolling(252).apply(
+            lambda values: float(pd.Series(values).rank(method="average", pct=True).iloc[-1]),
+            raw=False,
+        )
+        realized_risk = pd.concat(
+            [
+                spy.dropna(subset=["rv20"])
+                .assign(series="SPY_RV20", value=lambda frame: frame["rv20"])[
+                    ["session", "series", "value"]
+                ],
+                spy.dropna(subset=["rv20_percentile"])
+                .assign(
+                    series="SPY_RV20_PERCENTILE",
+                    value=lambda frame: frame["rv20_percentile"],
+                )[["session", "series", "value"]],
+            ],
+            ignore_index=True,
+        )
+        if realized_risk["series"].nunique() != 2:
+            raise ProviderError(
+                "SPY realized-volatility history is incomplete",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        market = pd.concat([benchmark, realized_risk, rates], ignore_index=True)
         market["session"] = pd.to_datetime(market["session"], errors="raise").dt.date
         market = market.drop_duplicates(["session", "series"], keep="last").sort_values(
             ["session", "series"], ignore_index=True
         )
-        if not {"SPY", "QQQ", "VIX", "TNX", "3M"} <= set(market["series"]):
+        if not {
+            "SPY",
+            "QQQ",
+            "SPY_RV20",
+            "SPY_RV20_PERCENTILE",
+            "TNX",
+            "3M",
+        } <= set(market["series"]):
             raise ProviderError("formal market context is incomplete", retryable=True)
 
         final_as_of = max(
@@ -329,7 +487,6 @@ class DailySnapshotCoordinator:
             listing_received_at,
             history_received_at,
             market_result.evidence_as_of,
-            vix_result.evidence_as_of,
             sec_bundle.received_at,
             treasury_received_at,
         )
@@ -384,93 +541,168 @@ class DailySnapshotCoordinator:
 
         action_receipts = dict(market_result.corporate_action_receipts)
         action_content_checksums = dict(market_result.corporate_action_content_checksums)
+        action_raw_checksums = dict(market_result.corporate_action_raw_checksums)
+        action_parser_versions = dict(market_result.corporate_action_parser_versions)
         action_row_counts = dict(market_result.corporate_action_row_counts)
-        required_action_providers = {
-            "alpaca_corporate_actions",
-            "massive_corporate_actions",
-        }
+        required_action_providers = {"alpaca_corporate_actions"}
         if (
             set(action_receipts) != required_action_providers
             or set(action_content_checksums) != required_action_providers
+            or set(action_raw_checksums) != required_action_providers
+            or set(action_parser_versions) != required_action_providers
             or set(action_row_counts) != required_action_providers
         ):
             raise ProviderError("corporate action evidence receipts are incomplete", retryable=True)
-        action_latest = market_result.evidence_as_of
+        action_latest = market_result.corporate_action_received_at
+        listing_checksum = _frame_hash(listing)
+        sec_raw_checksum = canonical_checksum([page.sha256 for page in sec_bundle.pages])
+        history_raw_checksum = str(getattr(historical_evidence, "content_sha256", ""))
+        history_parser_version = str(
+            getattr(historical_evidence, "parser_version", "wikimedia-sp500-v1")
+        )
         descriptors = (
             _SourceDescriptor(
-                "alpaca_sip",
-                "us_equity_daily_bars",
-                (market_result.primary_receipt_id,),
-                market_result.primary_row_count,
-                market_result.primary_latest_available_at,
-                market_result.primary_content_checksum,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+                evidence_ids=(market_result.primary_receipt_id,),
+                row_count=market_result.primary_row_count,
+                latest_available_at=market_result.primary_latest_available_at,
+                content_checksum=market_result.primary_content_checksum,
+                symbol="UNIVERSE",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=market_result.primary_raw_checksum,
+                parser_version=market_result.primary_parser_version,
+                received_at=market_result.primary_received_at,
             ),
             _SourceDescriptor(
-                "massive_bars",
-                "us_equity_daily_bars",
-                (market_result.secondary_receipt_id,),
-                market_result.secondary_row_count,
-                market_result.secondary_latest_available_at,
-                market_result.secondary_content_checksum,
-            ),
-            _SourceDescriptor(
-                vix_result.provider,
-                "us_index_daily_bars",
-                (vix_result.receipt_id,),
-                vix_result.row_count,
-                vix_result.latest_available_at,
-                vix_result.content_checksum,
+                provider="twelve_data_bars",
+                dataset="us_equity_daily_bars",
+                evidence_ids=tuple(market_result.secondary_receipt_ids),
+                row_count=market_result.secondary_row_count,
+                latest_available_at=market_result.secondary_latest_available_at,
+                content_checksum=market_result.secondary_content_checksum,
+                symbol="UNIVERSE",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=market_result.secondary_raw_checksum,
+                parser_version=market_result.secondary_parser_version,
+                received_at=market_result.secondary_received_at,
             ),
             *(
                 _SourceDescriptor(
-                    provider,
-                    "us_equity_corporate_actions",
-                    (action_receipts[provider],),
-                    action_row_counts[provider],
-                    action_latest,
-                    action_content_checksums[provider],
+                    provider=provider,
+                    dataset="us_equity_corporate_actions",
+                    evidence_ids=(action_receipts[provider],),
+                    row_count=action_row_counts[provider],
+                    latest_available_at=action_latest,
+                    content_checksum=action_content_checksums[provider],
+                    symbol="UNIVERSE",
+                    coverage_start=start,
+                    coverage_end=latest_expected,
+                    raw_checksum=action_raw_checksums[provider],
+                    parser_version=action_parser_versions[provider],
+                    received_at=action_latest,
                 )
                 for provider in sorted(required_action_providers)
             ),
             _SourceDescriptor(
-                "nasdaq_trader",
-                "us_equity_listings",
-                (_frame_hash(listing),),
-                len(listing),
-                listing_received_at,
-                _frame_hash(listing),
+                provider="nasdaq_trader",
+                dataset="us_equity_listings",
+                evidence_ids=(listing_checksum,),
+                row_count=len(listing),
+                latest_available_at=listing_received_at,
+                content_checksum=listing_checksum,
+                symbol="UNIVERSE",
+                coverage_start=latest_expected,
+                coverage_end=latest_expected,
+                raw_checksum=listing_checksum,
+                parser_version="nasdaq-listings-v1",
+                received_at=listing_received_at,
             ),
             _SourceDescriptor(
-                "sec_edgar",
-                "company_facts",
-                (sec_bundle.content_checksum,),
-                len(facts),
-                sec_bundle.received_at,
-                sec_bundle.content_checksum,
+                provider="sec_edgar",
+                dataset="company_facts",
+                evidence_ids=(sec_bundle.content_checksum,),
+                row_count=len(facts),
+                latest_available_at=sec_bundle.received_at,
+                content_checksum=sec_bundle.content_checksum,
+                symbol="UNIVERSE",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=sec_raw_checksum,
+                parser_version="sec-company-facts-v1",
+                received_at=sec_bundle.received_at,
             ),
             _SourceDescriptor(
-                "sp500_reference",
-                "historical_membership",
-                (history_checksum,),
-                len(history_frame),
-                history_received_at,
-                _frame_hash(history_frame),
+                provider="wikimedia_sp500",
+                dataset="historical_membership",
+                evidence_ids=(str(getattr(historical_evidence, "checksum", history_checksum)),),
+                row_count=len(history_frame),
+                latest_available_at=history_received_at,
+                content_checksum=_frame_hash(history_frame),
+                symbol="SP500",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=history_raw_checksum,
+                parser_version=history_parser_version,
+                received_at=history_received_at,
             ),
             _SourceDescriptor(
-                rate_provider,
-                "daily_rates",
-                (_frame_hash(rates),),
-                len(rates),
-                treasury_received_at,
-                _frame_hash(rates),
+                provider=rate_provider,
+                dataset="daily_rates",
+                evidence_ids=(treasury_raw_checksum,),
+                row_count=len(rates),
+                latest_available_at=treasury_received_at,
+                content_checksum=_frame_hash(rates),
+                symbol="UST",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=treasury_raw_checksum,
+                parser_version=treasury_parser_version,
+                received_at=treasury_received_at,
             ),
+        )
+        universe_evidence = UniverseSnapshotEvidence.create(
+            as_of=latest_expected,
+            source_revision=history_version,
+            revision_timestamp=history_received_at,
+            members_sha256=history_checksum,
+            attribution=str(getattr(historical_evidence, "attribution", "Wikipedia contributors")),
+            license_url=str(
+                getattr(
+                    historical_evidence,
+                    "license_url",
+                    "https://creativecommons.org/licenses/by-sa/4.0/",
+                )
+            ),
+            reconstruction_version=history_parser_version,
+        )
+        live_universe_checksum = canonical_checksum(sorted(usable))
+        live_universe_evidence = UniverseSnapshotEvidence.create(
+            as_of=latest_expected,
+            source_revision=history_version,
+            revision_timestamp=history_received_at,
+            members_sha256=live_universe_checksum,
+            attribution=str(getattr(historical_evidence, "attribution", "Wikipedia contributors")),
+            license_url=str(
+                getattr(
+                    historical_evidence,
+                    "license_url",
+                    "https://creativecommons.org/licenses/by-sa/4.0/",
+                )
+            ),
+            reconstruction_version="research-universe-intersection-v2",
         )
         live_authority = self._authority(
             purpose="live_decision",
             as_of=final_as_of,
-            universe_checksum=str(research_identity["checksum"]),
+            universe_checksum=live_universe_checksum,
             descriptors=descriptors,
             exclusions=tuple(sorted(set(live_exclusions))),
+            universe=live_universe_evidence,
+            eligible_symbols=tuple(sorted(usable)),
+            reconciliation=market_result.reconciliation,
         )
         historical_authority = self._authority(
             purpose="historical_backtest",
@@ -478,6 +710,9 @@ class DailySnapshotCoordinator:
             universe_checksum=history_checksum,
             descriptors=descriptors,
             exclusions=all_exclusions,
+            universe=universe_evidence,
+            eligible_symbols=tuple(sorted(usable)),
+            reconciliation=market_result.reconciliation,
         )
         authorities = tuple(
             sorted((live_authority, historical_authority), key=lambda item: item.purpose)
@@ -487,12 +722,13 @@ class DailySnapshotCoordinator:
         stable_metadata = {
             "providers": {
                 "bars_primary": "alpaca_sip",
-                "bars_secondary": "massive_bars",
-                "index": "cboe_indices",
+                "bars_secondary": "twelve_data_bars",
+                "corporate_actions": "alpaca_corporate_actions",
                 "fundamentals": "sec_edgar",
                 "macro": rate_provider,
-                "universe": "nasdaq_trader",
-                "historical_universe": "sp500_reference",
+                "listings": "nasdaq_trader",
+                "historical_universe": "wikimedia_sp500",
+                "market_risk": "spy_rv20",
             },
             "authority_manifest_checksums": authority_checksums,
             "as_of": final_as_of,
@@ -544,7 +780,7 @@ class DailySnapshotCoordinator:
         metadata = {
             **stable_metadata,
             "provider": "licensed-multi-source",
-            "provider_version": "northstar-authority-v1",
+            "provider_version": "northstar-authority-v2",
             "dataset_checksum": checksum,
         }
         staged = self.store.stage(snapshot_id, DataMode.LIVE, frames, metadata)

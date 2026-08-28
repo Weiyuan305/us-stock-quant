@@ -56,12 +56,18 @@ class MarketDatasetResult:
     bars: pd.DataFrame
     primary_provider: Literal["alpaca_sip"]
     primary_receipt_id: str
+    primary_raw_checksum: str
+    primary_parser_version: str
+    primary_received_at: datetime
     primary_content_checksum: str
     primary_row_count: int
     primary_latest_available_at: datetime
     secondary_provider: Literal["twelve_data_bars"]
     secondary_receipt_id: str
     secondary_receipt_ids: tuple[str, ...]
+    secondary_raw_checksum: str
+    secondary_parser_version: str
+    secondary_received_at: datetime
     secondary_content_checksum: str
     secondary_row_count: int
     secondary_latest_available_at: datetime
@@ -69,7 +75,10 @@ class MarketDatasetResult:
     corporate_action_receipt_ids: tuple[str, ...]
     corporate_action_receipts: tuple[tuple[str, str], ...]
     corporate_action_content_checksums: tuple[tuple[str, str], ...]
+    corporate_action_raw_checksums: tuple[tuple[str, str], ...]
+    corporate_action_parser_versions: tuple[tuple[str, str], ...]
     corporate_action_row_counts: tuple[tuple[str, int], ...]
+    corporate_action_received_at: datetime
     evidence_as_of: datetime
     exclusions: tuple[tuple[str, str], ...]
     checksum: str
@@ -255,6 +264,21 @@ class AuthoritativeMarketDataService:
                 for provider, receipt_id in coverage.receipt_by_provider
             )
         )
+        action_raw_checksums = tuple(
+            sorted(
+                (
+                    provider,
+                    canonical_checksum(list(load_receipt(receipt_id).page_checksums)),
+                )
+                for provider, receipt_id in coverage.receipt_by_provider
+            )
+        )
+        action_parser_versions = tuple(
+            sorted(
+                (provider, load_receipt(receipt_id).parser_version)
+                for provider, receipt_id in coverage.receipt_by_provider
+            )
+        )
         action_row_counts = tuple(
             (
                 provider,
@@ -289,12 +313,20 @@ class AuthoritativeMarketDataService:
             bars=bars,
             primary_provider="alpaca_sip",
             primary_receipt_id=receipt.id,
+            primary_raw_checksum=canonical_checksum(list(receipt.page_checksums)),
+            primary_parser_version=receipt.parser_version,
+            primary_received_at=receipt.received_at,
             primary_content_checksum=receipt.content_checksum,
             primary_row_count=len(rows),
             primary_latest_available_at=primary_latest_available_at,
             secondary_provider="twelve_data_bars",
             secondary_receipt_id=reconciliation.secondary_receipt_id,
             secondary_receipt_ids=tuple(item.id for item in secondary_receipts),
+            secondary_raw_checksum=canonical_checksum(
+                [item.raw_sha256 for item in secondary_receipts]
+            ),
+            secondary_parser_version="twelve-daily-multi-v1",
+            secondary_received_at=max(item.received_at for item in secondary_receipts),
             secondary_content_checksum=canonical_checksum(
                 [item.normalized_sha256 for item in secondary_receipts]
             ),
@@ -304,7 +336,14 @@ class AuthoritativeMarketDataService:
             corporate_action_receipt_ids=action_receipts,
             corporate_action_receipts=tuple(sorted(coverage.receipt_by_provider)),
             corporate_action_content_checksums=action_content_checksums,
+            corporate_action_raw_checksums=action_raw_checksums,
+            corporate_action_parser_versions=action_parser_versions,
             corporate_action_row_counts=action_row_counts,
+            corporate_action_received_at=(
+                completed_at
+                if coverage.received_at is None
+                else _aware(coverage.received_at)
+            ),
             evidence_as_of=evidence_as_of,
             exclusions=ordered_exclusions,
             checksum=checksum,

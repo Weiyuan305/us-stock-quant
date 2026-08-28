@@ -93,7 +93,7 @@ class ProviderSettings(BaseSettings):
             "alpaca_sip": alpaca_configured,
             "twelve_data": self.twelve_data_api_key is not None,
             "finnhub_quotes": self.finnhub_api_key is not None,
-            "massive": self.massive_api_key is not None,
+            "massive_legacy_diagnostic": self.massive_api_key is not None,
             "sec": self.sec_user_agent is not None,
         }
 

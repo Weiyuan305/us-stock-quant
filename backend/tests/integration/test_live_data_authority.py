@@ -18,6 +18,7 @@ from us_stock_quant.infrastructure.orm import (
     DataAuthorityManifestORM,
     DataSnapshotORM,
 )
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 
 def test_live_publication_binds_authority_in_the_same_transaction(tmp_path: Path) -> None:
@@ -37,14 +38,13 @@ def test_live_publication_binds_authority_in_the_same_transaction(tmp_path: Path
         assert {source.grant.provider for source in authorities["live_decision"].sources} == {
             "alpaca_corporate_actions",
             "alpaca_sip",
-            "cboe_indices",
-            "massive_bars",
-            "massive_corporate_actions",
+            "twelve_data_bars",
             "nasdaq_trader",
             "sec_edgar",
-            "sp500_reference",
-            "federal_reserve_fred",
+            "wikimedia_sp500",
+            "us_treasury",
         }
+        assert {item.schema_version for item in authorities.values()} == {2}
         assert "yahoo" not in str(authorities).lower()
         assert "demo" not in str(authorities).lower()
 
@@ -58,6 +58,31 @@ def test_live_publication_binds_authority_in_the_same_transaction(tmp_path: Path
             status["authority_manifest_checksums"]
             == manifest["metadata"]["authority_manifest_checksums"]
         )
+    finally:
+        container.close()
+
+
+def test_failed_candidate_does_not_replace_last_qualified_snapshot(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    _install_live_coordinator(container)
+    try:
+        previous = container.live_publication.run(years=2)
+
+        class FailedMarket:
+            def build(self, **_kwargs: object) -> None:
+                raise ProviderError(
+                    "secondary evidence mismatch",
+                    category="evidence_mismatch",
+                    retryable=False,
+                    provider="twelve_data_bars",
+                    dataset="us_equity_daily_bars",
+                )
+
+        container.live_publication.coordinator.market_data = FailedMarket()
+        with pytest.raises(ProviderError, match="mismatch"):
+            container.live_publication.run(years=2)
+
+        assert container.data.active_snapshot(DataMode.LIVE).id == previous.id
     finally:
         container.close()
 

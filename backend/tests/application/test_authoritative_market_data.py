@@ -152,7 +152,12 @@ class Evidence:
     def receipt(self, receipt_id: str):  # type: ignore[no-untyped-def]
         return self.receipts.get(
             receipt_id,
-            SimpleNamespace(content_checksum=receipt_id),
+            SimpleNamespace(
+                content_checksum=receipt_id,
+                page_checksums=(receipt_id,),
+                parser_version="fixture-action-v1",
+                received_at=AS_OF,
+            ),
         )
 
 
@@ -305,6 +310,9 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert first["adjusted_open"] == pytest.approx(49.5)
     assert first["adjustment_factor"] == pytest.approx(0.495)
     assert result.primary_provider == "alpaca_sip"
+    assert result.primary_raw_checksum == canonical_checksum(["e" * 64])
+    assert result.primary_parser_version == "fixture-v1"
+    assert result.primary_received_at == AS_OF
     assert result.exclusions == ()
     assert resolver.calls == [
         ("alpaca_sip", "live_decision"),
@@ -321,6 +329,9 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert actions.scope == (("ABC",), START, END)
     assert result.bars["row_checksum"].str.fullmatch(r"[0-9a-f]{64}").all()
     assert result.secondary_provider == "twelve_data_bars"
+    assert result.secondary_raw_checksum != result.secondary_content_checksum
+    assert result.secondary_parser_version == "twelve-daily-multi-v1"
+    assert result.secondary_received_at == AS_OF
     assert len(result.secondary_receipt_ids) == 1
     assert result.reconciliation.status_by_symbol == {"ABC": "passed"}
     assert result.evidence_as_of == AS_OF
