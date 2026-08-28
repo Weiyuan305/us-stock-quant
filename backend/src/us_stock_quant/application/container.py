@@ -133,10 +133,10 @@ from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
-from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
 from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
 from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
+from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
 from us_stock_quant.testing.e2e_holding_provider import (
@@ -361,9 +361,7 @@ class Container:
             listing_provider=NasdaqUniverseProvider(),
             sec_provider=formal_sec_provider,
             treasury_provider=FredRateProvider(),
-            historical_universe_provider=Sp500Provider(
-                root / "data" / "reference" / "sp500-source.json"
-            ),
+            historical_universe_provider=WikimediaSp500Provider(),
             usage_authority=usage_authority,
             sec_evidence_store=SecEvidenceStore(runtime_path),
         )

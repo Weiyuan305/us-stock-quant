@@ -4,11 +4,13 @@ import pandas as pd
 import pytest
 
 from us_stock_quant.domain.universe_history import (
+    UniverseMembershipChange,
     assess_membership_coverage,
     assess_point_in_time_price_coverage,
     expand_membership_by_session,
     membership_by_session,
     membership_frame,
+    reconstruct_membership_history,
 )
 
 
@@ -153,3 +155,48 @@ def test_membership_expansion_uses_only_information_effective_by_session() -> No
         date(2020, 1, 3): frozenset({"BRK-B", "OLD"}),
         date(2020, 1, 6): frozenset({"BRK-B", "NEW"}),
     }
+
+
+def test_reconstruct_membership_history_undoes_changes_after_the_requested_start() -> None:
+    history = reconstruct_membership_history(
+        current_members={"AAPL", "MSFT", "SMCI"},
+        changes=(
+            UniverseMembershipChange(
+                effective_date=date(2024, 3, 18),
+                added="SMCI",
+                removed="WHR",
+            ),
+        ),
+        start=date(2024, 2, 29),
+        end=date(2024, 3, 18),
+        revision_date=date(2024, 3, 20),
+    )
+
+    assert history == {
+        date(2024, 2, 29): frozenset({"AAPL", "MSFT", "WHR"}),
+        date(2024, 3, 18): frozenset({"AAPL", "MSFT", "SMCI"}),
+    }
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        (
+            UniverseMembershipChange(date(2024, 3, 18), "SMCI", "WHR"),
+            UniverseMembershipChange(date(2024, 3, 18), "SMCI", "WHR"),
+        ),
+        (UniverseMembershipChange(date(2024, 3, 18), "SMCI", "SMCI"),),
+        (UniverseMembershipChange(date(2024, 3, 18), "MISSING", "WHR"),),
+    ],
+)
+def test_reconstruct_membership_history_rejects_discontinuous_changes(
+    changes: tuple[UniverseMembershipChange, ...],
+) -> None:
+    with pytest.raises(ValueError, match="historical universe change"):
+        reconstruct_membership_history(
+            current_members={"AAPL", "MSFT", "SMCI"},
+            changes=changes,
+            start=date(2024, 2, 29),
+            end=date(2024, 3, 18),
+            revision_date=date(2024, 3, 20),
+        )

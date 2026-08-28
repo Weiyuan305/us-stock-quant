@@ -30,6 +30,13 @@ class PointInTimeUniverseCoverage:
     exited_tickers: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class UniverseMembershipChange:
+    effective_date: date
+    added: str
+    removed: str
+
+
 def _ticker(value: object) -> str:
     ticker = str(value).strip().upper().replace(".", "-")
     if not ticker:
@@ -42,6 +49,68 @@ def _identity(source: object, version: object, checksum: object) -> tuple[str, s
     if not values[0] or not values[1] or _CHECKSUM.fullmatch(values[2]) is None:
         raise ValueError("historical universe identity is invalid")
     return values
+
+
+def reconstruct_membership_history(
+    *,
+    current_members: AbstractSet[str],
+    changes: tuple[UniverseMembershipChange, ...],
+    start: date,
+    end: date,
+    revision_date: date,
+) -> dict[date, frozenset[str]]:
+    if type(start) is not date or type(end) is not date or type(revision_date) is not date:
+        raise ValueError("historical universe change window is invalid")
+    if start > end or end > revision_date:
+        raise ValueError("historical universe change window is invalid")
+    current = {_ticker(ticker) for ticker in current_members}
+    if not current:
+        raise ValueError("historical universe change baseline is empty")
+
+    normalized: list[UniverseMembershipChange] = []
+    identities: set[tuple[date, str, str]] = set()
+    touched: set[tuple[date, str]] = set()
+    for change in changes:
+        if not isinstance(change, UniverseMembershipChange):
+            raise ValueError("historical universe change is invalid")
+        effective_date = change.effective_date
+        added = _ticker(change.added)
+        removed = _ticker(change.removed)
+        identity = (effective_date, added, removed)
+        if (
+            type(effective_date) is not date
+            or effective_date > revision_date
+            or added == removed
+            or identity in identities
+            or (effective_date, added) in touched
+            or (effective_date, removed) in touched
+        ):
+            raise ValueError("historical universe change is invalid")
+        identities.add(identity)
+        touched.update(((effective_date, added), (effective_date, removed)))
+        normalized.append(UniverseMembershipChange(effective_date, added, removed))
+
+    ordered = tuple(sorted(normalized, key=lambda item: item.effective_date))
+    baseline = set(current)
+    for change in reversed(ordered):
+        if change.effective_date <= start:
+            continue
+        if change.added not in baseline or change.removed in baseline:
+            raise ValueError("historical universe change is discontinuous")
+        baseline.remove(change.added)
+        baseline.add(change.removed)
+
+    history: dict[date, frozenset[str]] = {start: frozenset(baseline)}
+    evolving = set(baseline)
+    for change in ordered:
+        if not start < change.effective_date <= end:
+            continue
+        if change.removed not in evolving or change.added in evolving:
+            raise ValueError("historical universe change is discontinuous")
+        evolving.remove(change.removed)
+        evolving.add(change.added)
+        history[change.effective_date] = frozenset(evolving)
+    return history
 
 
 def membership_frame(
