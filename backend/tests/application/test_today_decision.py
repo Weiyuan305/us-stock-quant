@@ -874,3 +874,35 @@ def test_base_universe_actions_bind_real_news_evidence_state() -> None:
         holds,
     )
     assert TodayDecisionService._is_factor_evidence_upgrade(existing, candidate)
+
+
+def test_today_actions_load_news_evidence_for_all_tickers_in_one_batch() -> None:
+    class NewsRepository:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, ...]] = []
+
+        def recent_ticker_evidence_batch(self, tickers, *, mode, limit):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            assert limit == 3
+            normalized = tuple(tickers)
+            self.calls.append(normalized)
+            return {ticker: () for ticker in normalized}
+
+        def recent_ticker_evidence(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            raise AssertionError("today decision must not query news one ticker at a time")
+
+    repository = NewsRepository()
+    analysis = Portfolios({"cash_balance_usd": 430.47}).analysis(
+        "portfolio-1",
+        mode=DataMode.LIVE,
+    )
+    screening = Screenings().latest(DataMode.LIVE)
+
+    actions = TodayDecisionService._actions(
+        screening,
+        analysis,
+        HoldingDecisionBuilder(repository),
+    )
+
+    expected = tuple(sorted(str(item["ticker"]) for item in actions if item["ticker"] != "CASH"))
+    assert repository.calls == [expected]

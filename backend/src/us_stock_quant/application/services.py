@@ -1176,6 +1176,14 @@ class TodayDecisionService:
         _, _, account_value = TodayDecisionService._allocation_basis(analysis)
         volatility = float(analysis["volatility"])
         risk_contributions = analysis.get("risk_contributions", {})
+        news_by_ticker = overlay_builder.recent_news_batch(
+            [
+                str(item["ticker"])
+                for item in analysis.get("actions", [])
+                if item.get("ticker") != "CASH"
+            ],
+            mode,
+        )
         actions: list[dict[str, Any]] = []
         for item in analysis.get("actions", []):
             ticker = str(item["ticker"])
@@ -1229,7 +1237,7 @@ class TodayDecisionService:
                         account_value=account_value,
                         volatility=volatility,
                         risk_contribution=risk_contributions.get(ticker),
-                        news=overlay_builder.recent_news(ticker, mode),
+                        news=news_by_ticker.get(ticker),
                         weight_tolerance=TodayDecisionService.WEIGHT_TOLERANCE,
                     )
                 )
@@ -1275,7 +1283,7 @@ class TodayDecisionService:
                 else None
             )
             raw_risk = risk_contributions.get(ticker)
-            news = overlay_builder.recent_news(ticker, mode)
+            news = news_by_ticker.get(ticker)
             actions.append(
                 {
                     "ticker": ticker,

@@ -1991,7 +1991,7 @@ class OperationsCurrentRunRead(StrictResearchApiModel):
     id: str = Field(min_length=1, max_length=64)
     target_session: date
     status: Literal["queued", "running", "succeeded", "partial", "failed", "skipped"]
-    phases: list[str] = Field(max_length=9)
+    phases: list[str] = Field(max_length=10)
 
 
 class OperationsEvidenceRead(StrictResearchApiModel):
