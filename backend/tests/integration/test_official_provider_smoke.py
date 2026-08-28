@@ -12,14 +12,14 @@ from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
 from us_stock_quant.infrastructure.alpaca_sip_provider import (
     AlpacaSipEvidenceProvider,
 )
-from us_stock_quant.infrastructure.cboe_index_provider import CboeVixEvidenceProvider
-from us_stock_quant.infrastructure.fred_rate_provider import FredRateProvider
-from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
-    MassiveCorporateActionsProvider,
-)
-from us_stock_quant.infrastructure.massive_evidence_provider import MassiveBarsEvidenceProvider
+from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
+from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
+from us_stock_quant.infrastructure.twelve_data_history_provider import (
+    TwelveDataHistoryProvider,
+)
+from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
 
 
 def _live_settings() -> ProviderSettings:
@@ -28,7 +28,7 @@ def _live_settings() -> ProviderSettings:
     root = Path(__file__).resolve().parents[3]
     settings = ProviderSettings.load(root)
     status = settings.configuration_status()
-    missing = [name for name in ("alpaca", "massive", "sec") if not status[name]]
+    missing = [name for name in ("alpaca", "twelve_data", "sec") if not status[name]]
     if missing:
         pytest.fail(f"formal provider configuration is missing: {','.join(missing)}")
     return settings
@@ -73,38 +73,50 @@ def test_sec_official_company_facts() -> None:
 
 
 @pytest.mark.integration
-def test_fred_official_rates() -> None:
+def test_us_treasury_official_rates() -> None:
     _live_settings()
-    rates = FredRateProvider().rates(datetime.now(UTC).year)
-    assert not rates.empty
-    assert rates["provider"].eq("federal-reserve-fred").all()
-    assert set(rates["term"]) == {"3M", "10Y"}
+    capture = TreasuryRateProvider().capture(datetime.now(UTC).year)
+    assert not capture.frame.empty
+    assert capture.frame["provider"].eq("us_treasury").all()
+    assert set(capture.frame["term"]) == {"3M", "10Y"}
+    assert len(capture.raw_sha256) == 64
 
 
 @pytest.mark.integration
-def test_massive_official_equity_bars() -> None:
+def test_twelve_data_official_equity_bars() -> None:
     settings = _live_settings()
-    assert settings.massive_api_key is not None
+    assert settings.twelve_data_api_key is not None
     now = datetime.now(UTC)
-    start = now.date() - timedelta(days=14)
-    massive_bars = MassiveBarsEvidenceProvider(settings.massive_api_key)
-    equities = massive_bars.fetch(
-        EvidenceRequest.massive_daily_bars(("AAPL", "SPY"), start, now.date())
+    end = TradingCalendar().latest_completed_session(now - timedelta(minutes=15))
+    capture = TwelveDataHistoryProvider(settings.twelve_data_api_key).daily_bars(
+        "AAPL",
+        end - timedelta(days=14),
+        end,
+        adjust="none",
     )
-    assert {row.ticker for row in equities.rows} == {"AAPL", "SPY"}
+    assert set(capture.frame["ticker"]) == {"AAPL"}
+    assert capture.frame["session"].max() <= end
+    assert len(capture.raw_sha256) == 64
 
 
 @pytest.mark.integration
-def test_cboe_official_vix_history() -> None:
+def test_nasdaq_trader_official_listings() -> None:
+    _live_settings()
+    listings = NasdaqUniverseProvider().current()
+    assert not listings.empty
+    assert {"AAPL", "INTC", "SPY"} <= set(listings["ticker"])
+    assert listings.loc[listings["ticker"].isin({"AAPL", "INTC", "SPY"}), "active"].all()
+
+
+@pytest.mark.integration
+def test_wikimedia_official_point_in_time_membership() -> None:
     _live_settings()
     now = datetime.now(UTC)
-    captured = CboeVixEvidenceProvider().fetch(
-        EvidenceRequest.cboe_vix_daily_bars(
-            now.date() - timedelta(days=14),
-            now.date(),
-        )
-    )
-    assert {row.ticker for row in captured.rows} == {"I:VIX"}
+    end = min(now.date(), TradingCalendar().latest_completed_session(now))
+    evidence = WikimediaSp500Provider().historical(end, end, now)
+    assert evidence.revision_timestamp <= now
+    assert "AAPL" in set().union(*evidence.membership.values())
+    assert len(evidence.content_sha256) == 64
 
 
 @pytest.mark.integration
@@ -120,16 +132,3 @@ def test_alpaca_official_corporate_actions() -> None:
     ).fetch(symbols=("AAPL", "SPY"), start=action_start, end=now.date())
     assert alpaca.request.provider == "alpaca_corporate_actions"
     assert alpaca.pages
-
-
-@pytest.mark.integration
-def test_massive_official_corporate_actions() -> None:
-    settings = _live_settings()
-    assert settings.massive_api_key is not None
-    now = datetime.now(UTC)
-    action_start = now.date() - timedelta(days=120)
-    massive = MassiveCorporateActionsProvider(settings.massive_api_key).fetch(
-        symbols=("AAPL", "SPY"), start=action_start, end=now.date()
-    )
-    assert massive.request.provider == "massive_corporate_actions"
-    assert massive.pages

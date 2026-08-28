@@ -108,7 +108,7 @@ def test_due_run_is_ordered_and_successful_retry_reuses_one_run(tmp_path: Path) 
     try:
         result = orchestrator.run_due()
         assert result.status == "failed"
-        assert calls == ["schema_audit", "pre_backup"]
+        assert calls == ["schema_audit", "pre_backup", "data_bootstrap"]
         assert result.safe_failure == OperationFailure("live_refresh_failed", True)
     finally:
         database.engine.dispose()
@@ -123,6 +123,85 @@ def test_optional_partial_continues_but_fatal_publication_skips_downstream(tmp_p
         assert calls == list(OperationsOrchestrator.PHASES)
     finally:
         database.engine.dispose()
+
+
+def test_bootstrap_precedes_live_publication_and_rate_limit_resumes_same_run(
+    tmp_path: Path,
+) -> None:
+    assert OperationsOrchestrator.PHASES.index("data_bootstrap") < (
+        OperationsOrchestrator.PHASES.index("live_publication")
+    )
+    limited = OperationPhaseOutcome.partial(OperationFailure("rate_limited", True))
+    database, calls, orchestrator = _orchestrator(
+        tmp_path / "bootstrap-retry.sqlite3",
+        {"data_bootstrap": limited},
+    )
+    notifications: list[str] = []
+    orchestrator.notifier = lambda value: notifications.append(value.code) or None
+    try:
+        first = orchestrator.run_due()
+        assert first.status == "partial"
+        assert first.safe_failure == OperationFailure("rate_limited", True)
+        assert calls == ["schema_audit", "pre_backup", "data_bootstrap"]
+        assert notifications == []
+
+        orchestrator.handlers["data_bootstrap"] = lambda _target, _input: (
+            OperationPhaseOutcome.succeeded(
+                canonical_checksum({"phase": "data_bootstrap", "state": "ready"})
+            )
+        )
+        recovered = orchestrator.run_due()
+
+        assert recovered.id == first.id
+        assert recovered.status == "succeeded"
+        assert recovered.phases == OperationsOrchestrator.PHASES
+        assert "live_publication" in calls
+        assert notifications == ["refresh_succeeded"]
+    finally:
+        database.engine.dispose()
+
+
+def test_local_bootstrap_handler_persists_exact_safe_reason() -> None:
+    retry = datetime(2026, 8, 28, 12, 5, tzinfo=UTC)
+
+    class Bootstrap:
+        def enqueue_scope(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            return ()
+
+        def run_once(self, *, limit: int):  # type: ignore[no-untyped-def]
+            assert limit == 100
+            return SimpleNamespace(
+                completed=7,
+                total=12,
+                next_retry_at=retry,
+                blocking_reasons=("rate_limited",),
+                checksum="a" * 64,
+            )
+
+    class Universe:
+        def symbols(self):  # type: ignore[no-untyped-def]
+            return ({"ticker": "AAPL"},)
+
+    handlers = LocalResearchOperationHandlers(
+        database=None,
+        live_publication=None,
+        portfolios=SimpleNamespace(default=lambda _mode: None),
+        holding_sync=None,
+        news=None,
+        data=None,
+        market_evidence=None,
+        corporate_actions=None,
+        capital_reference=None,
+        health=lambda: True,
+        data_bootstrap=Bootstrap(),
+        research_universe=Universe(),
+    )
+
+    outcome = handlers.bootstrap_data(date(2026, 8, 27), "input")
+
+    assert outcome.status == "partial"
+    assert outcome.failure == OperationFailure("rate_limited", True)
+    assert outcome.output_checksum is not None
 
 
 def test_corporate_action_provider_failure_preserves_sip_receipt_as_safe_partial() -> None:

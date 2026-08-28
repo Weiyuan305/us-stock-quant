@@ -218,7 +218,7 @@ const OPERATIONS_LIMITATIONS = new Set([
   "observations_immature",
 ] as const);
 const OPERATIONS_PHASES = new Set([
-  "schema_audit", "pre_backup", "live_publication", "strategy_validation", "holding_overlay", "news",
+  "schema_audit", "pre_backup", "data_bootstrap", "live_publication", "strategy_validation", "holding_overlay", "news",
   "evidence", "capital_readiness", "health", "post_backup",
 ]);
 

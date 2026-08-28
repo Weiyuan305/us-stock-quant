@@ -204,7 +204,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
 
     class Evidence:
         def request(self, receipt_id):  # type: ignore[no-untyped-def]
-            assert receipt_id in {"alpaca", "massive"}
+            assert receipt_id == "alpaca"
             return SimpleNamespace(
                 kind="corporate_actions",
                 symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
@@ -217,15 +217,13 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
         portfolios=Portfolios(),
         market_evidence=Evidence(),
     )
-    massive = SimpleNamespace(id="massive", provider="massive_corporate_actions")
     alpaca = SimpleNamespace(id="alpaca", provider="alpaca_corporate_actions")
 
-    assert corporate_state(container, (massive,), ()) == "partial"
-    assert corporate_state(container, (alpaca, massive), ()) == "healthy"
+    assert corporate_state(container, (alpaca,), ()) == "healthy"
     assert (
         corporate_state(
             container,
-            (alpaca, massive),
+            (alpaca,),
             (
                 SimpleNamespace(
                     effective_date=latest_session,
@@ -238,7 +236,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
     assert (
         corporate_state(
             container,
-            (alpaca, massive),
+            (alpaca,),
             (
                 SimpleNamespace(
                     ticker="AAPL",
@@ -252,7 +250,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
                     ticker="AAPL",
                     action_type="dividend",
                     effective_date=latest_session,
-                    status="confirmed",
+                    status="confirmed_primary",
                     created_at=datetime(2026, 8, 21, 20, 1),
                     checksum="b",
                 ),

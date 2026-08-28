@@ -146,6 +146,7 @@ class _UnavailableFormalMarketData:
             retryable=False,
         )
 
+
 class _UnavailableSecEvidenceProvider:
     def fundamentals_with_evidence(self, *_args: object, **_kwargs: object) -> None:
         raise ProviderError(
@@ -680,6 +681,8 @@ class Container:
             health=container.check_live_consistency,
             backup=backups,
             backtests=backtests,
+            data_bootstrap=data_bootstrap,
+            research_universe=research_universe,
         )
         container.operations = OperationsOrchestrator(
             OperationsRepository(database),

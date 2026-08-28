@@ -200,6 +200,8 @@ class LocalResearchOperationHandlers:
         health: Callable[[], bool],
         backup: BackupPort | None = None,
         backtests: Any | None = None,
+        data_bootstrap: Any | None = None,
+        research_universe: Any | None = None,
     ) -> None:
         self.database = database
         self.live_publication = live_publication
@@ -211,6 +213,8 @@ class LocalResearchOperationHandlers:
         self.corporate_actions = corporate_actions
         self.capital_reference = capital_reference
         self.backtests = backtests
+        self.data_bootstrap = data_bootstrap
+        self.research_universe = research_universe
         self.health = health
         self.backup = backup or _UnavailableBackupPort()
 
@@ -218,6 +222,7 @@ class LocalResearchOperationHandlers:
         return {
             "schema_audit": self.schema_audit,
             "pre_backup": lambda target, identity: self.backup_phase("daily", target, identity),
+            "data_bootstrap": self.bootstrap_data,
             "live_publication": self.live_refresh,
             "strategy_validation": self.strategy_validation,
             "holding_overlay": self.holding_overlay,
@@ -258,6 +263,80 @@ class LocalResearchOperationHandlers:
                     "state": snapshot.state.value,
                 }
             )
+        )
+
+    def bootstrap_data(self, target: date, identity: str) -> OperationPhaseOutcome:
+        del identity
+        if self.data_bootstrap is None or self.research_universe is None:
+            return OperationPhaseOutcome.partial(
+                OperationFailure("license_missing", False),
+                canonical_checksum({"state": "license_missing", "session": target}),
+            )
+        rows = self.research_universe.symbols()
+        research_symbols = tuple(
+            sorted(
+                {
+                    str(item["ticker"]).strip().upper().replace(".", "-")
+                    for item in rows
+                    if isinstance(item, Mapping) and item.get("ticker")
+                }
+            )
+        )
+        portfolio = self.portfolios.default(DataMode.LIVE)
+        holdings = tuple(
+            sorted(
+                {
+                    str(item["ticker"]).strip().upper().replace(".", "-")
+                    for item in (() if portfolio is None else portfolio.get("positions", ()))
+                    if isinstance(item, Mapping) and item.get("ticker")
+                }
+            )
+        )
+        scope = tuple(sorted({*research_symbols, *holdings, "SPY", "QQQ"}))
+        if not research_symbols or len(scope) > 100:
+            return OperationPhaseOutcome.partial(
+                OperationFailure("point_in_time_incomplete", False),
+                canonical_checksum({"state": "point_in_time_incomplete", "session": target}),
+            )
+        self.data_bootstrap.enqueue_scope(
+            scope,
+            target - timedelta(days=round(365.25 * 10)),
+            target,
+            holding_symbols=holdings,
+            decision_symbols=research_symbols,
+        )
+        progress = self.data_bootstrap.run_once(limit=100)
+        checksum = getattr(progress, "checksum", None) or canonical_checksum(
+            {
+                "completed": progress.completed,
+                "total": progress.total,
+                "next_retry_at": progress.next_retry_at,
+                "blocking_reasons": list(progress.blocking_reasons),
+            }
+        )
+        if progress.completed == progress.total and not progress.blocking_reasons:
+            return OperationPhaseOutcome.succeeded(checksum)
+        priority = {
+            "license_missing": 0,
+            "reauthorization_required": 1,
+            "rate_limited": 2,
+            "bootstrap_in_progress": 3,
+            "provider_unavailable": 4,
+            "schema_changed": 5,
+            "evidence_mismatch": 6,
+            "point_in_time_incomplete": 7,
+        }
+        reason = (
+            min(progress.blocking_reasons, key=priority.__getitem__)
+            if (progress.blocking_reasons)
+            else "bootstrap_in_progress"
+        )
+        return OperationPhaseOutcome.partial(
+            OperationFailure(
+                reason,
+                reason in {"rate_limited", "bootstrap_in_progress", "provider_unavailable"},
+            ),
+            checksum,
         )
 
     def holding_overlay(self, target: date, identity: str) -> OperationPhaseOutcome:
@@ -424,6 +503,7 @@ class OperationsOrchestrator:
     PHASES = (
         "schema_audit",
         "pre_backup",
+        "data_bootstrap",
         "live_publication",
         "strategy_validation",
         "holding_overlay",
@@ -434,10 +514,12 @@ class OperationsOrchestrator:
         "post_backup",
     )
     _FATAL = frozenset({"schema_audit", "pre_backup", "live_publication"})
+    _BLOCKING = frozenset({"data_bootstrap"})
     _FAILURES = MappingProxyType(
         {
             "schema_audit": OperationFailure("schema_audit_failed", False),
             "pre_backup": OperationFailure("backup_failed", True),
+            "data_bootstrap": OperationFailure("provider_unavailable", True),
             "live_publication": OperationFailure("live_refresh_failed", True),
             "strategy_validation": OperationFailure("strategy_validation_failed", True),
             "holding_overlay": OperationFailure("holding_sync_partial", True),
@@ -565,6 +647,7 @@ class OperationsOrchestrator:
             return self._result(stored)
         previous = operation.input_checksum
         fatal = False
+        blocked = False
         first_failure: OperationFailure | None = None
         saw_partial = False
         for sequence, phase in enumerate(self.PHASES, start=1):
@@ -589,10 +672,13 @@ class OperationsOrchestrator:
                 )
                 previous = existing.output_checksum or existing.checksum
                 fatal = fatal or (phase in self._FATAL and existing.status == "failed")
+                blocked = blocked or (
+                    phase in self._BLOCKING and existing.status in {"partial", "failed"}
+                )
                 saw_partial = saw_partial or existing.status in {"partial", "failed"}
                 first_failure = first_failure or existing.failure
                 continue
-            if fatal:
+            if fatal or blocked:
                 outcome = OperationPhaseOutcome.skipped(phase)
             else:
                 try:
@@ -616,6 +702,9 @@ class OperationsOrchestrator:
             first_failure = first_failure or outcome.failure
             saw_partial = saw_partial or outcome.status in {"partial", "failed"}
             fatal = fatal or (phase in self._FATAL and outcome.status in {"partial", "failed"})
+            blocked = blocked or (
+                phase in self._BLOCKING and outcome.status in {"partial", "failed"}
+            )
         status = "failed" if fatal else "partial" if saw_partial else "succeeded"
         stored = self.repository.get(reservation.run_id)
         assert stored is not None

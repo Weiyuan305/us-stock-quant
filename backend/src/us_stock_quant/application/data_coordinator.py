@@ -196,7 +196,7 @@ class DailySnapshotCoordinator:
                 SourceEvidence.create(
                     grant=grant,
                     purpose=purpose,
-                    evidence_ids=(receipt.id,),
+                    evidence_ids=item.evidence_ids,
                     row_count=item.row_count,
                     latest_available_at=item.latest_available_at,
                     content_checksum=item.content_checksum,
@@ -257,9 +257,7 @@ class DailySnapshotCoordinator:
             parent_manifest_id=None,
         )
 
-    def _treasury(
-        self, start: date, end: date
-    ) -> tuple[pd.DataFrame, datetime, str, str, str]:
+    def _treasury(self, start: date, end: date) -> tuple[pd.DataFrame, datetime, str, str, str]:
         capture_method = getattr(self.treasury_provider, "capture", None)
         if not callable(capture_method):
             raise ValueError("official rate provider is invalid")
@@ -348,9 +346,7 @@ class DailySnapshotCoordinator:
             getattr(historical_evidence, "revision_timestamp", None),
             "historical universe receipt time",
         )
-        history_checksum = str(
-            getattr(historical_evidence, "normalized_members_sha256", "")
-        )
+        history_checksum = str(getattr(historical_evidence, "normalized_members_sha256", ""))
         history_version = str(getattr(historical_evidence, "revision_id", ""))
         history_frame = membership_frame(
             history,
@@ -441,18 +437,20 @@ class DailySnapshotCoordinator:
         spy = benchmark.loc[benchmark["series"].eq("SPY")].sort_values("session").copy()
         spy_returns = np.log(spy["value"].astype(float)).diff()
         spy["rv20"] = spy_returns.rolling(20).std(ddof=1) * np.sqrt(252)
-        spy["rv20_percentile"] = spy["rv20"].rolling(252).apply(
-            lambda values: float(pd.Series(values).rank(method="average", pct=True).iloc[-1]),
-            raw=False,
+        spy["rv20_percentile"] = (
+            spy["rv20"]
+            .rolling(252)
+            .apply(
+                lambda values: float(pd.Series(values).rank(method="average", pct=True).iloc[-1]),
+                raw=False,
+            )
         )
         realized_risk = pd.concat(
             [
-                spy.dropna(subset=["rv20"])
-                .assign(series="SPY_RV20", value=lambda frame: frame["rv20"])[
-                    ["session", "series", "value"]
-                ],
-                spy.dropna(subset=["rv20_percentile"])
-                .assign(
+                spy.dropna(subset=["rv20"]).assign(
+                    series="SPY_RV20", value=lambda frame: frame["rv20"]
+                )[["session", "series", "value"]],
+                spy.dropna(subset=["rv20_percentile"]).assign(
                     series="SPY_RV20_PERCENTILE",
                     value=lambda frame: frame["rv20_percentile"],
                 )[["session", "series", "value"]],
