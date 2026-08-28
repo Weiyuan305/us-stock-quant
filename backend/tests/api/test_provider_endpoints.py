@@ -5,6 +5,27 @@ from fastapi.testclient import TestClient
 from us_stock_quant.domain.data_authority import DataUsageGrant
 
 
+def test_data_authority_status_is_available_on_a_fresh_runtime(client: TestClient) -> None:
+    response = client.get("/api/v1/providers/data-authority/status")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["state"] in {"license_missing", "reauthorization_required"}
+    assert payload["active_snapshot_id"] is None
+    assert len(payload["sources"]) == 7
+    assert {item["provider"] for item in payload["sources"]} == {
+        "alpaca_sip",
+        "twelve_data_bars",
+        "alpaca_corporate_actions",
+        "nasdaq_trader",
+        "sec_edgar",
+        "wikimedia_sp500",
+        "us_treasury",
+    }
+    assert all(item["state"] == "blocked" for item in payload["sources"])
+    assert "secret" not in response.text.lower()
+
+
 def test_active_data_authority_endpoint_reads_only_persisted_status(
     client: TestClient,
     monkeypatch,
@@ -39,6 +60,45 @@ def test_active_data_authority_endpoint_reads_only_persisted_status(
     )
     assert response.json()["formal_data_available"] == payload["formal_data_available"]
     assert response.json()["exclusions"] == payload["exclusions"]
+    assert "secret" not in response.text.lower()
+
+
+def test_data_authority_status_endpoint_works_before_the_first_snapshot(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    payload = {
+        "state": "license_missing",
+        "active_snapshot_id": None,
+        "as_of": None,
+        "latest_session": None,
+        "snapshot_age_seconds": None,
+        "progress": {"completed": 0, "total": 4, "next_retry_at": None},
+        "blockers": [
+            {
+                "code": "license_missing",
+                "provider": "twelve_data_bars",
+                "dataset": "us_equity_daily_bars",
+                "ticker": None,
+            }
+        ],
+        "sources": [
+            {
+                "provider": "twelve_data_bars",
+                "dataset": "us_equity_daily_bars",
+                "role": "secondary_bars",
+                "state": "blocked",
+                "latest_available_at": None,
+            }
+        ],
+    }
+    container = client.app.state.container
+    monkeypatch.setattr(container.data_authorities, "status", lambda: payload, raising=False)
+
+    response = client.get("/api/v1/providers/data-authority/status")
+
+    assert response.status_code == 200, response.text
+    assert response.json() == payload
     assert "secret" not in response.text.lower()
 
 

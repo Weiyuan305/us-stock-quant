@@ -28,7 +28,11 @@ import type {
   DataMode,
   DataLicenseAttestation,
   DataLicenseAttestationInput,
+  DataAuthorityPermission,
+  DataAuthorityRequirement,
+  DataAuthorityStatus,
   DataStatus,
+  DataUsageGrant,
   EquityPoint,
   ErrorBody,
   Experiment,
@@ -217,6 +221,141 @@ const OPERATIONS_PHASES = new Set([
   "schema_audit", "pre_backup", "live_publication", "strategy_validation", "holding_overlay", "news",
   "evidence", "capital_readiness", "health", "post_backup",
 ]);
+
+const AUTHORITY_REASONS = new Set([
+  "license_missing", "reauthorization_required", "rate_limited", "bootstrap_in_progress",
+  "provider_unavailable", "schema_changed", "evidence_mismatch", "point_in_time_incomplete",
+] as const);
+const AUTHORITY_STATES = new Set([
+  "ready", "partial", "using_last_qualified", ...AUTHORITY_REASONS,
+] as const);
+const AUTHORITY_SOURCE_STATES = new Set(["ready", "awaiting", "blocked", "stale"] as const);
+const AUTHORITY_PERMISSIONS = new Set<DataAuthorityPermission>([
+  "live_decision", "historical_backtest", "raw_storage", "derived_storage",
+]);
+
+function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
+  requiredExactObject(value, "data authority status", new Set([
+    "state", "active_snapshot_id", "as_of", "latest_session", "snapshot_age_seconds",
+    "progress", "blockers", "sources",
+  ]));
+  requiredExactObject(value.progress, "data authority progress", new Set([
+    "completed", "total", "next_retry_at",
+  ]));
+  const completed = requiredInteger(value.progress.completed, "data authority completed");
+  const total = requiredInteger(value.progress.total, "data authority total");
+  if (completed < 0 || total < 0 || completed > total) {
+    throw new ApiError(500, "invalid_response", "data authority progress is invalid.");
+  }
+  const blockers = requiredArray(value.blockers, "data authority blockers").map((item, index) => {
+    requiredExactObject(item, `data authority blocker ${index}`, new Set([
+      "code", "provider", "dataset", "ticker",
+    ]));
+    return {
+      code: requiredEnum(item.code, `data authority blocker ${index}.code`, AUTHORITY_REASONS),
+      provider: nullableString(item.provider, `data authority blocker ${index}.provider`),
+      dataset: nullableString(item.dataset, `data authority blocker ${index}.dataset`),
+      ticker: nullableString(item.ticker, `data authority blocker ${index}.ticker`),
+    };
+  });
+  const sources = requiredArray(value.sources, "data authority sources").map((item, index) => {
+    requiredExactObject(item, `data authority source ${index}`, new Set([
+      "provider", "dataset", "role", "state", "latest_available_at",
+    ]));
+    return {
+      provider: requiredString(item.provider, `data authority source ${index}.provider`),
+      dataset: requiredString(item.dataset, `data authority source ${index}.dataset`),
+      role: requiredString(item.role, `data authority source ${index}.role`),
+      state: requiredEnum(item.state, `data authority source ${index}.state`, AUTHORITY_SOURCE_STATES),
+      latest_available_at: item.latest_available_at === null
+        ? null
+        : requiredTimestamp(item.latest_available_at, `data authority source ${index}.latest_available_at`),
+    };
+  });
+  if (sources.length > 7) {
+    throw new ApiError(500, "invalid_response", "data authority sources exceed the formal manifest.");
+  }
+  const snapshotAge = nullableNumber(value.snapshot_age_seconds, "data authority snapshot age");
+  if (snapshotAge !== null && (!Number.isInteger(snapshotAge) || snapshotAge < 0)) {
+    throw new ApiError(500, "invalid_response", "data authority snapshot age is invalid.");
+  }
+  return {
+    state: requiredEnum(value.state, "data authority state", AUTHORITY_STATES),
+    active_snapshot_id: nullableString(value.active_snapshot_id, "data authority snapshot id"),
+    as_of: value.as_of === null ? null : requiredTimestamp(value.as_of, "data authority as of"),
+    latest_session: value.latest_session === null ? null : requiredDateString(value.latest_session, "data authority session"),
+    snapshot_age_seconds: snapshotAge,
+    progress: {
+      completed,
+      total,
+      next_retry_at: value.progress.next_retry_at === null
+        ? null
+        : requiredTimestamp(value.progress.next_retry_at, "data authority retry time"),
+    },
+    blockers,
+    sources,
+  };
+}
+
+function decodeDataAuthorityRequirement(value: unknown, index: number): DataAuthorityRequirement {
+  requiredExactObject(value, `data authority requirement ${index}`, new Set([
+    "requirement_id", "provider", "dataset", "terms_url", "permissions",
+    "document_checksum", "captured_at",
+  ]));
+  const checksum = nullableString(value.document_checksum, `data authority requirement ${index}.checksum`);
+  if (checksum !== null && !/^[0-9a-f]{64}$/.test(checksum)) {
+    throw new ApiError(500, "invalid_response", "data authority checksum is invalid.");
+  }
+  const termsUrl = requiredString(value.terms_url, `data authority requirement ${index}.terms_url`);
+  if (!termsUrl.startsWith("https://")) {
+    throw new ApiError(500, "invalid_response", "data authority terms URL is invalid.");
+  }
+  return {
+    requirement_id: requiredString(value.requirement_id, `data authority requirement ${index}.id`),
+    provider: requiredString(value.provider, `data authority requirement ${index}.provider`),
+    dataset: requiredString(value.dataset, `data authority requirement ${index}.dataset`),
+    terms_url: termsUrl,
+    permissions: requiredArray(value.permissions, `data authority requirement ${index}.permissions`).map(
+      (item) => requiredEnum(item, `data authority requirement ${index}.permission`, AUTHORITY_PERMISSIONS),
+    ),
+    document_checksum: checksum,
+    captured_at: value.captured_at === null
+      ? null
+      : requiredTimestamp(value.captured_at, `data authority requirement ${index}.captured_at`),
+  };
+}
+
+function decodeDataAuthorityRequirements(value: unknown): { items: DataAuthorityRequirement[] } {
+  requiredExactObject(value, "data authority requirements", new Set(["items"]));
+  const items = requiredArray(value.items, "data authority requirements.items").map(
+    decodeDataAuthorityRequirement,
+  );
+  if (items.length > 7) {
+    throw new ApiError(500, "invalid_response", "data authority requirements exceed the manifest.");
+  }
+  return { items };
+}
+
+function decodeDataUsageGrant(value: unknown): DataUsageGrant {
+  requiredExactObject(value, "data usage grant", new Set([
+    "provider", "dataset", "license_attestation_id", "permissions", "expires_at", "checksum",
+  ]));
+  const license = requiredString(value.license_attestation_id, "data usage grant attestation");
+  const checksum = requiredString(value.checksum, "data usage grant checksum");
+  if (!/^[0-9a-f]{64}$/.test(license) || !/^[0-9a-f]{64}$/.test(checksum)) {
+    throw new ApiError(500, "invalid_response", "data usage grant checksum is invalid.");
+  }
+  return {
+    provider: requiredString(value.provider, "data usage grant provider"),
+    dataset: requiredString(value.dataset, "data usage grant dataset"),
+    license_attestation_id: license,
+    permissions: requiredArray(value.permissions, "data usage grant permissions").map(
+      (item) => requiredEnum(item, "data usage grant permission", AUTHORITY_PERMISSIONS),
+    ),
+    expires_at: requiredTimestamp(value.expires_at, "data usage grant expiry"),
+    checksum,
+  };
+}
 
 function requiredDateString(value: unknown, label: string): string {
   const item = requiredString(value, label);
@@ -794,7 +933,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
   requiredExactObject(value.market.regime, "today decision.market.regime", new Set([
     "score", "label", "components", "explanations", "ten_year_yield",
   ]));
-  requiredExactObject(value.market.indices, "today decision.market.indices", new Set(["SPY", "QQQ", "VIX", "TNX"]));
+  requiredExactObject(value.market.indices, "today decision.market.indices", new Set(["SPY", "QQQ", "SPY_RV20", "SPY_RV20_PERCENTILE", "TNX"]));
   requiredExactObject(value.screening, "today decision.screening", new Set([
     "id", "snapshot_id", "mode", "session", "strategy", "strategy_version_id",
     "eligible_count", "excluded_count", "rows", "created_at",
@@ -956,7 +1095,8 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       indices: {
         SPY: requiredNumber(value.market.indices.SPY, "today decision.market.indices.SPY"),
         QQQ: requiredNumber(value.market.indices.QQQ, "today decision.market.indices.QQQ"),
-        VIX: requiredNumber(value.market.indices.VIX, "today decision.market.indices.VIX"),
+        SPY_RV20: requiredNumber(value.market.indices.SPY_RV20, "today decision.market.indices.SPY_RV20"),
+        SPY_RV20_PERCENTILE: requiredNumber(value.market.indices.SPY_RV20_PERCENTILE, "today decision.market.indices.SPY_RV20_PERCENTILE"),
         TNX: requiredNumber(value.market.indices.TNX, "today decision.market.indices.TNX"),
       },
       breadth: requiredNumber(value.market.breadth, "today decision.market.breadth"),
@@ -4633,6 +4773,33 @@ export class ApiClient {
     });
   }
   dataStatus(signal?: AbortSignal) { return this.request<DataStatus>(this.modePath("/api/v1/data/status"), { signal }); }
+  async dataAuthorityStatus(signal?: AbortSignal): Promise<DataAuthorityStatus> {
+    return decodeDataAuthorityStatus(
+      await this.request<unknown>("/api/v1/providers/data-authority/status", { signal }),
+    );
+  }
+  async dataAuthorityRequirements(signal?: AbortSignal): Promise<{ items: DataAuthorityRequirement[] }> {
+    return decodeDataAuthorityRequirements(
+      await this.request<unknown>("/api/v1/providers/data-authority/requirements", { signal }),
+    );
+  }
+  async refreshDataAuthorityRequirements(requirementIds: string[]): Promise<{ items: DataAuthorityRequirement[] }> {
+    return decodeDataAuthorityRequirements(
+      await this.post<unknown>("/api/v1/providers/data-authority/requirements/refresh", {
+        requirement_ids: requirementIds,
+      }),
+    );
+  }
+  async confirmDataAuthority(input: {
+    requirement_id: string;
+    document_checksum: string;
+    expires_at: string;
+    confirmed: true;
+  }): Promise<DataUsageGrant> {
+    return decodeDataUsageGrant(
+      await this.post<unknown>("/api/v1/providers/data-authority/confirmations", input),
+    );
+  }
   refreshData(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/data/refresh", { mode }); }
   marketOverview(signal?: AbortSignal) { return this.request<MarketOverview>(this.modePath("/api/v1/market/overview"), { signal }); }
   async todayDecision(signal?: AbortSignal): Promise<TodayDecision> {

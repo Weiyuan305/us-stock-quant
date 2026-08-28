@@ -12,6 +12,9 @@ const providerLinks: Record<string, string> = {
   "massive-bars": "https://massive.com/docs/rest/stocks/aggregates",
   "cboe-indices": "https://www.cboe.com/tradable_products/vix/vix_historical_data/",
   "federal-reserve-fred": "https://fred.stlouisfed.org/series/DGS10",
+  "alpaca-corporate-actions": "https://docs.alpaca.markets/docs/corporate-actions-api",
+  "wikimedia-sp500": "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
+  "us-treasury": "https://home.treasury.gov/treasury-daily-interest-rate-xml-feed",
 };
 
 const providerNames: Record<string, string> = {
@@ -25,18 +28,23 @@ const providerNames: Record<string, string> = {
   "massive-bars": "Massive 股票日线",
   "cboe-indices": "CBOE 指数",
   "federal-reserve-fred": "Federal Reserve FRED",
+  "alpaca-corporate-actions": "Alpaca 公司行动",
+  "wikimedia-sp500": "Wikimedia S&P 500 历史成分",
+  "us-treasury": "美国财政部",
 };
 
 const roleLabels: Record<string, string> = {
   realtime_quotes: "盘中实时报价",
   realtime_quote_overflow: "溢出实时行情",
   quote_fallback: "报价校验与回退",
-  daily_close_validation: "收盘价批量校验",
+  legacy_diagnostic: "旧快照诊断（不进入新正式链路）",
   fundamentals: "公司基本面",
   universe: "股票上市状态",
+  listings: "股票上市状态",
   formal_primary_bars: "正式股票日线主证据",
   formal_secondary_bars: "正式股票日线独立核验",
-  volatility_index: "VIX 官方历史",
+  corporate_actions: "公司行动点时证据",
+  historical_universe: "历史成分股点时证据",
   macro_rates: "利率与宏观",
 };
 

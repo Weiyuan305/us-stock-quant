@@ -102,7 +102,7 @@ it("explains Finnhub overflow and Massive close validation", () => {
     },
     {
       provider: "massive",
-      role: "daily_close_validation",
+      role: "legacy_diagnostic",
       configured: true,
       state: "healthy",
       last_success_at: "2026-08-07T21:00:00Z",
@@ -124,7 +124,7 @@ it("explains Finnhub overflow and Massive close validation", () => {
     "https://massive.com/",
   );
   expect(screen.getByText("溢出实时行情")).toBeInTheDocument();
-  expect(screen.getByText("收盘价批量校验")).toBeInTheDocument();
+  expect(screen.getByText("旧快照诊断（不进入新正式链路）")).toBeInTheDocument();
   expect(screen.getByText("已收到 Finnhub 实时行情")).toBeInTheDocument();
   expect(screen.getByText("当前实时快照已使用 Massive 收盘校验")).toBeInTheDocument();
 });

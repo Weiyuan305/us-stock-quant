@@ -5,7 +5,7 @@ import { useQuotes } from "../../api/useQuotes";
 import { AppLink } from "../../app/App";
 import { useApi } from "../../app/ApiProvider";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
-import { DataStatusBanner } from "../../components/DataStatusBanner";
+import { AuthorityStatusBanner } from "../../components/AuthorityStatusBanner";
 import { MetricTile } from "../../components/MetricTile";
 import { RegimeGauge } from "../../components/RegimeGauge";
 import { RealtimeMonitor } from "./RealtimeMonitor";
@@ -104,7 +104,9 @@ export function TodayPage() {
   const [holdsOpen, setHoldsOpen] = useState(false);
   const api = useApi();
   const load = useCallback((signal: AbortSignal) => api.todayDecision(signal), [api]);
+  const loadAuthority = useCallback((signal: AbortSignal) => api.dataAuthorityStatus(signal), [api]);
   const remote = useRemote(load, [load]);
+  const authority = useRemote(loadAuthority, [loadAuthority]);
   const monitoringRows = remote.data?.screening.rows.filter((row) => row.status === "candidate") ?? [];
   const realtime = useQuotes(monitoringRows.map((row) => row.ticker));
 
@@ -147,7 +149,12 @@ export function TodayPage() {
         <div className="session-stamp"><span>决策快照</span><strong>{status.latest_session}</strong><small>仅真实数据 · 不自动下单</small></div>
       </header>
 
-      <DataStatusBanner status={status} />
+      {authority.data ? <AuthorityStatusBanner status={authority.data} /> : authority.error ? (
+        <aside className="data-status status-provider_unavailable" role="alert">
+          <span className="status-glyph" aria-hidden="true">!</span>
+          <div><strong>正式数据状态读取失败</strong><p>今日决策仍保持当前快照，不会切换到演示数据。</p></div>
+        </aside>
+      ) : null}
 
       <section className={`today-readiness ${actionable ? "is-ready" : "is-research"}`} aria-label="决策可执行性">
         <div>
@@ -211,7 +218,7 @@ export function TodayPage() {
 
       <section className="priority-section regime-section" aria-labelledby="market-heading">
         <div className="section-heading"><div><p className="section-kicker">MARKET CONTEXT</p><h2 id="market-heading">市场环境</h2></div><p>{regimeCopy}</p></div>
-        <div className="regime-card"><RegimeGauge score={market.regime.score} label={market.regime.label} /><div className="metric-grid market-metrics"><MetricTile label="SPY" value={market.indices.SPY.toFixed(2)} detail="标普 500" /><MetricTile label="QQQ" value={market.indices.QQQ.toFixed(2)} detail="纳斯达克 100" /><MetricTile label="VIX" value={market.indices.VIX.toFixed(1)} detail="波动率指数" tone={market.indices.VIX < 20 ? "positive" : "negative"} /><MetricTile label="市场宽度" value={`${Math.round(market.breadth * 100)}%`} detail="站上 MA200" /></div></div>
+        <div className="regime-card"><RegimeGauge score={market.regime.score} label={market.regime.label} /><div className="metric-grid market-metrics"><MetricTile label="SPY" value={market.indices.SPY.toFixed(2)} detail="标普 500" /><MetricTile label="QQQ" value={market.indices.QQQ.toFixed(2)} detail="纳斯达克 100" /><MetricTile label="SPY RV20" value={`${(market.indices.SPY_RV20 * 100).toFixed(1)}%`} detail={`近 252 日第 ${Math.round(market.indices.SPY_RV20_PERCENTILE * 100)} 百分位`} tone={market.indices.SPY_RV20_PERCENTILE < 0.75 ? "positive" : "negative"} /><MetricTile label="市场宽度" value={`${Math.round(market.breadth * 100)}%`} detail="站上 MA200" /></div></div>
       </section>
 
       <section className="priority-section" aria-labelledby="candidates-heading">

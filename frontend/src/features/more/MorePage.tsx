@@ -1,5 +1,6 @@
 import type { ApiClient } from "../../api/client";
 import { OperationsStatusPanel } from "./OperationsStatusPanel";
+import { DataAuthorityPanel } from "./DataAuthorityPanel";
 
 const moreDestinations = [
   {
@@ -33,6 +34,7 @@ export function MorePage({ client }: { client?: ApiClient } = {}) {
           </a>
         ))}
       </nav>
+      <DataAuthorityPanel client={client} />
       <OperationsStatusPanel client={client} />
     </main>
   );

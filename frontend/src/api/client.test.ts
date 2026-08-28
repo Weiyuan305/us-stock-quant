@@ -532,6 +532,49 @@ describe("ApiClient", () => {
     expect(error).toMatchObject({ status: 409, code: "stale_data", message: "Refresh required" });
   });
 
+  it("strictly decodes formal data authority state before a snapshot exists", async () => {
+    const payload = {
+      state: "rate_limited",
+      active_snapshot_id: null,
+      as_of: null,
+      latest_session: null,
+      snapshot_age_seconds: null,
+      progress: { completed: 7, total: 12, next_retry_at: "2026-08-28T12:05:00Z" },
+      blockers: [{
+        code: "rate_limited", provider: "twelve_data_bars",
+        dataset: "us_equity_daily_bars", ticker: null,
+      }],
+      sources: [{
+        provider: "twelve_data_bars", dataset: "us_equity_daily_bars",
+        role: "secondary_bars", state: "blocked", latest_available_at: null,
+      }],
+    };
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify(payload), { status: 200 }),
+    );
+
+    await expect(new ApiClient("", fetcher).dataAuthorityStatus()).resolves.toEqual(payload);
+    expect(fetcher).toHaveBeenCalledWith(
+      "/api/v1/providers/data-authority/status",
+      expect.any(Object),
+    );
+  });
+
+  it("rejects unknown fields in the formal data authority contract", async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({
+        state: "ready", active_snapshot_id: "live-1", as_of: "2026-08-28T12:00:00Z",
+        latest_session: "2026-08-27", snapshot_age_seconds: 3600,
+        progress: { completed: 1, total: 1, next_retry_at: null },
+        blockers: [], sources: [], secret: "must-not-survive",
+      }), { status: 200 }),
+    );
+
+    await expect(new ApiClient("", fetcher).dataAuthorityStatus()).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
   it("polls accepted runs until success and surfaces a failed run", async () => {
     vi.useFakeTimers();
     const successFetcher = vi

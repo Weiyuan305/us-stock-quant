@@ -60,17 +60,17 @@ describe("App data mode", () => {
     expect(client.getMode()).toBe("live");
   });
 
-  it("stays live and reports the outage when the initial live status is unavailable", async () => {
+  it("stays live and reports the authority-status connection failure", async () => {
     const client = makeClient();
-    vi.spyOn(client, "dataStatus").mockRejectedValue(new Error("live unavailable"));
+    vi.spyOn(client, "dataAuthorityStatus").mockRejectedValue(new Error("live unavailable"));
     const setMode = vi.spyOn(client, "setMode");
 
     renderApp("/more", client);
 
-    await waitFor(() => expect(client.dataStatus).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(client.dataAuthorityStatus).toHaveBeenCalledTimes(1));
     expect(client.getMode()).toBe("live");
     expect(setMode).not.toHaveBeenCalledWith("demo");
-    expect(screen.getByRole("alert")).toHaveTextContent("真实数据暂时不可用");
+    expect(screen.getByRole("alert")).toHaveTextContent("正式数据状态接口连接失败");
   });
 });
 

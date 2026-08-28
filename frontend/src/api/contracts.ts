@@ -138,6 +138,73 @@ export interface DataStatus {
   can_generate: boolean;
 }
 
+export type AuthorityReasonCode =
+  | "license_missing"
+  | "reauthorization_required"
+  | "rate_limited"
+  | "bootstrap_in_progress"
+  | "provider_unavailable"
+  | "schema_changed"
+  | "evidence_mismatch"
+  | "point_in_time_incomplete";
+
+export type DataAuthorityStatusState =
+  | "ready"
+  | "partial"
+  | "using_last_qualified"
+  | AuthorityReasonCode;
+
+export interface DataAuthorityStatus {
+  state: DataAuthorityStatusState;
+  active_snapshot_id: string | null;
+  as_of: string | null;
+  latest_session: string | null;
+  snapshot_age_seconds: number | null;
+  progress: {
+    completed: number;
+    total: number;
+    next_retry_at: string | null;
+  };
+  blockers: Array<{
+    code: AuthorityReasonCode;
+    provider: string | null;
+    dataset: string | null;
+    ticker: string | null;
+  }>;
+  sources: Array<{
+    provider: string;
+    dataset: string;
+    role: string;
+    state: "ready" | "awaiting" | "blocked" | "stale";
+    latest_available_at: string | null;
+  }>;
+}
+
+export type DataAuthorityPermission =
+  | "live_decision"
+  | "historical_backtest"
+  | "raw_storage"
+  | "derived_storage";
+
+export interface DataAuthorityRequirement {
+  requirement_id: string;
+  provider: string;
+  dataset: string;
+  terms_url: string;
+  permissions: DataAuthorityPermission[];
+  document_checksum: string | null;
+  captured_at: string | null;
+}
+
+export interface DataUsageGrant {
+  provider: string;
+  dataset: string;
+  license_attestation_id: string;
+  permissions: DataAuthorityPermission[];
+  expires_at: string;
+  checksum: string;
+}
+
 export interface Run {
   id: string;
   kind: string;
@@ -666,7 +733,7 @@ export interface MarketOverview {
     explanations: Record<string, string>;
     ten_year_yield: number;
   };
-  indices: Record<"SPY" | "QQQ" | "VIX" | "TNX", number>;
+  indices: Record<"SPY" | "QQQ" | "SPY_RV20" | "SPY_RV20_PERCENTILE" | "TNX", number>;
   breadth: number;
 }
 

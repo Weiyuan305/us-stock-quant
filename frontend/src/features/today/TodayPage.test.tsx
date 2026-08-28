@@ -90,7 +90,7 @@ const decision = {
   market: {
     snapshot_id: "live-1", session: "2026-08-20",
     regime: { score: 76, label: "risk_on", components: {}, explanations: {}, ten_year_yield: 4.1 },
-    indices: { SPY: 632, QQQ: 571, VIX: 16.2, TNX: 4.1 }, breadth: 0.68,
+    indices: { SPY: 632, QQQ: 571, SPY_RV20: 0.162, SPY_RV20_PERCENTILE: 0.42, TNX: 4.1 }, breadth: 0.68,
   },
   screening: {
     id: "screening-1", snapshot_id: "live-1", mode: "live", session: "2026-08-20",
@@ -130,6 +130,11 @@ const decision = {
 function makeClient(payload: TodayDecision = decision): ApiClient {
   return {
     todayDecision: async () => payload,
+    dataAuthorityStatus: async () => ({
+      state: "ready", active_snapshot_id: "live-1", as_of: "2026-08-21T00:00:00Z",
+      latest_session: "2026-08-20", snapshot_age_seconds: 3600,
+      progress: { completed: 12, total: 12, next_retry_at: null }, blockers: [], sources: [],
+    }),
     capitalReadiness: async () => { throw new Error("Today must not recompute capital evidence"); },
     providerStatus: async () => ({
       usage_tier: "personal_research", generated_at: "now",

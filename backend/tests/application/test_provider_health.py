@@ -15,12 +15,14 @@ class ExistingSnapshotWithoutOptionalData:
         return {
             "created_at": NOW,
             "providers": {
-                "universe": "nasdaq_trader",
+                "listings": "nasdaq_trader",
                 "bars_primary": "alpaca_sip",
-                "bars_secondary": "massive_bars",
-                "index": "cboe_indices",
+                "bars_secondary": "twelve_data_bars",
+                "corporate_actions": "alpaca_corporate_actions",
                 "fundamentals": "unavailable",
-                "macro": "federal_reserve_fred",
+                "macro": "us_treasury",
+                "historical_universe": "wikimedia_sp500",
+                "market_risk": "spy_rv20",
             },
         }
 
@@ -65,19 +67,23 @@ def test_configured_optional_providers_without_data_are_pending_not_failed() -> 
         "usage": {},
     }
     assert providers["alpaca-sip"]["state"] == "healthy"
-    assert providers["massive-bars"]["state"] == "healthy"
-    assert providers["cboe-indices"]["state"] == "healthy"
-    assert providers["federal-reserve-fred"]["state"] == "healthy"
+    assert providers["twelve-data"]["state"] == "healthy"
+    assert providers["twelve-data"]["role"] == "formal_secondary_bars"
+    assert providers["alpaca-corporate-actions"]["state"] == "healthy"
+    assert providers["wikimedia-sp500"]["state"] == "healthy"
+    assert providers["us-treasury"]["state"] == "healthy"
+    assert "massive-bars" not in providers
+    assert "cboe-indices" not in providers
+    assert "federal-reserve-fred" not in providers
     assert providers["alpaca"]["state"] == "pending"
     assert providers["alpaca"]["message"] == ("Credentials configured; no IEX quote recorded yet")
-    assert providers["twelve-data"]["state"] == "pending"
     assert providers["twelve-data"]["message"] == (
-        "Credential configured; no fallback quote recorded yet"
+        "Verified in the active formal live snapshot"
     )
     assert providers["twelve-data"]["usage"] == {"polling_symbols": 1}
 
 
-def test_quote_coverage_health_exposes_finnhub_and_massive_roles() -> None:
+def test_quote_coverage_health_exposes_finnhub_and_legacy_massive_diagnostic() -> None:
     settings = ProviderSettings(
         finnhub_api_key=SecretStr("finnhub-key"),
         massive_api_key=SecretStr("massive-key"),
@@ -111,7 +117,7 @@ def test_quote_coverage_health_exposes_finnhub_and_massive_roles() -> None:
     }
     assert providers["massive"] == {
         "provider": "massive",
-        "role": "daily_close_validation",
+        "role": "legacy_diagnostic",
         "configured": True,
         "state": "healthy",
         "last_success_at": NOW,

@@ -68,6 +68,7 @@ class ProviderHealthService:
             expected: str,
             *,
             configured: bool = True,
+            usage: dict[str, int] | None = None,
         ) -> dict[str, Any]:
             healthy = live_providers.get(metadata_key) == expected
             return {
@@ -83,11 +84,11 @@ class ProviderHealthService:
                     if configured
                     else "Required credentials are not configured"
                 ),
-                "usage": {},
+                "usage": usage or {},
             }
 
         providers = [
-            daily("nasdaq-trader", "universe", "universe", "nasdaq_trader"),
+            daily("nasdaq-trader", "listings", "listings", "nasdaq_trader"),
             daily(
                 "alpaca-sip",
                 "formal_primary_bars",
@@ -96,13 +97,24 @@ class ProviderHealthService:
                 configured=alpaca_configured,
             ),
             daily(
-                "massive-bars",
+                "twelve-data",
                 "formal_secondary_bars",
                 "bars_secondary",
-                "massive_bars",
-                configured=massive_configured,
+                "twelve_data_bars",
+                configured=twelve_configured,
+                usage={
+                    "polling_symbols": len(
+                        set(self.quote_hub.plan.streaming) | set(self.quote_hub.plan.polling)
+                    )
+                },
             ),
-            daily("cboe-indices", "volatility_index", "index", "cboe_indices"),
+            daily(
+                "alpaca-corporate-actions",
+                "corporate_actions",
+                "corporate_actions",
+                "alpaca_corporate_actions",
+                configured=alpaca_configured,
+            ),
             {
                 "provider": "sec-edgar",
                 "role": "fundamentals",
@@ -127,10 +139,16 @@ class ProviderHealthService:
                 "usage": {},
             },
             daily(
-                "federal-reserve-fred",
+                "wikimedia-sp500",
+                "historical_universe",
+                "historical_universe",
+                "wikimedia_sp500",
+            ),
+            daily(
+                "us-treasury",
                 "macro_rates",
                 "macro",
-                "federal_reserve_fred",
+                "us_treasury",
             ),
             {
                 "provider": "alpaca",
@@ -180,53 +198,53 @@ class ProviderHealthService:
                     "streaming_limit": 50,
                 },
             },
-            {
-                "provider": "twelve-data",
-                "role": "quote_fallback",
-                "configured": twelve_configured,
-                "state": (
-                    "healthy"
-                    if "twelve-data" in quote_times
-                    else "unconfigured"
-                    if not twelve_configured
-                    else "pending"
-                ),
-                "last_success_at": quote_times.get("twelve-data"),
-                "message": (
-                    "Fallback quote received within REST budget"
-                    if "twelve-data" in quote_times
-                    else "Add a Twelve Data credential to enable quote fallback"
-                    if not twelve_configured
-                    else "Credential configured; no fallback quote recorded yet"
-                ),
-                "usage": {
-                    "polling_symbols": len(
-                        set(self.quote_hub.plan.streaming) | set(self.quote_hub.plan.polling)
-                    )
-                },
-            },
-            {
-                "provider": "massive",
-                "role": "daily_close_validation",
-                "configured": massive_configured,
-                "state": (
-                    "healthy"
-                    if "massive" in close_providers
-                    else "unconfigured"
-                    if not massive_configured
-                    else "pending"
-                ),
-                "last_success_at": live_at if "massive" in close_providers else None,
-                "message": (
-                    "Massive close validation is active in the live snapshot"
-                    if "massive" in close_providers
-                    else "Add a Massive credential to enable grouped close validation"
-                    if not massive_configured
-                    else "Credential configured; no Massive close validation recorded yet"
-                ),
-                "usage": {},
-            },
         ]
+        legacy_references = {
+            "massive-bars": live_providers.get("bars_secondary") == "massive_bars",
+            "cboe-indices": live_providers.get("index") == "cboe_indices",
+            "federal-reserve-fred": live_providers.get("macro") == "federal_reserve_fred",
+            "massive": "massive" in close_providers,
+        }
+        if legacy_references["massive-bars"]:
+            providers.append(
+                daily(
+                    "massive-bars",
+                    "legacy_diagnostic",
+                    "bars_secondary",
+                    "massive_bars",
+                    configured=massive_configured,
+                )
+            )
+        if legacy_references["cboe-indices"]:
+            providers.append(
+                daily(
+                    "cboe-indices",
+                    "legacy_diagnostic",
+                    "index",
+                    "cboe_indices",
+                )
+            )
+        if legacy_references["federal-reserve-fred"]:
+            providers.append(
+                daily(
+                    "federal-reserve-fred",
+                    "legacy_diagnostic",
+                    "macro",
+                    "federal_reserve_fred",
+                )
+            )
+        if legacy_references["massive"]:
+            providers.append(
+                {
+                    "provider": "massive",
+                    "role": "legacy_diagnostic",
+                    "configured": massive_configured,
+                    "state": "healthy",
+                    "last_success_at": live_at,
+                    "message": "Massive close validation is active in the live snapshot",
+                    "usage": {},
+                }
+            )
         return {
             "usage_tier": self.settings.usage_tier,
             "providers": providers,

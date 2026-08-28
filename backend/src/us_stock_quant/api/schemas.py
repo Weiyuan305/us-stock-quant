@@ -1306,6 +1306,62 @@ class ActiveDataAuthorityResponse(StrictApiModel):
     exclusions: list[DataAuthorityExclusionRead]
 
 
+AuthorityReasonCode = Literal[
+    "license_missing",
+    "reauthorization_required",
+    "rate_limited",
+    "bootstrap_in_progress",
+    "provider_unavailable",
+    "schema_changed",
+    "evidence_mismatch",
+    "point_in_time_incomplete",
+]
+
+
+class DataAuthorityProgressRead(StrictApiModel):
+    completed: int = Field(ge=0)
+    total: int = Field(ge=0)
+    next_retry_at: datetime | None
+
+
+class DataAuthorityBlockerRead(StrictApiModel):
+    code: AuthorityReasonCode
+    provider: str | None
+    dataset: str | None
+    ticker: str | None
+
+
+class DataAuthoritySourceRead(StrictApiModel):
+    provider: str
+    dataset: str
+    role: str
+    state: Literal["ready", "awaiting", "blocked", "stale"]
+    latest_available_at: datetime | None
+
+
+class DataAuthorityStatusResponse(StrictApiModel):
+    state: Literal[
+        "ready",
+        "partial",
+        "using_last_qualified",
+        "license_missing",
+        "reauthorization_required",
+        "rate_limited",
+        "bootstrap_in_progress",
+        "provider_unavailable",
+        "schema_changed",
+        "evidence_mismatch",
+        "point_in_time_incomplete",
+    ]
+    active_snapshot_id: str | None
+    as_of: datetime | None
+    latest_session: str | None
+    snapshot_age_seconds: int | None = Field(default=None, ge=0)
+    progress: DataAuthorityProgressRead
+    blockers: list[DataAuthorityBlockerRead]
+    sources: list[DataAuthoritySourceRead] = Field(max_length=7)
+
+
 class DataUsageGrantRequest(StrictApiModel):
     provider: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]*$")
     dataset: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]*$")

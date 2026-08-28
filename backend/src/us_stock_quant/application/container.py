@@ -357,7 +357,13 @@ class Container:
             store,
             demo_provider,
         )
-        data_authorities = DataAuthorityStatusService(database, data)
+        data_authorities = DataAuthorityStatusService(
+            database,
+            data,
+            bootstrap_repository=bootstrap_repository,
+            onboarding=data_authority_onboarding,
+            usage_authority=usage_authority,
+        )
         active_strategies = ActiveStrategyResolver(database)
         screenings = ScreeningService(
             database,

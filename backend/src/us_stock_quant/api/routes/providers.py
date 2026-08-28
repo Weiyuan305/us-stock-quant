@@ -6,6 +6,7 @@ from us_stock_quant.api.schemas import (
     ActiveDataAuthorityResponse,
     DataAuthorityConfirmationRequest,
     DataAuthorityRequirementsResponse,
+    DataAuthorityStatusResponse,
     DataAuthorityTermsRefreshRequest,
     DataUsageGrantRead,
     DataUsageGrantRequest,
@@ -29,6 +30,11 @@ def status(container: Container = Depends(get_container)) -> dict:
 @router.get("/data-authority/active", response_model=ActiveDataAuthorityResponse)
 def active_data_authority(container: Container = Depends(get_container)) -> dict:
     return container.data_authorities.active_status()
+
+
+@router.get("/data-authority/status", response_model=DataAuthorityStatusResponse)
+def data_authority_status(container: Container = Depends(get_container)) -> dict:
+    return container.data_authorities.status()
 
 
 @router.post("/data-authority/grants", status_code=201, response_model=DataUsageGrantRead)
