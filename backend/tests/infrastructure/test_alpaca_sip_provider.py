@@ -54,8 +54,8 @@ def test_fetch_uses_exact_sip_raw_daily_contract_and_preserves_pages() -> None:
     assert first.url.params["timeframe"] == "1Day"
     assert first.url.params["feed"] == "sip"
     assert first.url.params["adjustment"] == "raw"
-    assert first.url.params["start"] == "2024-01-02"
-    assert first.url.params["end"] == "2024-01-03"
+    assert first.url.params["start"] == "2024-01-02T00:00:00Z"
+    assert first.url.params["end"] == "2024-01-03T21:00:00Z"
     assert first.headers["APCA-API-KEY-ID"] == "key"
     assert first.headers["APCA-API-SECRET-KEY"] == "secret"
     assert requests[1].url.params["page_token"] == "page-2"
@@ -73,6 +73,43 @@ def test_fetch_uses_exact_sip_raw_daily_contract_and_preserves_pages() -> None:
         calendar.session_close(date(2024, 1, 3)),
     )
     assert captured.received_at == NOW
+
+
+def test_probe_uses_a_completed_session_outside_the_free_sip_delay() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "bars": {
+                    "SPY": [
+                        {
+                            "o": 470,
+                            "h": 472,
+                            "l": 469,
+                            "c": 471,
+                            "v": 1000,
+                            "n": 100,
+                            "vw": 470.5,
+                            "t": "2024-01-05T05:00:00Z",
+                        }
+                    ]
+                },
+                "next_page_token": None,
+            },
+        )
+
+    availability = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).probe()
+
+    assert availability.state == "available"
+    assert requests[0].url.params["end"] == "2024-01-05T21:00:00Z"
 
 
 @pytest.mark.parametrize(

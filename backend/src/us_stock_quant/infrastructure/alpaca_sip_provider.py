@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from types import MappingProxyType
 from typing import Literal
 from zoneinfo import ZoneInfo
@@ -34,6 +34,12 @@ _EVIDENCE_SOURCES = frozenset(
         ("massive_corporate_actions", "us_equity_corporate_actions"),
     }
 )
+
+
+def _rfc3339(value: datetime) -> str:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("market evidence query time is invalid")
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 class EvidenceProviderError(RuntimeError):
@@ -122,8 +128,9 @@ class AlpacaSipEvidenceProvider:
         return "AlpacaSipEvidenceProvider(feed='sip', configured=True)"
 
     def probe(self) -> EvidenceAvailability:
-        today = self._clock().astimezone(UTC).date()
-        request = EvidenceRequest.sip_daily_bars(("SPY",), today - timedelta(days=7), today)
+        observed = self._clock().astimezone(UTC)
+        end = self._calendar.latest_completed_session(observed - timedelta(minutes=15))
+        request = EvidenceRequest.sip_daily_bars(("SPY",), end - timedelta(days=7), end)
         try:
             self.fetch(request)
         except EvidenceProviderError as error:
@@ -149,8 +156,8 @@ class AlpacaSipEvidenceProvider:
             "timeframe": request.timeframe,
             "feed": request.feed,
             "adjustment": request.adjustment,
-            "start": request.start.isoformat(),
-            "end": request.end.isoformat(),
+            "start": _rfc3339(datetime.combine(request.start, time.min, tzinfo=UTC)),
+            "end": _rfc3339(self._calendar.session_close(request.end)),
             "limit": "10000",
             "sort": "asc",
         }

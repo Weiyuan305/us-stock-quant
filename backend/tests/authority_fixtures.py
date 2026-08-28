@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
@@ -21,7 +22,6 @@ from us_stock_quant.infrastructure.sec_provider import SecEvidenceBundle, SecEvi
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
 TEST_NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
-TEST_EXPIRY = datetime(2027, 8, 27, 12, tzinfo=UTC)
 
 AUTHORITATIVE_DATASETS = (
     ("alpaca_sip", "us_equity_daily_bars"),
@@ -36,7 +36,9 @@ AUTHORITATIVE_DATASETS = (
 )
 
 
-def seed_data_authorities(database: Database) -> DataUsageAuthorityService:
+def seed_data_authorities(
+    database: Database, *, now: datetime = TEST_NOW
+) -> DataUsageAuthorityService:
     providers = sorted({provider for provider, _dataset in AUTHORITATIVE_DATASETS})
     license_ids = {
         provider: canonical_checksum({"fixture_license": provider}) for provider in providers
@@ -55,11 +57,11 @@ def seed_data_authorities(database: Database) -> DataUsageAuthorityService:
                         private_research_permitted=True,
                         source="user_attested",
                         checksum=license_id,
-                        expires_at=TEST_EXPIRY,
-                        created_at=TEST_NOW - timedelta(days=1),
+                        expires_at=now + timedelta(days=365),
+                        created_at=now - timedelta(days=1),
                     )
                 )
-    service = DataUsageAuthorityService(database, clock=lambda: TEST_NOW)
+    service = DataUsageAuthorityService(database, clock=lambda: now)
     for provider, dataset in AUTHORITATIVE_DATASETS:
         service.register(
             provider=provider,
@@ -365,12 +367,14 @@ def make_authoritative_coordinator(
     market_data: FakeAuthoritativeMarketData | None = None,
     sec_provider: FakeSecEvidenceProvider | None = None,
     historical_universe: FakeHistoricalUniverse | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> DailySnapshotCoordinator:
     universe = ResearchUniverseProvider(
         project_root / "data" / "reference" / "research-universe.json"
     )
     symbols = universe.symbols()
-    authority = seed_data_authorities(database)
+    resolved_clock = clock or (lambda: TEST_NOW)
+    authority = seed_data_authorities(database, now=resolved_clock())
     return DailySnapshotCoordinator(
         database,
         store,
@@ -382,5 +386,5 @@ def make_authoritative_coordinator(
         historical_universe_provider=historical_universe or FakeHistoricalUniverse(symbols),
         usage_authority=authority,
         sec_evidence_store=SecEvidenceStore(runtime_path),
-        clock=lambda: TEST_NOW,
+        clock=resolved_clock,
     )

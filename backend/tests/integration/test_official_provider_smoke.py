@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.market_evidence import EvidenceRequest
 from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
     AlpacaCorporateActionsProvider,
@@ -46,11 +47,12 @@ def test_alpaca_official_snapshot_authentication() -> None:
     availability = provider.probe()
     assert availability.state == "available", availability.code
     now = datetime.now(UTC)
+    end = TradingCalendar().latest_completed_session(now - timedelta(minutes=15))
     captured = provider.fetch(
         EvidenceRequest.sip_daily_bars(
             ("AAPL", "SPY"),
-            now.date() - timedelta(days=14),
-            now.date(),
+            end - timedelta(days=14),
+            end,
         )
     )
     assert {row.ticker for row in captured.rows} == {"AAPL", "SPY"}

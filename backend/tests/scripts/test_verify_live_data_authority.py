@@ -274,6 +274,7 @@ def _runtime_with_authority(tmp_path: Path) -> Path:
         runtime,
         ROOT,
         market_data=_ReceiptBackedMarketData(market_repository),  # type: ignore[arg-type]
+        clock=lambda: datetime.now(UTC),
     )
     candidate = coordinator.stage(years=2)
     manifest = store.materialize(candidate.staged)
