@@ -4,6 +4,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
+from us_stock_quant.domain.data_bootstrap import (
+    AuthorityReadiness,
+    ReconciliationEvidence,
+    SourceReceipt,
+    UniverseSnapshotEvidence,
+)
 from us_stock_quant.domain.signals import canonical_checksum
 
 DataPurpose = Literal["live_decision", "historical_backtest"]
@@ -158,6 +164,11 @@ class DataAuthorityManifest:
     sources: tuple[SourceEvidence, ...]
     exclusions: tuple[tuple[str, str], ...]
     checksum: str
+    receipts: tuple[SourceReceipt, ...] = ()
+    reconciliations: tuple[ReconciliationEvidence, ...] = ()
+    universe: UniverseSnapshotEvidence | None = None
+    readiness: AuthorityReadiness | None = None
+    parent_manifest_id: str | None = None
 
     @classmethod
     def create(
@@ -215,4 +226,97 @@ class DataAuthorityManifest:
             ordered_sources,
             ordered_exclusions,
             canonical_checksum(payload),
+        )
+
+    @classmethod
+    def create_v2(
+        cls,
+        *,
+        purpose: DataPurpose,
+        as_of: datetime,
+        universe_checksum: str,
+        sources: tuple[SourceEvidence, ...],
+        exclusions: tuple[tuple[str, str], ...],
+        receipts: tuple[SourceReceipt, ...],
+        reconciliations: tuple[ReconciliationEvidence, ...],
+        universe: UniverseSnapshotEvidence,
+        readiness: AuthorityReadiness,
+        parent_manifest_id: str | None,
+    ) -> DataAuthorityManifest:
+        base = cls.create(
+            purpose=purpose,
+            as_of=as_of,
+            universe_checksum=universe_checksum,
+            sources=sources,
+            exclusions=exclusions,
+        )
+        if type(receipts) is not tuple or not receipts:
+            raise ValueError("manifest receipts are invalid")
+        ordered_receipts = tuple(
+            sorted(receipts, key=lambda item: (item.provider, item.dataset, item.symbol, item.id))
+        )
+        if any(type(item) is not SourceReceipt for item in ordered_receipts) or len(
+            {item.id for item in ordered_receipts}
+        ) != len(ordered_receipts):
+            raise ValueError("manifest receipts are invalid")
+        grants = {
+            (source.grant.provider, source.grant.dataset): source.grant for source in base.sources
+        }
+        receipt_keys = {(item.provider, item.dataset) for item in ordered_receipts}
+        if receipt_keys != set(grants):
+            raise ValueError("manifest receipts do not cover every source")
+        if any(
+            item.license_ref != grants[(item.provider, item.dataset)].license_attestation_id
+            for item in ordered_receipts
+        ):
+            raise ValueError("manifest receipt license does not match source grant")
+
+        if type(reconciliations) is not tuple:
+            raise ValueError("manifest reconciliations are invalid")
+        ordered_reconciliations = tuple(sorted(reconciliations, key=lambda item: item.checksum))
+        if any(type(item) is not ReconciliationEvidence for item in ordered_reconciliations) or len(
+            {item.checksum for item in ordered_reconciliations}
+        ) != len(ordered_reconciliations):
+            raise ValueError("manifest reconciliations are invalid")
+        receipt_ids = {item.id for item in ordered_receipts}
+        if any(
+            item.primary_receipt_id not in receipt_ids
+            or item.secondary_receipt_id not in receipt_ids
+            for item in ordered_reconciliations
+        ):
+            raise ValueError("manifest reconciliation receipts are invalid")
+        if (
+            type(universe) is not UniverseSnapshotEvidence
+            or universe.members_sha256 != base.universe_checksum
+        ):
+            raise ValueError("manifest universe is invalid")
+        if type(readiness) is not AuthorityReadiness or readiness.state != "ready":
+            raise ValueError("manifest readiness is invalid")
+        parent = None if parent_manifest_id is None else _sha(parent_manifest_id, "parent manifest")
+        payload = {
+            "schema_version": 2,
+            "purpose": base.purpose,
+            "as_of": base.as_of,
+            "universe_checksum": base.universe_checksum,
+            "source_checksums": [item.checksum for item in base.sources],
+            "exclusions": [list(item) for item in base.exclusions],
+            "receipt_checksums": [item.checksum for item in ordered_receipts],
+            "reconciliation_checksums": [item.checksum for item in ordered_reconciliations],
+            "universe_evidence_checksum": universe.checksum,
+            "readiness_checksum": readiness.checksum,
+            "parent_manifest_id": parent,
+        }
+        return cls(
+            schema_version=2,
+            purpose=base.purpose,
+            as_of=base.as_of,
+            universe_checksum=base.universe_checksum,
+            sources=base.sources,
+            exclusions=base.exclusions,
+            checksum=canonical_checksum(payload),
+            receipts=ordered_receipts,
+            reconciliations=ordered_reconciliations,
+            universe=universe,
+            readiness=readiness,
+            parent_manifest_id=parent,
         )
