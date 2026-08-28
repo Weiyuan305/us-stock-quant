@@ -2,6 +2,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pandas as pd
 import pytest
 
 from us_stock_quant.application.authoritative_market_data import (
@@ -10,6 +11,7 @@ from us_stock_quant.application.authoritative_market_data import (
 from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
 from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.domain.data_authority import DataUsageGrant
+from us_stock_quant.domain.data_bootstrap import BootstrapTask, SourceReceipt
 from us_stock_quant.domain.market_evidence import (
     CorporateActionMatch,
     CorporateActionRecord,
@@ -17,6 +19,9 @@ from us_stock_quant.domain.market_evidence import (
     EvidenceRequest,
     MarketEvidenceRow,
 )
+from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.provider_errors import ProviderError
+from us_stock_quant.infrastructure.twelve_data_history_provider import normalized_frame_records
 
 AS_OF = datetime(2026, 1, 7, 12, tzinfo=UTC)
 START = date(2026, 1, 2)
@@ -118,14 +123,9 @@ class Resolver:
 
 
 class Evidence:
-    def __init__(
-        self,
-        rows: tuple[MarketEvidenceRow, ...],
-        secondary_rows: tuple[MarketEvidenceRow, ...] | None = None,
-    ) -> None:
+    def __init__(self, rows: tuple[MarketEvidenceRow, ...]) -> None:
         self.rows = {
             "alpaca_sip": rows,
-            "massive_bars": secondary_rows or rows,
             "cboe_indices": rows,
         }
         self.requests: list[EvidenceRequest] = []
@@ -166,6 +166,74 @@ class Actions:
         return self.coverage
 
 
+class BootstrapRepository:
+    def __init__(self, receipts: tuple[SourceReceipt, ...]) -> None:
+        self.receipts = {item.symbol: item for item in receipts}
+
+    def receipt_for(self, **scope):  # type: ignore[no-untyped-def]
+        assert scope["provider"] == "twelve_data_bars"
+        assert scope["dataset"] == "us_equity_daily_bars"
+        assert scope["parameters"] == {"adjust": "none", "interval": "1day"}
+        return self.receipts.get(scope["symbol"])
+
+
+class BootstrapStore:
+    def __init__(self, frames: dict[str, pd.DataFrame]) -> None:
+        self.frames = frames
+
+    def load_normalized(self, receipt: SourceReceipt) -> pd.DataFrame:
+        return self.frames[receipt.id].copy()
+
+
+def _bootstrap(
+    rows: tuple[MarketEvidenceRow, ...],
+) -> tuple[BootstrapRepository, BootstrapStore]:
+    receipts: list[SourceReceipt] = []
+    frames: dict[str, pd.DataFrame] = {}
+    for symbol in sorted({row.ticker for row in rows if not row.ticker.startswith("I:")}):
+        selected = tuple(row for row in rows if row.ticker == symbol)
+        frame = pd.DataFrame(
+            [
+                {
+                    "session": row.session,
+                    "ticker": row.ticker,
+                    "open": row.open,
+                    "high": row.high,
+                    "low": row.low,
+                    "close": row.close,
+                    "volume": row.volume,
+                    "available_at": row.available_at,
+                }
+                for row in selected
+            ]
+        )
+        task = BootstrapTask.create(
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+            symbol=symbol,
+            start=START,
+            end=END,
+            parameters={"adjust": "none", "interval": "1day"},
+            priority=0,
+            credit_cost=1,
+            created_at=AS_OF,
+        )
+        available_at = max(row.available_at for row in selected)
+        receipt = SourceReceipt.create(
+            task=task,
+            received_at=max(AS_OF, available_at),
+            available_at=available_at,
+            raw_sha256=canonical_checksum({"symbol": symbol, "kind": "raw"}),
+            normalized_sha256=canonical_checksum(normalized_frame_records(frame)),
+            parser_version="twelve-daily-v1",
+            license_ref="d" * 64,
+            row_count=len(frame),
+        )
+        receipts.append(receipt)
+        frames[receipt.id] = frame
+    return BootstrapRepository(tuple(receipts)), BootstrapStore(frames)
+
+
 def _service(
     rows: tuple[MarketEvidenceRow, ...],
     coverage: CorporateActionCoverage,
@@ -174,14 +242,16 @@ def _service(
     clock=lambda: AS_OF,  # type: ignore[no-untyped-def]
 ) -> tuple[AuthoritativeMarketDataService, Resolver, Evidence, Actions]:
     resolver = Resolver()
-    evidence = Evidence(rows, secondary_rows)
+    evidence = Evidence(rows)
     actions = Actions(coverage)
+    bootstrap_repository, bootstrap_store = _bootstrap(secondary_rows or rows)
     return (
         AuthoritativeMarketDataService(
             usage_authority=resolver,
             market_evidence=evidence,
             corporate_actions=actions,
-            massive_provider=object(),
+            bootstrap_repository=bootstrap_repository,
+            bootstrap_evidence_store=bootstrap_store,
             index_provider=object(),
             reconciler=MarketEvidenceReconciler(),
             clock=clock,
@@ -198,23 +268,27 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
         _row(date(2026, 1, 5), "ABC", open_price=100.0, close=100.0),
         _row(END, "ABC", open_price=50.0, close=50.0),
     )
-    split = _records(action_type="split")
-    dividend = _records(action_type="dividend")
+    split = _records(action_type="split")[0]
+    dividend = _records(action_type="dividend")[0]
     matches = (
-        CorporateActionMatch.confirmed(*split),
-        CorporateActionMatch.confirmed(*dividend),
+        CorporateActionMatch.from_primary(
+            status="confirmed",
+            record=split,
+            supporting_checksums=("f" * 64,),
+        ),
+        CorporateActionMatch.from_primary(
+            status="confirmed_primary",
+            record=dividend,
+        ),
     )
     service, resolver, evidence, actions = _service(
         rows,
         CorporateActionCoverage(
             matches=matches,
             formal_available=True,
-            records=(*split, *dividend),
-            receipt_ids=("a" * 64, "b" * 64),
-            receipt_by_provider=(
-                ("alpaca_corporate_actions", "a" * 64),
-                ("massive_corporate_actions", "b" * 64),
-            ),
+            records=(split, dividend),
+            receipt_ids=("a" * 64,),
+            receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
             received_at=AS_OF,
         ),
     )
@@ -236,29 +310,25 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
         ("alpaca_sip", "live_decision"),
         ("alpaca_sip", "raw_storage"),
         ("alpaca_sip", "derived_storage"),
-        ("massive_bars", "live_decision"),
-        ("massive_bars", "raw_storage"),
+        ("twelve_data_bars", "live_decision"),
+        ("twelve_data_bars", "derived_storage"),
         ("alpaca_corporate_actions", "live_decision"),
         ("alpaca_corporate_actions", "raw_storage"),
-        ("massive_corporate_actions", "live_decision"),
-        ("massive_corporate_actions", "raw_storage"),
     ]
     assert evidence.requests == [
         EvidenceRequest.sip_daily_bars(("ABC",), START, END),
-        EvidenceRequest.massive_daily_bars(("ABC",), START, END),
     ]
     assert actions.scope == (("ABC",), START, END)
     assert result.bars["row_checksum"].str.fullmatch(r"[0-9a-f]{64}").all()
-    assert result.secondary_provider == "massive_bars"
+    assert result.secondary_provider == "twelve_data_bars"
+    assert len(result.secondary_receipt_ids) == 1
     assert result.reconciliation.status_by_symbol == {"ABC": "passed"}
     assert result.evidence_as_of == AS_OF
     assert result.corporate_action_receipts == (
         ("alpaca_corporate_actions", "a" * 64),
-        ("massive_corporate_actions", "b" * 64),
     )
     assert result.corporate_action_row_counts == (
         ("alpaca_corporate_actions", 2),
-        ("massive_corporate_actions", 2),
     )
 
 
@@ -274,7 +344,7 @@ def test_unconfirmed_corporate_action_blocks_only_affected_symbol() -> None:
             matches=(CorporateActionMatch.create("single_source", (single,)),),
             formal_available=False,
             records=(single,),
-            receipt_ids=("a" * 64, "b" * 64),
+            receipt_ids=("a" * 64,),
         ),
     )
 
@@ -305,7 +375,7 @@ def test_future_available_bar_and_duplicate_pair_fail_closed() -> None:
     no_actions = CorporateActionCoverage(
         matches=(),
         formal_available=True,
-        receipt_ids=("a" * 64, "b" * 64),
+        receipt_ids=("a" * 64,),
     )
 
     with pytest.raises(ValueError, match="available after"):
@@ -335,7 +405,7 @@ def test_bar_captured_during_refresh_is_valid_at_the_completed_evidence_time() -
     no_actions = CorporateActionCoverage(
         matches=(),
         formal_available=True,
-        receipt_ids=("a" * 64, "b" * 64),
+        receipt_ids=("a" * 64,),
     )
 
     result = _service(
@@ -359,7 +429,7 @@ def test_secondary_conflict_blocks_only_affected_symbol() -> None:
     no_actions = CorporateActionCoverage(
         matches=(),
         formal_available=True,
-        receipt_ids=("a" * 64, "b" * 64),
+        receipt_ids=("a" * 64,),
     )
 
     result = _service(primary, no_actions, secondary_rows=secondary)[0].build(
@@ -370,11 +440,26 @@ def test_secondary_conflict_blocks_only_affected_symbol() -> None:
     )
 
     assert result.bars["ticker"].tolist() == ["MSFT"]
-    assert result.exclusions == (("ABC", "secondary_close_conflict"),)
+    assert result.exclusions == (("ABC", "evidence_mismatch"),)
     assert result.reconciliation.status_by_symbol == {
-        "ABC": "conflict",
+        "ABC": "evidence_mismatch",
         "MSFT": "passed",
     }
+
+
+def test_missing_twelve_bootstrap_evidence_has_an_exact_blocking_state() -> None:
+    row = _row(START, "ABC", open_price=100.0, close=100.0)
+    service, _, _, _ = _service(
+        (row,),
+        CorporateActionCoverage((), True, receipt_ids=("a" * 64,)),
+        secondary_rows=(),
+    )
+    service.bootstrap_repository = BootstrapRepository(())
+
+    with pytest.raises(ProviderError) as captured:
+        service.build(symbols=("ABC",), start=START, end=END, as_of=AS_OF)
+
+    assert captured.value.category == "bootstrap_in_progress"
 
 
 def test_cboe_index_history_has_its_own_dataset_authority_and_receipt() -> None:

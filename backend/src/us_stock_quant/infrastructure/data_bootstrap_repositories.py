@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+from collections.abc import Mapping
+from datetime import UTC, date, datetime, time, timedelta
 
 from sqlalchemy import and_, func, or_, select
 
@@ -329,6 +330,38 @@ class DataBootstrapRepository:
         with self.database.session_factory() as session:
             row = session.get(DataSourceReceiptORM, receipt_id)
             return None if row is None else receipt_from_row(row)
+
+    def receipt_for(
+        self,
+        *,
+        provider: str,
+        dataset: str,
+        symbol: str,
+        start: date,
+        end: date,
+        parameters: Mapping[str, str],
+    ) -> SourceReceipt | None:
+        task = BootstrapTask.create(
+            provider=provider,
+            dataset=dataset,
+            symbol=symbol,
+            start=start,
+            end=end,
+            parameters=parameters,
+            priority=0,
+            credit_cost=1,
+            created_at=datetime(1970, 1, 1, tzinfo=UTC),
+        )
+        with self.database.session_factory() as session:
+            row = session.scalar(
+                select(DataSourceReceiptORM)
+                .where(DataSourceReceiptORM.request_checksum == task.request_checksum)
+                .order_by(
+                    DataSourceReceiptORM.received_at.desc(),
+                    DataSourceReceiptORM.id.desc(),
+                )
+            )
+        return None if row is None else receipt_from_row(row)
 
     def progress(self, observed_at: datetime) -> BootstrapProgress:
         observed = _aware(observed_at, "bootstrap progress time")

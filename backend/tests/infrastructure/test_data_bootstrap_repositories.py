@@ -93,3 +93,29 @@ def test_claim_next_prefers_lower_priority_then_creation_order(database: Databas
     expected = repository.enqueue(make_task("INTC", priority=0))
 
     assert repository.claim_next(NOW) == expected
+
+
+def test_receipt_for_requires_exact_symbol_range_and_adjustment(database: Database) -> None:
+    repository = DataBootstrapRepository(database)
+    task = make_task("INTC")
+    receipt = repository.complete(make_receipt(task), observed_at=NOW)
+
+    assert repository.receipt_for(
+        provider="twelve_data_bars",
+        dataset="us_equity_daily_bars",
+        symbol="INTC",
+        start=task.start,
+        end=task.end,
+        parameters={"adjust": "none", "interval": "1day"},
+    ) == receipt
+    assert (
+        repository.receipt_for(
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+            symbol="INTC",
+            start=task.start,
+            end=task.end,
+            parameters={"adjust": "splits", "interval": "1day"},
+        )
+        is None
+    )

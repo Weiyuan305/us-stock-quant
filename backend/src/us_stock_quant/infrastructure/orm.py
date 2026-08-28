@@ -1696,7 +1696,7 @@ class CorporateActionMatchORM(Base):
     __tablename__ = "corporate_action_matches"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('confirmed', 'single_source', 'conflict', "
+            "status IN ('confirmed', 'confirmed_primary', 'single_source', 'conflict', "
             "'ambiguous', 'late', 'incomplete')",
             name="ck_corporate_action_match_status",
         ),

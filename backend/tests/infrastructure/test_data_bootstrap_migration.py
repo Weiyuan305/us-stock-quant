@@ -6,6 +6,7 @@ from sqlalchemy import inspect, text
 from alembic import command
 from us_stock_quant.infrastructure.data_bootstrap_schema_v0023 import TABLES
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
@@ -24,7 +25,7 @@ def test_0023_is_head_and_installs_bootstrap_tables_and_triggers(tmp_path: Path)
     assert TABLES <= set(inspect(database.engine).get_table_names())
     with database.engine.connect() as connection:
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "20260828_0023"
+            CURRENT_SCHEMA_REVISION
         )
         triggers = {
             row[0]

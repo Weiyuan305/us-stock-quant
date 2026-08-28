@@ -13,6 +13,7 @@ from us_stock_quant.application.market_reconciliation import (
     MarketReconciliation,
 )
 from us_stock_quant.domain.data_authority import DataPermission, DataPurpose
+from us_stock_quant.domain.data_bootstrap import SourceReceipt
 from us_stock_quant.domain.market_evidence import (
     AuthoritativeMarketBar,
     CorporateActionMatch,
@@ -20,6 +21,7 @@ from us_stock_quant.domain.market_evidence import (
     MarketEvidenceRow,
 )
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _BAR_COLUMNS = [
     "session",
@@ -57,8 +59,9 @@ class MarketDatasetResult:
     primary_content_checksum: str
     primary_row_count: int
     primary_latest_available_at: datetime
-    secondary_provider: Literal["massive_bars"]
+    secondary_provider: Literal["twelve_data_bars"]
     secondary_receipt_id: str
+    secondary_receipt_ids: tuple[str, ...]
     secondary_content_checksum: str
     secondary_row_count: int
     secondary_latest_available_at: datetime
@@ -92,15 +95,19 @@ class AuthoritativeMarketDataService:
         usage_authority: object,
         market_evidence: object,
         corporate_actions: object,
-        massive_provider: object,
-        index_provider: object,
         reconciler: MarketEvidenceReconciler,
+        bootstrap_repository: object | None = None,
+        bootstrap_evidence_store: object | None = None,
+        massive_provider: object | None = None,
+        index_provider: object | None = None,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
     ) -> None:
         self.usage_authority = usage_authority
         self.market_evidence = market_evidence
         self.corporate_actions = corporate_actions
-        self.massive_provider = massive_provider
+        self.bootstrap_repository = bootstrap_repository
+        self.bootstrap_evidence_store = bootstrap_evidence_store
+        self._legacy_massive_provider = massive_provider
         self.index_provider = index_provider
         self.reconciler = reconciler
         self.clock = clock
@@ -120,17 +127,15 @@ class AuthoritativeMarketDataService:
         request = EvidenceRequest.sip_daily_bars(symbols, start, end)
         for permission in (purpose, "raw_storage", "derived_storage"):
             self._resolve("alpaca_sip", permission, observed)
-        secondary_request = EvidenceRequest.massive_daily_bars(request.symbols, start, end)
+        for permission in (purpose, "derived_storage"):
+            self._resolve("twelve_data_bars", permission, observed)
         for permission in (purpose, "raw_storage"):
-            self._resolve("massive_bars", permission, observed)
-        for provider in ("alpaca_corporate_actions", "massive_corporate_actions"):
-            for permission in (purpose, "raw_storage"):
-                self._resolve_dataset(
-                    provider,
-                    "us_equity_corporate_actions",
-                    permission,
-                    observed,
-                )
+            self._resolve_dataset(
+                "alpaca_corporate_actions",
+                "us_equity_corporate_actions",
+                permission,
+                observed,
+            )
 
         capture = getattr(self.market_evidence, "capture", None)
         load_bars = getattr(self.market_evidence, "daily_bars", None)
@@ -139,26 +144,27 @@ class AuthoritativeMarketDataService:
             raise ValueError("authoritative market data dependencies are invalid")
         receipt = capture(request)
         rows = tuple(load_bars(receipt.id))
-        secondary_receipt = capture(secondary_request, self.massive_provider)
-        secondary_rows = tuple(load_bars(secondary_receipt.id))
         coverage = refresh_actions(symbols=request.symbols, start=start, end=end)
         if not isinstance(coverage, CorporateActionCoverage):
             raise ValueError("corporate action coverage is invalid")
         completed_at = _aware(self.clock())
-        evidence_times = [receipt.received_at, secondary_receipt.received_at]
+        evidence_times = [receipt.received_at]
         if coverage.received_at is not None:
             evidence_times.append(_aware(coverage.received_at))
         if any(item > completed_at for item in evidence_times):
             raise ValueError("market evidence receipt is in the future")
 
         self._validate_rows(rows, request=request, as_of=completed_at)
-        self._validate_rows(
-            secondary_rows,
-            request=secondary_request,
-            as_of=completed_at,
+        secondary_receipts, secondary_frame = self._secondary_evidence(
+            request.symbols,
+            start,
+            end,
+            completed_at,
         )
         primary_latest_available_at = max(row.available_at for row in rows)
-        secondary_latest_available_at = max(row.available_at for row in secondary_rows)
+        secondary_latest_available_at = max(
+            item.available_at for item in secondary_receipts
+        )
         evidence_as_of = max(
             observed,
             *evidence_times,
@@ -167,7 +173,7 @@ class AuthoritativeMarketDataService:
         )
         reconciliation = self.reconciler.reconcile(
             self._reconciliation_frame(rows, receipt.id),
-            self._reconciliation_frame(secondary_rows, secondary_receipt.id),
+            secondary_frame,
         )
         exclusions = [
             *self._action_exclusions(request.symbols, coverage, evidence_as_of),
@@ -185,7 +191,11 @@ class AuthoritativeMarketDataService:
                 exclusions.append((ticker, "primary_market_data_missing"))
                 excluded.add(ticker)
 
-        confirmed = tuple(item for item in coverage.matches if item.status == "confirmed")
+        confirmed = tuple(
+            item
+            for item in coverage.matches
+            if item.status in {"confirmed", "confirmed_primary"}
+        )
         action_factors: dict[tuple[str, str], Decimal] = {}
         for ticker in request.symbols:
             if ticker in excluded:
@@ -256,7 +266,7 @@ class AuthoritativeMarketDataService:
             {
                 "row_checksums": bars["row_checksum"].tolist(),
                 "primary_receipt_id": receipt.id,
-                "secondary_receipt_id": secondary_receipt.id,
+                "secondary_receipt_ids": [item.id for item in secondary_receipts],
                 "reconciliation_checksum": reconciliation.checksum,
                 "corporate_action_receipt_ids": list(action_receipts),
                 "corporate_action_row_counts": [list(item) for item in action_row_counts],
@@ -282,10 +292,13 @@ class AuthoritativeMarketDataService:
             primary_content_checksum=receipt.content_checksum,
             primary_row_count=len(rows),
             primary_latest_available_at=primary_latest_available_at,
-            secondary_provider="massive_bars",
-            secondary_receipt_id=secondary_receipt.id,
-            secondary_content_checksum=secondary_receipt.content_checksum,
-            secondary_row_count=len(secondary_rows),
+            secondary_provider="twelve_data_bars",
+            secondary_receipt_id=reconciliation.secondary_receipt_id,
+            secondary_receipt_ids=tuple(item.id for item in secondary_receipts),
+            secondary_content_checksum=canonical_checksum(
+                [item.normalized_sha256 for item in secondary_receipts]
+            ),
+            secondary_row_count=sum(item.row_count for item in secondary_receipts),
             secondary_latest_available_at=secondary_latest_available_at,
             reconciliation=reconciliation,
             corporate_action_receipt_ids=action_receipts,
@@ -361,7 +374,7 @@ class AuthoritativeMarketDataService:
 
     def _resolve(
         self,
-        provider: Literal["alpaca_sip", "massive_bars"],
+        provider: Literal["alpaca_sip", "twelve_data_bars"],
         permission: DataPermission,
         observed: datetime,
     ) -> None:
@@ -399,12 +412,96 @@ class AuthoritativeMarketDataService:
                 {
                     "ticker": row.ticker,
                     "session": row.session,
+                    "open": row.open,
+                    "high": row.high,
+                    "low": row.low,
                     "close": row.close,
+                    "volume": row.volume,
+                    "currency": "USD",
+                    "adjustment": "raw",
                     "receipt_id": receipt_id,
                 }
                 for row in rows
             ),
-            columns=["ticker", "session", "close", "receipt_id"],
+            columns=[
+                "ticker",
+                "session",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "currency",
+                "adjustment",
+                "receipt_id",
+            ],
+        )
+
+    def _secondary_evidence(
+        self,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        as_of: datetime,
+    ) -> tuple[tuple[SourceReceipt, ...], pd.DataFrame]:
+        receipt_for = getattr(self.bootstrap_repository, "receipt_for", None)
+        load_normalized = getattr(self.bootstrap_evidence_store, "load_normalized", None)
+        if not callable(receipt_for) or not callable(load_normalized):
+            raise ValueError("Twelve Data bootstrap dependencies are invalid")
+        receipts: list[SourceReceipt] = []
+        frames: list[pd.DataFrame] = []
+        for symbol in symbols:
+            receipt = receipt_for(
+                provider="twelve_data_bars",
+                dataset="us_equity_daily_bars",
+                symbol=symbol,
+                start=start,
+                end=end,
+                parameters={"adjust": "none", "interval": "1day"},
+            )
+            if receipt is None:
+                continue
+            if not isinstance(receipt, SourceReceipt) or receipt.available_at > as_of:
+                raise ValueError("Twelve Data bootstrap receipt is invalid")
+            frame = load_normalized(receipt).copy()
+            required = {
+                "session",
+                "ticker",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "available_at",
+            }
+            if not isinstance(frame, pd.DataFrame) or frame.empty or set(frame) != required:
+                raise ValueError("Twelve Data bootstrap evidence is invalid")
+            try:
+                available_at = pd.to_datetime(frame["available_at"], utc=True, errors="raise")
+            except (TypeError, ValueError):
+                raise ValueError("Twelve Data bootstrap evidence is invalid") from None
+            if (
+                set(frame["ticker"].astype(str)) != {symbol}
+                or available_at.gt(as_of).any()
+            ):
+                raise ValueError("Twelve Data bootstrap evidence is invalid")
+            frame["available_at"] = [item.to_pydatetime() for item in available_at]
+            frame["receipt_id"] = receipt.id
+            frame["currency"] = "USD"
+            frame["adjustment"] = "raw"
+            receipts.append(receipt)
+            frames.append(frame)
+        if not frames:
+            raise ProviderError(
+                "Twelve Data bootstrap evidence is incomplete",
+                category="bootstrap_in_progress",
+                retryable=True,
+                provider="twelve_data_bars",
+                dataset="us_equity_daily_bars",
+            )
+        return (
+            tuple(sorted(receipts, key=lambda item: (item.symbol, item.id))),
+            pd.concat(frames, ignore_index=True),
         )
 
     @staticmethod
@@ -435,18 +532,24 @@ class AuthoritativeMarketDataService:
         coverage: CorporateActionCoverage,
         as_of: datetime,
     ) -> list[tuple[str, str]]:
-        if coverage.provider_failures or len(set(coverage.receipt_ids)) < 2:
+        if coverage.provider_failures:
+            return [(ticker, "corporate_action_sources_unavailable") for ticker in symbols]
+        if not coverage.formal_available and not coverage.matches:
             return [(ticker, "corporate_action_sources_unavailable") for ticker in symbols]
         records = {record.checksum: record for record in coverage.records}
         excluded: set[str] = set()
         for match in coverage.matches:
             if match.ticker not in symbols:
                 raise ValueError("corporate action coverage contains an unrequested symbol")
-            late_source = any(
-                checksum not in records or records[checksum].received_at > as_of
+            source_records = tuple(
+                records[checksum]
                 for checksum in match.source_event_checksums
+                if checksum in records
             )
-            if match.status != "confirmed" or late_source:
+            if not source_records:
+                raise ValueError("corporate action coverage has no primary record")
+            late_source = any(record.received_at > as_of for record in source_records)
+            if match.status not in {"confirmed", "confirmed_primary"} or late_source:
                 excluded.add(match.ticker)
         return [(ticker, "corporate_action_unconfirmed") for ticker in sorted(excluded)]
 

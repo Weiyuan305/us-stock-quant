@@ -5,14 +5,21 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import pandas as pd
 import pytest
 from sqlalchemy import func, select
 
 from us_stock_quant.application.corporate_action_evidence import (
     CorporateActionCoverage,
     CorporateActionEvidenceService,
+    build_split_adjustment_check,
 )
-from us_stock_quant.domain.market_evidence import CorporateActionCandidate, EvidenceRequest
+from us_stock_quant.domain.market_evidence import (
+    CorporateActionCandidate,
+    CorporateActionSupport,
+    EvidenceRequest,
+    SplitAdjustmentCheck,
+)
 from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import CorporateActionCapture
 from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedPage, EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
@@ -23,6 +30,7 @@ from us_stock_quant.infrastructure.orm import (
     CorporateActionMatchORM,
     MarketEvidenceReceiptORM,
 )
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 NOW = datetime(2024, 6, 12, 12, tzinfo=UTC)
 
@@ -364,3 +372,220 @@ def test_refresh_persists_massive_when_alpaca_entitlement_is_unavailable(
         events = session.scalars(select(CorporateActionEventORM)).all()
     assert [item.provider for item in receipts] == ["massive_corporate_actions"]
     assert [item.provider for item in events] == ["massive_corporate_actions"]
+
+
+def test_split_requires_alpaca_primary_and_twelve_split_confirmation(
+    tmp_path: Path,
+) -> None:
+    evidence = service(tmp_path)
+    primary = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-intc-split",
+        ticker="INTC",
+        action_type="split",
+        declaration_date=date(2024, 5, 1),
+        effective_date=date(2024, 6, 1),
+        record_date=date(2024, 6, 1),
+        payable_date=date(2024, 6, 1),
+        ratio=Decimal("2"),
+        cash=None,
+        currency=None,
+        received_at=NOW,
+    )
+    secondary = SplitAdjustmentCheck.create(
+        ticker="INTC",
+        effective_date=date(2024, 6, 1),
+        ratio=Decimal("2"),
+        raw_receipt_id="b" * 64,
+        adjusted_receipt_id="c" * 64,
+        observed_at=NOW,
+    )
+
+    coverage = evidence.persist(
+        alpaca=(primary,),
+        twelve_split_checks=(secondary,),
+        support_records=(),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+
+    assert coverage.formal_available
+    assert coverage.matches[0].status == "confirmed"
+    assert secondary.checksum in coverage.matches[0].source_event_checksums
+
+
+def test_alpaca_dividend_with_complete_economics_is_confirmed_primary(
+    tmp_path: Path,
+) -> None:
+    evidence = service(tmp_path)
+
+    coverage = evidence.persist(
+        alpaca=(dividend("alpaca_corporate_actions"),),
+        twelve_split_checks=(),
+        support_records=(),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+
+    assert coverage.formal_available
+    assert coverage.matches[0].status == "confirmed_primary"
+
+
+def test_support_record_without_exact_dividend_date_never_creates_an_action(
+    tmp_path: Path,
+) -> None:
+    support = CorporateActionSupport.create(
+        provider="sec_edgar",
+        ticker="INTC",
+        action_type="dividend",
+        effective_date=None,
+        evidence_id="d" * 64,
+        available_at=NOW,
+    )
+
+    coverage = service(tmp_path).persist(
+        alpaca=(),
+        twelve_split_checks=(),
+        support_records=(support,),
+        receipt_ids={},
+        as_of=NOW,
+    )
+
+    assert coverage.matches == ()
+    assert not coverage.formal_available
+
+
+def test_formal_refresh_fetches_only_alpaca_and_uses_twelve_split_check(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = MarketEvidenceRepository(database, MarketEvidenceStore(tmp_path / "runtime"))
+    evidence = CorporateActionEvidenceService(database, receipt_repository=repository)
+    candidate = split("alpaca_corporate_actions")
+    check = SplitAdjustmentCheck.create(
+        ticker="NVDA",
+        effective_date=candidate.effective_date,
+        ratio=Decimal("10"),
+        raw_receipt_id="b" * 64,
+        adjusted_receipt_id="c" * 64,
+        observed_at=NOW,
+    )
+
+    class Alpaca:
+        def fetch(self, **_scope: object) -> CorporateActionCapture:
+            request = EvidenceRequest.corporate_actions(
+                "alpaca_corporate_actions",
+                ("NVDA",),
+                date(2024, 5, 1),
+                date(2024, 6, 30),
+            )
+            raw = b'{"provider":"alpaca_corporate_actions"}'
+            return CorporateActionCapture(
+                request=request,
+                pages=(CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+                items=(candidate,),
+                received_at=NOW,
+                parser_version="alpaca-corporate-actions-v1",
+            )
+
+    result = evidence.refresh(
+        symbols=("NVDA",),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        alpaca=Alpaca(),
+        twelve_split_checks=(check,),
+    )
+
+    assert result.formal_available
+    assert result.matches[0].status == "confirmed"
+    assert result.receipt_by_provider[0][0] == "alpaca_corporate_actions"
+    with database.session_factory() as session:
+        providers = tuple(session.scalars(select(MarketEvidenceReceiptORM.provider)))
+    assert providers == ("alpaca_corporate_actions",)
+
+
+def test_split_adjustment_check_is_derived_from_raw_and_adjusted_prices() -> None:
+    candidate = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-intc-split",
+        ticker="INTC",
+        action_type="split",
+        declaration_date=date(2024, 5, 1),
+        effective_date=date(2024, 6, 1),
+        record_date=date(2024, 6, 1),
+        payable_date=date(2024, 6, 1),
+        ratio=Decimal("2"),
+        cash=None,
+        currency=None,
+        received_at=NOW,
+    )
+    raw = pd.DataFrame(
+        [
+            {
+                "session": date(2024, 5, 31),
+                "ticker": "INTC",
+                "open": 100.0,
+                "high": 102.0,
+                "low": 98.0,
+                "close": 100.0,
+            },
+            {
+                "session": date(2024, 6, 3),
+                "ticker": "INTC",
+                "open": 50.0,
+                "high": 51.0,
+                "low": 49.0,
+                "close": 50.0,
+            },
+        ]
+    )
+    adjusted = raw.copy()
+    adjusted.loc[0, ["open", "high", "low", "close"]] /= 2
+
+    check = build_split_adjustment_check(
+        candidate,
+        raw,
+        adjusted,
+        raw_receipt_id="b" * 64,
+        adjusted_receipt_id="c" * 64,
+        observed_at=NOW,
+    )
+
+    assert check.ratio == Decimal("2")
+
+
+def test_split_adjustment_mismatch_has_the_exact_authority_state() -> None:
+    candidate = split("alpaca_corporate_actions", ratio="10")
+    raw = pd.DataFrame(
+        [
+            {
+                "session": date(2024, 6, 7),
+                "ticker": "NVDA",
+                "open": 1000.0,
+                "high": 1010.0,
+                "low": 990.0,
+                "close": 1000.0,
+            },
+            {
+                "session": date(2024, 6, 10),
+                "ticker": "NVDA",
+                "open": 100.0,
+                "high": 101.0,
+                "low": 99.0,
+                "close": 100.0,
+            },
+        ]
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        build_split_adjustment_check(
+            candidate,
+            raw,
+            raw.copy(),
+            raw_receipt_id="b" * 64,
+            adjusted_receipt_id="c" * 64,
+            observed_at=NOW,
+        )
+
+    assert captured.value.category == "evidence_mismatch"

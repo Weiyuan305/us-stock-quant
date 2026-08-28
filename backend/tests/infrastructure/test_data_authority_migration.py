@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from alembic import command
 from us_stock_quant.infrastructure.data_authority_schema_v0022 import TABLES
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
@@ -29,7 +30,7 @@ def test_0022_tables_survive_current_head_and_remain_immutable(tmp_path: Path) -
     with database.engine.connect() as connection:
         assert connection.scalar(text("PRAGMA foreign_keys")) == 1
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "20260828_0023"
+            CURRENT_SCHEMA_REVISION
         )
         triggers = {
             row[0]

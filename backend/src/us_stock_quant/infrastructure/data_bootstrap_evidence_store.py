@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
+
+import pandas as pd
 
 from us_stock_quant.domain.data_bootstrap import SourceReceipt
 from us_stock_quant.domain.signals import canonical_checksum, canonical_json
@@ -189,6 +192,61 @@ class DataBootstrapEvidenceStore:
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
             raise ValueError("bootstrap evidence integrity validation failed") from error
         return destination.relative_to(self.runtime_path)
+
+    def load_normalized(self, receipt: SourceReceipt) -> pd.DataFrame:
+        if not isinstance(receipt, SourceReceipt):
+            raise ValueError("bootstrap evidence receipt is invalid")
+        relative = self.verify(receipt)
+        destination = self.runtime_path / relative
+        try:
+            manifest = json.loads((destination / "manifest.json").read_bytes())
+            if manifest.get("derived_stored") is not True:
+                raise ValueError("derived evidence was not stored")
+            records = json.loads((destination / "normalized.json").read_bytes())
+            if not isinstance(records, list) or len(records) != receipt.row_count:
+                raise ValueError("normalized evidence schema")
+            normalized: list[dict[str, object]] = []
+            for record in records:
+                if not isinstance(record, dict) or set(record) != {
+                    "session",
+                    "ticker",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "available_at",
+                }:
+                    raise ValueError("normalized evidence schema")
+                available_at = datetime.fromisoformat(str(record["available_at"]))
+                if available_at.tzinfo is None or available_at.utcoffset() is None:
+                    raise ValueError("normalized evidence timestamp")
+                normalized.append(
+                    {
+                        **record,
+                        "session": date.fromisoformat(str(record["session"])),
+                        "available_at": available_at.astimezone(UTC),
+                    }
+                )
+            frame = pd.DataFrame(
+                normalized,
+                columns=[
+                    "session",
+                    "ticker",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "available_at",
+                ],
+            )
+            canonical_records = normalized_frame_records(frame)
+            if canonical_checksum(canonical_records) != receipt.normalized_sha256:
+                raise ValueError("normalized evidence checksum")
+        except (OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise ValueError("bootstrap normalized evidence is invalid") from error
+        return frame
 
 
 __all__ = ["DataBootstrapEvidenceStore"]

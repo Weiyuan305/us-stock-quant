@@ -8,9 +8,11 @@ import pytest
 from us_stock_quant.domain.market_evidence import (
     CorporateActionMatch,
     CorporateActionRecord,
+    CorporateActionSupport,
     EvidenceReceipt,
     EvidenceRequest,
     MarketEvidenceRow,
+    SplitAdjustmentCheck,
 )
 
 START = date(2024, 1, 2)
@@ -217,3 +219,32 @@ def test_confirmed_match_rejects_different_economics() -> None:
 
     with pytest.raises(ValueError, match="corporate action match is invalid"):
         CorporateActionMatch.confirmed(first, second)
+
+
+def test_split_adjustment_check_binds_both_twelve_receipts() -> None:
+    check = SplitAdjustmentCheck.create(
+        ticker="intc",
+        effective_date=date(2026, 8, 1),
+        ratio=Decimal("2"),
+        raw_receipt_id="b" * 64,
+        adjusted_receipt_id="c" * 64,
+        observed_at=RECEIVED_AT,
+    )
+
+    assert check.ticker == "INTC"
+    assert check.ratio == Decimal("2")
+    assert len(check.checksum) == 64
+
+
+def test_corporate_action_support_does_not_require_an_invented_effective_date() -> None:
+    support = CorporateActionSupport.create(
+        provider="sec_edgar",
+        ticker="INTC",
+        action_type="dividend",
+        effective_date=None,
+        evidence_id="d" * 64,
+        available_at=RECEIVED_AT,
+    )
+
+    assert support.effective_date is None
+    assert len(support.checksum) == 64

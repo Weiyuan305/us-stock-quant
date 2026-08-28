@@ -556,6 +556,109 @@ class CorporateActionCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class SplitAdjustmentCheck:
+    ticker: str
+    effective_date: date
+    ratio: Decimal
+    raw_receipt_id: str
+    adjusted_receipt_id: str
+    observed_at: datetime
+    checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        ticker: str,
+        effective_date: date,
+        ratio: Decimal,
+        raw_receipt_id: str,
+        adjusted_receipt_id: str,
+        observed_at: datetime,
+    ) -> SplitAdjustmentCheck:
+        normalized = _equity_symbol(ticker)
+        if type(effective_date) is not date:
+            raise ValueError("split adjustment check is invalid")
+        normalized_ratio = _decimal(ratio, field="split adjustment ratio")
+        raw_receipt = _sha256(raw_receipt_id, field="raw split adjustment receipt")
+        adjusted_receipt = _sha256(
+            adjusted_receipt_id, field="adjusted split adjustment receipt"
+        )
+        if raw_receipt == adjusted_receipt:
+            raise ValueError("split adjustment check is invalid")
+        observed = _aware(observed_at)
+        content = {
+            "ticker": normalized,
+            "effective_date": effective_date.isoformat(),
+            "ratio": str(normalized_ratio),
+            "raw_receipt_id": raw_receipt,
+            "adjusted_receipt_id": adjusted_receipt,
+            "observed_at": observed.isoformat(),
+        }
+        return cls(
+            ticker=normalized,
+            effective_date=effective_date,
+            ratio=normalized_ratio,
+            raw_receipt_id=raw_receipt,
+            adjusted_receipt_id=adjusted_receipt,
+            observed_at=observed,
+            checksum=_checksum(content),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionSupport:
+    provider: Literal["sec_edgar", "nasdaq_trader"]
+    ticker: str
+    action_type: Literal["split", "dividend"]
+    effective_date: date | None
+    evidence_id: str
+    available_at: datetime
+    checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        provider: str,
+        ticker: str,
+        action_type: str,
+        effective_date: date | None,
+        evidence_id: str,
+        available_at: datetime,
+    ) -> CorporateActionSupport:
+        if provider not in {"sec_edgar", "nasdaq_trader"} or action_type not in {
+            "split",
+            "dividend",
+        }:
+            raise ValueError("corporate action support is invalid")
+        if effective_date is not None and type(effective_date) is not date:
+            raise ValueError("corporate action support is invalid")
+        normalized = _equity_symbol(ticker)
+        evidence = _sha256(evidence_id, field="corporate action support evidence")
+        observed = _aware(available_at)
+        content = {
+            "provider": provider,
+            "ticker": normalized,
+            "action_type": action_type,
+            "effective_date": (
+                None if effective_date is None else effective_date.isoformat()
+            ),
+            "evidence_id": evidence,
+            "available_at": observed.isoformat(),
+        }
+        return cls(
+            provider=provider,  # type: ignore[arg-type]
+            ticker=normalized,
+            action_type=action_type,  # type: ignore[arg-type]
+            effective_date=effective_date,
+            evidence_id=evidence,
+            available_at=observed,
+            checksum=_checksum(content),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class CorporateActionRecord:
     provider: str
     provider_event_id: str
@@ -717,7 +820,15 @@ class CorporateActionRecord:
 
 @dataclass(frozen=True, slots=True)
 class CorporateActionMatch:
-    status: Literal["confirmed", "single_source", "conflict", "ambiguous", "late", "incomplete"]
+    status: Literal[
+        "confirmed",
+        "confirmed_primary",
+        "single_source",
+        "conflict",
+        "ambiguous",
+        "late",
+        "incomplete",
+    ]
     ticker: str
     action_type: Literal["split", "dividend"]
     effective_date: date
@@ -762,6 +873,63 @@ class CorporateActionMatch:
             ratio=first.ratio,
             cash=first.cash,
             currency=first.currency,
+            source_event_checksums=sources,
+            checksum=_checksum(content),
+        )
+
+    @classmethod
+    def from_primary(
+        cls,
+        *,
+        status: Literal[
+            "confirmed",
+            "confirmed_primary",
+            "single_source",
+            "conflict",
+            "ambiguous",
+            "late",
+            "incomplete",
+        ],
+        record: CorporateActionRecord,
+        supporting_checksums: tuple[str, ...] = (),
+    ) -> CorporateActionMatch:
+        if not isinstance(record, CorporateActionRecord) or status not in {
+            "confirmed",
+            "confirmed_primary",
+            "single_source",
+            "conflict",
+            "ambiguous",
+            "late",
+            "incomplete",
+        }:
+            raise ValueError("corporate action match is invalid")
+        support = tuple(
+            sorted(
+                {
+                    _sha256(item, field="corporate action support checksum")
+                    for item in supporting_checksums
+                }
+            )
+        )
+        sources = tuple(sorted({record.checksum, *support}))
+        content = {
+            "status": status,
+            "ticker": record.ticker,
+            "action_type": record.action_type,
+            "effective_date": record.effective_date.isoformat(),
+            "ratio": None if record.ratio is None else str(record.ratio),
+            "cash": None if record.cash is None else str(record.cash),
+            "currency": record.currency,
+            "source_event_checksums": list(sources),
+        }
+        return cls(
+            status=status,
+            ticker=record.ticker,
+            action_type=record.action_type,
+            effective_date=record.effective_date,
+            ratio=record.ratio,
+            cash=record.cash,
+            currency=record.currency,
             source_event_checksums=sources,
             checksum=_checksum(content),
         )

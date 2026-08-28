@@ -86,6 +86,8 @@ def test_bootstrap_evidence_store_persists_only_authorized_files_and_verifies(tm
         "raw.json",
         "normalized.json",
     }
+    loaded = store.load_normalized(receipt)
+    assert loaded.to_dict("records") == capture.frame.to_dict("records")
 
 
 def test_bootstrap_evidence_store_detects_tampering(tmp_path) -> None:  # type: ignore[no-untyped-def]

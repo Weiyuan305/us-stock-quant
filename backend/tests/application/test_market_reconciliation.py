@@ -16,7 +16,11 @@ def _frame(
             {
                 "ticker": ticker,
                 "session": session,
+                "open": close,
+                "high": close,
+                "low": close,
                 "close": close,
+                "volume": 1_000_000.0,
                 "receipt_id": receipt_id,
             }
             for ticker, closes in values.items()
@@ -41,8 +45,8 @@ def test_reconciliation_is_per_symbol_and_session() -> None:
     )
 
     assert result.coverage_ratio == pytest.approx(1.0)
-    assert result.status_by_symbol == {"AAPL": "passed", "MSFT": "conflict"}
-    assert result.exclusions == (("MSFT", "secondary_close_conflict"),)
+    assert result.status_by_symbol == {"AAPL": "passed", "MSFT": "evidence_mismatch"}
+    assert result.exclusions == (("MSFT", "evidence_mismatch"),)
     assert result.maximum_difference_by_symbol["AAPL"] == pytest.approx(0.1 / 100.1)
     assert result.primary_receipt_id == "a" * 64
     assert result.secondary_receipt_id == "b" * 64
@@ -59,6 +63,71 @@ def test_reconciliation_requires_95_percent_of_each_primary_symbol() -> None:
     assert result.status_by_symbol == {"AAPL": "missing", "MSFT": "missing"}
     assert result.maximum_difference_by_symbol == {"AAPL": 0.0, "MSFT": None}
     assert result.exclusions == (
-        ("AAPL", "secondary_close_missing"),
-        ("MSFT", "secondary_close_missing"),
+        ("AAPL", "secondary_market_data_missing"),
+        ("MSFT", "secondary_market_data_missing"),
     )
+
+
+def test_reconciliation_checks_ohlc_and_volume_with_explicit_tolerances() -> None:
+    primary = pd.DataFrame(
+        [
+            {
+                "ticker": "INTC",
+                "session": date(2026, 8, 27),
+                "open": 35.0,
+                "high": 36.0,
+                "low": 34.5,
+                "close": 35.5,
+                "volume": 10_000_000,
+                "receipt_id": "a" * 64,
+            }
+        ]
+    )
+    secondary = pd.DataFrame(
+        [
+            {
+                "ticker": "INTC",
+                "session": date(2026, 8, 27),
+                "open": 35.01,
+                "high": 36.0,
+                "low": 34.5,
+                "close": 35.51,
+                "volume": 10_100_000,
+                "receipt_id": "b" * 64,
+            }
+        ]
+    )
+
+    result = MarketEvidenceReconciler().reconcile(primary, secondary)
+
+    assert result.status_by_symbol == {"INTC": "passed"}
+    assert result.field_maxima_by_symbol["INTC"]["close_bps"] <= 10
+    assert result.field_maxima_by_symbol["INTC"]["volume_ratio"] <= 0.05
+    assert result.tolerances == {
+        "price_absolute": 0.01,
+        "price_bps": 10.0,
+        "volume_ratio": 0.05,
+    }
+
+
+def test_any_ohlcv_mismatch_is_evidence_mismatch_and_secondary_never_wins() -> None:
+    primary = pd.DataFrame(
+        [
+            {
+                "ticker": "INTC",
+                "session": date(2026, 8, 27),
+                "open": 35.0,
+                "high": 36.0,
+                "low": 34.5,
+                "close": 35.5,
+                "volume": 10_000_000,
+                "receipt_id": "a" * 64,
+            }
+        ]
+    )
+    secondary = primary.assign(high=40.0, receipt_id="b" * 64)
+
+    result = MarketEvidenceReconciler().reconcile(primary, secondary)
+
+    assert result.status_by_symbol == {"INTC": "evidence_mismatch"}
+    assert result.exclusions == (("INTC", "evidence_mismatch"),)
