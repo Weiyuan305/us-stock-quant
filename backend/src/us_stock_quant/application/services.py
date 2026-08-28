@@ -16,7 +16,12 @@ from sqlalchemy.exc import IntegrityError
 from us_stock_quant.domain.backtest import run_price_baseline_backtest
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.factors import compute_price_factors
-from us_stock_quant.domain.market_regime import MarketRegimeInputs, score_regime
+from us_stock_quant.domain.market_regime import (
+    MarketRegimeInputs,
+    realized_volatility_20,
+    realized_volatility_percentile,
+    score_regime,
+)
 from us_stock_quant.domain.models import DataMode, DataState, PortfolioAction, SnapshotRef
 from us_stock_quant.domain.money import cents_to_usd, usd_to_cents
 from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
@@ -263,8 +268,9 @@ class MarketService:
         market = self.data.read_frame("market", snapshot.mode)
         spy = market[market["series"] == "SPY"].sort_values("session")["value"].astype(float)
         qqq = market[market["series"] == "QQQ"].sort_values("session")["value"].astype(float)
-        vix = float(market[market["series"] == "VIX"].sort_values("session").iloc[-1]["value"])
         ten_year = float(market[market["series"] == "TNX"].sort_values("session").iloc[-1]["value"])
+        spy_rv20 = realized_volatility_20(spy)
+        spy_rv20_percentile = realized_volatility_percentile(spy, lookback=252)
         breadth_values = []
         for _, history in bars.groupby("ticker"):
             closes = history.sort_values("session")["adjusted_close"].astype(float)
@@ -278,7 +284,8 @@ class MarketService:
                 spy_ma50=float(spy.iloc[-50:].mean()),
                 spy_ma200=float(spy.iloc[-200:].mean()),
                 breadth_above_ma200=breadth,
-                vix=vix,
+                spy_rv20=spy_rv20,
+                spy_rv20_percentile=spy_rv20_percentile,
                 ndx_spy_relative_return_60d=relative,
                 ten_year_yield=ten_year,
             )
@@ -290,7 +297,8 @@ class MarketService:
             "indices": {
                 "SPY": float(spy.iloc[-1]),
                 "QQQ": float(qqq.iloc[-1]),
-                "VIX": vix,
+                "SPY_RV20": spy_rv20,
+                "SPY_RV20_PERCENTILE": spy_rv20_percentile,
                 "TNX": ten_year,
             },
             "breadth": breadth,
