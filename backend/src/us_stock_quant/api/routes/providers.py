@@ -4,11 +4,19 @@ from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import (
     ActiveDataAuthorityResponse,
+    DataAuthorityConfirmationRequest,
+    DataAuthorityRequirementsResponse,
+    DataAuthorityTermsRefreshRequest,
     DataUsageGrantRead,
     DataUsageGrantRequest,
     ProviderStatusResponse,
 )
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.data_authority_onboarding import (
+    AuthorityRequirementError,
+    TermsCaptureRequiredError,
+    TermsDocumentChangedError,
+)
 
 router = APIRouter(prefix="/api/v1/providers", tags=["providers"])
 
@@ -43,6 +51,86 @@ def create_data_usage_grant(
         ) from None
     except ValueError:
         raise ApiError(422, "validation_error", "The data usage grant is invalid.") from None
+    return {
+        "provider": grant.provider,
+        "dataset": grant.dataset,
+        "license_attestation_id": grant.license_attestation_id,
+        "permissions": list(grant.permissions),
+        "expires_at": grant.expires_at,
+        "checksum": grant.checksum,
+    }
+
+
+@router.get(
+    "/data-authority/requirements",
+    response_model=DataAuthorityRequirementsResponse,
+)
+def data_authority_requirements(container: Container = Depends(get_container)) -> dict:
+    return {"items": list(container.data_authority_onboarding.status())}
+
+
+@router.post(
+    "/data-authority/requirements/refresh",
+    response_model=DataAuthorityRequirementsResponse,
+)
+def refresh_data_authority_requirements(
+    request: DataAuthorityTermsRefreshRequest,
+    container: Container = Depends(get_container),
+) -> dict:
+    try:
+        items = container.data_authority_onboarding.refresh_terms(
+            tuple(request.requirement_ids)
+        )
+    except AuthorityRequirementError:
+        raise ApiError(
+            422,
+            "validation_error",
+            "The data authority requirement is invalid.",
+        ) from None
+    except ValueError:
+        raise ApiError(
+            503,
+            "provider_unavailable",
+            "The official terms document could not be captured.",
+            retryable=True,
+        ) from None
+    return {"items": list(items)}
+
+
+@router.post(
+    "/data-authority/confirmations",
+    status_code=201,
+    response_model=DataUsageGrantRead,
+)
+def confirm_data_authority(
+    request: DataAuthorityConfirmationRequest,
+    container: Container = Depends(get_container),
+) -> dict:
+    try:
+        grant = container.data_authority_onboarding.confirm(
+            requirement_id=request.requirement_id,
+            document_checksum=request.document_checksum,
+            expires_at=request.expires_at,
+            confirmed=request.confirmed,
+        )
+    except TermsCaptureRequiredError:
+        raise ApiError(
+            409,
+            "terms_capture_required",
+            "Capture the current official terms before confirming this dataset.",
+        ) from None
+    except TermsDocumentChangedError:
+        raise ApiError(
+            409,
+            "terms_document_changed",
+            "The official terms changed; review the new document before confirming.",
+        ) from None
+    except (AuthorityRequirementError, ValueError):
+        raise ApiError(
+            422,
+            "validation_error",
+            "The data authority confirmation is invalid.",
+        ) from None
     return {
         "provider": grant.provider,
         "dataset": grant.dataset,

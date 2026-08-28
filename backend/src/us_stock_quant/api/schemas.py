@@ -1326,6 +1326,51 @@ class DataUsageGrantRead(StrictApiModel):
     checksum: str
 
 
+class DataAuthorityRequirementRead(StrictApiModel):
+    requirement_id: str = Field(
+        min_length=3,
+        max_length=257,
+        pattern=r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$",
+    )
+    provider: str = Field(min_length=1, max_length=128)
+    dataset: str = Field(min_length=1, max_length=128)
+    terms_url: str = Field(min_length=9, max_length=2048, pattern=r"^https://\S+$")
+    permissions: list[
+        Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
+    ] = Field(min_length=1, max_length=4)
+    document_checksum: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    captured_at: datetime | None = None
+
+
+class DataAuthorityRequirementsResponse(StrictApiModel):
+    items: list[DataAuthorityRequirementRead] = Field(max_length=7)
+
+
+class DataAuthorityTermsRefreshRequest(StrictApiModel):
+    requirement_ids: list[str] = Field(default_factory=list, max_length=7)
+
+
+class DataAuthorityConfirmationRequest(StrictApiModel):
+    requirement_id: str = Field(
+        min_length=3,
+        max_length=257,
+        pattern=r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$",
+    )
+    document_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expires_at: datetime
+    confirmed: Literal[True]
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def parse_authority_expiry(cls, value: object) -> object:
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return value
+        return value
+
+
 class QuoteRead(BaseModel):
     ticker: str
     price: float

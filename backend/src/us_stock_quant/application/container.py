@@ -15,6 +15,7 @@ from us_stock_quant.application.authoritative_market_data import (
 from us_stock_quant.application.capital_reference import CapitalReferenceService
 from us_stock_quant.application.company_decisions import CompanyDecisionService
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
+from us_stock_quant.application.data_authority_onboarding import DataAuthorityOnboardingService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
@@ -130,6 +131,7 @@ from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
+from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
@@ -173,6 +175,7 @@ class Container:
         data: DataService,
         data_authorities: DataAuthorityStatusService,
         usage_authority: DataUsageAuthorityService,
+        data_authority_onboarding: DataAuthorityOnboardingService,
         market: MarketService,
         today: TodayDecisionService,
         company_decisions: CompanyDecisionService,
@@ -215,6 +218,7 @@ class Container:
         self.data = data
         self.data_authorities = data_authorities
         self.usage_authority = usage_authority
+        self.data_authority_onboarding = data_authority_onboarding
         self.market = market
         self.today = today
         self.company_decisions = company_decisions
@@ -311,6 +315,10 @@ class Container:
         usage_authority = DataUsageAuthorityService(
             database,
             clock=lambda: datetime.now(UTC),
+        )
+        data_authority_onboarding = DataAuthorityOnboardingService(
+            usage_authority,
+            TermsDocumentStore(runtime_path, clock=lambda: datetime.now(UTC)),
         )
         if (
             market_evidence is not None
@@ -617,6 +625,7 @@ class Container:
             data=data,
             data_authorities=data_authorities,
             usage_authority=usage_authority,
+            data_authority_onboarding=data_authority_onboarding,
             market=market,
             today=today,
             company_decisions=company_decisions,

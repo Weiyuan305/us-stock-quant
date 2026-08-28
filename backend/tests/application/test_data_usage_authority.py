@@ -1,10 +1,14 @@
 from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import func, select
 
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.orm import DataLicenseAttestationORM
+from us_stock_quant.infrastructure.orm import (
+    DataLicenseAttestationORM,
+    DataUsageAuthorityORM,
+)
 
 NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
 EXPIRY = datetime(2027, 8, 27, 12, tzinfo=UTC)
@@ -127,3 +131,35 @@ def test_expired_usage_authority_cannot_resolve(tmp_path) -> None:
             purpose="live_decision",
             now=datetime(2028, 8, 27, 12, tzinfo=UTC),
         )
+
+
+def test_explicit_attestation_and_grant_are_written_atomically_and_idempotently(tmp_path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    service = DataUsageAuthorityService(database, clock=lambda: NOW)
+    arguments = {
+        "provider": "twelve_data_bars",
+        "dataset": "us_equity_daily_bars",
+        "terms_url": "https://twelvedata.com/terms",
+        "document_checksum": "b" * 64,
+        "expires_at": EXPIRY,
+        "permissions": ("historical_backtest", "raw_storage"),
+        "confirmed": True,
+    }
+
+    created = service.attest_and_register(**arguments)  # type: ignore[arg-type]
+    repeated = service.attest_and_register(**arguments)  # type: ignore[arg-type]
+
+    assert repeated == created
+    assert (
+        service.resolve(
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+            purpose="historical_backtest",
+            now=NOW,
+        )
+        == created
+    )
+    with database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(DataLicenseAttestationORM)) == 1
+        assert session.scalar(select(func.count()).select_from(DataUsageAuthorityORM)) == 1
