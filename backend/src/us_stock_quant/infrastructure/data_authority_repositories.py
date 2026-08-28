@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -11,11 +11,18 @@ from us_stock_quant.domain.data_authority import (
     DataUsageGrant,
     SourceEvidence,
 )
+from us_stock_quant.domain.data_bootstrap import (
+    AuthorityReadiness,
+    ReconciliationEvidence,
+    UniverseSnapshotEvidence,
+)
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.data_bootstrap_repositories import receipt_from_row
 from us_stock_quant.infrastructure.orm import (
     DataAuthorityManifestORM,
     DataAuthoritySourceORM,
     DataLicenseAttestationORM,
+    DataSourceReceiptORM,
     DataUsageAuthorityORM,
 )
 
@@ -33,7 +40,7 @@ def _db_time(value: datetime) -> datetime:
 
 
 def _manifest_json(manifest: DataAuthorityManifest) -> dict[str, object]:
-    return {
+    base: dict[str, object] = {
         "schema_version": manifest.schema_version,
         "purpose": manifest.purpose,
         "as_of": manifest.as_of.isoformat(),
@@ -42,6 +49,52 @@ def _manifest_json(manifest: DataAuthorityManifest) -> dict[str, object]:
         "exclusions": [list(item) for item in manifest.exclusions],
         "checksum": manifest.checksum,
     }
+    if manifest.schema_version == 1:
+        return base
+    if manifest.universe is None or manifest.readiness is None:
+        raise ValueError("v2 data authority manifest is incomplete")
+    base.update(
+        {
+            "receipt_ids": [receipt.id for receipt in manifest.receipts],
+            "reconciliations": [
+                {
+                    "primary_receipt_id": item.primary_receipt_id,
+                    "secondary_receipt_id": item.secondary_receipt_id,
+                    "fields": list(item.fields),
+                    "tolerance": dict(item.tolerance),
+                    "maxima": dict(item.maxima),
+                    "outcome": item.outcome,
+                    "checksum": item.checksum,
+                }
+                for item in manifest.reconciliations
+            ],
+            "universe": {
+                "as_of": manifest.universe.as_of.isoformat(),
+                "source_revision": manifest.universe.source_revision,
+                "revision_timestamp": manifest.universe.revision_timestamp.isoformat(),
+                "members_sha256": manifest.universe.members_sha256,
+                "attribution": manifest.universe.attribution,
+                "license_url": manifest.universe.license_url,
+                "reconstruction_version": manifest.universe.reconstruction_version,
+                "checksum": manifest.universe.checksum,
+            },
+            "readiness": {
+                "state": manifest.readiness.state,
+                "eligible_symbols": list(manifest.readiness.eligible_symbols),
+                "blocked_symbols": [list(item) for item in manifest.readiness.blocked_symbols],
+                "completed": manifest.readiness.completed,
+                "total": manifest.readiness.total,
+                "next_retry_at": (
+                    manifest.readiness.next_retry_at.isoformat()
+                    if manifest.readiness.next_retry_at is not None
+                    else None
+                ),
+                "checksum": manifest.readiness.checksum,
+            },
+            "parent_manifest_id": manifest.parent_manifest_id,
+        }
+    )
+    return base
 
 
 def _source_json(source: SourceEvidence) -> dict[str, object]:
@@ -92,6 +145,8 @@ class DataAuthorityRepository:
             authority = session.get(DataUsageAuthorityORM, source.grant.checksum)
             if authority is None or not self._grant_matches(authority, source.grant):
                 raise LookupError("persisted data usage authority was not found")
+        if manifest.schema_version == 2:
+            self._assert_persisted_receipts(session, manifest)
 
         session.add(
             DataAuthorityManifestORM(
@@ -147,14 +202,11 @@ class DataAuthorityRepository:
             )
         )
         try:
-            manifest = DataAuthorityManifest.create(
-                purpose=purpose,
-                as_of=_db_time(row.as_of),
-                universe_checksum=row.universe_checksum,
-                sources=sources,
-                exclusions=tuple(
-                    (str(item[0]), str(item[1])) for item in row.manifest_json["exclusions"]
-                ),
+            schema_version = int(row.manifest_json.get("schema_version", 1))
+            manifest = (
+                self._load_v1(row, sources, purpose)
+                if schema_version == 1
+                else self._load_v2(session, row, sources, purpose)
             )
         except (KeyError, TypeError, ValueError, IndexError) as error:
             raise ValueError("immutable data authority conflict") from error
@@ -167,6 +219,98 @@ class DataAuthorityRepository:
         ):
             raise ValueError("immutable data authority conflict")
         return manifest
+
+    @staticmethod
+    def _load_v1(
+        row: DataAuthorityManifestORM,
+        sources: tuple[SourceEvidence, ...],
+        purpose: DataPurpose,
+    ) -> DataAuthorityManifest:
+        return DataAuthorityManifest.create(
+            purpose=purpose,
+            as_of=_db_time(row.as_of),
+            universe_checksum=row.universe_checksum,
+            sources=sources,
+            exclusions=tuple(
+                (str(item[0]), str(item[1])) for item in row.manifest_json["exclusions"]
+            ),
+        )
+
+    @staticmethod
+    def _load_v2(
+        session: Session,
+        row: DataAuthorityManifestORM,
+        sources: tuple[SourceEvidence, ...],
+        purpose: DataPurpose,
+    ) -> DataAuthorityManifest:
+        value = row.manifest_json
+        receipt_rows = tuple(
+            session.get(DataSourceReceiptORM, str(receipt_id))
+            for receipt_id in value["receipt_ids"]
+        )
+        if any(item is None for item in receipt_rows):
+            raise ValueError("immutable data authority conflict")
+        receipts = tuple(receipt_from_row(item) for item in receipt_rows if item is not None)
+        reconciliations = tuple(
+            ReconciliationEvidence.create(
+                primary_receipt_id=str(item["primary_receipt_id"]),
+                secondary_receipt_id=str(item["secondary_receipt_id"]),
+                fields=tuple(str(field) for field in item["fields"]),
+                tolerance={str(key): float(number) for key, number in item["tolerance"].items()},
+                maxima={str(key): float(number) for key, number in item["maxima"].items()},
+                outcome=item["outcome"],
+            )
+            for item in value["reconciliations"]
+        )
+        universe_value = value["universe"]
+        universe = UniverseSnapshotEvidence.create(
+            as_of=date.fromisoformat(str(universe_value["as_of"])),
+            source_revision=str(universe_value["source_revision"]),
+            revision_timestamp=datetime.fromisoformat(str(universe_value["revision_timestamp"])),
+            members_sha256=str(universe_value["members_sha256"]),
+            attribution=str(universe_value["attribution"]),
+            license_url=str(universe_value["license_url"]),
+            reconstruction_version=str(universe_value["reconstruction_version"]),
+        )
+        readiness_value = value["readiness"]
+        retry_value = readiness_value["next_retry_at"]
+        readiness = AuthorityReadiness.create(
+            state=readiness_value["state"],
+            eligible_symbols=tuple(str(item) for item in readiness_value["eligible_symbols"]),
+            blocked_symbols=tuple(
+                (str(item[0]), str(item[1])) for item in readiness_value["blocked_symbols"]
+            ),
+            completed=int(readiness_value["completed"]),
+            total=int(readiness_value["total"]),
+            next_retry_at=(
+                datetime.fromisoformat(str(retry_value)) if retry_value is not None else None
+            ),
+        )
+        return DataAuthorityManifest.create_v2(
+            purpose=purpose,
+            as_of=_db_time(row.as_of),
+            universe_checksum=row.universe_checksum,
+            sources=sources,
+            exclusions=tuple((str(item[0]), str(item[1])) for item in value["exclusions"]),
+            receipts=receipts,
+            reconciliations=reconciliations,
+            universe=universe,
+            readiness=readiness,
+            parent_manifest_id=(
+                str(value["parent_manifest_id"])
+                if value["parent_manifest_id"] is not None
+                else None
+            ),
+        )
+
+    @staticmethod
+    def _assert_persisted_receipts(session: Session, manifest: DataAuthorityManifest) -> None:
+        for receipt in manifest.receipts:
+            row = session.get(DataSourceReceiptORM, receipt.id)
+            if row is None:
+                raise LookupError("persisted data source receipt was not found")
+            if receipt_from_row(row) != receipt:
+                raise ValueError("immutable data source receipt conflict")
 
     def _load_source(
         self,

@@ -20,7 +20,7 @@ def _config(path: Path) -> Config:
     return config
 
 
-def test_0022_is_head_and_installs_exact_immutable_tables(tmp_path: Path) -> None:
+def test_0022_tables_survive_current_head_and_remain_immutable(tmp_path: Path) -> None:
     path = tmp_path / "authority.sqlite3"
     command.upgrade(_config(path), "head")
     database = Database.from_path(path)
@@ -29,7 +29,7 @@ def test_0022_is_head_and_installs_exact_immutable_tables(tmp_path: Path) -> Non
     with database.engine.connect() as connection:
         assert connection.scalar(text("PRAGMA foreign_keys")) == 1
         assert connection.scalar(text("SELECT version_num FROM alembic_version")) == (
-            "20260827_0022"
+            "20260828_0023"
         )
         triggers = {
             row[0]
