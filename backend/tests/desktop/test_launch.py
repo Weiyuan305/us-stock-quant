@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from us_stock_quant.desktop.launch import DesktopLaunchEnvelope
+from us_stock_quant.desktop.launch import DesktopLaunchEnvelope, desktop_launch_error_code
 
 
 def test_launch_envelope_accepts_only_allowlisted_fields(tmp_path: Path) -> None:
@@ -67,3 +67,15 @@ def test_launch_envelope_repr_is_redacted(tmp_path: Path) -> None:
 
     assert marker not in repr(envelope)
     assert "B" * 48 not in repr(envelope)
+
+
+def test_desktop_launch_error_code_accepts_only_known_safe_stage_codes() -> None:
+    class PackagedFailure(RuntimeError):
+        code = "desktop_migration_failed"
+
+    class UnsafeFailure(RuntimeError):
+        code = "secret-value-from-provider"
+
+    assert desktop_launch_error_code(PackagedFailure()) == "desktop_migration_failed"
+    assert desktop_launch_error_code(UnsafeFailure()) == "desktop_launch_failed"
+    assert desktop_launch_error_code(RuntimeError("internal path")) == "desktop_launch_failed"

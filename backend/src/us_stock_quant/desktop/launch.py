@@ -34,12 +34,33 @@ _NON_SECRET_NAMES = frozenset(
     }
 )
 _MAX_ENVELOPE_BYTES = 65_536
+_SAFE_LAUNCH_ERROR_CODES = frozenset(
+    {
+        "desktop_launch_envelope_invalid",
+        "desktop_runtime_unavailable",
+        "desktop_diagnostics_unavailable",
+        "desktop_migration_failed",
+        "desktop_listener_unavailable",
+        "desktop_readiness_unavailable",
+        "desktop_core_initialization_failed",
+        "desktop_server_failed",
+    }
+)
 
 
 class DesktopLaunchFailure(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def desktop_launch_error_code(error: BaseException) -> str:
+    code = getattr(error, "code", None)
+    return (
+        code
+        if isinstance(code, str) and code in _SAFE_LAUNCH_ERROR_CODES
+        else "desktop_launch_failed"
+    )
 
 
 class DesktopLaunchEnvelope(BaseModel):
@@ -111,10 +132,20 @@ def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-unty
     from us_stock_quant.api.app import create_app
     from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 
-    bundled_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
-    frontend_dist = bundled_root / "frontend"
-    executable_root = Path(sys.executable).resolve().parent
-    agent_executable = executable_root.parent / "northstar-agent" / "northstar-agent"
+    frozen_root = getattr(sys, "_MEIPASS", None)
+    bundled_root = (
+        Path(frozen_root) if isinstance(frozen_root, str) else Path(__file__).resolve().parents[4]
+    )
+    frontend_dist = (
+        bundled_root / "frontend"
+        if isinstance(frozen_root, str)
+        else bundled_root / "frontend" / "dist"
+    )
+    agent_executable = (
+        Path(sys.executable).resolve().parent.parent / "northstar-agent" / "northstar-agent"
+        if isinstance(frozen_root, str)
+        else bundled_root / "build" / "desktop" / "agent" / "northstar-agent" / "northstar-agent"
+    )
     agent_key = envelope.secrets.get("agent_model_api_key") or envelope.secrets.get(
         "news_ai_api_key"
     )
@@ -147,21 +178,28 @@ def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-unty
 
 
 def serve_desktop_from_stdin() -> int:
-    raw = sys.stdin.buffer.readline(_MAX_ENVELOPE_BYTES + 1)
-    if len(raw) > _MAX_ENVELOPE_BYTES:
-        raise ValueError("desktop launch envelope is invalid")
     try:
+        raw = sys.stdin.buffer.readline(_MAX_ENVELOPE_BYTES + 1)
+        if len(raw) > _MAX_ENVELOPE_BYTES:
+            raise ValueError("desktop launch envelope is invalid")
         line = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError("desktop launch envelope is invalid") from None
-    envelope = DesktopLaunchEnvelope.from_json_line(line)
-    envelope.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(envelope.runtime, 0o700)
-    from us_stock_quant.desktop.backup import BackupService, migrate_desktop_database
-    from us_stock_quant.desktop.diagnostics import configure_desktop_logging
+        envelope = DesktopLaunchEnvelope.from_json_line(line)
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_launch_envelope_invalid") from error
+    try:
+        envelope.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(envelope.runtime, 0o700)
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_runtime_unavailable") from error
+    try:
+        from us_stock_quant.desktop.backup import BackupService, migrate_desktop_database
+        from us_stock_quant.desktop.diagnostics import configure_desktop_logging
+
+        logger = configure_desktop_logging(Path.home() / "Library" / "Logs" / "Northstar")
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_diagnostics_unavailable") from error
 
     project_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[4]))
-    logger = configure_desktop_logging(Path.home() / "Library" / "Logs" / "Northstar")
     try:
         backup = BackupService(envelope.runtime)
         created = backup.migrate_or_restore(
@@ -180,13 +218,20 @@ def serve_desktop_from_stdin() -> int:
     except Exception as error:
         raise DesktopLaunchFailure("desktop_migration_failed") from error
 
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(128)
-    port = int(listener.getsockname()[1])
+    try:
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(128)
+        port = int(listener.getsockname()[1])
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_listener_unavailable") from error
     readiness = {"event": "ready", "pid": os.getpid(), "port": port}
-    print(json.dumps(readiness, separators=(",", ":")), flush=True)
+    try:
+        print(json.dumps(readiness, separators=(",", ":")), flush=True)
+    except Exception as error:
+        listener.close()
+        raise DesktopLaunchFailure("desktop_readiness_unavailable") from error
 
     try:
         desktop_app = create_desktop_app(envelope)
@@ -199,5 +244,8 @@ def serve_desktop_from_stdin() -> int:
         access_log=False,
         log_config=None,
     )
-    uvicorn.Server(config).run(sockets=[listener])
+    try:
+        uvicorn.Server(config).run(sockets=[listener])
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_server_failed") from error
     return 0

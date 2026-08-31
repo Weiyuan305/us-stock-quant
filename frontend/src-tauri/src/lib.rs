@@ -11,6 +11,7 @@ pub fn run() {
     desktop_run();
 }
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use keychain::SecretReceipt;
@@ -29,6 +30,17 @@ use transport::{ApiRequest, ApiResponse};
 #[tauri::command]
 fn get_build_info() -> Result<build_info::BuildInfo, String> {
     build_info::BuildInfo::embedded()
+}
+
+fn frontend_ready_event() -> &'static str {
+    r#"{"event":"frontend_ready"}"#
+}
+
+#[tauri::command]
+fn frontend_ready() -> bool {
+    println!("{}", frontend_ready_event());
+    let _ = std::io::stdout().flush();
+    true
 }
 
 #[tauri::command]
@@ -276,6 +288,7 @@ fn desktop_run() {
             Some(vec!["--background"]),
         ))
         .invoke_handler(tauri::generate_handler![
+            frontend_ready,
             get_build_info,
             open_release_page,
             runtime_connection,
@@ -300,7 +313,11 @@ fn desktop_run() {
                 runtime: runtime_root(app)?,
             });
             if state.launch_exists() {
-                let _ = state.start();
+                if let Err(error) = state.start() {
+                    eprintln!("Northstar Core startup blocked: {}", safe_error(error));
+                }
+            } else {
+                eprintln!("Northstar Core startup blocked: desktop_core_binary_unavailable");
             }
             app.manage(state);
             app.manage(LifecycleState::default());
@@ -333,11 +350,16 @@ fn desktop_run() {
 
 #[cfg(test)]
 mod tests {
-    use super::should_restore_on_reopen;
+    use super::{frontend_ready_event, should_restore_on_reopen};
 
     #[test]
     fn macos_reopen_restores_only_when_all_windows_are_hidden() {
         assert!(should_restore_on_reopen(false));
         assert!(!should_restore_on_reopen(true));
+    }
+
+    #[test]
+    fn frontend_ready_event_is_fixed_and_contains_no_runtime_data() {
+        assert_eq!(frontend_ready_event(), r#"{"event":"frontend_ready"}"#);
     }
 }

@@ -172,14 +172,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     runtime = args.runtime.resolve()
     if args.command == "desktop-serve":
-        from us_stock_quant.desktop.launch import DesktopLaunchFailure, serve_desktop_from_stdin
+        from us_stock_quant.desktop.launch import (
+            desktop_launch_error_code,
+            serve_desktop_from_stdin,
+        )
 
         try:
             return serve_desktop_from_stdin()
         except Exception as error:
-            code = (
-                error.code if isinstance(error, DesktopLaunchFailure) else "desktop_launch_failed"
-            )
+            code = desktop_launch_error_code(error)
             _print(
                 {
                     "error": {

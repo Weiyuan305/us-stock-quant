@@ -5,6 +5,7 @@ import { defineConfig } from "vitest/config";
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, ".", "NORTHSTAR_");
   return {
+    base: "./",
     plugins: [react()],
     server: {
       port: 5173,

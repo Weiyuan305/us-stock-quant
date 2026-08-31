@@ -42,6 +42,10 @@ fi
 mkdir -p "$desktop_build/core" "$desktop_build/agent" "$desktop_dist"
 cd "$desktop_project_root/frontend"
 npm run build
+if /usr/bin/grep -Eq '(src|href)="/' dist/index.html; then
+  print -u2 "Desktop frontend assets must use relative URLs."
+  exit 1
+fi
 cd "$desktop_project_root"
 $desktop_python scripts/generate-build-info.py \
   --version "$desktop_version" \
