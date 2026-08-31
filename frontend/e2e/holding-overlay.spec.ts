@@ -79,13 +79,35 @@ test("@desktop INTC holding reaches news and fail-closed Today without formal ba
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
   await expect(page.getByText("唯一研究结论 · 降低仓位")).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: /研究目标持仓 [\d,.]+ 股 · 当前不可执行/ })).toBeVisible();
-  await expect(page.getByText("formal_backtest_missing · promotion_gates_incomplete")).toBeVisible();
+  await expect(page.getByText("当前快照还没有绑定正式回测；正式验证门槛尚未全部通过")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
   await expect(page.getByText(/持仓扩展相对排名 #\d+/).first()).toBeVisible();
-  await expect(page.getByRole("heading", { level: 3, name: /^风险 \d+ · 动量 \d+$/ })).toBeVisible();
-  await expect(page.getByRole("heading", { level: 3, name: /^质量 \d+$/ })).toBeVisible();
+  const viewedDecisionId = new URL(page.url()).searchParams.get("decision");
+  expect(viewedDecisionId).not.toBeNull();
+  const authorityResponse = await page.request.get(
+    `/api/v1/today/decisions/${encodeURIComponent(viewedDecisionId ?? "")}/companies/INTC`,
+  );
+  expect(authorityResponse.ok()).toBe(true);
+  const authority = await authorityResponse.json() as {
+    official_decision: {
+      positive_drivers: string[];
+      risk_driver: string | null;
+    } | null;
+  };
+  expect(authority.official_decision).not.toBeNull();
+  const factorEvidence = authority.official_decision;
+  expect(factorEvidence?.positive_drivers).toHaveLength(2);
+  expect(factorEvidence?.risk_driver).toMatch(/^质量 \d+$/);
+  await expect(page.getByRole("heading", {
+    level: 3,
+    name: factorEvidence?.positive_drivers.join(" · ") ?? "",
+  })).toBeVisible();
+  await expect(page.getByRole("heading", {
+    level: 3,
+    name: factorEvidence?.risk_driver ?? "",
+  })).toBeVisible();
   await expect(page.getByText("当前最需要继续观察的维度")).toBeVisible();
   await expect(page.getByText("持仓专项复核")).toHaveCount(0);
 
@@ -136,7 +158,7 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   await expect(decision).not.toContainText("专项复核");
   await decision.click();
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
-  await expect(page.getByText("formal_backtest_missing · promotion_gates_incomplete")).toBeVisible();
+  await expect(page.getByText("当前快照还没有绑定正式回测；正式验证门槛尚未全部通过")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();

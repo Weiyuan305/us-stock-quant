@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import httpx
 
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
@@ -29,5 +31,23 @@ def test_treasury_rates_combines_official_bill_and_curve_responses() -> None:
     frame = TreasuryRateProvider(transport=httpx.MockTransport(handler)).rates(2026)
 
     assert set(frame["term"]) == {"3M", "10Y"}
-    assert frame["provider"].eq("us-treasury").all()
+    assert frame["provider"].eq("us_treasury").all()
     assert len(frame.attrs["source_urls"]) == 2
+
+
+def test_treasury_capture_binds_raw_hash_and_source_urls() -> None:
+    now = datetime(2026, 8, 28, 12, tzinfo=UTC)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=TREASURY_XML.encode(), request=request)
+
+    capture = TreasuryRateProvider(
+        transport=httpx.MockTransport(handler),
+        clock=lambda: now,
+    ).capture(2026)
+
+    assert set(capture.frame["term"]) == {"3M", "10Y"}
+    assert capture.provider == "us_treasury"
+    assert len(capture.raw_sha256) == 64
+    assert len(capture.source_urls) == 2
+    assert capture.frame["fetched_at"].max() <= capture.received_at

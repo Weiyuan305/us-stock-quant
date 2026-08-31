@@ -145,6 +145,47 @@ it("shows the exact persisted official action before supporting market evidence"
   expect(content.indexOf("唯一手动执行建议")).toBeLessThan(content.indexOf("K 线与成交量"));
 });
 
+it("distinguishes unused factor families and absent optional evidence from broken data", async () => {
+  const baseline = {
+    ...companyDecision,
+    decision_readiness: {
+      ...companyDecision.decision_readiness!,
+      authority: {
+        ...companyDecision.decision_readiness!.authority,
+        required_factor_groups: ["momentum", "risk"],
+      },
+    },
+    price_and_factors: {
+      ...companyDecision.price_and_factors,
+      coverage: 1,
+      factor_details: {
+        group_scores: { momentum: 95, quality: null, value: null, risk: 88 },
+        reason_codes: [],
+      },
+    },
+    strategy_evidence: {
+      ...companyDecision.strategy_evidence,
+      capital_evidence_state: "unavailable",
+    },
+    ai_research_evidence: { state: "unavailable" },
+  } as CompanyDecision;
+
+  render(
+    <ApiProvider client={makeClient(baseline)}>
+      <StockDetailPage ticker="AAPL" decisionId="decision-live-1" />
+    </ApiProvider>,
+  );
+
+  const evidence = await screen.findByRole("region", { name: "证据状态" });
+  expect(evidence).toHaveTextContent("资本证据尚未建立");
+  expect(evidence).toHaveTextContent("AI 投研暂无对应报告");
+  expect(screen.getByText("质量").parentElement).toHaveTextContent("当前策略未启用");
+  expect(screen.getByText("估值").parentElement).toHaveTextContent("当前策略未启用");
+  expect(screen.getByText("动量").parentElement).toHaveTextContent("正式策略因子");
+  expect(screen.getByText("风险").parentElement).toHaveTextContent("正式策略因子");
+  expect(screen.getByText("所需因子覆盖")).toBeInTheDocument();
+});
+
 it("keeps the existing price, factor, and data-integrity evidence below the decision", async () => {
   render(<ApiProvider client={makeClient()}><StockDetailPage ticker="AAPL" /></ApiProvider>);
 

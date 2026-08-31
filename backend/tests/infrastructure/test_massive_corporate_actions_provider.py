@@ -84,6 +84,24 @@ def test_massive_rejects_cross_origin_or_credential_pagination() -> None:
             provider.fetch(symbols=("NVDA",), start=date(2024, 5, 1), end=date(2024, 6, 30))
 
 
+def test_massive_actions_preserve_exact_source_for_network_failures() -> None:
+    def fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("offline", request=request)
+
+    provider = MassiveCorporateActionsProvider(
+        SecretStr("test-key"),
+        transport=httpx.MockTransport(fail),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(symbols=("NVDA",), start=date(2024, 5, 1), end=date(2024, 6, 30))
+
+    assert captured.value.code == "evidence_provider_unavailable"
+    assert captured.value.provider == "massive_corporate_actions"
+    assert captured.value.dataset == "us_equity_corporate_actions"
+
+
 def test_massive_global_query_ignores_events_outside_requested_universe() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         payload = {"status": "OK", "results": [], "next_url": None}

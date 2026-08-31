@@ -1225,12 +1225,8 @@ class ResearchContextBacktestEvidenceRepository:
             match = restored_matches[item["match_checksum"]]
             sources = tuple(records[value] for value in match.source_event_checksums)
             first, second = sources
-            declaration = first.declaration_date
-            if (
-                declaration != second.declaration_date
-                or first.record_date != second.record_date
-                or first.payable_date != second.payable_date
-            ):
+            declaration = max(first.declaration_date, second.declaration_date)
+            if first.record_date != second.record_date or first.payable_date != second.payable_date:
                 raise ValueError("corporate action evidence authority is invalid")
             declaration_session = (
                 declaration

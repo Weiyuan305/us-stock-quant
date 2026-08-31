@@ -458,6 +458,7 @@
 .today-readiness > div { display: grid; gap: 6px; }
 .today-readiness span { font-size: .72rem; letter-spacing: .14em; color: var(--color-secondary); }
 .today-readiness p { margin: 0; color: var(--color-secondary); }
+.today-readiness-actions { display: flex; flex-wrap: wrap; gap: 8px 18px; }
 .today-readiness code { color: var(--color-secondary); }
 .today-readiness.is-ready { border-color: color-mix(in srgb, var(--color-positive) 35%, var(--color-line)); background: color-mix(in srgb, var(--color-positive) 5%, var(--color-surface)); }
 .today-readiness.is-research { border-color: color-mix(in srgb, var(--color-warning) 30%, var(--color-line)); }

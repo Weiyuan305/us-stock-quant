@@ -167,3 +167,35 @@ def test_unknown_receipt_and_noncanonical_identity_fail_closed(tmp_path: Path) -
         repository.daily_bars("../escape")
     with pytest.raises(LookupError, match="not found"):
         repository.daily_bars("0" * 64)
+
+
+def test_massive_raw_bars_round_trip_through_the_same_receipt_store(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    request = EvidenceRequest.massive_daily_bars(("AAPL",), REQUEST.start, REQUEST.end)
+    captured = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW,
+        parser_version="massive-raw-bars-v1",
+    )
+
+    receipt = repository.capture(request, FixedProvider(captured))
+
+    assert repository.request(receipt.id) == request
+    assert repository.daily_bars(receipt.id) == (ROW,)
+    assert receipt.parser_version == "massive-raw-bars-v1"
+
+
+def test_receipt_repository_rejects_noncanonical_parser_versions(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    captured = CapturedEvidence(
+        request=REQUEST,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW,
+        parser_version="../../unsafe parser",
+    )
+
+    with pytest.raises(ValueError, match="parser version"):
+        repository.capture(REQUEST, FixedProvider(captured))

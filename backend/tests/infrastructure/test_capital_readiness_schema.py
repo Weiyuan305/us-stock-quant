@@ -41,7 +41,7 @@ def test_0015_upgrade_downgrade_and_runtime_exact_audit(tmp_path: Path) -> None:
     with engine.connect() as connection:
         assert assert_capital_readiness_schema_v0015(connection, require_triggers=True) == "current"
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "20260826_0021"
+            "20260828_0025"
         )
     engine.dispose()
 

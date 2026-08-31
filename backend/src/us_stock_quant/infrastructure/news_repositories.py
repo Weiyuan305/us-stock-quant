@@ -1643,28 +1643,98 @@ class NewsRepository:
         mode: DataMode,
         limit: int = 3,
     ) -> tuple[dict[str, Any], ...]:
+        normalized = _ticker(ticker)
+        return self.recent_ticker_evidence_batch(
+            (normalized,),
+            mode=mode,
+            limit=limit,
+        )[normalized]
+
+    def recent_ticker_evidence_batch(
+        self,
+        tickers: tuple[str, ...],
+        *,
+        mode: DataMode,
+        limit: int = 3,
+    ) -> dict[str, tuple[dict[str, Any], ...]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10:
             raise ValueError("news evidence limit is invalid")
-        records = self.list_events(
-            NewsEventQuery(symbol=_ticker(ticker), mode=DataMode(mode)),
-            limit=limit,
-        ).items
-        result: list[dict[str, Any]] = []
-        for record in records:
-            symbol = next(item for item in record.event.symbols if item.ticker == _ticker(ticker))
-            result.append(
+        normalized = tuple(sorted({_ticker(ticker) for ticker in tickers}))
+        if not normalized or len(normalized) > 100:
+            raise ValueError("news evidence tickers are invalid")
+        latest_versions = (
+            select(
+                NewsEventORM.cluster_id.label("cluster_id"),
+                func.max(NewsEventORM.version).label("version"),
+            )
+            .where(_cluster_mode_predicate(NewsEventORM.cluster_id, DataMode(mode)))
+            .group_by(NewsEventORM.cluster_id)
+            .subquery()
+        )
+        ranked = (
+            select(
+                NewsEventSymbolORM.ticker.label("ticker"),
+                NewsEventSymbolORM.match_basis.label("match_basis"),
+                NewsEventORM.id.label("event_id"),
+                NewsEventORM.title.label("title"),
+                NewsEventORM.event_type.label("event_type"),
+                NewsEventORM.importance.label("importance"),
+                NewsEventORM.published_at.label("published_at"),
+                func.row_number()
+                .over(
+                    partition_by=NewsEventSymbolORM.ticker,
+                    order_by=(NewsEventORM.created_at.desc(), NewsEventORM.id.desc()),
+                )
+                .label("row_number"),
+            )
+            .join(
+                latest_versions,
+                and_(
+                    NewsEventORM.cluster_id == latest_versions.c.cluster_id,
+                    NewsEventORM.version == latest_versions.c.version,
+                ),
+            )
+            .join(NewsEventSymbolORM, NewsEventSymbolORM.event_id == NewsEventORM.id)
+            .where(NewsEventSymbolORM.ticker.in_(normalized))
+            .subquery()
+        )
+        statement = (
+            select(ranked)
+            .where(ranked.c.row_number <= limit)
+            .order_by(ranked.c.ticker, ranked.c.row_number)
+        )
+        with self.database.session_factory() as session:
+            rows = session.execute(statement).mappings().all()
+            event_ids = tuple({str(row["event_id"]) for row in rows})
+            source_names: dict[str, set[str]] = {event_id: set() for event_id in event_ids}
+            if event_ids:
+                sources = session.execute(
+                    select(NewsEventSourceORM.event_id, NewsSourceItemORM.source_name)
+                    .join(
+                        NewsSourceItemORM,
+                        NewsSourceItemORM.id == NewsEventSourceORM.source_item_id,
+                    )
+                    .where(NewsEventSourceORM.event_id.in_(event_ids))
+                ).all()
+                for event_id, source_name in sources:
+                    source_names[str(event_id)].add(str(source_name))
+        result: dict[str, list[dict[str, Any]]] = {ticker: [] for ticker in normalized}
+        for row in rows:
+            event_id = str(row["event_id"])
+            sources = sorted(source_names[event_id])
+            result[str(row["ticker"])].append(
                 {
-                    "id": record.event.id,
-                    "title": record.event.title,
-                    "event_type": record.event.event_type.value,
-                    "importance": record.event.importance.value,
-                    "published_at": record.event.published_at,
-                    "match_basis": symbol.match_basis,
-                    "sources": sorted({source.source_name for source in record.sources}),
-                    "source_count": len(record.sources),
+                    "id": event_id,
+                    "title": str(row["title"]),
+                    "event_type": str(row["event_type"]),
+                    "importance": str(row["importance"]),
+                    "published_at": _aware(row["published_at"]),
+                    "match_basis": str(row["match_basis"]),
+                    "sources": sources,
+                    "source_count": len(sources),
                 }
             )
-        return tuple(result)
+        return {ticker: tuple(items) for ticker, items in result.items()}
 
     def brief_candidates(
         self, *, mode: DataMode, as_of: datetime, limit: int

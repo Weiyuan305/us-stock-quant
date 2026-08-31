@@ -16,8 +16,10 @@ from us_stock_quant.domain.account_ledger import TransactionType
 from us_stock_quant.domain.execution_profile import ShareMode
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    BacktestORM,
     DataSnapshotORM,
     DecisionReadinessAssessmentORM,
+    StrategyEvidenceORM,
     StrategyVersionORM,
     TodayDecisionExecutionPlanORM,
     TodayDecisionORM,
@@ -91,6 +93,73 @@ def test_factor_readiness_requires_every_action_to_have_all_groups() -> None:
         "risk",
         "value",
     )
+
+
+def test_required_factor_groups_come_from_the_formal_strategy_recipe(
+    tmp_path: Path,
+) -> None:
+    service = _service(tmp_path / "quant.sqlite3")
+
+    assert service._required_factor_groups("strategy-price-baseline-v2") == (
+        "momentum",
+        "risk",
+    )
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_passed"),
+    [("research_only", False), ("paper_ready", True)],
+)
+def test_baseline_backtest_authority_distinguishes_present_from_qualified(
+    tmp_path: Path,
+    status: str,
+    expected_passed: bool,
+) -> None:
+    service = _service(tmp_path / "quant.sqlite3")
+    now = datetime(2026, 8, 26, tzinfo=UTC)
+    with service.database.session_factory.begin() as session:
+        session.add(
+            DataSnapshotORM(
+                id="live-snapshot-baseline-evidence",
+                mode="live",
+                state="fresh",
+                latest_session=date(2026, 8, 26),
+                manifest_json={},
+                checksum="1" * 64,
+                active=True,
+                created_at=now,
+            )
+        )
+        session.flush()
+        session.add(
+            BacktestORM(
+                id="backtest-baseline-evidence",
+                snapshot_id="live-snapshot-baseline-evidence",
+                mode="live",
+                strategy="price-baseline-v2",
+                strategy_version_id="strategy-price-baseline-v2",
+                parameters_json={},
+                metrics_json={},
+                checksum="2" * 64,
+                created_at=now,
+            )
+        )
+        session.flush()
+        session.add(
+            StrategyEvidenceORM(
+                backtest_id="backtest-baseline-evidence",
+                mode="live",
+                strategy="price-baseline-v2",
+                status=status,
+                evidence_json={"snapshot_id": "live-snapshot-baseline-evidence"},
+                checksum="3" * 64,
+                created_at=now,
+            )
+        )
+
+    assert service._formal_backtest_authority(
+        "strategy-price-baseline-v2", "live-snapshot-baseline-evidence"
+    ) == ("backtest-baseline-evidence", expected_passed)
 
 
 def test_performance_uses_latest_revision_per_session_and_ignores_future_flows(

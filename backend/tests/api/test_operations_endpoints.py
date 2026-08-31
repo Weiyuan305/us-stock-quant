@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pandas as pd
@@ -9,6 +9,11 @@ from fastapi.testclient import TestClient
 from us_stock_quant.api.app import create_app
 from us_stock_quant.api.routes import operations as operations_routes
 from us_stock_quant.api.routes.operations import _sip_state
+from us_stock_quant.application.operations import (
+    OperationsExecutionResult,
+    OperationsOrchestrator,
+    OperationsRuntimeStatus,
+)
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
@@ -67,6 +72,35 @@ def test_operations_status_is_strict_safe_live_only_and_truthful(tmp_path) -> No
         assert datetime.fromisoformat(value[field]).utcoffset() is not None
     assert "error_raw" not in response.text
     assert "api_key" not in response.text
+
+
+def test_operations_status_accepts_every_fixed_operation_phase(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    app = create_app(
+        runtime_path=tmp_path / "runtime",
+        provider_settings=ProviderSettings(),
+    )
+    observed = datetime(2026, 8, 28, 12, tzinfo=UTC)
+    current = OperationsExecutionResult(
+        id="operation-run",
+        target_session=date(2026, 8, 27),
+        status="partial",
+        phases=OperationsOrchestrator.PHASES,
+        safe_failure=None,
+        output_checksum=None,
+    )
+    runtime = OperationsRuntimeStatus(
+        runner="idle",
+        last_completed_session=date(2026, 8, 27),
+        current_run=current,
+        next_due_at=observed,
+        generated_at=observed,
+    )
+    monkeypatch.setattr(app.state.container.operations, "status", lambda _now: runtime)
+
+    response = TestClient(app).get("/api/v1/operations/status")
+
+    assert response.status_code == 200
+    assert response.json()["current_run"]["phases"] == list(OperationsOrchestrator.PHASES)
 
 
 def test_operations_status_reports_corrupt_backup_without_failing_the_page(tmp_path) -> None:  # type: ignore[no-untyped-def]
@@ -170,7 +204,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
 
     class Evidence:
         def request(self, receipt_id):  # type: ignore[no-untyped-def]
-            assert receipt_id in {"alpaca", "massive"}
+            assert receipt_id == "alpaca"
             return SimpleNamespace(
                 kind="corporate_actions",
                 symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
@@ -183,15 +217,13 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
         portfolios=Portfolios(),
         market_evidence=Evidence(),
     )
-    massive = SimpleNamespace(id="massive", provider="massive_corporate_actions")
     alpaca = SimpleNamespace(id="alpaca", provider="alpaca_corporate_actions")
 
-    assert corporate_state(container, (massive,), ()) == "partial"
-    assert corporate_state(container, (alpaca, massive), ()) == "healthy"
+    assert corporate_state(container, (alpaca,), ()) == "healthy"
     assert (
         corporate_state(
             container,
-            (alpaca, massive),
+            (alpaca,),
             (
                 SimpleNamespace(
                     effective_date=latest_session,
@@ -204,7 +236,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
     assert (
         corporate_state(
             container,
-            (alpaca, massive),
+            (alpaca,),
             (
                 SimpleNamespace(
                     ticker="AAPL",
@@ -218,7 +250,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
                     ticker="AAPL",
                     action_type="dividend",
                     effective_date=latest_session,
-                    status="confirmed",
+                    status="confirmed_primary",
                     created_at=datetime(2026, 8, 21, 20, 1),
                     checksum="b",
                 ),

@@ -18,13 +18,11 @@ class FinancialFact:
     fiscal_year: int
     fiscal_period: str
     form: str
-    filed_at: datetime
+    filing_date: date
+    accepted_at: datetime | None
+    available_at: datetime
     accession: str
     frame: str | None
-
-    @property
-    def available_at(self) -> datetime:
-        return self.filed_at
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,10 +57,13 @@ def quarterly_values(facts: Iterable[FinancialFact], *, decision_time: datetime)
         frame = item.frame or ""
         if frame.endswith(("Q1", "Q2", "Q3", "Q4")):
             key = (item.fiscal_year, frame[-2:])
-            if key not in deduplicated or item.filed_at > deduplicated[key].filed_at:
+            if key not in deduplicated or item.available_at > deduplicated[key].available_at:
                 deduplicated[key] = item
         elif item.fiscal_period == "FY" or (frame.startswith("CY") and "Q" not in frame):
-            if item.fiscal_year not in annual or item.filed_at > annual[item.fiscal_year].filed_at:
+            if (
+                item.fiscal_year not in annual
+                or item.available_at > annual[item.fiscal_year].available_at
+            ):
                 annual[item.fiscal_year] = item
     for year, annual_fact in annual.items():
         first_three = [deduplicated.get((year, f"Q{quarter}")) for quarter in range(1, 4)]
@@ -86,7 +87,7 @@ def _latest_value(facts: list[FinancialFact], tags: tuple[str, ...]) -> float | 
     choices = _facts_for_tags(facts, tags)
     if not choices:
         return None
-    return max(choices, key=lambda item: (item.end, item.filed_at)).value
+    return max(choices, key=lambda item: (item.end, item.available_at)).value
 
 
 def _ttm(facts: list[FinancialFact], tags: tuple[str, ...], decision: datetime) -> float | None:

@@ -3,13 +3,29 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from us_stock_quant.domain.operations import OperationFailure, OperationStepRecord
+from us_stock_quant.domain.operations import (
+    OperationFailure,
+    OperationStepRecord,
+)
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import OperationsRunORM, OperationsStepORM
+
+_RESUMABLE_AUTHORITY_FAILURES = frozenset(
+    {
+        "license_missing",
+        "reauthorization_required",
+        "rate_limited",
+        "bootstrap_in_progress",
+        "provider_unavailable",
+        "schema_changed",
+        "evidence_mismatch",
+        "point_in_time_incomplete",
+    }
+)
 
 _TERMINAL = frozenset({"succeeded", "partial", "failed", "skipped"})
 
@@ -132,8 +148,13 @@ class OperationsRepository:
                     session.add(row)
                     session.flush()
                     result = OperationsReservation(run_id, True, False, 1)
-                elif row.status in {"succeeded", "partial", "skipped"} or (
-                    row.status == "failed" and row.failure_retryable is not True
+                elif (
+                    row.status in {"succeeded", "skipped"}
+                    or (
+                        row.status == "partial"
+                        and row.failure_code not in _RESUMABLE_AUTHORITY_FAILURES
+                    )
+                    or (row.status == "failed" and row.failure_retryable is not True)
                 ):
                     result = OperationsReservation(run_id, False, True, row.fence)
                 else:
@@ -200,7 +221,14 @@ class OperationsRepository:
                         .order_by(OperationsStepORM.attempt.desc())
                     )
                 )
-                if prior and prior[0].status in {"succeeded", "partial", "skipped"}:
+                resumable_bootstrap = bool(
+                    prior and prior[0].phase == "data_bootstrap" and prior[0].status == "partial"
+                )
+                if (
+                    prior
+                    and prior[0].status in {"succeeded", "partial", "skipped"}
+                    and not resumable_bootstrap
+                ):
                     if prior[0].phase != phase:
                         raise RuntimeError("operation step replay identity changed")
                     if prior[0].input_checksum == input_checksum:
@@ -432,7 +460,13 @@ class OperationsRepository:
         with self.database.session_factory() as session:
             return session.scalar(
                 select(func.max(OperationsRunORM.target_session)).where(
-                    OperationsRunORM.status.in_(("succeeded", "partial"))
+                    or_(
+                        OperationsRunORM.status == "succeeded",
+                        and_(
+                            OperationsRunORM.status == "partial",
+                            OperationsRunORM.failure_code.not_in(_RESUMABLE_AUTHORITY_FAILURES),
+                        ),
+                    )
                 )
             )
 

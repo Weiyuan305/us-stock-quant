@@ -9,6 +9,13 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 from us_stock_quant.infrastructure.capital_readiness_schema_v0015 import (
     assert_capital_readiness_schema_v0015,
 )
+from us_stock_quant.infrastructure.data_authority_schema_v0022 import (
+    assert_data_authority_schema_v0022,
+    upgrade_legacy_data_authority_source_identity,
+)
+from us_stock_quant.infrastructure.data_bootstrap_schema_v0023 import (
+    assert_data_bootstrap_schema_v0023,
+)
 from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
     RUNTIME_AUTHORITY_TABLES,
     assert_current_factor_research_runtime_schema_v0013,
@@ -133,6 +140,11 @@ IMMUTABLE_TABLES = (
     "data_license_attestations",
     "execution_observations",
     "capital_readiness_assessments",
+    "data_usage_authorities",
+    "data_authority_manifests",
+    "data_authority_sources",
+    "data_source_receipts",
+    "data_credit_usage",
 )
 
 _ACTIVE_RUN_INSERT_TRIGGERS = {
@@ -793,6 +805,9 @@ class Database:
             # attributed to the schema that owns it.  The v0015 audit includes
             # a global foreign-key check and would otherwise mask that cause.
             assert_capital_readiness_schema_v0015(connection, require_triggers=False)
+            upgrade_legacy_data_authority_source_identity(connection)
+            assert_data_authority_schema_v0022(connection, require_triggers=False)
+            assert_data_bootstrap_schema_v0023(connection, require_triggers=False)
             assert_personal_runtime_schema_v0017(connection, require_triggers=False)
             assert_personal_account_schema(connection, require_triggers=False)
             connection.execute(text("PRAGMA journal_mode=WAL"))
@@ -816,6 +831,8 @@ class Database:
             assert_current_factor_research_runtime_schema_v0013(connection)
             assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
             assert_capital_readiness_schema_v0015(connection, require_triggers=True)
+            assert_data_authority_schema_v0022(connection, require_triggers=True)
+            assert_data_bootstrap_schema_v0023(connection, require_triggers=True)
             assert_today_decision_schema_v0016(connection, require_triggers=True)
             assert_personal_runtime_schema_v0017(connection, require_triggers=True)
             assert_personal_account_schema(connection, require_triggers=True)

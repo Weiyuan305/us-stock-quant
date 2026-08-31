@@ -1,5 +1,5 @@
 import { type MouseEvent, useEffect, useState, useSyncExternalStore } from "react";
-import type { ProviderHealth } from "../api/contracts";
+import type { DataAuthorityStatusState, ProviderHealth } from "../api/contracts";
 import { ProviderHealthPanel } from "../components/ProviderHealthPanel";
 import { useApi } from "./ApiProvider";
 import { AiResearchPage } from "../features/ai-research/AiResearchPage";
@@ -120,7 +120,8 @@ function Navigation({ mobile = false }: { mobile?: boolean }) {
 export function App() {
   const api = useApi();
   const pathname = usePathname();
-  const [modeState, setModeState] = useState<"idle" | "failed">("idle");
+  const [modeState, setModeState] = useState<"idle" | "attention" | "failed">("idle");
+  const [authorityState, setAuthorityState] = useState<DataAuthorityStatusState>("bootstrap_in_progress");
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
   const [providerPanelOpen, setProviderPanelOpen] = useState(false);
   api.setMode("live");
@@ -135,9 +136,12 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    api.dataStatus(controller.signal).then(
-      () => {
-        if (!controller.signal.aborted) setModeState("idle");
+    api.dataAuthorityStatus(controller.signal).then(
+      (status) => {
+        if (!controller.signal.aborted) {
+          setAuthorityState(status.state);
+          setModeState(["ready", "partial", "using_last_qualified"].includes(status.state) ? "idle" : "attention");
+        }
       },
       () => {
         if (!controller.signal.aborted) setModeState("failed");
@@ -174,7 +178,8 @@ export function App() {
           </button>
           <div className={`mode-control mode-${modeState}`}>
             <span className="mode-pill" aria-label="数据模式">真实数据</span>
-            {modeState === "failed" && <small role="alert">真实数据暂时不可用，请检查数据源</small>}
+            {modeState === "attention" && <small>正式数据状态：{authorityState}</small>}
+            {modeState === "failed" && <small role="alert">正式数据状态接口连接失败</small>}
           </div>
         </div>
       </header>

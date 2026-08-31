@@ -10,8 +10,16 @@ from decimal import Decimal
 from typing import Literal
 
 _CHECKSUM = re.compile(r"^[0-9a-f]{64}$")
-_TICKER = re.compile(r"^[A-Z0-9-]{1,16}$")
-_PROVIDERS = frozenset({"alpaca_sip", "alpaca_corporate_actions", "massive_corporate_actions"})
+_TICKER = re.compile(r"^(?:I:)?[A-Z0-9-]{1,16}$")
+_PROVIDERS = frozenset(
+    {
+        "alpaca_sip",
+        "massive_bars",
+        "cboe_indices",
+        "alpaca_corporate_actions",
+        "massive_corporate_actions",
+    }
+)
 
 
 def _checksum(value: object) -> str:
@@ -30,6 +38,13 @@ def _symbol(value: object) -> str:
         raise ValueError("market evidence request is invalid")
     normalized = value.strip().upper().replace(".", "-")
     if not _TICKER.fullmatch(normalized):
+        raise ValueError("market evidence request is invalid")
+    return normalized
+
+
+def _equity_symbol(value: object) -> str:
+    normalized = _symbol(value)
+    if normalized.startswith("I:"):
         raise ValueError("market evidence request is invalid")
     return normalized
 
@@ -57,7 +72,13 @@ def _decimal(value: object, *, field: str) -> Decimal:
 
 @dataclass(frozen=True, slots=True)
 class EvidenceRequest:
-    provider: Literal["alpaca_sip", "alpaca_corporate_actions", "massive_corporate_actions"]
+    provider: Literal[
+        "alpaca_sip",
+        "massive_bars",
+        "cboe_indices",
+        "alpaca_corporate_actions",
+        "massive_corporate_actions",
+    ]
     kind: Literal["daily_bars", "splits", "dividends", "corporate_actions"]
     symbols: tuple[str, ...]
     start: date
@@ -73,7 +94,7 @@ class EvidenceRequest:
             raise ValueError("market evidence request is invalid")
         if not isinstance(symbols, tuple) or not symbols:
             raise ValueError("market evidence request is invalid")
-        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        normalized = tuple(sorted({_equity_symbol(symbol) for symbol in symbols}))
         value = {
             "provider": "alpaca_sip",
             "kind": "daily_bars",
@@ -97,6 +118,66 @@ class EvidenceRequest:
         )
 
     @classmethod
+    def massive_daily_bars(
+        cls,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+    ) -> EvidenceRequest:
+        if type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("market evidence request is invalid")
+        if not isinstance(symbols, tuple) or not symbols:
+            raise ValueError("market evidence request is invalid")
+        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        value = {
+            "provider": "massive_bars",
+            "kind": "daily_bars",
+            "symbols": list(normalized),
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "feed": "massive",
+            "timeframe": "1Day",
+            "adjustment": "raw",
+        }
+        return cls(
+            provider="massive_bars",
+            kind="daily_bars",
+            symbols=normalized,
+            start=start,
+            end=end,
+            feed="massive",
+            timeframe="1Day",
+            adjustment="raw",
+            checksum=_checksum(value),
+        )
+
+    @classmethod
+    def cboe_vix_daily_bars(cls, start: date, end: date) -> EvidenceRequest:
+        if type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("market evidence request is invalid")
+        value = {
+            "provider": "cboe_indices",
+            "kind": "daily_bars",
+            "symbols": ["I:VIX"],
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "feed": "cboe_official_history",
+            "timeframe": "1Day",
+            "adjustment": "raw",
+        }
+        return cls(
+            provider="cboe_indices",
+            kind="daily_bars",
+            symbols=("I:VIX",),
+            start=start,
+            end=end,
+            feed="cboe_official_history",
+            timeframe="1Day",
+            adjustment="raw",
+            checksum=_checksum(value),
+        )
+
+    @classmethod
     def corporate_actions(
         cls,
         provider: Literal["alpaca_corporate_actions", "massive_corporate_actions"],
@@ -110,7 +191,7 @@ class EvidenceRequest:
             raise ValueError("market evidence request is invalid")
         if not isinstance(symbols, tuple) or not symbols:
             raise ValueError("market evidence request is invalid")
-        normalized = tuple(sorted({_symbol(symbol) for symbol in symbols}))
+        normalized = tuple(sorted({_equity_symbol(symbol) for symbol in symbols}))
         value = {
             "provider": provider,
             "kind": "corporate_actions",
@@ -201,6 +282,105 @@ class MarketEvidenceRow:
             available_at=observed,
             checksum=_checksum(content),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class AuthoritativeMarketBar:
+    session: date
+    ticker: str
+    open: float
+    high: float
+    low: float
+    close: float
+    adjustment_factor: float
+    adjusted_open: float
+    adjusted_high: float
+    adjusted_low: float
+    adjusted_close: float
+    volume: float
+    trade_count: int
+    vwap: float
+    available_at: datetime
+    receipt_id: str
+    action_checksum: str
+    row_checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        row: MarketEvidenceRow,
+        receipt_id: str,
+        adjustment_factor: Decimal,
+        action_checksum: str,
+    ) -> AuthoritativeMarketBar:
+        if not isinstance(row, MarketEvidenceRow):
+            raise ValueError("authoritative market row is invalid")
+        receipt = _sha256(receipt_id, field="market evidence receipt")
+        action = _sha256(action_checksum, field="corporate action checksum")
+        factor = _decimal(adjustment_factor, field="market adjustment factor")
+
+        def adjusted(value: float) -> float:
+            result = float(Decimal(str(value)) * factor)
+            if not math.isfinite(result) or result <= 0:
+                raise ValueError("authoritative market row is invalid")
+            return result
+
+        values = {
+            "adjusted_open": adjusted(row.open),
+            "adjusted_high": adjusted(row.high),
+            "adjusted_low": adjusted(row.low),
+            "adjusted_close": adjusted(row.close),
+        }
+        content = {
+            "raw_row_checksum": row.checksum,
+            "receipt_id": receipt,
+            "adjustment_factor": str(factor),
+            **values,
+            "action_checksum": action,
+        }
+        return cls(
+            session=row.session,
+            ticker=row.ticker,
+            open=row.open,
+            high=row.high,
+            low=row.low,
+            close=row.close,
+            adjustment_factor=float(factor),
+            adjusted_open=values["adjusted_open"],
+            adjusted_high=values["adjusted_high"],
+            adjusted_low=values["adjusted_low"],
+            adjusted_close=values["adjusted_close"],
+            volume=row.volume,
+            trade_count=row.trade_count,
+            vwap=row.vwap,
+            available_at=row.available_at,
+            receipt_id=receipt,
+            action_checksum=action,
+            row_checksum=_checksum(content),
+        )
+
+    def to_record(self) -> dict[str, object]:
+        return {
+            "session": self.session,
+            "ticker": self.ticker,
+            "open": self.open,
+            "high": self.high,
+            "low": self.low,
+            "close": self.close,
+            "adjustment_factor": self.adjustment_factor,
+            "adjusted_open": self.adjusted_open,
+            "adjusted_high": self.adjusted_high,
+            "adjusted_low": self.adjusted_low,
+            "adjusted_close": self.adjusted_close,
+            "volume": self.volume,
+            "trade_count": self.trade_count,
+            "vwap": self.vwap,
+            "available_at": self.available_at,
+            "receipt_id": self.receipt_id,
+            "action_checksum": self.action_checksum,
+            "row_checksum": self.row_checksum,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,7 +502,7 @@ class CorporateActionCandidate:
         ):
             raise ValueError("corporate action candidate is invalid")
         dates = (declaration_date, effective_date, record_date, payable_date)
-        if any(type(item) is not date for item in dates) or declaration_date > effective_date:
+        if any(type(item) is not date for item in dates):
             raise ValueError("corporate action candidate is invalid")
         normalized = _symbol(ticker)
         if action_type == "split":
@@ -342,6 +522,8 @@ class CorporateActionCandidate:
             normalized_ratio = None
             normalized_currency = currency
         observed = _aware(received_at)
+        if declaration_date > observed.date():
+            raise ValueError("corporate action candidate is invalid")
         content = {
             "provider": provider,
             "provider_event_id": provider_event_id.strip(),
@@ -369,6 +551,105 @@ class CorporateActionCandidate:
             cash=normalized_cash,
             currency=normalized_currency,
             received_at=observed,
+            checksum=_checksum(content),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SplitAdjustmentCheck:
+    ticker: str
+    effective_date: date
+    ratio: Decimal
+    raw_receipt_id: str
+    adjusted_receipt_id: str
+    observed_at: datetime
+    checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        ticker: str,
+        effective_date: date,
+        ratio: Decimal,
+        raw_receipt_id: str,
+        adjusted_receipt_id: str,
+        observed_at: datetime,
+    ) -> SplitAdjustmentCheck:
+        normalized = _equity_symbol(ticker)
+        if type(effective_date) is not date:
+            raise ValueError("split adjustment check is invalid")
+        normalized_ratio = _decimal(ratio, field="split adjustment ratio")
+        raw_receipt = _sha256(raw_receipt_id, field="raw split adjustment receipt")
+        adjusted_receipt = _sha256(adjusted_receipt_id, field="adjusted split adjustment receipt")
+        if raw_receipt == adjusted_receipt:
+            raise ValueError("split adjustment check is invalid")
+        observed = _aware(observed_at)
+        content = {
+            "ticker": normalized,
+            "effective_date": effective_date.isoformat(),
+            "ratio": str(normalized_ratio),
+            "raw_receipt_id": raw_receipt,
+            "adjusted_receipt_id": adjusted_receipt,
+            "observed_at": observed.isoformat(),
+        }
+        return cls(
+            ticker=normalized,
+            effective_date=effective_date,
+            ratio=normalized_ratio,
+            raw_receipt_id=raw_receipt,
+            adjusted_receipt_id=adjusted_receipt,
+            observed_at=observed,
+            checksum=_checksum(content),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CorporateActionSupport:
+    provider: Literal["sec_edgar", "nasdaq_trader"]
+    ticker: str
+    action_type: Literal["split", "dividend"]
+    effective_date: date | None
+    evidence_id: str
+    available_at: datetime
+    checksum: str
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        provider: str,
+        ticker: str,
+        action_type: str,
+        effective_date: date | None,
+        evidence_id: str,
+        available_at: datetime,
+    ) -> CorporateActionSupport:
+        if provider not in {"sec_edgar", "nasdaq_trader"} or action_type not in {
+            "split",
+            "dividend",
+        }:
+            raise ValueError("corporate action support is invalid")
+        if effective_date is not None and type(effective_date) is not date:
+            raise ValueError("corporate action support is invalid")
+        normalized = _equity_symbol(ticker)
+        evidence = _sha256(evidence_id, field="corporate action support evidence")
+        observed = _aware(available_at)
+        content = {
+            "provider": provider,
+            "ticker": normalized,
+            "action_type": action_type,
+            "effective_date": (None if effective_date is None else effective_date.isoformat()),
+            "evidence_id": evidence,
+            "available_at": observed.isoformat(),
+        }
+        return cls(
+            provider=provider,  # type: ignore[arg-type]
+            ticker=normalized,
+            action_type=action_type,  # type: ignore[arg-type]
+            effective_date=effective_date,
+            evidence_id=evidence,
+            available_at=observed,
             checksum=_checksum(content),
         )
 
@@ -470,12 +751,13 @@ class CorporateActionRecord:
             or type(effective) is not date
             or type(record) is not date
             or type(payable) is not date
-            or declaration > effective
         ):
             raise ValueError("corporate action is invalid")
         normalized = _symbol(value["ticker"])
         receipt = _sha256(value["receipt_id"], field="corporate action receipt")
         observed = _aware(value["received_at"])
+        if declaration > observed.date():
+            raise ValueError("corporate action is invalid")
         content = {
             "provider": provider,
             "provider_event_id": event_id.strip(),
@@ -534,7 +816,15 @@ class CorporateActionRecord:
 
 @dataclass(frozen=True, slots=True)
 class CorporateActionMatch:
-    status: Literal["confirmed", "single_source", "conflict", "ambiguous", "late", "incomplete"]
+    status: Literal[
+        "confirmed",
+        "confirmed_primary",
+        "single_source",
+        "conflict",
+        "ambiguous",
+        "late",
+        "incomplete",
+    ]
     ticker: str
     action_type: Literal["split", "dividend"]
     effective_date: date
@@ -553,7 +843,6 @@ class CorporateActionMatch:
             or first.ticker != second.ticker
             or first.action_type != second.action_type
             or first.effective_date != second.effective_date
-            or first.declaration_date != second.declaration_date
             or first.record_date != second.record_date
             or first.payable_date != second.payable_date
             or first.ratio != second.ratio
@@ -580,6 +869,63 @@ class CorporateActionMatch:
             ratio=first.ratio,
             cash=first.cash,
             currency=first.currency,
+            source_event_checksums=sources,
+            checksum=_checksum(content),
+        )
+
+    @classmethod
+    def from_primary(
+        cls,
+        *,
+        status: Literal[
+            "confirmed",
+            "confirmed_primary",
+            "single_source",
+            "conflict",
+            "ambiguous",
+            "late",
+            "incomplete",
+        ],
+        record: CorporateActionRecord,
+        supporting_checksums: tuple[str, ...] = (),
+    ) -> CorporateActionMatch:
+        if not isinstance(record, CorporateActionRecord) or status not in {
+            "confirmed",
+            "confirmed_primary",
+            "single_source",
+            "conflict",
+            "ambiguous",
+            "late",
+            "incomplete",
+        }:
+            raise ValueError("corporate action match is invalid")
+        support = tuple(
+            sorted(
+                {
+                    _sha256(item, field="corporate action support checksum")
+                    for item in supporting_checksums
+                }
+            )
+        )
+        sources = tuple(sorted({record.checksum, *support}))
+        content = {
+            "status": status,
+            "ticker": record.ticker,
+            "action_type": record.action_type,
+            "effective_date": record.effective_date.isoformat(),
+            "ratio": None if record.ratio is None else str(record.ratio),
+            "cash": None if record.cash is None else str(record.cash),
+            "currency": record.currency,
+            "source_event_checksums": list(sources),
+        }
+        return cls(
+            status=status,
+            ticker=record.ticker,
+            action_type=record.action_type,
+            effective_date=record.effective_date,
+            ratio=record.ratio,
+            cash=record.cash,
+            currency=record.currency,
             source_event_checksums=sources,
             checksum=_checksum(content),
         )

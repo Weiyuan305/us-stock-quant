@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 
 from sqlalchemy import select
@@ -8,14 +9,20 @@ from sqlalchemy import select
 from us_stock_quant.application.active_strategy import ActiveStrategyResolver
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.alerts import RiskAlertService
+from us_stock_quant.application.authoritative_market_data import (
+    AuthoritativeMarketDataService,
+)
 from us_stock_quant.application.capital_reference import CapitalReferenceService
-from us_stock_quant.application.close_validation import CloseValidatorCascade
 from us_stock_quant.application.company_decisions import CompanyDecisionService
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
+from us_stock_quant.application.data_authority_onboarding import DataAuthorityOnboardingService
+from us_stock_quant.application.data_bootstrap import DataBootstrapService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
+from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
 from us_stock_quant.application.live_publication import LivePublicationService
+from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.application.monitoring import MonitoringUniverseService
 from us_stock_quant.application.news_ai import (
     AIEnrichmentService,
@@ -46,6 +53,7 @@ from us_stock_quant.application.run_manager import RunManager
 from us_stock_quant.application.sec_factor_research import SecFourFactorCandidateService
 from us_stock_quant.application.services import (
     BacktestService,
+    DataAuthorityStatusService,
     DataService,
     MarketService,
     PortfolioService,
@@ -73,6 +81,8 @@ from us_stock_quant.infrastructure.alpha_vantage_news_provider import AlphaVanta
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
+from us_stock_quant.infrastructure.data_bootstrap_evidence_store import DataBootstrapEvidenceStore
+from us_stock_quant.infrastructure.data_bootstrap_repositories import DataBootstrapRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_news_provider import DemoNewsProvider
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
@@ -87,11 +97,6 @@ from us_stock_quant.infrastructure.macos_notifications import MacOSNotificationS
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
-from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
-    MassiveCorporateActionsProvider,
-)
-from us_stock_quant.infrastructure.massive_eod_provider import MassiveEodProvider
-from us_stock_quant.infrastructure.massive_history_provider import MassiveHistoryProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
@@ -104,6 +109,7 @@ from us_stock_quant.infrastructure.orm import (
     ScreeningORM,
     TodayDecisionORM,
 )
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.qlib_adapter import QlibAdapter
 from us_stock_quant.infrastructure.repositories import (
     LatestQuoteRepository,
@@ -111,20 +117,42 @@ from us_stock_quant.infrastructure.repositories import (
     UnitOfWork,
 )
 from us_stock_quant.infrastructure.research_artifacts import ResearchArtifactStore
+from us_stock_quant.infrastructure.research_universe_provider import (
+    ResearchUniverseProvider,
+)
 from us_stock_quant.infrastructure.runtime_backup import RuntimeBackupService
+from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
 from us_stock_quant.infrastructure.sec_news_provider import SecNewsProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
-from us_stock_quant.infrastructure.sp500_provider import Sp500Provider
+from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
-from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
+from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
+from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
-from us_stock_quant.infrastructure.yahoo_provider import YahooProvider
 from us_stock_quant.testing.e2e_holding_provider import (
     E2EHoldingDataProvider,
     E2EHoldingNewsProvider,
 )
+
+
+class _UnavailableFormalMarketData:
+    def build(self, **_kwargs: object) -> None:
+        raise ProviderError(
+            "Formal market data requires Alpaca SIP and Twelve Data configuration",
+            category="configuration",
+            retryable=False,
+        )
+
+
+class _UnavailableSecEvidenceProvider:
+    def fundamentals_with_evidence(self, *_args: object, **_kwargs: object) -> None:
+        raise ProviderError(
+            "Formal fundamentals require SEC configuration",
+            category="configuration",
+            retryable=False,
+        )
 
 
 class Container:
@@ -134,6 +162,10 @@ class Container:
         database: Database,
         personal_accounts: PersonalAccountService,
         data: DataService,
+        data_authorities: DataAuthorityStatusService,
+        usage_authority: DataUsageAuthorityService,
+        data_authority_onboarding: DataAuthorityOnboardingService,
+        data_bootstrap: DataBootstrapService | None,
         market: MarketService,
         today: TodayDecisionService,
         company_decisions: CompanyDecisionService,
@@ -174,6 +206,10 @@ class Container:
         self.database = database
         self.personal_accounts = personal_accounts
         self.data = data
+        self.data_authorities = data_authorities
+        self.usage_authority = usage_authority
+        self.data_authority_onboarding = data_authority_onboarding
+        self.data_bootstrap = data_bootstrap
         self.market = market
         self.today = today
         self.company_decisions = company_decisions
@@ -242,7 +278,7 @@ class Container:
                 ),
             )
         corporate_actions = None
-        if market_evidence is not None and settings.massive_api_key is not None:
+        if market_evidence is not None:
             assert settings.alpaca_api_key is not None
             assert settings.alpaca_secret_key is not None
             corporate_actions = CorporateActionEvidenceService(
@@ -252,39 +288,84 @@ class Container:
                     settings.alpaca_api_key,
                     settings.alpaca_secret_key,
                 ),
-                massive_provider=MassiveCorporateActionsProvider(settings.massive_api_key),
             )
         sec_provider = (
             SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
             if settings.sec_user_agent is not None
             else None
         )
-        twelve_data = (
-            TwelveDataProvider(settings.twelve_data_api_key)
+        research_universe = ResearchUniverseProvider(
+            root / "data" / "reference" / "research-universe.json"
+        )
+        usage_authority = DataUsageAuthorityService(
+            database,
+            clock=lambda: datetime.now(UTC),
+        )
+        data_authority_onboarding = DataAuthorityOnboardingService(
+            usage_authority,
+            TermsDocumentStore(
+                runtime_path,
+                clock=lambda: datetime.now(UTC),
+                user_agent=(
+                    settings.sec_user_agent.get_secret_value()
+                    if settings.sec_user_agent is not None
+                    else "us-stock-quant/1.0 private-research"
+                ),
+            ),
+        )
+        bootstrap_repository = DataBootstrapRepository(database)
+        bootstrap_evidence_store = DataBootstrapEvidenceStore(runtime_path)
+        data_bootstrap = (
+            DataBootstrapService(
+                bootstrap_repository,
+                TwelveDataHistoryProvider(settings.twelve_data_api_key),
+                usage_authority,
+                bootstrap_evidence_store,
+                clock=lambda: datetime.now(UTC),
+            )
             if settings.twelve_data_api_key is not None
             else None
         )
-        close_providers: list[tuple[str, object]] = []
-        if settings.massive_api_key is not None:
-            close_providers.append(("massive", MassiveEodProvider(settings.massive_api_key)))
-        if twelve_data is not None:
-            close_providers.append(("twelve-data", twelve_data))
-        close_validator = CloseValidatorCascade(*close_providers) if close_providers else None
+        if (
+            market_evidence is not None
+            and corporate_actions is not None
+            and data_bootstrap is not None
+        ):
+            formal_market_data: object = AuthoritativeMarketDataService(
+                usage_authority=usage_authority,
+                market_evidence=market_evidence,
+                corporate_actions=corporate_actions,
+                reconciler=MarketEvidenceReconciler(),
+                bootstrap_repository=bootstrap_repository,
+                bootstrap_evidence_store=bootstrap_evidence_store,
+            )
+        else:
+            formal_market_data = _UnavailableFormalMarketData()
+        formal_sec_provider: object = sec_provider or _UnavailableSecEvidenceProvider()
         live_coordinator = DailySnapshotCoordinator(
             database,
             store,
-            demo_provider,
-            YahooProvider(),
-            NasdaqUniverseProvider(),
-            sec_provider,
-            TreasuryRateProvider(),
-            close_validator,
-            Sp500Provider(root / "data" / "reference" / "sp500-source.json"),
+            research_universe=research_universe,
+            market_data=formal_market_data,
+            listing_provider=NasdaqUniverseProvider(),
+            sec_provider=formal_sec_provider,
+            treasury_provider=TreasuryRateProvider(),
+            historical_universe_provider=WikimediaSp500Provider(),
+            usage_authority=usage_authority,
+            sec_evidence_store=SecEvidenceStore(runtime_path),
+            receipt_repository=bootstrap_repository,
         )
         data = DataService(
             database,
             store,
             demo_provider,
+        )
+        data_authorities = DataAuthorityStatusService(
+            database,
+            data,
+            bootstrap_repository=bootstrap_repository,
+            onboarding=data_authority_onboarding,
+            usage_authority=usage_authority,
         )
         active_strategies = ActiveStrategyResolver(database)
         screenings = ScreeningService(
@@ -300,11 +381,6 @@ class Container:
             screenings=screenings,
         )
         holding_repository = HoldingRepository(database)
-        massive_history = (
-            MassiveHistoryProvider(settings.massive_api_key)
-            if settings.massive_api_key is not None
-            else None
-        )
         e2e_holdings = os.environ.get("NORTHSTAR_E2E_HOLDINGS") == "1"
         holding_provider = (
             E2EHoldingDataProvider(
@@ -314,8 +390,8 @@ class Container:
             if e2e_holdings
             else HoldingDataProvider(
                 NasdaqUniverseProvider(),
-                YahooProvider(),
-                massive_history=massive_history,
+                formal_market_data,
+                secondary_history=bootstrap_repository,
                 fundamental_provider=sec_provider,
             )
         )
@@ -340,6 +416,7 @@ class Container:
             screenings,
             portfolios,
             runs=runs,
+            bootstrap=data_bootstrap,
         )
         portfolios.holding_sync_submit = holding_sync.submit
         latest_quotes = LatestQuoteRepository(database)
@@ -358,7 +435,7 @@ class Container:
         )
         quote_hub = QuoteHub(
             alpaca,
-            twelve_data,
+            None,
             latest_quotes,
             RiskAlertService(alert_repository),
             secondary=finnhub_quotes,
@@ -553,6 +630,10 @@ class Container:
             database=database,
             personal_accounts=PersonalAccountService(database),
             data=data,
+            data_authorities=data_authorities,
+            usage_authority=usage_authority,
+            data_authority_onboarding=data_authority_onboarding,
+            data_bootstrap=data_bootstrap,
             market=market,
             today=today,
             company_decisions=company_decisions,
@@ -601,6 +682,9 @@ class Container:
             capital_reference=capital_reference,
             health=container.check_live_consistency,
             backup=backups,
+            backtests=backtests,
+            data_bootstrap=data_bootstrap,
+            research_universe=research_universe,
         )
         container.operations = OperationsOrchestrator(
             OperationsRepository(database),

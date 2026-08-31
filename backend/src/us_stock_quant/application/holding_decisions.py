@@ -35,6 +35,23 @@ class HoldingDecisionBuilder:
         except SQLAlchemyError:
             return None
 
+    def recent_news_batch(
+        self,
+        tickers: Sequence[str],
+        mode: DataMode,
+    ) -> dict[str, tuple[Mapping[str, object], ...] | None]:
+        normalized = tuple(sorted({str(ticker).strip().upper() for ticker in tickers if ticker}))
+        if self.news_repository is None:
+            return dict.fromkeys(normalized)
+        batch_reader = getattr(self.news_repository, "recent_ticker_evidence_batch", None)
+        if batch_reader is None:
+            return {ticker: self.recent_news(ticker, mode) for ticker in normalized}
+        try:
+            values = batch_reader(normalized, mode=mode, limit=3)
+            return {ticker: values.get(ticker, ()) for ticker in normalized}
+        except SQLAlchemyError:
+            return dict.fromkeys(normalized)
+
     @staticmethod
     def _news_evidence(
         news: Sequence[Mapping[str, object]] | None,

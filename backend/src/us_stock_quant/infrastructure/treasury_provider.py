@@ -1,12 +1,25 @@
 from __future__ import annotations
 
+import hashlib
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Literal
 from xml.etree import ElementTree
 
 import httpx
 import pandas as pd
 
 from us_stock_quant.infrastructure.provider_errors import ProviderError
+
+
+@dataclass(frozen=True, slots=True)
+class TreasuryRateCapture:
+    frame: pd.DataFrame = field(repr=False, compare=False)
+    provider: Literal["us_treasury"]
+    raw_sha256: str
+    source_urls: tuple[str, ...]
+    received_at: datetime
+    parser_version: str = "treasury-xml-v1"
 
 
 class TreasuryRateProvider:
@@ -39,8 +52,8 @@ class TreasuryRateProvider:
             if not raw_date:
                 continue
             observation_date = pd.Timestamp(raw_date).date()
-            for field, term in cls.TERM_FIELDS.items():
-                raw_value = values.get(field)
+            for source_field, term in cls.TERM_FIELDS.items():
+                raw_value = values.get(source_field)
                 if raw_value in (None, ""):
                     continue
                 value = pd.to_numeric(raw_value, errors="coerce")
@@ -50,9 +63,12 @@ class TreasuryRateProvider:
                     )
         return pd.DataFrame(rows, columns=["observation_date", "term", "value"])
 
-    def rates(self, year: int) -> pd.DataFrame:
+    def capture(self, year: int) -> TreasuryRateCapture:
+        if isinstance(year, bool) or type(year) is not int or not 1990 <= year <= 2100:
+            raise ValueError("Treasury rate year is invalid")
         frames: list[pd.DataFrame] = []
         urls: list[str] = []
+        raw_responses: list[bytes] = []
         try:
             with httpx.Client(
                 timeout=30, follow_redirects=True, transport=self.transport
@@ -64,23 +80,77 @@ class TreasuryRateProvider:
                     )
                     response.raise_for_status()
                     urls.append(str(response.request.url))
+                    raw_responses.append(response.content)
                     frames.append(self.map_xml(response.text))
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             raise ProviderError(
                 "Treasury rate request failed",
-                category="rate_limited" if status == 429 else "unavailable",
-                retryable=status >= 429,
+                category="rate_limited" if status == 429 else "provider_unavailable",
+                retryable=status == 429 or status >= 500,
                 status_code=status,
+                provider="us_treasury",
+                dataset="daily_rates",
             ) from error
-        except (httpx.HTTPError, ElementTree.ParseError) as error:
-            category = "network" if isinstance(error, httpx.HTTPError) else "schema_changed"
+        except (httpx.HTTPError, ElementTree.ParseError, TypeError, ValueError) as error:
+            category = (
+                "provider_unavailable" if isinstance(error, httpx.HTTPError) else "schema_changed"
+            )
             raise ProviderError(
-                "Treasury rate response failed", category=category, retryable=category == "network"
+                "Treasury rate response failed",
+                category=category,
+                retryable=category == "provider_unavailable",
+                provider="us_treasury",
+                dataset="daily_rates",
             ) from error
-        result = pd.concat(frames, ignore_index=True).drop_duplicates(["observation_date", "term"])
-        result["provider"] = "us-treasury"
-        result["fetched_at"] = self.clock()
+        result = pd.concat(frames, ignore_index=True)
+        conflicts = result.groupby(["observation_date", "term"])["value"].nunique()
+        if conflicts.gt(1).any():
+            raise ProviderError(
+                "Treasury rate responses disagree",
+                category="evidence_mismatch",
+                retryable=False,
+                provider="us_treasury",
+                dataset="daily_rates",
+            )
+        result = result.drop_duplicates(["observation_date", "term"])
+        if result.empty or set(result["term"]) != {"3M", "10Y"}:
+            raise ProviderError(
+                "Treasury rate term coverage is incomplete",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="us_treasury",
+                dataset="daily_rates",
+            )
+        received_at = self.clock()
+        if (
+            type(received_at) is not datetime
+            or received_at.tzinfo is None
+            or received_at.utcoffset() is None
+        ):
+            raise ValueError("Treasury capture clock must be timezone-aware")
+        received_at = received_at.astimezone(UTC)
+        result["provider"] = "us_treasury"
+        result["fetched_at"] = received_at
         result = result.sort_values(["observation_date", "term"]).reset_index(drop=True)
-        result.attrs["source_urls"] = urls
+        digest = hashlib.sha256()
+        for raw in raw_responses:
+            digest.update(len(raw).to_bytes(8, "big"))
+            digest.update(raw)
+        return TreasuryRateCapture(
+            frame=result,
+            provider="us_treasury",
+            raw_sha256=digest.hexdigest(),
+            source_urls=tuple(urls),
+            received_at=received_at,
+        )
+
+    def rates(self, year: int) -> pd.DataFrame:
+        capture = self.capture(year)
+        result = capture.frame.copy()
+        result.attrs["source_urls"] = list(capture.source_urls)
+        result.attrs["raw_sha256"] = capture.raw_sha256
         return result
+
+
+__all__ = ["TreasuryRateCapture", "TreasuryRateProvider"]

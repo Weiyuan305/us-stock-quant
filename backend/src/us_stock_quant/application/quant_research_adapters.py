@@ -1145,11 +1145,11 @@ class NorthstarResearchContextExporter:
         if market_features:
             feature_catalog["market"] = market_features
         if sec_facts is not None:
-            if not {"tag", "ticker", "filed_at"} <= set(sec_facts):
+            if not {"tag", "ticker", "available_at"} <= set(sec_facts):
                 raise ValueError("LIVE SEC facts are missing their causal identity")
             development_close = calendar.session_close(pd.Timestamp(expected_sessions[-1]))
             causal_facts = sec_facts.loc[
-                pd.to_datetime(sec_facts["filed_at"], utc=True, errors="raise").le(
+                pd.to_datetime(sec_facts["available_at"], utc=True, errors="raise").le(
                     development_close
                 )
             ].copy()
@@ -1428,13 +1428,9 @@ class NorthstarResearchContextExporter:
             except KeyError:
                 raise ValueError("corporate action evidence records are incomplete") from None
             first, second = sources
-            if (
-                first.declaration_date != second.declaration_date
-                or first.record_date != second.record_date
-                or first.payable_date != second.payable_date
-            ):
+            if first.record_date != second.record_date or first.payable_date != second.payable_date:
                 raise ValueError("corporate action source dates disagree")
-            declaration_session = first.declaration_date
+            declaration_session = max(first.declaration_date, second.declaration_date)
             if not calendar.is_session(declaration_session):
                 declaration_session = calendar.next_session(declaration_session)
             if not calendar.is_session(first.record_date):

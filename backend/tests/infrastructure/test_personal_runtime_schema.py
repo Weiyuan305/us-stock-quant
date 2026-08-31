@@ -14,7 +14,7 @@ from us_stock_quant.infrastructure.personal_runtime_schema_v0017 import (
 )
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
-HEAD_REVISION = "20260826_0021"
+HEAD_REVISION = "20260828_0025"
 
 
 def _config(path: Path) -> Config:

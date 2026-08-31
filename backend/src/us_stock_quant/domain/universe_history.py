@@ -21,6 +21,22 @@ class UniverseCoverage:
     missing_tickers: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PointInTimeUniverseCoverage:
+    expected_pairs: int
+    available_pairs: int
+    ratio: float
+    missing_pairs: tuple[tuple[date, str], ...]
+    exited_tickers: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseMembershipChange:
+    effective_date: date
+    added: str | None
+    removed: str | None
+
+
 def _ticker(value: object) -> str:
     ticker = str(value).strip().upper().replace(".", "-")
     if not ticker:
@@ -28,11 +44,86 @@ def _ticker(value: object) -> str:
     return ticker
 
 
+def _optional_ticker(value: object) -> str | None:
+    return None if value is None else _ticker(value)
+
+
 def _identity(source: object, version: object, checksum: object) -> tuple[str, str, str]:
     values = (str(source).strip(), str(version).strip(), str(checksum).strip())
     if not values[0] or not values[1] or _CHECKSUM.fullmatch(values[2]) is None:
         raise ValueError("historical universe identity is invalid")
     return values
+
+
+def reconstruct_membership_history(
+    *,
+    current_members: AbstractSet[str],
+    changes: tuple[UniverseMembershipChange, ...],
+    start: date,
+    end: date,
+    revision_date: date,
+) -> dict[date, frozenset[str]]:
+    if type(start) is not date or type(end) is not date or type(revision_date) is not date:
+        raise ValueError("historical universe change window is invalid")
+    if start > end or end > revision_date:
+        raise ValueError("historical universe change window is invalid")
+    current = {_ticker(ticker) for ticker in current_members}
+    if not current:
+        raise ValueError("historical universe change baseline is empty")
+
+    normalized: list[UniverseMembershipChange] = []
+    identities: set[tuple[date, str | None, str | None]] = set()
+    touched: set[tuple[date, str]] = set()
+    for change in changes:
+        if not isinstance(change, UniverseMembershipChange):
+            raise ValueError("historical universe change is invalid")
+        effective_date = change.effective_date
+        added = _optional_ticker(change.added)
+        removed = _optional_ticker(change.removed)
+        identity = (effective_date, added, removed)
+        touched_symbols = tuple(ticker for ticker in (added, removed) if ticker is not None)
+        if (
+            type(effective_date) is not date
+            or effective_date > revision_date
+            or not touched_symbols
+            or (added is not None and added == removed)
+            or identity in identities
+            or any((effective_date, ticker) in touched for ticker in touched_symbols)
+        ):
+            raise ValueError("historical universe change is invalid")
+        identities.add(identity)
+        touched.update((effective_date, ticker) for ticker in touched_symbols)
+        normalized.append(UniverseMembershipChange(effective_date, added, removed))
+
+    ordered = tuple(sorted(normalized, key=lambda item: item.effective_date))
+    baseline = set(current)
+    for change in reversed(ordered):
+        if change.effective_date <= start:
+            continue
+        if (change.added is not None and change.added not in baseline) or (
+            change.removed is not None and change.removed in baseline
+        ):
+            raise ValueError("historical universe change is discontinuous")
+        if change.added is not None:
+            baseline.remove(change.added)
+        if change.removed is not None:
+            baseline.add(change.removed)
+
+    history: dict[date, frozenset[str]] = {start: frozenset(baseline)}
+    evolving = set(baseline)
+    for change in ordered:
+        if not start < change.effective_date <= end:
+            continue
+        if (change.removed is not None and change.removed not in evolving) or (
+            change.added is not None and change.added in evolving
+        ):
+            raise ValueError("historical universe change is discontinuous")
+        if change.removed is not None:
+            evolving.remove(change.removed)
+        if change.added is not None:
+            evolving.add(change.added)
+        history[change.effective_date] = frozenset(evolving)
+    return history
 
 
 def membership_frame(
@@ -110,4 +201,57 @@ def assess_membership_coverage(
         available_ticker_dates=present,
         ratio=(present / expected if expected else 0.0),
         missing_tickers=tuple(missing),
+    )
+
+
+def expand_membership_by_session(
+    history: Mapping[date, AbstractSet[str]],
+    sessions: tuple[date, ...],
+) -> dict[date, frozenset[str]]:
+    changes: list[tuple[date, frozenset[str]]] = []
+    for effective, tickers in history.items():
+        if type(effective) is not date:
+            raise ValueError("historical universe effective date is invalid")
+        normalized = frozenset(_ticker(ticker) for ticker in tickers)
+        if not normalized:
+            raise ValueError("historical universe membership must be nonempty")
+        changes.append((effective, normalized))
+    changes.sort(key=lambda item: item[0])
+
+    result: dict[date, frozenset[str]] = {}
+    change_index = 0
+    current: frozenset[str] | None = None
+    for session in tuple(sorted(set(sessions))):
+        if type(session) is not date:
+            raise ValueError("historical universe session is invalid")
+        while change_index < len(changes) and changes[change_index][0] <= session:
+            current = changes[change_index][1]
+            change_index += 1
+        if current is not None:
+            result[session] = current
+    return result
+
+
+def assess_point_in_time_price_coverage(
+    history: Mapping[date, AbstractSet[str]],
+    sessions: tuple[date, ...],
+    available_pairs: AbstractSet[tuple[date, str]],
+) -> PointInTimeUniverseCoverage:
+    expanded = expand_membership_by_session(history, sessions)
+    expected = {(session, ticker) for session, members in expanded.items() for ticker in members}
+    normalized_available: set[tuple[date, str]] = set()
+    for session, ticker in available_pairs:
+        if type(session) is not date:
+            raise ValueError("price coverage session is invalid")
+        normalized_available.add((session, _ticker(ticker)))
+    available = expected.intersection(normalized_available)
+    missing = tuple(sorted(expected.difference(normalized_available)))
+    latest = expanded[max(expanded)] if expanded else frozenset()
+    historical = set().union(*expanded.values()) if expanded else set()
+    return PointInTimeUniverseCoverage(
+        expected_pairs=len(expected),
+        available_pairs=len(available),
+        ratio=(len(available) / len(expected) if expected else 0.0),
+        missing_pairs=missing,
+        exited_tickers=tuple(sorted(historical.difference(latest))),
     )

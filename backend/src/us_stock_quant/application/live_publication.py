@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.data_authority_repositories import DataAuthorityRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
     ActiveStrategyORM,
@@ -143,7 +144,14 @@ class LivePublicationService:
     """Publish one LIVE snapshot and every derived authority in one DB transaction."""
 
     _FAILURE_POINTS = frozenset(
-        {"screening", "signals", "today_decision", "activation_event", "strategy_pointer"}
+        {
+            "authority_manifest",
+            "screening",
+            "signals",
+            "today_decision",
+            "activation_event",
+            "strategy_pointer",
+        }
     )
 
     def __init__(
@@ -165,6 +173,7 @@ class LivePublicationService:
         self.portfolios = portfolios
         self.today = today
         self.active_strategies = active_strategies
+        self.data_authorities = DataAuthorityRepository()
         self.fail_at: str | None = None
 
     def run(self, *, years: int = 10) -> SnapshotRef:
@@ -294,6 +303,8 @@ class LivePublicationService:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             self._validate_authority(session, authority)
             self._put_snapshot(session, candidate, manifest)
+            self._put_data_authorities(session, candidate, manifest)
+            self._fail("authority_manifest")
             self._put_screening(session, products.screening_record)
             self._fail("screening")
             batch_id = observations.generate(
@@ -420,6 +431,25 @@ class LivePublicationService:
         )
         if identity != expected:
             raise StaleDataError("The materialized snapshot conflicts with persisted authority.")
+
+    def _put_data_authorities(
+        self,
+        session: Session,
+        candidate: SnapshotCandidate,
+        manifest: dict[str, Any],
+    ) -> None:
+        created_at = datetime.fromisoformat(manifest["created_at"]).astimezone(UTC)
+        checksums = manifest.get("metadata", {}).get("authority_manifest_checksums")
+        expected = {item.purpose: item.checksum for item in candidate.authorities}
+        if checksums != expected or set(expected) != {"historical_backtest", "live_decision"}:
+            raise StaleDataError("The snapshot data authority binding is invalid.")
+        for authority in candidate.authorities:
+            self.data_authorities.add(
+                session,
+                snapshot_id=candidate.snapshot.id,
+                manifest=authority,
+                created_at=created_at,
+            )
 
     @staticmethod
     def _put_screening(session: Session, record: ScreeningRecord) -> None:

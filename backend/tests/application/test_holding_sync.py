@@ -184,6 +184,15 @@ class RecordingRuns:
         return str(kwargs["run_id"])
 
 
+class RecordingBootstrap:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def enqueue_scope(self, symbols, start, end, **kwargs):  # type: ignore[no-untyped-def]
+        self.calls.append({"symbols": tuple(symbols), "start": start, "end": end, **kwargs})
+        return ()
+
+
 @pytest.fixture
 def setup(tmp_path: Path):  # type: ignore[no-untyped-def]
     database = Database.from_path(tmp_path / "holding-sync.sqlite3")
@@ -248,6 +257,7 @@ def _service(setup, portfolio_id: str = "portfolio-intc", **kwargs):  # type: ig
         screenings,
         FakePortfolios(portfolio_id),
         runs=kwargs.get("runs"),
+        bootstrap=kwargs.get("bootstrap"),
         clock=lambda: NOW,
         on_portfolio_ready=callbacks.append,
     )
@@ -321,6 +331,24 @@ def test_duplicate_submit_returns_existing_queued_run(setup) -> None:  # type: i
     assert second == first
     assert len(runs.calls) == 1
     assert runs.calls[0]["kind"] == "holding_sync"
+
+
+def test_submit_enqueues_pool_out_holding_before_scheduling_sync(setup) -> None:  # type: ignore[no-untyped-def]
+    runs = RecordingRuns()
+    bootstrap = RecordingBootstrap()
+    service, _ = _service(setup, runs=runs, bootstrap=bootstrap)
+
+    service.submit("portfolio-intc")
+
+    assert bootstrap.calls == [
+        {
+            "symbols": ("INTC",),
+            "start": NOW.date() - timedelta(days=800),
+            "end": NOW.date(),
+            "holding_symbols": ("INTC",),
+        }
+    ]
+    assert len(runs.calls) == 1
 
 
 def test_restart_marks_orphan_running_rows_retryable(setup) -> None:  # type: ignore[no-untyped-def]

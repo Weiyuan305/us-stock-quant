@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import UTC, date, datetime
@@ -16,7 +16,12 @@ from sqlalchemy.exc import IntegrityError
 from us_stock_quant.domain.backtest import run_price_baseline_backtest
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.factors import compute_price_factors
-from us_stock_quant.domain.market_regime import MarketRegimeInputs, score_regime
+from us_stock_quant.domain.market_regime import (
+    MarketRegimeInputs,
+    realized_volatility_20,
+    realized_volatility_percentile,
+    score_regime,
+)
 from us_stock_quant.domain.models import DataMode, DataState, PortfolioAction, SnapshotRef
 from us_stock_quant.domain.money import cents_to_usd, usd_to_cents
 from us_stock_quant.domain.performance import build_equal_weight_benchmark, compute_performance
@@ -40,12 +45,14 @@ from us_stock_quant.domain.universe_history import (
     assess_membership_coverage,
     membership_by_session,
 )
+from us_stock_quant.infrastructure.data_authority_repositories import DataAuthorityRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.orm import (
     BacktestEquityORM,
     BacktestORM,
     BacktestTradeORM,
+    DataLicenseAttestationORM,
     ExperimentORM,
     FactorStudyORM,
     PortfolioORM,
@@ -196,6 +203,328 @@ class DataService:
         }
 
 
+class DataAuthorityStatusService:
+    _SOURCE_ROLES = {
+        ("alpaca_sip", "us_equity_daily_bars"): "primary_bars",
+        ("twelve_data_bars", "us_equity_daily_bars"): "secondary_bars",
+        ("alpaca_corporate_actions", "us_equity_corporate_actions"): ("corporate_actions"),
+        ("nasdaq_trader", "us_equity_listings"): "listings",
+        ("sec_edgar", "company_facts"): "fundamentals",
+        ("wikimedia_sp500", "historical_membership"): "historical_universe",
+        ("us_treasury", "daily_rates"): "macro",
+    }
+    _REASON_PRIORITY = {
+        "license_missing": 0,
+        "reauthorization_required": 1,
+        "rate_limited": 2,
+        "bootstrap_in_progress": 3,
+        "provider_unavailable": 4,
+        "schema_changed": 5,
+        "evidence_mismatch": 6,
+        "point_in_time_incomplete": 7,
+    }
+
+    def __init__(
+        self,
+        database: Database,
+        data: DataService,
+        *,
+        bootstrap_repository: object | None = None,
+        onboarding: object | None = None,
+        usage_authority: object | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.database = database
+        self.data = data
+        self.repository = DataAuthorityRepository()
+        self.bootstrap_repository = bootstrap_repository
+        self.onboarding = onboarding
+        self.usage_authority = usage_authority
+        self.clock = clock
+
+    def for_snapshot(self, snapshot_id: str):  # type: ignore[no-untyped-def]
+        with self.database.session_factory() as session:
+            return tuple(
+                manifest
+                for purpose in ("historical_backtest", "live_decision")
+                if (
+                    manifest := self.repository.for_snapshot(
+                        session,
+                        snapshot_id=snapshot_id,
+                        purpose=purpose,
+                    )
+                )
+                is not None
+            )
+
+    def active_status(self) -> dict[str, Any]:
+        snapshot = self.data.active_snapshot(DataMode.LIVE)
+        snapshot_manifest = self.data.manifest_for_snapshot(snapshot.id, DataMode.LIVE)
+        expected = snapshot_manifest.get("metadata", {}).get("authority_manifest_checksums", {})
+        authorities = {item.purpose: item for item in self.for_snapshot(snapshot.id)}
+        checksums = {purpose: item.checksum for purpose, item in authorities.items()}
+        formal = {
+            purpose: purpose in authorities and expected.get(purpose) == checksums.get(purpose)
+            for purpose in ("live_decision", "historical_backtest")
+        }
+        as_of = max((item.as_of for item in authorities.values()), default=None)
+        sources = sorted(
+            {
+                f"{source.grant.provider}/{source.grant.dataset}"
+                for authority in authorities.values()
+                for source in authority.sources
+            }
+        )
+        exclusions = sorted(
+            {
+                (ticker, code)
+                for authority in authorities.values()
+                for ticker, code in authority.exclusions
+            }
+        )
+        return {
+            "snapshot_id": snapshot.id,
+            "authority_manifest_checksums": checksums,
+            "formal_data_available": formal,
+            "as_of": as_of,
+            "sources": sources,
+            "exclusions": [{"ticker": ticker, "code": code} for ticker, code in exclusions],
+        }
+
+    def status(self) -> dict[str, Any]:
+        now = self.clock()
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("data authority status clock must be timezone-aware")
+        now = now.astimezone(UTC)
+        try:
+            snapshot = self.data.active_snapshot(DataMode.LIVE)
+        except KeyError:
+            snapshot = None
+
+        authorities = () if snapshot is None else self.for_snapshot(snapshot.id)
+        source_evidence: dict[tuple[str, str], datetime] = {}
+        exclusions: list[dict[str, object]] = []
+        for authority in authorities:
+            for source in authority.sources:
+                key = (source.grant.provider, source.grant.dataset)
+                current = source_evidence.get(key)
+                if current is None or source.latest_available_at > current:
+                    source_evidence[key] = source.latest_available_at
+            for ticker, code in authority.exclusions:
+                exclusions.append(
+                    {
+                        "code": self._formal_reason(code),
+                        "provider": None,
+                        "dataset": None,
+                        "ticker": ticker,
+                    }
+                )
+
+        requirements = self._requirements()
+        blockers = self._authorization_blockers(requirements, now)
+        progress = self._bootstrap_progress(now)
+        authorized_keys = {
+            (item["provider"], item["dataset"])
+            for item in blockers
+            if item["code"] in {"license_missing", "reauthorization_required"}
+        }
+        for reason in progress.blocking_reasons:
+            key = ("twelve_data_bars", "us_equity_daily_bars")
+            if key not in authorized_keys:
+                blockers.append(
+                    {
+                        "code": reason,
+                        "provider": key[0],
+                        "dataset": key[1],
+                        "ticker": None,
+                    }
+                )
+        blockers.extend(exclusions)
+        blockers = self._ordered_blockers(blockers)
+
+        sources = []
+        for requirement in requirements:
+            key = (str(requirement["provider"]), str(requirement["dataset"]))
+            matching_blocker = next(
+                (item for item in blockers if (item["provider"], item["dataset"]) == key),
+                None,
+            )
+            latest = source_evidence.get(key)
+            sources.append(
+                {
+                    "provider": key[0],
+                    "dataset": key[1],
+                    "role": self._SOURCE_ROLES[key],
+                    "state": (
+                        "ready"
+                        if latest is not None
+                        else "blocked"
+                        if matching_blocker is not None
+                        else "awaiting"
+                    ),
+                    "latest_available_at": latest,
+                }
+            )
+
+        as_of = max((item.as_of for item in authorities), default=None)
+        snapshot_age = None
+        if as_of is not None:
+            snapshot_age = max(0, int((now - as_of.astimezone(UTC)).total_seconds()))
+        if snapshot is not None and blockers:
+            state = "using_last_qualified"
+        elif snapshot is not None and (
+            snapshot.state is not DataState.FRESH or any(item.exclusions for item in authorities)
+        ):
+            state = "partial"
+        elif snapshot is not None:
+            state = "ready"
+        elif blockers:
+            state = str(blockers[0]["code"])
+        else:
+            state = "bootstrap_in_progress"
+
+        return {
+            "state": state,
+            "active_snapshot_id": None if snapshot is None else snapshot.id,
+            "as_of": as_of,
+            "latest_session": (None if snapshot is None else str(snapshot.latest_session)),
+            "snapshot_age_seconds": snapshot_age,
+            "progress": {
+                "completed": progress.completed,
+                "total": progress.total,
+                "next_retry_at": progress.next_retry_at,
+            },
+            "blockers": blockers,
+            "sources": sources,
+        }
+
+    def _requirements(self) -> tuple[dict[str, object], ...]:
+        if self.onboarding is not None:
+            return tuple(self.onboarding.status())  # type: ignore[attr-defined]
+        from us_stock_quant.application.data_authority_onboarding import REQUIREMENTS
+
+        return tuple(
+            {
+                "provider": item.provider,
+                "dataset": item.dataset,
+                "document_checksum": None,
+            }
+            for item in REQUIREMENTS
+        )
+
+    def _authorization_blockers(
+        self,
+        requirements: tuple[dict[str, object], ...],
+        now: datetime,
+    ) -> list[dict[str, object]]:
+        if self.usage_authority is None:
+            return []
+        blockers: list[dict[str, object]] = []
+        for requirement in requirements:
+            provider = str(requirement["provider"])
+            dataset = str(requirement["dataset"])
+            reason = None
+            try:
+                grant = self.usage_authority.resolve(  # type: ignore[attr-defined]
+                    provider=provider,
+                    dataset=dataset,
+                    purpose="live_decision",
+                    now=now,
+                )
+            except LookupError:
+                reason = self._missing_authority_reason(provider, now)
+            else:
+                checksum = requirement.get("document_checksum")
+                if checksum is None or not self._grant_matches_capture(
+                    grant.license_attestation_id,
+                    str(checksum),
+                ):
+                    reason = "reauthorization_required"
+            if reason is not None:
+                blockers.append(
+                    {
+                        "code": reason,
+                        "provider": provider,
+                        "dataset": dataset,
+                        "ticker": None,
+                    }
+                )
+        return blockers
+
+    def _missing_authority_reason(self, provider: str, now: datetime) -> str:
+        try:
+            with self.database.session_factory() as session:
+                previous = session.scalar(
+                    select(DataLicenseAttestationORM)
+                    .where(DataLicenseAttestationORM.provider == provider)
+                    .order_by(DataLicenseAttestationORM.expires_at.desc())
+                    .limit(1)
+                )
+        except AttributeError:
+            previous = None
+        if previous is not None and previous.expires_at is not None:
+            expiry = previous.expires_at
+            if expiry.tzinfo is None or expiry.utcoffset() is None:
+                expiry = expiry.replace(tzinfo=UTC)
+            if expiry <= now:
+                return "reauthorization_required"
+        return "license_missing"
+
+    def _grant_matches_capture(self, attestation_id: str, checksum: str) -> bool:
+        try:
+            with self.database.session_factory() as session:
+                attestation = session.get(DataLicenseAttestationORM, attestation_id)
+        except AttributeError:
+            return True
+        return attestation is not None and attestation.document_checksum == checksum
+
+    def _bootstrap_progress(self, now: datetime):  # type: ignore[no-untyped-def]
+        from us_stock_quant.domain.data_bootstrap import BootstrapProgress
+
+        if self.bootstrap_repository is None:
+            return BootstrapProgress.create(
+                completed=0,
+                total=0,
+                next_retry_at=None,
+                blocking_reasons=(),
+            )
+        return self.bootstrap_repository.progress(now)  # type: ignore[attr-defined,no-any-return]
+
+    @classmethod
+    def _ordered_blockers(
+        cls,
+        blockers: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        deduplicated = {
+            (
+                item["code"],
+                item["provider"],
+                item["dataset"],
+                item["ticker"],
+            ): item
+            for item in blockers
+        }
+        return sorted(
+            deduplicated.values(),
+            key=lambda item: (
+                cls._REASON_PRIORITY[str(item["code"])],
+                str(item["provider"] or ""),
+                str(item["dataset"] or ""),
+                str(item["ticker"] or ""),
+            ),
+        )
+
+    @staticmethod
+    def _formal_reason(code: str) -> str:
+        if code in DataAuthorityStatusService._REASON_PRIORITY:
+            return code
+        if code in {"historical_price_coverage_incomplete", "corporate_action_unconfirmed"}:
+            return "point_in_time_incomplete"
+        if code in {"secondary_market_data_missing", "secondary_close_missing"}:
+            return "bootstrap_in_progress"
+        return "provider_unavailable"
+
+
 class MarketService:
     def __init__(self, data: DataService) -> None:
         self.data = data
@@ -206,8 +535,9 @@ class MarketService:
         market = self.data.read_frame("market", snapshot.mode)
         spy = market[market["series"] == "SPY"].sort_values("session")["value"].astype(float)
         qqq = market[market["series"] == "QQQ"].sort_values("session")["value"].astype(float)
-        vix = float(market[market["series"] == "VIX"].sort_values("session").iloc[-1]["value"])
         ten_year = float(market[market["series"] == "TNX"].sort_values("session").iloc[-1]["value"])
+        spy_rv20 = realized_volatility_20(spy)
+        spy_rv20_percentile = realized_volatility_percentile(spy, lookback=252)
         breadth_values = []
         for _, history in bars.groupby("ticker"):
             closes = history.sort_values("session")["adjusted_close"].astype(float)
@@ -221,7 +551,8 @@ class MarketService:
                 spy_ma50=float(spy.iloc[-50:].mean()),
                 spy_ma200=float(spy.iloc[-200:].mean()),
                 breadth_above_ma200=breadth,
-                vix=vix,
+                spy_rv20=spy_rv20,
+                spy_rv20_percentile=spy_rv20_percentile,
                 ndx_spy_relative_return_60d=relative,
                 ten_year_yield=ten_year,
             )
@@ -233,7 +564,8 @@ class MarketService:
             "indices": {
                 "SPY": float(spy.iloc[-1]),
                 "QQQ": float(qqq.iloc[-1]),
-                "VIX": vix,
+                "SPY_RV20": spy_rv20,
+                "SPY_RV20_PERCENTILE": spy_rv20_percentile,
                 "TNX": ten_year,
             },
             "breadth": breadth,
@@ -267,6 +599,8 @@ class ScreeningService:
         }
         rows: list[dict[str, Any]] = []
         for ticker, history in bars.groupby("ticker", sort=True):
+            if ticker not in fundamentals.index:
+                continue
             history = history.sort_values("session").reset_index(drop=True)
             closes = history["adjusted_close"].astype(float)
             if len(closes) < 253:
@@ -1117,6 +1451,14 @@ class TodayDecisionService:
         _, _, account_value = TodayDecisionService._allocation_basis(analysis)
         volatility = float(analysis["volatility"])
         risk_contributions = analysis.get("risk_contributions", {})
+        news_by_ticker = overlay_builder.recent_news_batch(
+            [
+                str(item["ticker"])
+                for item in analysis.get("actions", [])
+                if item.get("ticker") != "CASH"
+            ],
+            mode,
+        )
         actions: list[dict[str, Any]] = []
         for item in analysis.get("actions", []):
             ticker = str(item["ticker"])
@@ -1170,7 +1512,7 @@ class TodayDecisionService:
                         account_value=account_value,
                         volatility=volatility,
                         risk_contribution=risk_contributions.get(ticker),
-                        news=overlay_builder.recent_news(ticker, mode),
+                        news=news_by_ticker.get(ticker),
                         weight_tolerance=TodayDecisionService.WEIGHT_TOLERANCE,
                     )
                 )
@@ -1216,7 +1558,7 @@ class TodayDecisionService:
                 else None
             )
             raw_risk = risk_contributions.get(ticker)
-            news = overlay_builder.recent_news(ticker, mode)
+            news = news_by_ticker.get(ticker)
             actions.append(
                 {
                     "ticker": ticker,
@@ -2243,6 +2585,9 @@ class BacktestService:
                     snapshot_id=snapshot.id,
                     mode=mode.value,
                     strategy="price-baseline-v2",
+                    strategy_version_id=(
+                        "strategy-price-baseline-v2" if mode is DataMode.LIVE else None
+                    ),
                     parameters_json=parameters,
                     metrics_json=metrics,
                     checksum=checksum,

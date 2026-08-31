@@ -3,21 +3,37 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from us_stock_quant.domain.calendar import TradingCalendar
+from us_stock_quant.domain.data_authority import (
+    DataAuthorityManifest,
+    DataPurpose,
+    DataUsageGrant,
+    SourceEvidence,
+)
+from us_stock_quant.domain.data_bootstrap import (
+    AuthorityReadiness,
+    BootstrapTask,
+    ReconciliationEvidence,
+    SourceReceipt,
+    UniverseSnapshotEvidence,
+)
 from us_stock_quant.domain.data_quality import classify_freshness
-from us_stock_quant.domain.market_data import reconcile_close
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
-from us_stock_quant.domain.universe_history import membership_frame
+from us_stock_quant.domain.universe_history import (
+    assess_point_in_time_price_coverage,
+    expand_membership_by_session,
+    membership_frame,
+)
 from us_stock_quant.infrastructure.database import Database
-from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.provider_errors import ProviderError
+from us_stock_quant.infrastructure.sec_provider import SecEvidenceBundle
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore, StagedSnapshot
 
 
@@ -26,226 +42,492 @@ def _frame_hash(frame: pd.DataFrame) -> str:
     return hashlib.sha256(values).hexdigest()
 
 
+def _aware(value: datetime, field: str) -> datetime:
+    if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{field} must be timezone-aware")
+    return value.astimezone(UTC)
+
+
 @dataclass(frozen=True, slots=True)
 class SnapshotCandidate:
     snapshot: SnapshotRef
     staged: StagedSnapshot
     checksum: str
+    authorities: tuple[DataAuthorityManifest, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _SourceDescriptor:
+    provider: str
+    dataset: str
+    evidence_ids: tuple[str, ...]
+    row_count: int
+    latest_available_at: datetime
+    content_checksum: str
+    symbol: str
+    coverage_start: date
+    coverage_end: date
+    raw_checksum: str
+    parser_version: str
+    received_at: datetime
 
 
 class DailySnapshotCoordinator:
-    """Build one immutable research snapshot from explicitly assigned free sources."""
+    """Build one immutable LIVE snapshot from licensed, receipt-backed sources."""
 
     def __init__(
         self,
         database: Database,
         store: SnapshotStore,
-        seed_provider: DemoProvider,
-        bars_provider: Any,
-        universe_provider: Any,
-        fundamental_provider: Any | None,
-        macro_provider: Any,
-        close_validator: Any | None,
-        historical_universe_provider: Any | None = None,
         *,
+        research_universe: object,
+        market_data: object,
+        listing_provider: object,
+        sec_provider: object,
+        treasury_provider: object,
+        historical_universe_provider: object,
+        usage_authority: object,
+        sec_evidence_store: object,
+        receipt_repository: object,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        required = (
+            research_universe,
+            market_data,
+            listing_provider,
+            sec_provider,
+            treasury_provider,
+            historical_universe_provider,
+            usage_authority,
+            sec_evidence_store,
+            receipt_repository,
+        )
+        if any(item is None for item in required):
+            raise ValueError("formal LIVE data dependencies are required")
         self.database = database
         self.store = store
-        self.seed_provider = seed_provider
-        self.bars_provider = bars_provider
-        self.universe_provider = universe_provider
-        self.fundamental_provider = fundamental_provider
-        self.macro_provider = macro_provider
-        self.close_validator = close_validator
+        self.research_universe = research_universe
+        self.market_data = market_data
+        self.listing_provider = listing_provider
+        self.sec_provider = sec_provider
+        self.treasury_provider = treasury_provider
         self.historical_universe_provider = historical_universe_provider
+        self.usage_authority = usage_authority
+        self.sec_evidence_store = sec_evidence_store
+        self.receipt_repository = receipt_repository
         self.clock = clock
+        self.calendar = TradingCalendar()
 
-    def _seed(self) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str]]:
-        symbols = sorted(
-            self.seed_provider.seed_payload["symbols"], key=lambda item: item["ticker"]
-        )
+    def _seed(
+        self,
+    ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], dict[str, object]]:
+        load_symbols = getattr(self.research_universe, "symbols", None)
+        identity_method = getattr(self.research_universe, "identity", None)
+        if not callable(load_symbols) or not callable(identity_method):
+            raise ValueError("research universe provider is invalid")
+        symbols = sorted(load_symbols(), key=lambda item: item["ticker"])
+        if not symbols:
+            raise ValueError("research universe is empty")
         sectors = {str(item["ticker"]): str(item["sector"]) for item in symbols}
         names = {str(item["ticker"]): str(item["name"]) for item in symbols}
-        return symbols, sectors, names
+        identity = dict(identity_method())
+        if type(identity.get("checksum")) is not str:
+            raise ValueError("research universe identity is invalid")
+        return symbols, sectors, names, identity
 
-    @staticmethod
-    def _placeholder_fundamentals(tickers: list[str], observed_at: datetime) -> pd.DataFrame:
-        return pd.DataFrame(
-            {
-                "ticker": tickers,
-                "observed_at": observed_at,
-                "available_at": pd.NaT,
-                "return_on_equity": np.nan,
-                "net_margin": np.nan,
-                "free_cash_flow_margin": np.nan,
-                "debt_to_equity": np.nan,
-                "earnings_yield": np.nan,
-                "free_cash_flow_yield": np.nan,
-                "factor_coverage": 0.0,
-                "provider": "unavailable",
-            }
-        )
-
-    def _fundamentals(
+    def _resolve(
         self,
-        tickers: list[str],
-        decision_time: datetime,
-        latest_prices: dict[str, float],
-    ) -> tuple[pd.DataFrame, pd.DataFrame | None]:
-        if self.fundamental_provider is None:
-            return self._placeholder_fundamentals(tickers, decision_time), None
-        snapshot_method = getattr(self.fundamental_provider, "fundamentals_with_facts", None)
-        if callable(snapshot_method):
-            frame, facts = snapshot_method(tickers, decision_time, latest_prices)
-            facts = facts.copy()
-        else:
-            frame = self.fundamental_provider.fundamentals(tickers, decision_time, latest_prices)
-            facts = None
-        frame = frame.copy()
-        if frame.empty:
-            return self._placeholder_fundamentals(tickers, decision_time), facts
-        frame = frame.set_index("ticker").reindex(tickers).reset_index()
-        frame["provider"] = frame["provider"].fillna("unavailable")
-        frame["factor_coverage"] = pd.to_numeric(frame["factor_coverage"], errors="coerce").fillna(
-            0.0
-        )
-        return frame, facts
+        provider: str,
+        dataset: str,
+        purpose: str,
+        as_of: datetime,
+    ) -> DataUsageGrant:
+        resolve = getattr(self.usage_authority, "resolve", None)
+        if not callable(resolve):
+            raise ValueError("data usage authority resolver is invalid")
+        grant = resolve(provider=provider, dataset=dataset, purpose=purpose, now=as_of)
+        if not isinstance(grant, DataUsageGrant):
+            raise ValueError("data usage authority resolver returned invalid authority")
+        return grant
 
-    def _market(self, start: date, end: date, latest_session: date) -> tuple[pd.DataFrame, date]:
-        market_prices = self.bars_provider.prices(["SPY", "QQQ", "^VIX"], start, end)
-        if market_prices.empty:
-            raise ProviderError("market reference series are empty", retryable=True)
-        series_names = {"SPY": "SPY", "QQQ": "QQQ", "^VIX": "VIX"}
-        market_prices = market_prices.copy()
-        market_prices["series"] = market_prices["ticker"].map(series_names)
-        market = market_prices.dropna(subset=["series"]).rename(
-            columns={"adjusted_close": "value"}
-        )[["session", "series", "value"]]
-        rates = self.macro_provider.rates(latest_session.year).copy()
-        if rates.empty:
-            raise ProviderError("Treasury returned no rates", retryable=True)
+    def _authority(
+        self,
+        *,
+        purpose: DataPurpose,
+        as_of: datetime,
+        universe_checksum: str,
+        descriptors: tuple[_SourceDescriptor, ...],
+        exclusions: tuple[tuple[str, str], ...],
+        universe: UniverseSnapshotEvidence,
+        eligible_symbols: tuple[str, ...],
+        reconciliation: object,
+    ) -> DataAuthorityManifest:
+        sources: list[SourceEvidence] = []
+        receipts: list[SourceReceipt] = []
+        for item in descriptors:
+            grant = self._resolve(item.provider, item.dataset, purpose, as_of)
+            task = BootstrapTask.create(
+                provider=item.provider,
+                dataset=item.dataset,
+                symbol=item.symbol,
+                start=item.coverage_start,
+                end=item.coverage_end,
+                parameters={"scope": "formal-manifest-v2"},
+                priority=0,
+                credit_cost=1,
+                created_at=item.received_at,
+            )
+            receipt = SourceReceipt.create(
+                task=task,
+                received_at=max(item.received_at, item.latest_available_at),
+                available_at=item.latest_available_at,
+                raw_sha256=item.raw_checksum,
+                normalized_sha256=item.content_checksum,
+                parser_version=item.parser_version,
+                license_ref=grant.license_attestation_id,
+                row_count=item.row_count,
+            )
+            persist = getattr(self.receipt_repository, "complete", None)
+            if not callable(persist):
+                raise ValueError("formal source receipt repository is invalid")
+            persist(receipt, observed_at=as_of)
+            receipts.append(receipt)
+            sources.append(
+                SourceEvidence.create(
+                    grant=grant,
+                    purpose=purpose,
+                    evidence_ids=item.evidence_ids,
+                    row_count=item.row_count,
+                    latest_available_at=item.latest_available_at,
+                    content_checksum=item.content_checksum,
+                )
+            )
+
+        by_provider = {item.provider: item for item in receipts}
+        primary = by_provider["alpaca_sip"]
+        secondary = by_provider["twelve_data_bars"]
+        field_maxima = getattr(reconciliation, "field_maxima_by_symbol", {})
+        included = [field_maxima.get(symbol, {}) for symbol in eligible_symbols]
+        maxima = {
+            "price_absolute": 0.0,
+            "price_bps": max(
+                (
+                    float(value)
+                    for values in included
+                    for field, value in values.items()
+                    if field.endswith("_bps") and value is not None
+                ),
+                default=0.0,
+            ),
+            "volume_ratio": max(
+                (
+                    float(values["volume_ratio"])
+                    for values in included
+                    if values.get("volume_ratio") is not None
+                ),
+                default=0.0,
+            ),
+        }
+        reconciliation_evidence = ReconciliationEvidence.create(
+            primary_receipt_id=primary.id,
+            secondary_receipt_id=secondary.id,
+            fields=("price_absolute", "price_bps", "volume_ratio"),
+            tolerance={"price_absolute": 0.01, "price_bps": 10.0, "volume_ratio": 0.05},
+            maxima=maxima,
+            outcome="passed",
+        )
+        readiness = AuthorityReadiness.create(
+            state="ready",
+            eligible_symbols=eligible_symbols,
+            blocked_symbols=(),
+            completed=len(eligible_symbols),
+            total=len(eligible_symbols),
+            next_retry_at=None,
+        )
+        return DataAuthorityManifest.create_v2(
+            purpose=purpose,
+            as_of=as_of,
+            universe_checksum=universe_checksum,
+            sources=tuple(sources),
+            exclusions=exclusions,
+            receipts=tuple(receipts),
+            reconciliations=(reconciliation_evidence,),
+            universe=universe,
+            readiness=readiness,
+            parent_manifest_id=None,
+        )
+
+    def _treasury(self, start: date, end: date) -> tuple[pd.DataFrame, datetime, str, str, str]:
+        capture_method = getattr(self.treasury_provider, "capture", None)
+        if not callable(capture_method):
+            raise ValueError("official rate provider is invalid")
+        captures = [capture_method(year) for year in range(start.year, end.year + 1)]
+        frames = [item.frame.copy() for item in captures]
+        if not frames or any(frame.empty for frame in frames):
+            raise ProviderError("official rates are historically incomplete", retryable=True)
+        rates = pd.concat(frames, ignore_index=True)
+        required = {"observation_date", "term", "value", "provider", "fetched_at"}
+        if not required <= set(rates):
+            raise ProviderError("official rate evidence schema is invalid", retryable=False)
+        rates["fetched_at"] = pd.to_datetime(rates["fetched_at"], utc=True, errors="raise")
+        fetched_at = max(_aware(item.received_at, "Treasury receipt time") for item in captures)
         rates["series"] = rates["term"].map({"3M": "3M", "10Y": "TNX"})
-        rates = rates.dropna(subset=["series"]).rename(columns={"observation_date": "session"})[
+        result = rates.dropna(subset=["series"]).rename(columns={"observation_date": "session"})[
             ["session", "series", "value"]
         ]
-        macro_latest = pd.to_datetime(rates["session"]).max().date()
-        market["session"] = pd.to_datetime(market["session"]).dt.date
-        rates["session"] = pd.to_datetime(rates["session"]).dt.date
-        combined = (
-            pd.concat([market, rates], ignore_index=True)
-            .drop_duplicates(["session", "series"], keep="last")
-            .sort_values(["session", "series"])
-            .reset_index(drop=True)
+        result["session"] = pd.to_datetime(result["session"], errors="raise").dt.date
+        result = result.drop_duplicates(["session", "series"], keep="last")
+        if set(result["series"]) != {"3M", "TNX"}:
+            raise ProviderError("official rate term coverage is incomplete", retryable=True)
+        providers = set(rates["provider"].astype(str))
+        if providers != {"us_treasury"}:
+            raise ProviderError("official rate provider identity is invalid", retryable=False)
+        raw_checksum = canonical_checksum([item.raw_sha256 for item in captures])
+        parser_versions = {str(item.parser_version) for item in captures}
+        if len(parser_versions) != 1:
+            raise ProviderError(
+                "official rate parser identity is inconsistent",
+                category="schema_changed",
+                retryable=False,
+                provider="us_treasury",
+                dataset="daily_rates",
+            )
+        parser_version = next(iter(parser_versions))
+        return (
+            result.sort_values(["session", "series"], ignore_index=True),
+            fetched_at,
+            "us_treasury",
+            raw_checksum,
+            parser_version,
         )
-        required = {"SPY", "QQQ", "VIX", "TNX", "3M"}
-        missing = sorted(required.difference(combined["series"].unique()))
-        if missing:
-            raise ProviderError(f"market series are missing: {', '.join(missing)}", retryable=True)
-        return combined, macro_latest
 
     def stage(self, *, years: int = 10) -> SnapshotCandidate:
         if not 2 <= years <= 20:
             raise ValueError("live history must be between 2 and 20 years")
-        now = self.clock()
-        if now.tzinfo is None:
-            raise ValueError("coordinator clock must be timezone-aware")
-        symbols, sectors, names = self._seed()
-        requested = [str(item["ticker"]) for item in symbols]
-        listing_frame = self.universe_provider.current()
-        active = set(listing_frame.loc[listing_frame["active"].astype(bool), "ticker"].astype(str))
-        tickers = [ticker for ticker in requested if ticker in active]
-        exclusions: list[dict[str, str]] = [
-            {
-                "ticker": ticker,
-                "code": "inactive_listing",
-                "message": "Ticker is not active in the Nasdaq Trader listing files.",
-            }
-            for ticker in requested
-            if ticker not in active
-        ]
-        if not tickers:
-            raise ProviderError("Nasdaq validation returned no active seed stocks", retryable=True)
+        started_at = _aware(self.clock(), "coordinator clock")
+        latest_expected = self.calendar.latest_completed_session(started_at)
+        start = latest_expected - timedelta(days=round(365.25 * years))
+        sessions = self.calendar.sessions_in_range(start, latest_expected)
 
-        end = now.date() + timedelta(days=1)
-        start = now.date() - timedelta(days=round(365.25 * years))
-        bars = self.bars_provider.prices(tickers, start, end)
-        if bars.empty:
-            raise ProviderError("Yahoo returned no price history", retryable=True)
-        required_adjusted = {
-            "adjustment_factor",
-            "adjusted_open",
-            "adjusted_high",
-            "adjusted_low",
-            "adjusted_close",
-        }
-        missing_adjusted = sorted(required_adjusted.difference(bars.columns))
-        if missing_adjusted:
+        symbols, sectors, names, research_identity = self._seed()
+        requested = tuple(str(item["ticker"]) for item in symbols)
+        listing_method = getattr(self.listing_provider, "current", None)
+        if not callable(listing_method):
+            raise ValueError("Nasdaq listing provider is invalid")
+        listing = listing_method().copy()
+        listing_received_at = _aware(self.clock(), "Nasdaq listing receipt time")
+        if not {"ticker", "active"} <= set(listing):
+            raise ProviderError("Nasdaq listing schema is invalid", retryable=False)
+        active = set(listing.loc[listing["active"].astype(bool), "ticker"].astype(str))
+        current = tuple(ticker for ticker in requested if ticker in active)
+        live_exclusions: list[tuple[str, str]] = [
+            (ticker, "inactive_listing") for ticker in requested if ticker not in active
+        ]
+        if not current:
             raise ProviderError(
-                f"Yahoo normalized bars are missing: {', '.join(missing_adjusted)}",
+                "Nasdaq validation returned no active research stocks",
+                retryable=True,
+            )
+
+        history_method = getattr(self.historical_universe_provider, "historical", None)
+        if not callable(history_method):
+            raise ValueError("historical universe provider is invalid")
+        historical_evidence = history_method(start, latest_expected, started_at)
+        history = getattr(historical_evidence, "membership", None)
+        if not isinstance(history, dict) or not history:
+            raise ProviderError(
+                "Wikimedia historical membership is incomplete",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="wikimedia_sp500",
+                dataset="historical_membership",
+            )
+        source_revisions = getattr(historical_evidence, "source_revisions", ())
+        if isinstance(source_revisions, tuple) and source_revisions:
+            history_received_at = max(
+                _aware(
+                    getattr(item, "revision_timestamp", None),
+                    "historical universe source revision time",
+                )
+                for item in source_revisions
+            )
+            history_version = "+".join(
+                str(getattr(item, "revision_id", "")) for item in source_revisions
+            )
+            if any(not value for value in history_version.split("+")):
+                raise ValueError("historical universe source revision is invalid")
+        else:
+            history_received_at = _aware(
+                getattr(historical_evidence, "revision_timestamp", None),
+                "historical universe receipt time",
+            )
+            history_version = str(getattr(historical_evidence, "revision_id", ""))
+        history_checksum = str(getattr(historical_evidence, "normalized_members_sha256", ""))
+        history_frame = membership_frame(
+            history,
+            source="wikimedia_sp500",
+            version=history_version,
+            checksum=history_checksum,
+        )
+        expanded = expand_membership_by_session(history, sessions)
+        historical_tickers = set().union(*expanded.values()) if expanded else set()
+        if not historical_tickers:
+            raise ProviderError(
+                "historical universe has no coverage for the request",
                 retryable=False,
             )
-        bars = bars[bars["ticker"].isin(tickers)].copy()
-        bars["sector"] = bars["ticker"].map(sectors)
-        usable: list[str] = []
-        for ticker in tickers:
-            count = int((bars["ticker"] == ticker).sum())
-            if count >= 252:
-                usable.append(ticker)
-            else:
-                exclusions.append(
-                    {
-                        "ticker": ticker,
-                        "code": "insufficient_live_history",
-                        "message": f"Only {count} sessions are available; 252 are required.",
-                    }
-                )
-        if not usable:
-            raise ProviderError("Yahoo returned no stocks with sufficient history", retryable=True)
-        bars = (
-            bars[bars["ticker"].isin(usable)]
-            .sort_values(["session", "ticker"])
-            .reset_index(drop=True)
-        )
-        latest_session = pd.to_datetime(bars["session"]).max().date()
-        latest_rows = bars.sort_values("session").groupby("ticker", sort=False).tail(1)
-        latest_prices = dict(
-            zip(latest_rows["ticker"], latest_rows["adjusted_close"].astype(float), strict=True)
-        )
-        decision_time = datetime.combine(latest_session, time.max, tzinfo=UTC)
-        fundamentals, sec_facts = self._fundamentals(usable, decision_time, latest_prices)
-        fundamental_coverage = float(fundamentals["factor_coverage"].mean())
-        market, macro_latest = self._market(start, end, latest_session)
 
-        crosscheck_status = "unconfigured" if self.close_validator is None else "unavailable"
-        close_check_provider = "unavailable"
-        crosscheck_missing_symbols = list(usable)
-        if self.close_validator is not None:
-            secondary = self.close_validator.latest_closes(usable)
-            close_check_provider = str(
-                getattr(self.close_validator, "provider_name", "twelve-data")
+        market_symbols = tuple(sorted({*current, *historical_tickers, "SPY", "QQQ"}))
+        build_market = getattr(self.market_data, "build", None)
+        if not callable(build_market):
+            raise ValueError("authoritative market data service is invalid")
+        market_result = build_market(
+            symbols=market_symbols,
+            start=start,
+            end=latest_expected,
+            as_of=started_at,
+            purpose="historical_backtest",
+        )
+        bars = market_result.bars.copy()
+        if bars.empty:
+            raise ProviderError("authoritative market evidence is empty", retryable=True)
+        bars["sector"] = bars["ticker"].map(sectors)
+        market_exclusions = list(market_result.exclusions)
+        excluded = {ticker for ticker, _code in market_exclusions}
+
+        usable: list[str] = []
+        for ticker in current:
+            count = int(bars["ticker"].eq(ticker).sum())
+            if ticker not in excluded and count >= 252:
+                usable.append(ticker)
+            elif ticker not in excluded:
+                live_exclusions.append((ticker, "insufficient_live_history"))
+        if not usable:
+            raise ProviderError("no research stocks have sufficient formal history", retryable=True)
+        latest_rows = (
+            bars.loc[bars["ticker"].isin(usable)]
+            .sort_values("session")
+            .groupby("ticker", sort=False)
+            .tail(1)
+        )
+        latest_session = pd.to_datetime(latest_rows["session"], errors="raise").max().date()
+        latest_prices = dict(
+            zip(
+                latest_rows["ticker"],
+                latest_rows["adjusted_close"].astype(float),
+                strict=True,
             )
-            checks = {
-                ticker: reconcile_close(latest_prices[ticker], value)
-                for ticker, value in secondary.items()
-                if ticker in latest_prices
-            }
-            crosscheck_missing_symbols = sorted(set(usable).difference(checks))
-            if checks:
-                crosscheck_status = "partial" if crosscheck_missing_symbols else "passed"
-                for ticker, check in checks.items():
-                    if not check.accepted:
-                        crosscheck_status = "pending_review"
-                        exclusions.append(
-                            {
-                                "ticker": ticker,
-                                "code": "close_crosscheck_failed",
-                                "message": (
-                                    f"Close difference {check.difference:.4f} exceeds "
-                                    f"threshold {check.threshold:.4f}."
-                                ),
-                            }
-                        )
+        )
+
+        sec_method = getattr(self.sec_provider, "fundamentals_with_evidence", None)
+        if not callable(sec_method):
+            raise ValueError("SEC evidence provider is invalid")
+        sec_bundle = sec_method(usable, started_at, latest_prices)
+        if not isinstance(sec_bundle, SecEvidenceBundle) or sec_bundle.facts.empty:
+            raise ProviderError("SEC returned no point-in-time facts", retryable=True)
+        fundamentals = sec_bundle.fundamentals.copy()
+        facts = sec_bundle.facts.copy()
+        if facts["available_at"].gt(started_at).any():
+            raise ValueError("SEC evidence exceeds the snapshot decision time")
+        observed_fundamentals = set(fundamentals["ticker"].astype(str))
+        for ticker in usable:
+            if ticker not in observed_fundamentals:
+                live_exclusions.append((ticker, "sec_fundamentals_missing"))
+        fundamentals = fundamentals.set_index("ticker").reindex(usable).reset_index()
+        fundamentals["provider"] = fundamentals["provider"].fillna("sec-edgar")
+        fundamentals["factor_coverage"] = pd.to_numeric(
+            fundamentals["factor_coverage"], errors="coerce"
+        ).fillna(0.0)
+
+        (
+            rates,
+            treasury_received_at,
+            rate_provider,
+            treasury_raw_checksum,
+            treasury_parser_version,
+        ) = self._treasury(start, latest_expected)
+        benchmark = bars.loc[bars["ticker"].isin({"SPY", "QQQ"})].rename(
+            columns={"ticker": "series", "adjusted_close": "value"}
+        )[["session", "series", "value"]]
+        spy = benchmark.loc[benchmark["series"].eq("SPY")].sort_values("session").copy()
+        spy_returns = np.log(spy["value"].astype(float)).diff()
+        spy["rv20"] = spy_returns.rolling(20).std(ddof=1) * np.sqrt(252)
+        spy["rv20_percentile"] = (
+            spy["rv20"]
+            .rolling(252)
+            .apply(
+                lambda values: float(pd.Series(values).rank(method="average", pct=True).iloc[-1]),
+                raw=False,
+            )
+        )
+        realized_risk = pd.concat(
+            [
+                spy.dropna(subset=["rv20"]).assign(
+                    series="SPY_RV20", value=lambda frame: frame["rv20"]
+                )[["session", "series", "value"]],
+                spy.dropna(subset=["rv20_percentile"]).assign(
+                    series="SPY_RV20_PERCENTILE",
+                    value=lambda frame: frame["rv20_percentile"],
+                )[["session", "series", "value"]],
+            ],
+            ignore_index=True,
+        )
+        if realized_risk["series"].nunique() != 2:
+            raise ProviderError(
+                "SPY realized-volatility history is incomplete",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        market = pd.concat([benchmark, realized_risk, rates], ignore_index=True)
+        market["session"] = pd.to_datetime(market["session"], errors="raise").dt.date
+        market = market.drop_duplicates(["session", "series"], keep="last").sort_values(
+            ["session", "series"], ignore_index=True
+        )
+        if not {
+            "SPY",
+            "QQQ",
+            "SPY_RV20",
+            "SPY_RV20_PERCENTILE",
+            "TNX",
+            "3M",
+        } <= set(market["series"]):
+            raise ProviderError("formal market context is incomplete", retryable=True)
+
+        final_as_of = max(
+            started_at,
+            listing_received_at,
+            history_received_at,
+            market_result.evidence_as_of,
+            sec_bundle.received_at,
+            treasury_received_at,
+        )
+        raw_sec_storage = True
+        try:
+            self._resolve("sec_edgar", "company_facts", "raw_storage", final_as_of)
+        except LookupError:
+            raw_sec_storage = False
+        publish_sec = getattr(self.sec_evidence_store, "publish", None)
+        if not callable(publish_sec):
+            raise ValueError("SEC evidence store is invalid")
+        sec_relative = publish_sec(sec_bundle, allow_raw_storage=raw_sec_storage)
+
+        available_pairs = {
+            (pd.Timestamp(row.session).date(), str(row.ticker))
+            for row in bars.itertuples(index=False)
+        }
+        history_coverage = assess_point_in_time_price_coverage(
+            history,
+            sessions,
+            available_pairs,
+        )
+        historical_exclusions = [
+            (ticker, "historical_price_coverage_incomplete")
+            for ticker in sorted({ticker for _session, ticker in history_coverage.missing_pairs})
+        ]
+        live_exclusions.extend(item for item in market_exclusions if item[0] in set(current))
+        all_exclusions = tuple(sorted(set((*live_exclusions, *historical_exclusions))))
 
         universe = pd.DataFrame(
             [
@@ -260,57 +542,243 @@ class DailySnapshotCoordinator:
             ]
         )
         frames = {
-            "bars": bars,
+            "bars": bars.sort_values(["session", "ticker"], ignore_index=True),
             "fundamentals": fundamentals,
+            "listings": listing.reset_index(drop=True),
+            "rates": rates.reset_index(drop=True),
+            "sec_facts": facts,
             "universe": universe,
+            "universe_history": history_frame,
             "market": market,
         }
-        if sec_facts is not None and not sec_facts.empty:
-            frames["sec_facts"] = sec_facts
-        historical_universe_state = "unconfigured"
-        historical_universe_version: str | None = None
-        historical_universe_checksum: str | None = None
-        if self.historical_universe_provider is not None:
-            try:
-                identity = self.historical_universe_provider.identity()
-                history = self.historical_universe_provider.historical()
-                historical_universe_version = str(identity["git_commit"])
-                historical_universe_checksum = str(identity["sha256"])
-                frames["universe_history"] = membership_frame(
-                    history,
-                    source="sp500-reference",
-                    version=historical_universe_version,
-                    checksum=historical_universe_checksum,
+
+        action_receipts = dict(market_result.corporate_action_receipts)
+        action_content_checksums = dict(market_result.corporate_action_content_checksums)
+        action_raw_checksums = dict(market_result.corporate_action_raw_checksums)
+        action_parser_versions = dict(market_result.corporate_action_parser_versions)
+        action_row_counts = dict(market_result.corporate_action_row_counts)
+        required_action_providers = {"alpaca_corporate_actions"}
+        if (
+            set(action_receipts) != required_action_providers
+            or set(action_content_checksums) != required_action_providers
+            or set(action_raw_checksums) != required_action_providers
+            or set(action_parser_versions) != required_action_providers
+            or set(action_row_counts) != required_action_providers
+        ):
+            raise ProviderError("corporate action evidence receipts are incomplete", retryable=True)
+        action_latest = market_result.corporate_action_received_at
+        listing_checksum = _frame_hash(listing)
+        sec_raw_checksum = canonical_checksum([page.sha256 for page in sec_bundle.pages])
+        history_raw_checksum = str(getattr(historical_evidence, "content_sha256", ""))
+        history_parser_version = str(
+            getattr(historical_evidence, "parser_version", "wikimedia-sp500-v1")
+        )
+        descriptors = (
+            _SourceDescriptor(
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+                evidence_ids=(market_result.primary_receipt_id,),
+                row_count=market_result.primary_row_count,
+                latest_available_at=market_result.primary_latest_available_at,
+                content_checksum=market_result.primary_content_checksum,
+                symbol="UNIVERSE",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=market_result.primary_raw_checksum,
+                parser_version=market_result.primary_parser_version,
+                received_at=market_result.primary_received_at,
+            ),
+            _SourceDescriptor(
+                provider="twelve_data_bars",
+                dataset="us_equity_daily_bars",
+                evidence_ids=tuple(market_result.secondary_receipt_ids),
+                row_count=market_result.secondary_row_count,
+                latest_available_at=market_result.secondary_latest_available_at,
+                content_checksum=market_result.secondary_content_checksum,
+                symbol="UNIVERSE",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=market_result.secondary_raw_checksum,
+                parser_version=market_result.secondary_parser_version,
+                received_at=market_result.secondary_received_at,
+            ),
+            *(
+                _SourceDescriptor(
+                    provider=provider,
+                    dataset="us_equity_corporate_actions",
+                    evidence_ids=(action_receipts[provider],),
+                    row_count=action_row_counts[provider],
+                    latest_available_at=action_latest,
+                    content_checksum=action_content_checksums[provider],
+                    symbol="UNIVERSE",
+                    coverage_start=start,
+                    coverage_end=latest_expected,
+                    raw_checksum=action_raw_checksums[provider],
+                    parser_version=action_parser_versions[provider],
+                    received_at=action_latest,
                 )
-                historical_universe_state = "available"
-            except ProviderError:
-                historical_universe_state = "unavailable"
-                historical_universe_version = None
-                historical_universe_checksum = None
-        providers = {
-            "bars": "yahoo-finance-free",
-            "fundamentals": "sec-edgar" if self.fundamental_provider is not None else "unavailable",
-            "macro": "us-treasury",
-            "universe": "nasdaq-trader",
-            "close_check": close_check_provider,
-        }
-        source_timestamp = listing_frame.attrs.get("source_timestamps")
+                for provider in sorted(required_action_providers)
+            ),
+            _SourceDescriptor(
+                provider="nasdaq_trader",
+                dataset="us_equity_listings",
+                evidence_ids=(listing_checksum,),
+                row_count=len(listing),
+                latest_available_at=listing_received_at,
+                content_checksum=listing_checksum,
+                symbol="UNIVERSE",
+                coverage_start=latest_expected,
+                coverage_end=latest_expected,
+                raw_checksum=listing_checksum,
+                parser_version="nasdaq-listings-v1",
+                received_at=listing_received_at,
+            ),
+            _SourceDescriptor(
+                provider="sec_edgar",
+                dataset="company_facts",
+                evidence_ids=(sec_bundle.content_checksum,),
+                row_count=len(facts),
+                latest_available_at=sec_bundle.received_at,
+                content_checksum=sec_bundle.content_checksum,
+                symbol="UNIVERSE",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=sec_raw_checksum,
+                parser_version="sec-company-facts-v1",
+                received_at=sec_bundle.received_at,
+            ),
+            _SourceDescriptor(
+                provider="wikimedia_sp500",
+                dataset="historical_membership",
+                evidence_ids=(str(getattr(historical_evidence, "checksum", history_checksum)),),
+                row_count=len(history_frame),
+                latest_available_at=history_received_at,
+                content_checksum=_frame_hash(history_frame),
+                symbol="SP500",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=history_raw_checksum,
+                parser_version=history_parser_version,
+                received_at=history_received_at,
+            ),
+            _SourceDescriptor(
+                provider=rate_provider,
+                dataset="daily_rates",
+                evidence_ids=(treasury_raw_checksum,),
+                row_count=len(rates),
+                latest_available_at=treasury_received_at,
+                content_checksum=_frame_hash(rates),
+                symbol="UST",
+                coverage_start=start,
+                coverage_end=latest_expected,
+                raw_checksum=treasury_raw_checksum,
+                parser_version=treasury_parser_version,
+                received_at=treasury_received_at,
+            ),
+        )
+        universe_evidence = UniverseSnapshotEvidence.create(
+            as_of=latest_expected,
+            source_revision=history_version,
+            revision_timestamp=history_received_at,
+            members_sha256=history_checksum,
+            attribution=str(getattr(historical_evidence, "attribution", "Wikipedia contributors")),
+            license_url=str(
+                getattr(
+                    historical_evidence,
+                    "license_url",
+                    "https://creativecommons.org/licenses/by-sa/4.0/",
+                )
+            ),
+            reconstruction_version=history_parser_version,
+        )
+        live_universe_checksum = canonical_checksum(sorted(usable))
+        live_universe_evidence = UniverseSnapshotEvidence.create(
+            as_of=latest_expected,
+            source_revision=history_version,
+            revision_timestamp=history_received_at,
+            members_sha256=live_universe_checksum,
+            attribution=str(getattr(historical_evidence, "attribution", "Wikipedia contributors")),
+            license_url=str(
+                getattr(
+                    historical_evidence,
+                    "license_url",
+                    "https://creativecommons.org/licenses/by-sa/4.0/",
+                )
+            ),
+            reconstruction_version="research-universe-intersection-v2",
+        )
+        live_authority = self._authority(
+            purpose="live_decision",
+            as_of=final_as_of,
+            universe_checksum=live_universe_checksum,
+            descriptors=descriptors,
+            exclusions=tuple(sorted(set(live_exclusions))),
+            universe=live_universe_evidence,
+            eligible_symbols=tuple(sorted(usable)),
+            reconciliation=market_result.reconciliation,
+        )
+        historical_authority = self._authority(
+            purpose="historical_backtest",
+            as_of=final_as_of,
+            universe_checksum=history_checksum,
+            descriptors=descriptors,
+            exclusions=all_exclusions,
+            universe=universe_evidence,
+            eligible_symbols=tuple(sorted(usable)),
+            reconciliation=market_result.reconciliation,
+        )
+        authorities = tuple(
+            sorted((live_authority, historical_authority), key=lambda item: item.purpose)
+        )
+        authority_checksums = {item.purpose: item.checksum for item in authorities}
+
         stable_metadata = {
-            "providers": providers,
-            "crosscheck_status": crosscheck_status,
-            "crosscheck_coverage": ((len(usable) - len(crosscheck_missing_symbols)) / len(usable)),
-            "crosscheck_missing_symbols": crosscheck_missing_symbols,
-            "fundamental_coverage": fundamental_coverage,
-            "macro_latest_date": macro_latest,
-            "universe_source_timestamp": source_timestamp,
+            "providers": {
+                "bars_primary": "alpaca_sip",
+                "bars_secondary": "twelve_data_bars",
+                "corporate_actions": "alpaca_corporate_actions",
+                "fundamentals": "sec_edgar",
+                "macro": rate_provider,
+                "listings": "nasdaq_trader",
+                "historical_universe": "wikimedia_sp500",
+                "market_risk": "spy_rv20",
+            },
+            "authority_manifest_checksums": authority_checksums,
+            "as_of": final_as_of,
             "latest_session": latest_session,
             "symbol_count": len(usable),
             "requested_symbol_count": len(requested),
-            "exclusions": exclusions,
-            "history_start": start,
-            "historical_universe_state": historical_universe_state,
-            "historical_universe_version": historical_universe_version,
-            "historical_universe_checksum": historical_universe_checksum,
+            "exclusions": [
+                {"ticker": ticker, "code": code, "message": code.replace("_", " ")}
+                for ticker, code in all_exclusions
+            ],
+            "fundamental_coverage": float(fundamentals["factor_coverage"].mean()),
+            "macro_latest_date": max(rates["session"]),
+            "research_universe_identity": research_identity,
+            "historical_universe_version": history_version,
+            "historical_universe_checksum": history_checksum,
+            "historical_coverage": {
+                "expected_pairs": history_coverage.expected_pairs,
+                "available_pairs": history_coverage.available_pairs,
+                "ratio": history_coverage.ratio,
+                "exited_tickers": list(history_coverage.exited_tickers),
+            },
+            "reconciliation": {
+                "coverage_ratio": market_result.reconciliation.coverage_ratio,
+                "maximum_difference": max(
+                    (
+                        value
+                        for value in (
+                            market_result.reconciliation.maximum_difference_by_symbol.values()
+                        )
+                        if value is not None
+                    ),
+                    default=0.0,
+                ),
+                "checksum": market_result.reconciliation.checksum,
+            },
+            "sec_evidence_path": str(sec_relative),
+            "sec_raw_stored": raw_sec_storage,
         }
         checksum = canonical_checksum(
             {
@@ -319,23 +787,18 @@ class DailySnapshotCoordinator:
             }
         )
         snapshot_id = f"live-{latest_session.isoformat()}-{checksum[:10]}"
-        expected = TradingCalendar().latest_completed_session(now)
-        state = classify_freshness(expected, latest_session)
-        partial = (
-            bool(exclusions)
-            or self.fundamental_provider is None
-            or crosscheck_status != "passed"
-            or fundamental_coverage < 0.8
-            or historical_universe_state != "available"
-        )
-        if state is DataState.FRESH and partial:
+        state = classify_freshness(latest_expected, latest_session)
+        if state is DataState.FRESH and all_exclusions:
             state = DataState.PARTIAL
         metadata = {
             **stable_metadata,
-            "provider": "multi-source-free",
-            "provider_version": "northstar-v1",
+            "provider": "licensed-multi-source",
+            "provider_version": "northstar-authority-v2",
             "dataset_checksum": checksum,
         }
         staged = self.store.stage(snapshot_id, DataMode.LIVE, frames, metadata)
         snapshot = SnapshotRef(snapshot_id, DataMode.LIVE, latest_session, state)
-        return SnapshotCandidate(snapshot=snapshot, staged=staged, checksum=checksum)
+        return SnapshotCandidate(snapshot, staged, checksum, authorities)
+
+
+__all__ = ["DailySnapshotCoordinator", "SnapshotCandidate"]

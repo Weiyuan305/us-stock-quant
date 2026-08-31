@@ -11,7 +11,7 @@ from us_stock_quant.application.container import Container
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
-from us_stock_quant.infrastructure.orm import SignalOutcomeORM
+from us_stock_quant.infrastructure.orm import BacktestORM, SignalOutcomeORM
 from us_stock_quant.infrastructure.repositories import UnitOfWork
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
@@ -124,6 +124,10 @@ def test_live_strategy_stays_research_only_when_delisted_price_coverage_is_incom
         assert checks["universe_coverage"]["state"] == "limited"
         assert checks["signal_outcomes"]["state"] == "limited"
         assert "缺少价格历史" in checks["universe_coverage"]["message"]
+        with container.database.session_factory() as session:
+            stored_backtest = session.get(BacktestORM, backtest_id)
+            assert stored_backtest is not None
+            assert stored_backtest.strategy_version_id == "strategy-price-baseline-v2"
 
         # The fixture ends on a normal trading day, so the observation workflow
         # must not invent a month-end signal or any future 1/5/20-session return.

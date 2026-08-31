@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from us_stock_quant.application.container import Container
-from us_stock_quant.application.services import ScreeningService
+from us_stock_quant.application.services import MarketService, ScreeningService
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.infrastructure.database import Database
@@ -93,6 +93,27 @@ def test_demo_seed_and_screening_are_deterministic_and_idempotent(tmp_path: Path
     assert first_screen["id"] == second_screen["id"]
     assert first_screen["eligible_count"] >= 40
     assert sum(row["status"] == "candidate" for row in first_screen["rows"]) == 20
+
+
+def test_market_overview_exposes_spy_realized_volatility_without_vix(tmp_path: Path) -> None:
+    container = Container.for_demo(tmp_path)
+    try:
+        container.data.ensure_demo()
+
+        overview = MarketService(container.data).overview(DataMode.DEMO)
+
+        assert "VIX" not in overview["indices"]
+        assert set(overview["indices"]) == {
+            "SPY",
+            "QQQ",
+            "SPY_RV20",
+            "SPY_RV20_PERCENTILE",
+            "TNX",
+        }
+        assert 0 <= overview["indices"]["SPY_RV20_PERCENTILE"] <= 1
+        assert "vix" not in overview["regime"]["components"]
+    finally:
+        container.close()
 
 
 def test_concurrent_screening_requests_converge_on_one_idempotent_result(tmp_path: Path) -> None:
