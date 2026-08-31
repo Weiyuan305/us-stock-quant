@@ -25,6 +25,7 @@ build/desktop/
 dist/*.dmg
 dist/*.dmg.sha256
 dist/*-manifest.json
+dist/*-acceptance.sh
 *.tsbuildinfo
 
 # Runtime data
