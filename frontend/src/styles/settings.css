@@ -32,4 +32,9 @@
 .task-summary-card dl div { padding: 12px; border-radius: 12px; background: #f5f5f2; }
 .task-summary-card dt { color: #73736d; font-size: 12px; }.task-summary-card dd { margin: 5px 0 0; }
 .task-blocker { color: #9a5b16; }
+.desktop-setting-card { padding: 24px; border: 1px solid #deded8; border-radius: 20px; background: #fff; }
+.desktop-setting-card > label { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.desktop-setting-card > label span { display: grid; gap: 5px; }.desktop-setting-card small { color: #73736d; }
+.desktop-setting-card input[type="checkbox"] { width: 42px; height: 24px; }
+.provider-actions .danger-action { background: #a3382d; }
 @media (max-width: 850px) { .settings-provider-grid { grid-template-columns: 1fr; } .settings-section-heading { align-items: start; flex-direction: column; } }

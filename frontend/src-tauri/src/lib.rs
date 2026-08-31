@@ -1,7 +1,9 @@
 pub mod keychain;
+pub mod lifecycle;
 pub mod sidecar;
 mod state;
 mod transport;
+pub mod tray;
 
 pub fn run() {
     desktop_run();
@@ -10,16 +12,15 @@ pub fn run() {
 use std::path::PathBuf;
 
 use keychain::SecretReceipt;
+use lifecycle::{CloseAction, LifecycleState};
 use secrecy::SecretString;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sidecar::{CoreHealth, RuntimeConnection};
 use state::{CoreLaunchTemplate, DesktopState};
-use tauri::{
-    AppHandle, Manager, Runtime, WindowEvent,
-    menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-};
+use tauri::{AppHandle, Manager, Runtime, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
+use tauri_plugin_opener::OpenerExt;
 use transport::{ApiRequest, ApiResponse};
 
 fn safe_error(error: sidecar::SidecarError) -> String {
@@ -115,6 +116,87 @@ fn quote_stream_stop(state: tauri::State<'_, DesktopState>) {
     state.stop_quote_stream();
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+struct AutostartStatus {
+    enabled: bool,
+}
+
+#[tauri::command]
+fn autostart_status(app: AppHandle) -> Result<AutostartStatus, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map(|enabled| AutostartStatus { enabled })
+        .map_err(|_| "desktop_autostart_unavailable".to_owned())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<AutostartStatus, String> {
+    let manager = app.autolaunch();
+    let result = if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    };
+    result.map_err(|_| "desktop_autostart_unavailable".to_owned())?;
+    autostart_status(app)
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    show_main(&app);
+}
+
+#[tauri::command]
+fn show_logs(app: AppHandle) -> Result<(), String> {
+    let logs = app
+        .path()
+        .home_dir()
+        .map_err(|_| "desktop_logs_unavailable".to_owned())?
+        .join("Library/Logs/Northstar");
+    app.opener()
+        .open_path(logs.to_string_lossy(), None::<&str>)
+        .map_err(|_| "desktop_logs_unavailable".to_owned())
+}
+
+pub(crate) async fn desktop_task_request(
+    app: &AppHandle,
+    path: &str,
+    body: &str,
+) -> Result<ApiResponse, String> {
+    let session = app
+        .state::<DesktopState>()
+        .session_material()
+        .map_err(safe_error)?;
+    let request =
+        ApiRequest::parse("POST", path.to_owned(), Some(body.to_owned())).map_err(str::to_owned)?;
+    transport::send_api_request(session, request)
+        .await
+        .map_err(str::to_owned)
+}
+
+#[tauri::command]
+async fn refresh_now(app: AppHandle) -> Result<(), String> {
+    let response = desktop_task_request(&app, "/api/v1/desktop/tasks/refresh", "{}").await?;
+    if (200..300).contains(&response.status) {
+        Ok(())
+    } else {
+        Err("desktop_refresh_failed".to_owned())
+    }
+}
+
+#[tauri::command]
+fn quit_northstar(
+    app: AppHandle,
+    lifecycle: tauri::State<'_, LifecycleState>,
+    state: tauri::State<'_, DesktopState>,
+) -> Result<(), String> {
+    if lifecycle.begin_quit() {
+        state.stop().map_err(safe_error)?;
+        app.exit(0);
+    }
+    Ok(())
+}
+
 fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -161,7 +243,13 @@ fn desktop_run() {
             delete_provider_secret,
             api_request,
             quote_stream_start,
-            quote_stream_stop
+            quote_stream_stop,
+            autostart_status,
+            set_autostart,
+            show_main_window,
+            show_logs,
+            refresh_now,
+            quit_northstar
         ])
         .setup(|app| {
             let state = DesktopState::new(CoreLaunchTemplate {
@@ -172,43 +260,17 @@ fn desktop_run() {
                 let _ = state.start();
             }
             app.manage(state);
-
-            let show = MenuItem::with_id(app, "show", "显示 Northstar", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "完全退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
-            let mut tray = TrayIconBuilder::with_id("northstar")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .tooltip("Northstar · 正在启动本机核心");
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            tray.on_menu_event(|app, event| match event.id.as_ref() {
-                "show" => show_main(app),
-                "quit" => {
-                    let _ = app.state::<DesktopState>().stop();
-                    app.exit(0);
-                }
-                _ => {}
-            })
-            .on_tray_icon_event(|tray, event| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = event
-                {
-                    show_main(tray.app_handle());
-                }
-            })
-            .build(app)?;
+            app.manage(LifecycleState::default());
+            tray::build(app)?;
             show_main(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.state::<LifecycleState>().close_action() == CloseAction::Hide {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
             }
         })
         .build(tauri::generate_context!())
@@ -219,6 +281,7 @@ fn desktop_run() {
             ..
         } if should_restore_on_reopen(has_visible_windows) => show_main(app),
         tauri::RunEvent::Exit => {
+            app.state::<LifecycleState>().begin_quit();
             let _ = app.state::<DesktopState>().stop();
         }
         _ => {}

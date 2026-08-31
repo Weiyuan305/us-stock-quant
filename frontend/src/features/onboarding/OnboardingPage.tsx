@@ -8,6 +8,7 @@ import type {
 } from "../../api/contracts";
 import { ApiClient, ApiError } from "../../api/client";
 import { saveProviderSecret } from "../../desktop/keychain";
+import { setAutostart } from "../../desktop/lifecycle";
 import { useApi } from "../../app/ApiProvider";
 import { onboardingSteps } from "./onboardingModel";
 
@@ -244,5 +245,8 @@ export function DesktopOnboardingGate({ children }: { children: React.ReactNode 
   if (failed) return <div role="alert" className="runtime-startup">无法读取本机初始化状态，请重新启动 Northstar。</div>;
   if (state === null) return <div role="status" className="runtime-startup">正在核验本机配置…</div>;
   if (state.current_step === "complete") return <>{children}</>;
-  return <OnboardingPage initial={state} onComplete={() => setState({ ...state, current_step: "complete" })} />;
+  return <OnboardingPage initial={state} onComplete={() => {
+    void setAutostart(true).catch(() => undefined);
+    setState({ ...state, current_step: "complete" });
+  }} />;
 }

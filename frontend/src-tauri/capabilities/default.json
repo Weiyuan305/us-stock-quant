@@ -3,5 +3,13 @@
   "identifier": "default",
   "description": "Northstar private desktop capabilities",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [
+        { "url": "https://*" }
+      ]
+    }
+  ]
 }
