@@ -8,7 +8,7 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
-        { "url": "https://*" }
+        { "url": "https://github.com/Weiyuan305/us-stock-quant/releases" }
       ]
     }
   ]

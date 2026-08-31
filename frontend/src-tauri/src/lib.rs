@@ -1,3 +1,4 @@
+pub mod build_info;
 pub mod keychain;
 pub mod lifecycle;
 pub mod local_data;
@@ -24,6 +25,18 @@ use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_opener::OpenerExt;
 use transport::{ApiRequest, ApiResponse};
+
+#[tauri::command]
+fn get_build_info() -> Result<build_info::BuildInfo, String> {
+    build_info::BuildInfo::embedded()
+}
+
+#[tauri::command]
+fn open_release_page(app: AppHandle) -> Result<(), String> {
+    app.opener()
+        .open_url(build_info::RELEASE_PAGE_URL, None::<&str>)
+        .map_err(|_| "desktop_release_page_unavailable".to_owned())
+}
 
 fn safe_error(error: sidecar::SidecarError) -> String {
     match error {
@@ -263,6 +276,8 @@ fn desktop_run() {
             Some(vec!["--background"]),
         ))
         .invoke_handler(tauri::generate_handler![
+            get_build_info,
+            open_release_page,
             runtime_connection,
             restart_core,
             core_health,

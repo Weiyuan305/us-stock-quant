@@ -45,4 +45,8 @@
 .delete-local-data label { display: grid; gap: 6px; max-width: 420px; margin: 12px 0; }
 .delete-local-data input { min-height: 42px; border: 1px solid #c7c7c1; border-radius: 10px; padding: 0 11px; }
 .delete-local-data button { border: 0; border-radius: 999px; padding: 9px 14px; color: #fff; }
+.about-northstar-card dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 0; }
+.about-northstar-card dl div { padding: 14px; border-radius: 12px; background: #f5f5f2; }
+.about-northstar-card dt { color: #73736d; font-size: 12px; }
+.about-northstar-card dd { margin: 6px 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 @media (max-width: 850px) { .settings-provider-grid { grid-template-columns: 1fr; } .settings-section-heading { align-items: start; flex-direction: column; } }

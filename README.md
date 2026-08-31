@@ -56,6 +56,12 @@ make web
 
 然后打开 [http://127.0.0.1:5173](http://127.0.0.1:5173)。完整离线演示模式不依赖购买 API。
 
+## macOS 桌面版
+
+Apple Silicon 私人测试版会把 React、Core 与隔离 Agent 一起打入 Northstar.app，不要求接收者安装 Python、Node.js 或源码。每位用户在首次引导中填写自己的数据源和模型凭据：普通配置写入本机 SQLite，密钥写入 macOS 钥匙串。关闭窗口只隐藏界面，菜单栏继续显示真实任务状态；“完全退出”才停止本机进程。
+
+当前测试包采用本机临时签名，按约定暂不包含 Apple Developer ID 公证。安装、SHA-256 核对、首次放行、升级和卸载见 [macOS 安装与升级](docs/desktop-installation.md)，本机数据、外发请求、模型同意和诊断边界见 [桌面版隐私与数据边界](docs/desktop-privacy-and-data.md)。
+
 个人长期运行不需要同时启动 Vite：先执行 `npm --prefix frontend run build`，再按[本机常驻运行](docs/operations/local-runtime.md)安装两个 launchd 任务。FastAPI 会直接服务 `frontend/dist`，调度器每 15 分钟检查一次是否有到期交易日，但同一 XNYS session 只会成功执行一次。
 
 网页默认读取正式 LIVE，并可打开“数据源”查看配置、最近成功时间和真实阻断原因。首次正式刷新会下载多年双源日线、公司行动、上市名单、历史成员、VIX、利率和 SEC 点时基本面，可能需要较长时间；失败时不会删除上一份有效快照。命令行也可执行 `make live`。演示数据只用于显式开发与离线回归，不是 LIVE 兜底。
@@ -90,3 +96,5 @@ make web
 - [本机常驻运行](docs/operations/local-runtime.md)
 - [正式市场证据](docs/operations/market-evidence.md)
 - [备份与恢复演练](docs/operations/backup-restore.md)
+- [macOS 安装与升级](docs/desktop-installation.md)
+- [桌面版隐私与数据边界](docs/desktop-privacy-and-data.md)

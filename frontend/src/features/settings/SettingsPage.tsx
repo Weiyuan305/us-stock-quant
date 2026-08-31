@@ -2,6 +2,7 @@ import { ProviderSettings } from "./providers/ProviderSettings";
 import { TaskCenter } from "./tasks/TaskCenter";
 import { DesktopSettings } from "./desktop/DesktopSettings";
 import { BackupSettings } from "./desktop/BackupSettings";
+import { AboutNorthstar } from "./desktop/AboutNorthstar";
 
 export function SettingsPage() {
   return <main className="page-shell settings-page" id="main-content" aria-labelledby="settings-title">
@@ -9,6 +10,6 @@ export function SettingsPage() {
     <ProviderSettings />
     <TaskCenter />
     <BackupSettings />
-    {"__TAURI_INTERNALS__" in window && <DesktopSettings />}
+    {"__TAURI_INTERNALS__" in window && <><DesktopSettings /><AboutNorthstar /></>}
   </main>;
 }
