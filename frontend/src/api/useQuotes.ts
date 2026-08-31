@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useApi } from "../app/ApiProvider";
 import type { ApiClient } from "./client";
 import type { MarketAlert, QuoteEvent, RealtimeQuote } from "./contracts";
-import { QuoteStream, type QuoteStreamLike } from "./quoteStream";
+import { createRuntimeQuoteStream, type QuoteStreamLike } from "./quoteStream";
 
 export type QuoteConnectionState =
   | "connecting"
@@ -25,7 +25,7 @@ export interface UseQuotesResult {
   retry: () => void;
 }
 
-const defaultStreamFactory = () => new QuoteStream();
+const defaultStreamFactory = () => createRuntimeQuoteStream();
 
 function quoteMap(items: RealtimeQuote[]): Record<string, RealtimeQuote> {
   return Object.fromEntries(items.map((item) => [item.ticker, item]));

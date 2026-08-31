@@ -128,6 +128,12 @@ struct DesktopSession {
     generation: u64,
 }
 
+pub(crate) struct SessionMaterial {
+    pub base_url: String,
+    pub websocket_base_url: String,
+    pub token: SecretString,
+}
+
 impl DesktopSession {
     fn connection(&self) -> RuntimeConnection {
         RuntimeConnection {
@@ -245,6 +251,19 @@ impl SidecarSupervisor {
             active.child.stop()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn session_material(&self) -> Result<SessionMaterial, SidecarError> {
+        let active = self
+            .active
+            .as_ref()
+            .ok_or(SidecarError::RuntimeUnavailable)?;
+        let connection = active.session.connection();
+        Ok(SessionMaterial {
+            base_url: connection.base_url,
+            websocket_base_url: connection.websocket_base_url,
+            token: SecretString::from(active.session.token.expose_secret().to_owned()),
+        })
     }
 
     fn start_candidate(&mut self, request: CoreLaunchRequest) -> Result<OwnedCore, SidecarError> {

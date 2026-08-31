@@ -1,4 +1,6 @@
 import type { QuoteEvent } from "./contracts";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface SocketLike {
   onopen: (() => void) | null;
@@ -42,6 +44,75 @@ function decodeEvent(data: string): QuoteEvent | null {
   } catch {
     return null;
   }
+}
+
+type DesktopInvoke = (command: string) => Promise<unknown>;
+type DesktopListen = (
+  event: string,
+  handler: (event: { payload: unknown }) => void,
+) => Promise<UnlistenFn>;
+
+export class DesktopQuoteStream implements QuoteStreamLike {
+  private readonly listeners = new Set<(event: QuoteEvent) => void>();
+  private unlisten: UnlistenFn | null = null;
+  private generation = 0;
+  private explicitlyClosed = true;
+
+  constructor(
+    private readonly dependencies: {
+      invoke: DesktopInvoke;
+      listen: DesktopListen;
+    },
+  ) {}
+
+  subscribe(listener: (event: QuoteEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  connect(): void {
+    this.explicitlyClosed = false;
+    const generation = ++this.generation;
+    void this.dependencies.listen("northstar://quote", (event) => {
+      const decoded = decodeEvent(JSON.stringify(event.payload));
+      if (decoded !== null) this.listeners.forEach((listener) => listener(decoded));
+    }).then(async (unlisten) => {
+      if (this.explicitlyClosed || generation !== this.generation) {
+        unlisten();
+        return;
+      }
+      this.unlisten = unlisten;
+      try {
+        await this.dependencies.invoke("quote_stream_start");
+      } catch {
+        if (!this.explicitlyClosed) {
+          this.listeners.forEach((listener) => listener({
+            type: "provider_status",
+            provider: "alpaca",
+            state: "disconnected",
+          }));
+        }
+      }
+    });
+  }
+
+  close(): void {
+    this.explicitlyClosed = true;
+    this.generation += 1;
+    this.unlisten?.();
+    this.unlisten = null;
+    void this.dependencies.invoke("quote_stream_stop");
+  }
+}
+
+export function createRuntimeQuoteStream(): QuoteStreamLike {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    return new DesktopQuoteStream({
+      invoke: tauriInvoke as DesktopInvoke,
+      listen: tauriListen as DesktopListen,
+    });
+  }
+  return new QuoteStream();
 }
 
 export class QuoteStream implements QuoteStreamLike {

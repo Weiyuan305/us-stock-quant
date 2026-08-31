@@ -1,5 +1,6 @@
 pub mod sidecar;
 mod state;
+mod transport;
 
 pub fn run() {
     desktop_run();
@@ -15,6 +16,7 @@ use tauri::{
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::MacosLauncher;
+use transport::{ApiRequest, ApiResponse};
 
 fn safe_error(error: sidecar::SidecarError) -> String {
     match error {
@@ -39,6 +41,33 @@ fn restart_core(state: tauri::State<'_, DesktopState>) -> Result<RuntimeConnecti
 #[tauri::command]
 fn core_health(state: tauri::State<'_, DesktopState>) -> CoreHealth {
     state.health()
+}
+
+#[tauri::command]
+async fn api_request(
+    state: tauri::State<'_, DesktopState>,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<ApiResponse, String> {
+    let request = ApiRequest::parse(&method, path, body).map_err(str::to_owned)?;
+    let session = state.session_material().map_err(safe_error)?;
+    transport::send_api_request(session, request)
+        .await
+        .map_err(str::to_owned)
+}
+
+#[tauri::command]
+fn quote_stream_start(app: AppHandle, state: tauri::State<'_, DesktopState>) -> Result<(), String> {
+    let session = state.session_material().map_err(safe_error)?;
+    let task = tauri::async_runtime::spawn(transport::forward_quote_stream(app, session));
+    state.replace_quote_task(task);
+    Ok(())
+}
+
+#[tauri::command]
+fn quote_stream_stop(state: tauri::State<'_, DesktopState>) {
+    state.stop_quote_stream();
 }
 
 fn show_main<R: Runtime>(app: &AppHandle<R>) {
@@ -82,7 +111,10 @@ fn desktop_run() {
         .invoke_handler(tauri::generate_handler![
             runtime_connection,
             restart_core,
-            core_health
+            core_health,
+            api_request,
+            quote_stream_start,
+            quote_stream_stop
         ])
         .setup(|app| {
             let state = DesktopState::new(CoreLaunchTemplate {

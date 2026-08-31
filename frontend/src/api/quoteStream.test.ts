@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QuoteEvent } from "./contracts";
-import { QuoteStream, type SocketLike } from "./quoteStream";
+import {
+  DesktopQuoteStream,
+  QuoteStream,
+  type SocketLike,
+} from "./quoteStream";
 
 class FakeSocket implements SocketLike {
   onopen: (() => void) | null = null;
@@ -79,5 +83,32 @@ describe("QuoteStream", () => {
     await vi.advanceTimersByTimeAsync(30_000);
 
     expect(sockets).toHaveLength(1);
+  });
+});
+
+describe("DesktopQuoteStream", () => {
+  it("receives validated events through Tauri without a renderer token", async () => {
+    let listener: ((event: { payload: unknown }) => void) | undefined;
+    const unlisten = vi.fn();
+    const listen = vi.fn(async (_name: string, callback: typeof listener) => {
+      listener = callback;
+      return unlisten;
+    });
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const stream = new DesktopQuoteStream({ invoke, listen });
+    const received: QuoteEvent[] = [];
+    stream.subscribe((event) => received.push(event));
+
+    stream.connect();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("quote_stream_start"));
+    listener?.({ payload: { type: "heartbeat", generated_at: "2026-08-31T08:00:00Z" } });
+
+    expect(received).toEqual([
+      { type: "heartbeat", generated_at: "2026-08-31T08:00:00Z" },
+    ]);
+    expect(JSON.stringify(invoke.mock.calls).toLowerCase()).not.toContain("token");
+    stream.close();
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledWith("quote_stream_stop"));
+    expect(unlisten).toHaveBeenCalled();
   });
 });

@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Mutex};
 
 use crate::sidecar::{
-    CoreHealth, CoreLaunchRequest, RuntimeConnection, SidecarError, SidecarSupervisor,
+    CoreHealth, CoreLaunchRequest, RuntimeConnection, SessionMaterial, SidecarError,
+    SidecarSupervisor,
 };
 
 #[derive(Clone, Debug)]
@@ -27,6 +28,7 @@ impl CoreLaunchTemplate {
 pub struct DesktopState {
     supervisor: Mutex<SidecarSupervisor>,
     launch: CoreLaunchTemplate,
+    quote_task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
 }
 
 impl DesktopState {
@@ -34,6 +36,7 @@ impl DesktopState {
         Self {
             supervisor: Mutex::new(SidecarSupervisor::default()),
             launch,
+            quote_task: Mutex::new(None),
         }
     }
 
@@ -75,9 +78,32 @@ impl DesktopState {
     }
 
     pub fn stop(&self) -> Result<(), SidecarError> {
+        self.stop_quote_stream();
         self.supervisor
             .lock()
             .map_err(|_| SidecarError::ShutdownFailed)?
             .stop_core()
+    }
+
+    pub fn session_material(&self) -> Result<SessionMaterial, SidecarError> {
+        self.supervisor
+            .lock()
+            .map_err(|_| SidecarError::RuntimeUnavailable)?
+            .session_material()
+    }
+
+    pub fn replace_quote_task(&self, task: tauri::async_runtime::JoinHandle<()>) {
+        self.stop_quote_stream();
+        if let Ok(mut current) = self.quote_task.lock() {
+            *current = Some(task);
+        }
+    }
+
+    pub fn stop_quote_stream(&self) {
+        if let Ok(mut current) = self.quote_task.lock()
+            && let Some(task) = current.take()
+        {
+            task.abort();
+        }
     }
 }
