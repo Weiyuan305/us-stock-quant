@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.money import validate_cash_balance_usd
+from us_stock_quant.domain.provider_configuration import ProviderId
 
 
 class RefreshRequest(BaseModel):
@@ -1285,6 +1286,69 @@ class ProviderStatusResponse(BaseModel):
     usage_tier: str
     providers: list[ProviderStatusRead]
     generated_at: datetime
+
+
+class ProviderCredentialFieldRead(StrictApiModel):
+    field: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    label: str = Field(min_length=1, max_length=100)
+    secret: bool
+    required: bool
+
+
+class ProviderConfigurationRead(StrictApiModel):
+    provider_id: ProviderId
+    display_name: str = Field(min_length=1, max_length=100)
+    registration_url: str = Field(pattern=r"^https://\S+$", max_length=2048)
+    help_url: str = Field(pattern=r"^https://\S+$", max_length=2048)
+    capabilities: list[str] = Field(min_length=1, max_length=16)
+    credential_fields: list[ProviderCredentialFieldRead] = Field(max_length=8)
+    required: bool
+    enabled: bool
+    non_secret: dict[str, str | bool | int | float | None] = Field(max_length=8)
+    secret_present: dict[str, bool] = Field(max_length=8)
+    secret_suffix: dict[str, str | None] = Field(max_length=8)
+    updated_at: datetime | None
+
+
+class ProviderConfigurationResponse(StrictApiModel):
+    items: list[ProviderConfigurationRead] = Field(min_length=15, max_length=15)
+
+
+class ProviderConfigurationUpdateRequest(StrictApiModel):
+    enabled: bool
+    non_secret: dict[str, str | bool | int | float | None] = Field(max_length=8)
+    secret_suffix: dict[str, str | None] = Field(max_length=8)
+
+
+class SafeQuotaRead(StrictApiModel):
+    credits_used: int = Field(ge=0)
+    credits_left: int | None = Field(default=None, ge=0)
+    resets_at: datetime | None = None
+
+
+class SafeProviderErrorRead(StrictApiModel):
+    code: Literal[
+        "credential_missing",
+        "authentication_failed",
+        "entitlement_missing",
+        "rate_limited",
+        "network_unavailable",
+        "schema_changed",
+        "internal_failure",
+    ]
+    retryable: bool
+    retry_at: datetime | None = None
+
+
+class ProviderConnectionResponse(StrictApiModel):
+    provider_id: ProviderId
+    state: Literal["healthy", "degraded", "unavailable", "unconfigured"]
+    capabilities: dict[str, Literal["available", "unavailable", "unknown"]] = Field(
+        min_length=1, max_length=16
+    )
+    quota: SafeQuotaRead | None
+    checked_at: datetime
+    error: SafeProviderErrorRead | None
 
 
 class DataAuthorityAvailability(StrictApiModel):

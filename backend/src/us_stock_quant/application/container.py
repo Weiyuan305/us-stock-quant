@@ -41,7 +41,11 @@ from us_stock_quant.application.operations import (
 from us_stock_quant.application.personal_accounts import PersonalAccountService
 from us_stock_quant.application.point_in_time import PointInTimePanelBuilder
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
-from us_stock_quant.application.provider_health import ProviderHealthService
+from us_stock_quant.application.provider_configuration import ProviderConfigurationService
+from us_stock_quant.application.provider_health import (
+    LiveProviderCapabilityTester,
+    ProviderHealthService,
+)
 from us_stock_quant.application.quant_research import QuantResearchService
 from us_stock_quant.application.quant_research_adapters import (
     AutoQuantHarness,
@@ -108,6 +112,9 @@ from us_stock_quant.infrastructure.orm import (
     DataSnapshotORM,
     ScreeningORM,
     TodayDecisionORM,
+)
+from us_stock_quant.infrastructure.provider_configuration_repositories import (
+    DesktopConfigurationRepository,
 )
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.qlib_adapter import QlibAdapter
@@ -185,6 +192,7 @@ class Container:
         settings: ProviderSettings,
         quote_hub: QuoteHub,
         provider_health: ProviderHealthService,
+        provider_configuration: ProviderConfigurationService,
         monitoring: MonitoringUniverseService,
         alert_repository: MarketAlertRepository,
         realtime_enabled: bool,
@@ -233,6 +241,7 @@ class Container:
         self.settings = settings
         self.quote_hub = quote_hub
         self.provider_health = provider_health
+        self.provider_configuration = provider_configuration
         self.monitoring = monitoring
         self.alert_repository = alert_repository
         self.realtime_enabled = realtime_enabled
@@ -480,6 +489,11 @@ class Container:
                 )
             )
         news_registry = NewsProviderRegistry(live_news_providers)  # type: ignore[arg-type]
+        provider_configuration = ProviderConfigurationService(
+            DesktopConfigurationRepository(database),
+            settings,
+            LiveProviderCapabilityTester(settings, news_registry),
+        )
         news_universes = NewsUniverseService(
             screenings,
             data,
@@ -653,6 +667,7 @@ class Container:
             settings=settings,
             quote_hub=quote_hub,
             provider_health=provider_health,
+            provider_configuration=provider_configuration,
             monitoring=monitoring,
             alert_repository=alert_repository,
             realtime_enabled=alpaca is not None or finnhub_quotes is not None,

@@ -109,7 +109,7 @@ _REGISTRY: Mapping[ProviderId, ProviderDefinition] = MappingProxyType(
             "Alpaca",
             "https://app.alpaca.markets/signup",
             "https://docs.alpaca.markets/docs/getting-started",
-            ("quotes", "bars", "corporate_actions"),
+            ("quotes", "bars", "corporate_actions", "company_news"),
             (
                 CredentialField("api_key_id", "API Key ID", True),
                 CredentialField("secret_key", "Secret Key", True),

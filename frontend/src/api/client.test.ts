@@ -495,6 +495,76 @@ describe("ApiClient", () => {
     expect(quotes.quotes[0]).toMatchObject({ ticker: "AAPL", provider: "alpaca" });
   });
 
+  it("strictly decodes provider configuration and capability results", async () => {
+    const providerIds = [
+      "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
+      "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
+      "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+    ];
+    const item = (provider_id: string) => ({
+      provider_id,
+      display_name: provider_id,
+      registration_url: "https://example.com/register",
+      help_url: "https://example.com/help",
+      capabilities: ["quotes"],
+      credential_fields: [],
+      required: false,
+      enabled: true,
+      non_secret: {},
+      secret_present: {},
+      secret_suffix: {},
+      updated_at: null,
+    });
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ items: providerIds.map(item) }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        provider_id: "alpaca",
+        state: "degraded",
+        capabilities: { quotes: "available", bars: "unavailable" },
+        quota: { credits_used: 2, credits_left: null, resets_at: null },
+        checked_at: "2026-08-31T12:00:00Z",
+        error: { code: "entitlement_missing", retryable: false, retry_at: null },
+      }), { status: 200 }));
+    const client = new ApiClient("", fetcher);
+
+    await expect(client.providerConfigurations()).resolves.toHaveLength(15);
+    await expect(client.testProviderConfiguration("alpaca")).resolves.toMatchObject({
+      state: "degraded",
+      capabilities: { quotes: "available", bars: "unavailable" },
+    });
+  });
+
+  it("rejects secret fields and negative quotas in provider configuration responses", async () => {
+    const configurationFetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      items: [{
+        provider_id: "alpaca",
+        display_name: "Alpaca",
+        registration_url: "https://example.com",
+        help_url: "https://example.com/help",
+        capabilities: ["quotes"],
+        credential_fields: [],
+        required: true,
+        enabled: true,
+        non_secret: {},
+        secret_present: {},
+        secret_suffix: {},
+        updated_at: null,
+        token: "must-not-survive",
+      }],
+    }), { status: 200 }));
+    const quotaFetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      provider_id: "alpaca",
+      state: "degraded",
+      capabilities: { quotes: "available" },
+      quota: { credits_used: -1, credits_left: null, resets_at: null },
+      checked_at: "2026-08-31T12:00:00Z",
+      error: null,
+    }), { status: 200 }));
+
+    await expect(new ApiClient("", configurationFetcher).providerConfigurations()).rejects.toMatchObject({ code: "invalid_response" });
+    await expect(new ApiClient("", quotaFetcher).testProviderConfiguration("alpaca")).rejects.toMatchObject({ code: "invalid_response" });
+  });
+
   it("returns typed JSON and forwards abort signals", async () => {
     const fetcher = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ status: "ok", service: "us-stock-quant", api_version: "v1" }), {

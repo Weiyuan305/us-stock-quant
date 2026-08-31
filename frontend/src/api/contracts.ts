@@ -27,6 +27,75 @@ export interface ProviderStatusResponse {
   generated_at: string;
 }
 
+export type ProviderId =
+  | "alpaca"
+  | "twelve_data"
+  | "finnhub"
+  | "massive"
+  | "sec"
+  | "marketaux"
+  | "alpha_vantage"
+  | "openai_compatible"
+  | "nasdaq_trader"
+  | "us_treasury"
+  | "wikimedia_sp500"
+  | "gdelt"
+  | "yahoo"
+  | "federal_reserve"
+  | "openfda";
+
+export interface ProviderCredentialField {
+  field: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+}
+
+export interface ProviderConfiguration {
+  provider_id: ProviderId;
+  display_name: string;
+  registration_url: string;
+  help_url: string;
+  capabilities: string[];
+  credential_fields: ProviderCredentialField[];
+  required: boolean;
+  enabled: boolean;
+  non_secret: Record<string, string | boolean | number | null>;
+  secret_present: Record<string, boolean>;
+  secret_suffix: Record<string, string | null>;
+  updated_at: string | null;
+}
+
+export interface ProviderConfigurationUpdate {
+  enabled: boolean;
+  non_secret: Record<string, string | boolean | number | null>;
+  secret_suffix: Record<string, string | null>;
+}
+
+export interface ProviderConnectionResult {
+  provider_id: ProviderId;
+  state: "healthy" | "degraded" | "unavailable" | "unconfigured";
+  capabilities: Record<string, "available" | "unavailable" | "unknown">;
+  quota: {
+    credits_used: number;
+    credits_left: number | null;
+    resets_at: string | null;
+  } | null;
+  checked_at: string;
+  error: {
+    code:
+      | "credential_missing"
+      | "authentication_failed"
+      | "entitlement_missing"
+      | "rate_limited"
+      | "network_unavailable"
+      | "schema_changed"
+      | "internal_failure";
+    retryable: boolean;
+    retry_at: string | null;
+  } | null;
+}
+
 export interface RealtimeQuote {
   ticker: string;
   price: number;

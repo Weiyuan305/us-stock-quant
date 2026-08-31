@@ -69,6 +69,10 @@ import type {
   QuantResearchRunState,
   QuantResearchTimelineItem,
   ProviderHealth,
+  ProviderConfiguration,
+  ProviderConfigurationUpdate,
+  ProviderConnectionResult,
+  ProviderId,
   ProviderStatusResponse,
   QuotesResponse,
   RealtimeQuote,
@@ -233,6 +237,145 @@ const AUTHORITY_SOURCE_STATES = new Set(["ready", "awaiting", "blocked", "stale"
 const AUTHORITY_PERMISSIONS = new Set<DataAuthorityPermission>([
   "live_decision", "historical_backtest", "raw_storage", "derived_storage",
 ]);
+
+const PROVIDER_IDS = new Set<ProviderId>([
+  "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
+  "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
+  "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+]);
+const PROVIDER_CONNECTION_STATES = new Set([
+  "healthy", "degraded", "unavailable", "unconfigured",
+] as const);
+const PROVIDER_CAPABILITY_STATES = new Set([
+  "available", "unavailable", "unknown",
+] as const);
+const PROVIDER_SAFE_ERRORS = new Set([
+  "credential_missing", "authentication_failed", "entitlement_missing", "rate_limited",
+  "network_unavailable", "schema_changed", "internal_failure",
+] as const);
+
+function validDateOrNull(value: unknown, label: string): string | null {
+  const result = nullableString(value, label);
+  if (result !== null && Number.isNaN(Date.parse(result))) {
+    throw new ApiError(500, "invalid_response", `${label} is not a timestamp.`);
+  }
+  return result;
+}
+
+function safeScalarRecord(
+  value: unknown,
+  label: string,
+): Record<string, string | boolean | number | null> {
+  requiredObject(value, label);
+  if (Object.keys(value).some((key) => /secret|token|password|api[_-]?key/i.test(key))) {
+    throw new ApiError(500, "invalid_response", `${label} contains a secret field.`);
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    if (item !== null && typeof item !== "string" && typeof item !== "boolean"
+      && (typeof item !== "number" || !Number.isFinite(item))) {
+      throw new ApiError(500, "invalid_response", `${label}.${key} is invalid.`);
+    }
+    return [key, item as string | boolean | number | null];
+  }));
+}
+
+function decodeProviderConfiguration(value: unknown): ProviderConfiguration {
+  requiredExactObject(value, "provider configuration", new Set([
+    "provider_id", "display_name", "registration_url", "help_url", "capabilities",
+    "credential_fields", "required", "enabled", "non_secret", "secret_present",
+    "secret_suffix", "updated_at",
+  ]));
+  const providerId = requiredEnum(value.provider_id, "provider configuration.provider_id", PROVIDER_IDS);
+  const registrationUrl = requiredString(value.registration_url, "provider configuration.registration_url");
+  const helpUrl = requiredString(value.help_url, "provider configuration.help_url");
+  if (!/^https:\/\/[^?#\s]+(?:[/?#][^\s]*)?$/.test(registrationUrl)
+    || !/^https:\/\/[^?#\s]+(?:[/?#][^\s]*)?$/.test(helpUrl)) {
+    throw new ApiError(500, "invalid_response", "Provider links must use HTTPS.");
+  }
+  requiredObject(value.secret_present, "provider configuration.secret_present");
+  requiredObject(value.secret_suffix, "provider configuration.secret_suffix");
+  const secretPresent = Object.fromEntries(Object.entries(value.secret_present).map(([key, item]) => [
+    key, requiredBoolean(item, `provider configuration.secret_present.${key}`),
+  ]));
+  const secretSuffix = Object.fromEntries(Object.entries(value.secret_suffix).map(([key, item]) => {
+    const suffix = nullableString(item, `provider configuration.secret_suffix.${key}`);
+    if (suffix !== null && !/^\S{4}$/u.test(suffix)) {
+      throw new ApiError(500, "invalid_response", "Provider secret suffix is invalid.");
+    }
+    return [key, suffix];
+  }));
+  return {
+    provider_id: providerId,
+    display_name: requiredString(value.display_name, "provider configuration.display_name"),
+    registration_url: registrationUrl,
+    help_url: helpUrl,
+    capabilities: requiredArray(value.capabilities, "provider configuration.capabilities").map(
+      (item, index) => requiredString(item, `provider configuration.capabilities[${index}]`),
+    ),
+    credential_fields: requiredArray(value.credential_fields, "provider configuration.credential_fields").map((item, index) => {
+      const label = `provider configuration.credential_fields[${index}]`;
+      requiredExactObject(item, label, new Set(["field", "label", "secret", "required"]));
+      return {
+        field: requiredString(item.field, `${label}.field`),
+        label: requiredString(item.label, `${label}.label`),
+        secret: requiredBoolean(item.secret, `${label}.secret`),
+        required: requiredBoolean(item.required, `${label}.required`),
+      };
+    }),
+    required: requiredBoolean(value.required, "provider configuration.required"),
+    enabled: requiredBoolean(value.enabled, "provider configuration.enabled"),
+    non_secret: safeScalarRecord(value.non_secret, "provider configuration.non_secret"),
+    secret_present: secretPresent,
+    secret_suffix: secretSuffix,
+    updated_at: validDateOrNull(value.updated_at, "provider configuration.updated_at"),
+  };
+}
+
+function decodeProviderConnection(value: unknown): ProviderConnectionResult {
+  requiredExactObject(value, "provider connection", new Set([
+    "provider_id", "state", "capabilities", "quota", "checked_at", "error",
+  ]));
+  requiredObject(value.capabilities, "provider connection.capabilities");
+  const capabilities = Object.fromEntries(Object.entries(value.capabilities).map(([key, item]) => [
+    key, requiredEnum(item, `provider connection.capabilities.${key}`, PROVIDER_CAPABILITY_STATES),
+  ]));
+  let quota: ProviderConnectionResult["quota"] = null;
+  if (value.quota !== null) {
+    requiredExactObject(value.quota, "provider connection.quota", new Set([
+      "credits_used", "credits_left", "resets_at",
+    ]));
+    const creditsUsed = requiredInteger(value.quota.credits_used, "provider connection.quota.credits_used");
+    const creditsLeft = value.quota.credits_left === null
+      ? null : requiredInteger(value.quota.credits_left, "provider connection.quota.credits_left");
+    if (creditsUsed < 0 || (creditsLeft !== null && creditsLeft < 0)) {
+      throw new ApiError(500, "invalid_response", "Provider quota is invalid.");
+    }
+    quota = {
+      credits_used: creditsUsed,
+      credits_left: creditsLeft,
+      resets_at: validDateOrNull(value.quota.resets_at, "provider connection.quota.resets_at"),
+    };
+  }
+  let error: ProviderConnectionResult["error"] = null;
+  if (value.error !== null) {
+    requiredExactObject(value.error, "provider connection.error", new Set([
+      "code", "retryable", "retry_at",
+    ]));
+    error = {
+      code: requiredEnum(value.error.code, "provider connection.error.code", PROVIDER_SAFE_ERRORS),
+      retryable: requiredBoolean(value.error.retryable, "provider connection.error.retryable"),
+      retry_at: validDateOrNull(value.error.retry_at, "provider connection.error.retry_at"),
+    };
+  }
+  return {
+    provider_id: requiredEnum(value.provider_id, "provider connection.provider_id", PROVIDER_IDS),
+    state: requiredEnum(value.state, "provider connection.state", PROVIDER_CONNECTION_STATES),
+    capabilities,
+    quota,
+    checked_at: requiredString(value.checked_at, "provider connection.checked_at"),
+    error,
+  };
+}
 
 function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
   requiredExactObject(value, "data authority status", new Set([
@@ -4678,6 +4821,38 @@ export class ApiClient {
       providers: requiredArray(payload.providers, "provider status.providers").map(decodeProvider),
       generated_at: requiredString(payload.generated_at, "provider status.generated_at"),
     };
+  }
+  async providerConfigurations(signal?: AbortSignal): Promise<ProviderConfiguration[]> {
+    const payload = await this.request<unknown>("/api/v1/provider-configurations", { signal });
+    requiredExactObject(payload, "provider configurations", new Set(["items"]));
+    const items = requiredArray(payload.items, "provider configurations.items").map(
+      decodeProviderConfiguration,
+    );
+    if (items.length !== PROVIDER_IDS.size || new Set(items.map((item) => item.provider_id)).size !== PROVIDER_IDS.size) {
+      throw new ApiError(500, "invalid_response", "Provider registry is incomplete.");
+    }
+    return items;
+  }
+  async updateProviderConfiguration(
+    providerId: ProviderId,
+    input: ProviderConfigurationUpdate,
+    signal?: AbortSignal,
+  ): Promise<ProviderConfiguration> {
+    requiredEnum(providerId, "provider id", PROVIDER_IDS);
+    return decodeProviderConfiguration(await this.request<unknown>(
+      `/api/v1/provider-configurations/${encodeURIComponent(providerId)}`,
+      { method: "PUT", body: JSON.stringify(input), signal },
+    ));
+  }
+  async testProviderConfiguration(
+    providerId: ProviderId,
+    signal?: AbortSignal,
+  ): Promise<ProviderConnectionResult> {
+    requiredEnum(providerId, "provider id", PROVIDER_IDS);
+    return decodeProviderConnection(await this.request<unknown>(
+      `/api/v1/provider-configurations/${encodeURIComponent(providerId)}/test`,
+      { method: "POST", body: "{}", signal },
+    ));
   }
   async operationsStatus(signal?: AbortSignal): Promise<OperationsStatus> {
     return decodeOperationsStatus(
