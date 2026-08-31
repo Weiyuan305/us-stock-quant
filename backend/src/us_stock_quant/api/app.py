@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -32,12 +33,15 @@ def create_app(
     frontend_dist: Path | None = None,
     desktop_session_token: str | SecretStr | None = None,
     allowed_origins: tuple[str, ...] | None = None,
+    project_root: Path | None = None,
 ) -> FastAPI:
-    project_root = Path(__file__).resolve().parents[4]
+    resolved_project_root = project_root or Path(
+        getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[4])
+    )
     validated_frontend = None if frontend_dist is None else validate_frontend_dist(frontend_dist)
     container = Container.for_demo(
-        runtime_path or project_root / "runtime",
-        project_root=project_root,
+        runtime_path or resolved_project_root / "runtime",
+        project_root=resolved_project_root,
         inline_runs=inline_runs,
         ai_research_service=ai_research_service,
         desktop_agent_launcher=desktop_agent_launcher,

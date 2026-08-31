@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import runpy
 import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -63,6 +65,10 @@ def _parser() -> argparse.ArgumentParser:
     agent = commands.add_parser("agent-serve", help="run one isolated research Agent request")
     agent.add_argument("--launch-stdin", action="store_true", required=True)
     commands.add_parser("agent-self-test", help="validate the isolated Agent executable")
+    researcher = commands.add_parser(
+        "autoquant-researcher", help="run the isolated AutoQuant model worker"
+    )
+    researcher.add_argument("researcher_args", nargs=argparse.REMAINDER)
     refresh_news = commands.add_parser("refresh-news", help="refresh the news event center")
     refresh_news.add_argument("--mode", choices=[item.value for item in DataMode], required=True)
     refresh_news.add_argument(
@@ -166,15 +172,18 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     runtime = args.runtime.resolve()
     if args.command == "desktop-serve":
-        from us_stock_quant.desktop.launch import serve_desktop_from_stdin
+        from us_stock_quant.desktop.launch import DesktopLaunchFailure, serve_desktop_from_stdin
 
         try:
             return serve_desktop_from_stdin()
-        except Exception:
+        except Exception as error:
+            code = (
+                error.code if isinstance(error, DesktopLaunchFailure) else "desktop_launch_failed"
+            )
             _print(
                 {
                     "error": {
-                        "code": "desktop_launch_failed",
+                        "code": code,
                         "message": "The desktop core could not be started.",
                         "details": {},
                         "retryable": False,
@@ -190,6 +199,30 @@ def main(argv: list[str] | None = None) -> int:
         from us_stock_quant.desktop.agent_entrypoint import self_test
 
         return self_test()
+    if args.command == "autoquant-researcher":
+        bundled_root = Path(getattr(sys, "_MEIPASS", _project_root()))
+        script = bundled_root / "backend" / "scripts" / "autoquant_model_researcher.py"
+        if not script.is_file():
+            _print(
+                {
+                    "error": {
+                        "code": "agent_worker_unavailable",
+                        "message": "The isolated AutoQuant worker is unavailable.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+            )
+            return 2
+        previous = sys.argv
+        try:
+            sys.argv = [str(script), *args.researcher_args]
+            runpy.run_path(str(script), run_name="__main__")
+        except SystemExit as error:
+            return int(error.code or 0)
+        finally:
+            sys.argv = previous
+        return 0
     if args.command == "db-upgrade":
         _upgrade(runtime)
         _print({"database": str(runtime / "quant.sqlite3"), "revision": "head"})

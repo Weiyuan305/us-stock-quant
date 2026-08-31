@@ -186,6 +186,7 @@ def _run_autoquant(payload: dict[str, Any], result_path: Path) -> None:
             Path(str(payload["runtime_root"])),
             trial_ledger=AgentTrialLedger(database),
             database_path=Path(str(payload["database_path"])),
+            researcher_command=(sys.executable, "autoquant-researcher"),
         ).run(
             context,
             question=str(payload["question"]),

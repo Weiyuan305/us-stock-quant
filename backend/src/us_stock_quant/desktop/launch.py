@@ -36,6 +36,12 @@ _NON_SECRET_NAMES = frozenset(
 _MAX_ENVELOPE_BYTES = 65_536
 
 
+class DesktopLaunchFailure(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 class DesktopLaunchEnvelope(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
 
@@ -105,7 +111,8 @@ def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-unty
     from us_stock_quant.api.app import create_app
     from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 
-    frontend_dist = Path(sys.executable).resolve().parent / "frontend"
+    bundled_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    frontend_dist = bundled_root / "frontend"
     executable_root = Path(sys.executable).resolve().parent
     agent_executable = executable_root.parent / "northstar-agent" / "northstar-agent"
     agent_key = envelope.secrets.get("agent_model_api_key") or envelope.secrets.get(
@@ -135,6 +142,7 @@ def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-unty
         frontend_dist=frontend_dist if frontend_dist.is_dir() else None,
         desktop_session_token=envelope.session_token,
         allowed_origins=(),
+        project_root=bundled_root,
     )
 
 
@@ -152,22 +160,25 @@ def serve_desktop_from_stdin() -> int:
     from us_stock_quant.desktop.backup import BackupService, migrate_desktop_database
     from us_stock_quant.desktop.diagnostics import configure_desktop_logging
 
-    project_root = Path(__file__).resolve().parents[4]
+    project_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[4]))
     logger = configure_desktop_logging(Path.home() / "Library" / "Logs" / "Northstar")
-    backup = BackupService(envelope.runtime)
-    created = backup.migrate_or_restore(
-        lambda database: migrate_desktop_database(database, project_root)
-    )
-    logger.info(
-        json.dumps(
-            {
-                "event": "desktop_schema_ready",
-                "revision": backup.current_revision(),
-                "backup_created": created is not None,
-            },
-            separators=(",", ":"),
+    try:
+        backup = BackupService(envelope.runtime)
+        created = backup.migrate_or_restore(
+            lambda database: migrate_desktop_database(database, project_root)
         )
-    )
+        logger.info(
+            json.dumps(
+                {
+                    "event": "desktop_schema_ready",
+                    "revision": backup.current_revision(),
+                    "backup_created": created is not None,
+                },
+                separators=(",", ":"),
+            )
+        )
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_migration_failed") from error
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -177,8 +188,12 @@ def serve_desktop_from_stdin() -> int:
     readiness = {"event": "ready", "pid": os.getpid(), "port": port}
     print(json.dumps(readiness, separators=(",", ":")), flush=True)
 
+    try:
+        desktop_app = create_desktop_app(envelope)
+    except Exception as error:
+        raise DesktopLaunchFailure("desktop_core_initialization_failed") from error
     config = uvicorn.Config(
-        create_desktop_app(envelope),
+        desktop_app,
         host="127.0.0.1",
         port=port,
         access_log=False,

@@ -2105,6 +2105,7 @@ class AutoQuantHarness:
         trial_ledger: AgentTrialLedger | None = None,
         database_path: Path | None = None,
         desktop_agent_launcher: DesktopAgentLauncher | None = None,
+        researcher_command: tuple[str, ...] | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.runtime_root = runtime_root.resolve()
@@ -2117,6 +2118,7 @@ class AutoQuantHarness:
         self.trial_ledger = trial_ledger
         self.database_path = None if database_path is None else database_path.absolute()
         self.desktop_agent_launcher = desktop_agent_launcher
+        self.researcher_command = researcher_command
         if (trial_ledger is None) != (database_path is None):
             raise ValueError("AutoQuant durable trial dependencies must be configured together")
         self.researcher_script = (
@@ -2232,8 +2234,10 @@ class AutoQuantHarness:
         session_id = self._resume_or_start_session(workspace, boundary=boundary)
         agent_command = shlex.join(
             [
-                str(self.python_executable),
-                str(self.researcher_script),
+                *(
+                    self.researcher_command
+                    or (str(self.python_executable), str(self.researcher_script))
+                ),
                 "--context-root",
                 str(agent_root),
             ]

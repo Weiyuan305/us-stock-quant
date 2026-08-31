@@ -31,6 +31,7 @@ dev = [
   "ruff>=0.8,<1",
 ]
 qlib = ["pyqlib>=0.9.7"]
+desktop = ["pyinstaller>=6.22,<7"]
 
 [project.scripts]
 us-stock-quant-api = "us_stock_quant.api.app:run"
