@@ -8,12 +8,16 @@
     "build": "tsc -b && vite build",
     "e2e": "playwright test",
     "preview": "vite preview --host 127.0.0.1",
+    "tauri": "tauri",
+    "desktop:build": "tauri build",
     "desktop:build:preview": "../scripts/build-macos-preview.sh",
     "desktop:dev": "tauri dev",
     "test": "vitest",
     "typecheck": "tsc -b --pretty false"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.11.1",
+    "@tauri-apps/plugin-opener": "^2.5.4",
     "motion": "13.0.0",
     "react": "19.2.8",
     "react-dom": "19.2.8"
