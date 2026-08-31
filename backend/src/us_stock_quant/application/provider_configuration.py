@@ -7,6 +7,7 @@ from typing import Literal, Protocol
 from urllib.parse import urlsplit
 
 from us_stock_quant.domain.provider_configuration import (
+    OnboardingCheckpoint,
     PersistedValue,
     ProviderConfiguration,
     ProviderId,
@@ -200,7 +201,20 @@ class ProviderConfigurationService:
                 self.clock(),
                 SafeProviderError("credential_missing", False),
             )
-        return self.tester.test(identifier, item["non_secret"])  # type: ignore[arg-type]
+        result = self.tester.test(identifier, item["non_secret"])  # type: ignore[arg-type]
+        definition = provider_registry()[identifier]
+        verified = all(
+            result.capabilities.get(capability) == "available"
+            for capability in definition.capabilities
+        )
+        self.repository.put_checkpoint(
+            OnboardingCheckpoint(
+                f"provider_{identifier}",
+                "verified" if verified else "blocked",
+                result.checked_at,
+            )
+        )
+        return result
 
 
 __all__ = [

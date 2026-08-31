@@ -19,6 +19,7 @@ from us_stock_quant.application.data_authority_onboarding import DataAuthorityOn
 from us_stock_quant.application.data_bootstrap import DataBootstrapService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
+from us_stock_quant.application.desktop_onboarding import DesktopOnboardingService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
 from us_stock_quant.application.live_publication import LivePublicationService
@@ -193,6 +194,7 @@ class Container:
         quote_hub: QuoteHub,
         provider_health: ProviderHealthService,
         provider_configuration: ProviderConfigurationService,
+        desktop_onboarding: DesktopOnboardingService,
         monitoring: MonitoringUniverseService,
         alert_repository: MarketAlertRepository,
         realtime_enabled: bool,
@@ -242,6 +244,7 @@ class Container:
         self.quote_hub = quote_hub
         self.provider_health = provider_health
         self.provider_configuration = provider_configuration
+        self.desktop_onboarding = desktop_onboarding
         self.monitoring = monitoring
         self.alert_repository = alert_repository
         self.realtime_enabled = realtime_enabled
@@ -494,6 +497,13 @@ class Container:
             settings,
             LiveProviderCapabilityTester(settings, news_registry),
         )
+        desktop_onboarding = DesktopOnboardingService(
+            DesktopConfigurationRepository(database),
+            PersonalAccountService(database),
+            data_authority_onboarding,
+            usage_authority,
+            data_bootstrap,
+        )
         news_universes = NewsUniverseService(
             screenings,
             data,
@@ -668,6 +678,7 @@ class Container:
             quote_hub=quote_hub,
             provider_health=provider_health,
             provider_configuration=provider_configuration,
+            desktop_onboarding=desktop_onboarding,
             monitoring=monitoring,
             alert_repository=alert_repository,
             realtime_enabled=alpaca is not None or finnhub_quotes is not None,

@@ -123,6 +123,7 @@ _REGISTRY: Mapping[ProviderId, ProviderDefinition] = MappingProxyType(
             "https://twelvedata.com/docs",
             ("quotes", "bars"),
             (CredentialField("api_key", "API Key", True),),
+            required=True,
         ),
         "finnhub": _definition(
             "finnhub",

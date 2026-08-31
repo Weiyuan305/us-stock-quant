@@ -96,6 +96,41 @@ export interface ProviderConnectionResult {
   } | null;
 }
 
+export type DesktopOnboardingStep =
+  | "profile"
+  | "providers"
+  | "terms"
+  | "bootstrap"
+  | "complete";
+
+export interface DesktopOnboardingState {
+  current_step: DesktopOnboardingStep;
+  profile_ready: boolean;
+  providers_ready: boolean;
+  terms_ready: boolean;
+  bootstrap_ready: boolean;
+  blockers: Array<{
+    code:
+      | "profile_missing"
+      | "credential_missing"
+      | "provider_unhealthy"
+      | "terms_missing"
+      | "terms_changed"
+      | "bootstrap_in_progress"
+      | "rate_limited"
+      | "critical_task_failed";
+    provider_id: string | null;
+    requirement_id: string | null;
+    recovery_action:
+      | "complete_profile"
+      | "configure_provider"
+      | "test_provider"
+      | "confirm_terms"
+      | "wait_until_retry"
+      | "retry_task";
+  }>;
+}
+
 export interface RealtimeQuote {
   ticker: string;
   price: number;

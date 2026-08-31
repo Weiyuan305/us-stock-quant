@@ -1351,6 +1351,42 @@ class ProviderConnectionResponse(StrictApiModel):
     error: SafeProviderErrorRead | None
 
 
+class SafeDesktopBlocker(StrictApiModel):
+    code: Literal[
+        "profile_missing",
+        "credential_missing",
+        "provider_unhealthy",
+        "terms_missing",
+        "terms_changed",
+        "bootstrap_in_progress",
+        "rate_limited",
+        "critical_task_failed",
+    ]
+    provider_id: str | None
+    requirement_id: str | None
+    recovery_action: Literal[
+        "complete_profile",
+        "configure_provider",
+        "test_provider",
+        "confirm_terms",
+        "wait_until_retry",
+        "retry_task",
+    ]
+
+
+class DesktopOnboardingRead(StrictApiModel):
+    current_step: Literal["profile", "providers", "terms", "bootstrap", "complete"]
+    profile_ready: bool
+    providers_ready: bool
+    terms_ready: bool
+    bootstrap_ready: bool
+    blockers: list[SafeDesktopBlocker]
+
+
+class DesktopOnboardingUpdateRequest(StrictApiModel):
+    requested_step: Literal["profile", "providers", "terms", "bootstrap", "complete"]
+
+
 class DataAuthorityAvailability(StrictApiModel):
     live_decision: bool
     historical_backtest: bool

@@ -32,6 +32,8 @@ import type {
   DataAuthorityRequirement,
   DataAuthorityStatus,
   DataStatus,
+  DesktopOnboardingState,
+  DesktopOnboardingStep,
   DataUsageGrant,
   EquityPoint,
   ErrorBody,
@@ -253,6 +255,17 @@ const PROVIDER_SAFE_ERRORS = new Set([
   "credential_missing", "authentication_failed", "entitlement_missing", "rate_limited",
   "network_unavailable", "schema_changed", "internal_failure",
 ] as const);
+const ONBOARDING_STEPS = new Set([
+  "profile", "providers", "terms", "bootstrap", "complete",
+] as const);
+const ONBOARDING_BLOCKERS = new Set([
+  "profile_missing", "credential_missing", "provider_unhealthy", "terms_missing",
+  "terms_changed", "bootstrap_in_progress", "rate_limited", "critical_task_failed",
+] as const);
+const ONBOARDING_RECOVERY = new Set([
+  "complete_profile", "configure_provider", "test_provider", "confirm_terms",
+  "wait_until_retry", "retry_task",
+] as const);
 
 function validDateOrNull(value: unknown, label: string): string | null {
   const result = nullableString(value, label);
@@ -374,6 +387,32 @@ function decodeProviderConnection(value: unknown): ProviderConnectionResult {
     quota,
     checked_at: requiredString(value.checked_at, "provider connection.checked_at"),
     error,
+  };
+}
+
+function decodeDesktopOnboarding(value: unknown): DesktopOnboardingState {
+  requiredExactObject(value, "desktop onboarding", new Set([
+    "current_step", "profile_ready", "providers_ready", "terms_ready",
+    "bootstrap_ready", "blockers",
+  ]));
+  return {
+    current_step: requiredEnum(value.current_step, "desktop onboarding.current_step", ONBOARDING_STEPS),
+    profile_ready: requiredBoolean(value.profile_ready, "desktop onboarding.profile_ready"),
+    providers_ready: requiredBoolean(value.providers_ready, "desktop onboarding.providers_ready"),
+    terms_ready: requiredBoolean(value.terms_ready, "desktop onboarding.terms_ready"),
+    bootstrap_ready: requiredBoolean(value.bootstrap_ready, "desktop onboarding.bootstrap_ready"),
+    blockers: requiredArray(value.blockers, "desktop onboarding.blockers").map((item, index) => {
+      const label = `desktop onboarding.blockers[${index}]`;
+      requiredExactObject(item, label, new Set([
+        "code", "provider_id", "requirement_id", "recovery_action",
+      ]));
+      return {
+        code: requiredEnum(item.code, `${label}.code`, ONBOARDING_BLOCKERS),
+        provider_id: nullableString(item.provider_id, `${label}.provider_id`),
+        requirement_id: nullableString(item.requirement_id, `${label}.requirement_id`),
+        recovery_action: requiredEnum(item.recovery_action, `${label}.recovery_action`, ONBOARDING_RECOVERY),
+      };
+    }),
   };
 }
 
@@ -4832,6 +4871,22 @@ export class ApiClient {
       throw new ApiError(500, "invalid_response", "Provider registry is incomplete.");
     }
     return items;
+  }
+  async desktopOnboarding(signal?: AbortSignal): Promise<DesktopOnboardingState> {
+    return decodeDesktopOnboarding(await this.request<unknown>(
+      "/api/v1/desktop/onboarding",
+      { signal },
+    ));
+  }
+  async visitDesktopOnboarding(
+    requestedStep: DesktopOnboardingStep,
+    signal?: AbortSignal,
+  ): Promise<DesktopOnboardingState> {
+    requiredEnum(requestedStep, "desktop onboarding step", ONBOARDING_STEPS);
+    return decodeDesktopOnboarding(await this.request<unknown>(
+      "/api/v1/desktop/onboarding",
+      { method: "PUT", body: JSON.stringify({ requested_step: requestedStep }), signal },
+    ));
   }
   async updateProviderConfiguration(
     providerId: ProviderId,
