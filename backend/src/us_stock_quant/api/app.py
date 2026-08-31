@@ -7,12 +7,14 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import SecretStr
 
 from us_stock_quant.api.errors import install_error_handlers
 from us_stock_quant.api.routes import ROUTERS
 from us_stock_quant.api.static_frontend import mount_static_frontend, validate_frontend_dist
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
+from us_stock_quant.desktop.session_auth import DesktopSessionAuthMiddleware
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
@@ -25,6 +27,8 @@ def create_app(
     ai_research_service: TradingAgentsService | None = None,
     provider_settings: ProviderSettings | None = None,
     frontend_dist: Path | None = None,
+    desktop_session_token: str | SecretStr | None = None,
+    allowed_origins: tuple[str, ...] | None = None,
 ) -> FastAPI:
     project_root = Path(__file__).resolve().parents[4]
     validated_frontend = None if frontend_dist is None else validate_frontend_dist(frontend_dist)
@@ -68,11 +72,22 @@ def create_app(
     app.state.auto_seed_demo = auto_seed
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+        allow_origins=list(
+            allowed_origins
+            if allowed_origins is not None
+            else ("http://127.0.0.1:5173", "http://localhost:5173")
+        ),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-Northstar-Session"],
     )
+    if desktop_session_token is not None:
+        token = (
+            desktop_session_token
+            if isinstance(desktop_session_token, SecretStr)
+            else SecretStr(desktop_session_token)
+        )
+        app.add_middleware(DesktopSessionAuthMiddleware, token=token)
     for router in ROUTERS:
         app.include_router(router)
     install_error_handlers(app)
@@ -82,8 +97,15 @@ def create_app(
     return app
 
 
-app = create_app(auto_seed=False)
-
-
 def run() -> None:
-    uvicorn.run("us_stock_quant.api.app:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run(
+        "us_stock_quant.api.app:create_default_app",
+        host="127.0.0.1",
+        port=8000,
+        reload=False,
+        factory=True,
+    )
+
+
+def create_default_app() -> FastAPI:
+    return create_app(auto_seed=False)

@@ -58,6 +58,8 @@ def _parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve", help="run the API server")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    desktop = commands.add_parser("desktop-serve", help="serve a private desktop session")
+    desktop.add_argument("--launch-stdin", action="store_true", required=True)
     refresh_news = commands.add_parser("refresh-news", help="refresh the news event center")
     refresh_news.add_argument("--mode", choices=[item.value for item in DataMode], required=True)
     refresh_news.add_argument(
@@ -160,6 +162,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     runtime = args.runtime.resolve()
+    if args.command == "desktop-serve":
+        from us_stock_quant.desktop.launch import serve_desktop_from_stdin
+
+        try:
+            return serve_desktop_from_stdin()
+        except Exception:
+            _print(
+                {
+                    "error": {
+                        "code": "desktop_launch_failed",
+                        "message": "The desktop core could not be started.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+            )
+            return 2
     if args.command == "db-upgrade":
         _upgrade(runtime)
         _print({"database": str(runtime / "quant.sqlite3"), "revision": "head"})

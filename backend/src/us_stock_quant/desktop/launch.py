@@ -1,0 +1,146 @@
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+from typing import Literal
+
+import uvicorn
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+
+from us_stock_quant.infrastructure.settings import ProviderSettings
+
+DesktopSecretName = Literal[
+    "alpaca_api_key",
+    "alpaca_secret_key",
+    "twelve_data_api_key",
+    "finnhub_api_key",
+    "massive_api_key",
+    "marketaux_api_token",
+    "alpha_vantage_api_key",
+    "sec_user_agent",
+    "news_ai_api_key",
+    "agent_model_api_key",
+]
+
+_NON_SECRET_NAMES = frozenset(
+    {
+        "usage_tier",
+        "news_ai_base_url",
+        "news_ai_model",
+        "news_background_enabled",
+    }
+)
+_MAX_ENVELOPE_BYTES = 65_536
+
+
+class DesktopLaunchEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+
+    session_token: SecretStr = Field(min_length=43, max_length=256)
+    runtime: Path = Field(strict=False)
+    secrets: dict[DesktopSecretName, SecretStr]
+    non_secret: dict[str, str | bool | int | float | None] = Field(default_factory=dict)
+
+    @field_validator("runtime")
+    @classmethod
+    def runtime_must_be_absolute_and_scoped(cls, value: Path) -> Path:
+        if not value.is_absolute() or value == Path(value.anchor):
+            raise ValueError("runtime path is invalid")
+        return value.resolve()
+
+    @field_validator("secrets")
+    @classmethod
+    def secrets_must_be_non_blank(
+        cls,
+        value: dict[DesktopSecretName, SecretStr],
+    ) -> dict[DesktopSecretName, SecretStr]:
+        if any(
+            not item.get_secret_value().strip() or len(item.get_secret_value().encode()) > 16_384
+            for item in value.values()
+        ):
+            raise ValueError("secret value is invalid")
+        return value
+
+    @field_validator("non_secret")
+    @classmethod
+    def non_secret_names_are_allowlisted(
+        cls,
+        value: dict[str, str | bool | int | float | None],
+    ) -> dict[str, str | bool | int | float | None]:
+        if set(value) - _NON_SECRET_NAMES:
+            raise ValueError("non-secret field is invalid")
+        return value
+
+    @classmethod
+    def from_json_line(cls, line: str) -> DesktopLaunchEnvelope:
+        try:
+            if not line or len(line.encode()) > _MAX_ENVELOPE_BYTES or "\n" in line.rstrip("\n"):
+                raise ValueError
+            parsed = json.loads(line)
+            if not isinstance(parsed, dict):
+                raise ValueError
+            return cls.model_validate(parsed)
+        except Exception:
+            raise ValueError("desktop launch envelope is invalid") from None
+
+    def __repr__(self) -> str:
+        return (
+            "DesktopLaunchEnvelope(session_token=SecretStr('**********'), "
+            f"runtime={self.runtime!r}, secrets=<redacted:{len(self.secrets)}>, "
+            f"non_secret={sorted(self.non_secret)})"
+        )
+
+    def provider_settings(self) -> ProviderSettings:
+        values: dict[str, object] = dict(self.non_secret)
+        for name, value in self.secrets.items():
+            if name != "agent_model_api_key":
+                values[name] = value
+        return ProviderSettings(**values)
+
+
+def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-untyped-def]
+    from us_stock_quant.api.app import create_app
+
+    frontend_dist = Path(sys.executable).resolve().parent / "frontend"
+    return create_app(
+        runtime_path=envelope.runtime,
+        auto_seed=False,
+        provider_settings=envelope.provider_settings(),
+        frontend_dist=frontend_dist if frontend_dist.is_dir() else None,
+        desktop_session_token=envelope.session_token,
+        allowed_origins=(),
+    )
+
+
+def serve_desktop_from_stdin() -> int:
+    raw = sys.stdin.buffer.readline(_MAX_ENVELOPE_BYTES + 1)
+    if len(raw) > _MAX_ENVELOPE_BYTES:
+        raise ValueError("desktop launch envelope is invalid")
+    try:
+        line = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("desktop launch envelope is invalid") from None
+    envelope = DesktopLaunchEnvelope.from_json_line(line)
+    envelope.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(envelope.runtime, 0o700)
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(128)
+    port = int(listener.getsockname()[1])
+    readiness = {"event": "ready", "pid": os.getpid(), "port": port}
+    print(json.dumps(readiness, separators=(",", ":")), flush=True)
+
+    config = uvicorn.Config(
+        create_desktop_app(envelope),
+        host="127.0.0.1",
+        port=port,
+        access_log=False,
+        log_config=None,
+    )
+    uvicorn.Server(config).run(sockets=[listener])
+    return 0
