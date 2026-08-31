@@ -1,3 +1,25 @@
+.runtime-startup {
+  min-height: 100vh;
+  display: grid;
+  place-content: center;
+  gap: 12px;
+  margin: 0;
+  padding: 32px;
+  background: #f5f5f3;
+  color: #171717;
+  text-align: center;
+  font: 500 17px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+}
+.runtime-startup p { margin: 0; }
+.runtime-startup button {
+  min-height: 42px;
+  border: 0;
+  border-radius: 999px;
+  padding: 0 20px;
+  background: #176fd1;
+  color: #fff;
+  font: inherit;
+}
 .onboarding-shell { min-height: 100vh; padding: 48px clamp(24px, 6vw, 96px); background: var(--color-bg, #f5f5f3); color: var(--color-text, #171717); }
 .onboarding-shell > header { display: flex; align-items: center; gap: 18px; max-width: 1040px; margin: 0 auto 36px; }
 .onboarding-shell h1 { margin: 4px 0 0; font-size: clamp(30px, 4vw, 52px); letter-spacing: -.04em; }
