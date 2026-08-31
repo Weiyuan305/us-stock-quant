@@ -37,9 +37,12 @@ fn frontend_ready_event() -> &'static str {
 }
 
 #[tauri::command]
-fn frontend_ready() -> bool {
+fn frontend_ready(app: AppHandle) -> bool {
     println!("{}", frontend_ready_event());
     let _ = std::io::stdout().flush();
+    if should_show_on_frontend_ready(std::env::args()) {
+        show_main(&app);
+    }
     true
 }
 
@@ -261,6 +264,16 @@ fn should_restore_on_reopen(has_visible_windows: bool) -> bool {
     !has_visible_windows
 }
 
+fn should_show_on_frontend_ready<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    !args
+        .into_iter()
+        .any(|argument| argument.as_ref() == "--background")
+}
+
 fn core_binary(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
     Ok(app
         .path()
@@ -322,7 +335,6 @@ fn desktop_run() {
             app.manage(state);
             app.manage(LifecycleState::default());
             tray::build(app)?;
-            show_main(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -350,7 +362,7 @@ fn desktop_run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{frontend_ready_event, should_restore_on_reopen};
+    use super::{frontend_ready_event, should_restore_on_reopen, should_show_on_frontend_ready};
 
     #[test]
     fn macos_reopen_restores_only_when_all_windows_are_hidden() {
@@ -361,5 +373,14 @@ mod tests {
     #[test]
     fn frontend_ready_event_is_fixed_and_contains_no_runtime_data() {
         assert_eq!(frontend_ready_event(), r#"{"event":"frontend_ready"}"#);
+    }
+
+    #[test]
+    fn frontend_ready_shows_interactive_launches_but_not_background_launches() {
+        assert!(should_show_on_frontend_ready(["northstar-desktop"]));
+        assert!(!should_show_on_frontend_ready([
+            "northstar-desktop",
+            "--background",
+        ]));
     }
 }
