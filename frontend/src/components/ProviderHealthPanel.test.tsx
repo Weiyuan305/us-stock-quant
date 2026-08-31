@@ -46,7 +46,10 @@ it("shows source boundaries without rendering credential values", () => {
     "href",
     "https://docs.alpaca.markets/docs/about-market-data-api",
   );
-  expect(screen.getByText("配置说明：docs/operations.md")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: /管理数据源/ })).toHaveAttribute(
+    "href",
+    "/settings/providers",
+  );
   expect(screen.getByRole("link", { name: "打开 Alpaca 官方网站" })).toHaveAttribute(
     "href",
     "https://alpaca.markets/",

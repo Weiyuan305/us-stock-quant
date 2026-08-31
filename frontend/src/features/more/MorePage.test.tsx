@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { MorePage } from "./MorePage";
 import type { ApiClient } from "../../api/client";
 
-it("renders exactly two semantic navigation rows and truthful operations status", async () => {
+it("renders settings and research navigation rows with truthful operations status", async () => {
   const client = {
     operationsStatus: async () => ({
       service: "running", runner: "idle", last_completed_session: null, current_run: null,
@@ -21,13 +21,11 @@ it("renders exactly two semantic navigation rows and truthful operations status"
   expect(main).toHaveAttribute("id", "main-content");
   expect(within(main).getByRole("heading", { name: "更多" })).toBeInTheDocument();
   const links = within(main).getAllByRole("link");
-  expect(links).toHaveLength(2);
-  expect(links[0]).toHaveAttribute("href", "/news");
-  expect(links[0]).toHaveTextContent("新闻事件");
-  expect(links[0]).toHaveTextContent("查看影响持仓与候选股的重要新闻和时间线。");
-  expect(links[1]).toHaveAttribute("href", "/ai-research");
-  expect(links[1]).toHaveTextContent("AI 投研");
-  expect(links[1]).toHaveTextContent("使用多智能体框架分析单只股票的多维证据。");
+  expect(links).toHaveLength(3);
+  expect(links[0]).toHaveAttribute("href", "/settings/providers");
+  expect(links[0]).toHaveTextContent("本机设置");
+  expect(links[1]).toHaveAttribute("href", "/news");
+  expect(links[2]).toHaveAttribute("href", "/ai-research");
   expect(within(main).queryByText(/Automation|自动化/)).not.toBeInTheDocument();
   expect(await within(main).findByText("正式 VWAP 尚不可用")).toBeInTheDocument();
 });

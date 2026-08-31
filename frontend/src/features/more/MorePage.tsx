@@ -4,6 +4,11 @@ import { DataAuthorityPanel } from "./DataAuthorityPanel";
 
 const moreDestinations = [
   {
+    to: "/settings/providers",
+    title: "本机设置",
+    description: "配置自己的数据源、查看能力探测与后台任务。",
+  },
+  {
     to: "/news",
     title: "新闻事件",
     description: "查看影响持仓与候选股的重要新闻和时间线。",

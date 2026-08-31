@@ -10,12 +10,14 @@ import { PortfolioPage } from "../features/portfolio/PortfolioPage";
 import { ResearchPage } from "../features/research/ResearchPage";
 import { StockDetailPage } from "../features/stocks/StockDetailPage";
 import { TodayPage } from "../features/today/TodayPage";
+import { SettingsPage } from "../features/settings/SettingsPage";
 import "../styles/tokens.css";
 import "../styles/global.css";
 import "../styles/market.css";
 import "../styles/research.css";
 import "../styles/ai-research.css";
 import "../styles/news.css";
+import "../styles/settings.css";
 
 const desktopDestinations = [
   { to: "/today", label: "今日决策", decisionGroup: true },
@@ -34,7 +36,7 @@ const mobileDestinations = [
   { to: "/more", label: "更多", activePaths: ["/more", "/news", "/ai-research"] },
 ] as const;
 
-const validRoutes = new Set([...(desktopDestinations.map(({ to }) => to)), "/more"]);
+const validRoutes = new Set([...(desktopDestinations.map(({ to }) => to)), "/more", "/settings/providers"]);
 
 const locationSubscribers = new Set<() => void>();
 
@@ -197,6 +199,7 @@ export function App() {
       {page === "/news" && <NewsPage />}
       {page === "/ai-research" && <AiResearchPage />}
       {page === "/more" && <MorePage />}
+      {page === "/settings/providers" && <SettingsPage />}
       {stockTicker && <StockDetailPage key={`${stockTicker}-${stockDecisionId ?? "current"}-${stockExecutionPlanId ?? "latest"}`} ticker={stockTicker} decisionId={stockDecisionId} executionPlanId={stockExecutionPlanId} />}
 
       <Navigation mobile />

@@ -172,7 +172,7 @@ export function ProviderHealthPanel({
         </div>
         <footer>
           <p>实时行情只用于盘中观察；筛选、排名和回测仍固定在每日快照。</p>
-          <span>配置说明：docs/operations.md</span>
+          <a href="/settings/providers">管理数据源与真实能力测试 →</a>
         </footer>
       </section>
     </div>
