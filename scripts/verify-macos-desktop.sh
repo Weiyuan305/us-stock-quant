@@ -21,6 +21,7 @@ test -f "$verify_manifest"
 /usr/bin/hdiutil attach "$verify_dmg" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
 verify_mounted_app="$verify_mount/Northstar.app"
 test -d "$verify_mounted_app"
+/usr/bin/codesign --verify --deep --strict --verbose=2 "$verify_mounted_app"
 verify_core="$verify_mounted_app/Contents/Resources/northstar-core/northstar-core"
 verify_agent="$verify_mounted_app/Contents/Resources/northstar-agent/northstar-agent"
 HOME="$verify_home" PATH="/usr/bin:/bin" "$verify_core" --self-test
@@ -29,5 +30,13 @@ if /usr/sbin/lsof -nP -iTCP:8000 -sTCP:LISTEN 2>/dev/null | /usr/bin/grep -q Nor
   print -u2 "A bundled Northstar process unexpectedly listens on fixed port 8000."
   exit 1
 fi
+mkdir -p "$verify_home/Library/Logs/Northstar"
 node "$verify_project_root/scripts/verify-no-secret.mjs"
+node "$verify_project_root/scripts/verify-no-secret.mjs" \
+  "$verify_core" \
+  "$verify_agent" \
+  "$verify_mounted_app/Contents/Resources/build-info.json" \
+  "$verify_mounted_app/Contents/Resources/northstar-core/_internal/frontend" \
+  "$verify_manifest" \
+  "$verify_home/Library/Logs/Northstar"
 print "Northstar desktop verification passed: $verify_dmg"

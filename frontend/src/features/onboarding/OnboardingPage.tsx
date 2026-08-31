@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   DataAuthorityRequirement,
   DesktopOnboardingState,
+  DesktopTaskSummary,
   ProviderConfiguration,
   ProviderConnectionResult,
 } from "../../api/contracts";
@@ -46,6 +47,7 @@ export function OnboardingPage({
   const [providers, setProviders] = useState<ProviderConfiguration[]>([]);
   const [requirements, setRequirements] = useState<DataAuthorityRequirement[]>([]);
   const [tests, setTests] = useState<Record<string, ProviderConnectionResult>>({});
+  const [tasks, setTasks] = useState<DesktopTaskSummary | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -65,6 +67,9 @@ export function OnboardingPage({
         (result) => setRequirements(result.items),
         (reason) => setError(safeMessage(reason)),
       );
+    }
+    if (state.current_step === "bootstrap") {
+      api.desktopTasks().then(setTasks, (reason) => setError(safeMessage(reason)));
     }
   }, [api, state.current_step]);
 
@@ -226,7 +231,12 @@ export function OnboardingPage({
         <section className="onboarding-card">
           <h2>真实数据初始化</h2>
           <p>核心正在按数据源额度分批获取历史证据。完成数量由服务端记录，不使用虚构百分比。</p>
-          <button disabled={busy !== null} onClick={() => void refresh()}>检查进度</button>
+          {tasks && <div className="onboarding-bootstrap-counts" role="status">
+            <strong>{tasks.completed} / {tasks.total}</strong>
+            <span>失败 {tasks.failed} · 限流等待 {tasks.rate_limited}</span>
+            <small>{tasks.current_symbol ? `当前 ${tasks.current_symbol}` : tasks.next_retry_at ? `下次重试 ${new Date(tasks.next_retry_at).toLocaleString("zh-CN")}` : "等待后台任务"}</small>
+          </div>}
+          <button disabled={busy !== null} onClick={() => void Promise.all([refresh(), api.desktopTasks().then(setTasks)])}>检查进度</button>
         </section>
       )}
     </main>

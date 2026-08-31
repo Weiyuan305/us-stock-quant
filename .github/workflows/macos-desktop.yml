@@ -1,0 +1,83 @@
+name: macOS desktop release gate
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-desktop-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONHASHSEED: "0"
+  TZ: UTC
+
+jobs:
+  desktop:
+    name: Apple Silicon package and acceptance
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+      - name: Assert Apple Silicon runner
+        run: test "$(uname -m)" = arm64
+      - name: Set up Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Set up Node.js 22
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Set up stable Rust
+        run: rustup update stable && rustup default stable && rustup target add aarch64-apple-darwin
+      - name: Install application and packaging dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv backend/.venv
+          backend/.venv/bin/pip install -e "backend[dev,desktop]" -e third_party/tradingagents -e third_party/autoquant-v2
+          npm ci --prefix frontend
+          npx --prefix frontend playwright install chromium
+      - name: Verify source and desktop contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          backend/.venv/bin/ruff check backend/src backend/tests scripts
+          backend/.venv/bin/ruff format --check backend/src backend/tests scripts
+          backend/.venv/bin/python -m pytest backend/tests -q
+          npm --prefix frontend test -- --run
+          npm --prefix frontend run typecheck
+          npm --prefix frontend run build
+          cargo fmt --manifest-path frontend/src-tauri/Cargo.toml -- --check
+          cargo test --manifest-path frontend/src-tauri/Cargo.toml
+          cargo clippy --manifest-path frontend/src-tauri/Cargo.toml --all-targets -- -D warnings
+          npm --prefix frontend run e2e -- desktop-onboarding.spec.ts desktop-lifecycle.spec.ts
+      - name: Build and verify private DMG
+        run: make desktop-build-ci desktop-verify desktop-acceptance
+      - name: Scan source and built artifacts for secrets
+        run: node scripts/verify-no-secret.mjs
+      - name: Upload sanitized desktop candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: Northstar-0.2.0-arm64-${{ github.sha }}
+          path: |
+            dist/Northstar-0.2.0-arm64.dmg
+            dist/Northstar-0.2.0-arm64.dmg.sha256
+            dist/Northstar-0.2.0-manifest.json
+            dist/Northstar-0.2.0-acceptance.sh
+          if-no-files-found: error
+          retention-days: 7

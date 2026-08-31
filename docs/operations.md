@@ -1,5 +1,7 @@
 # 本地运行与维护
 
+macOS Apple Silicon 私人安装包的构建、空数据库启动、随机端口认证和第二台实体 Mac 验收流程见 [Northstar 私人测试版验收](desktop-acceptance.md)。该流程把 CI fixture、构建机安装包验收和真实数据验收分开记录，不能用其中一层代替另一层。
+
 ## 首次安装
 
 要求 Python 3.12、Node.js 22+。在项目根目录执行：

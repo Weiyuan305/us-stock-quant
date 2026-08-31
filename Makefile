@@ -1,7 +1,7 @@
 PYTHON := backend/.venv/bin/python
 PIP := backend/.venv/bin/pip
 
-.PHONY: install db-upgrade test lint api web demo live e2e smoke verify verify-all desktop-build desktop-build-ci desktop-verify
+.PHONY: install db-upgrade test lint api web demo live e2e smoke verify verify-all desktop-build desktop-build-ci desktop-verify desktop-acceptance
 
 install:
 	$(PIP) install -e 'backend[dev]'
@@ -49,3 +49,6 @@ desktop-build-ci:
 
 desktop-verify:
 	./scripts/verify-macos-desktop.sh
+
+desktop-acceptance:
+	./scripts/desktop-acceptance.sh

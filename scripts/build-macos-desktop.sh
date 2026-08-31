@@ -62,15 +62,26 @@ $desktop_pyinstaller --noconfirm --clean \
 "$desktop_build/agent/northstar-agent/northstar-agent" --self-test
 
 cd "$desktop_project_root/frontend"
-npx tauri build --bundles app,dmg
+npx tauri build --bundles app
 
 desktop_app="$desktop_project_root/frontend/src-tauri/target/release/bundle/macos/Northstar.app"
-desktop_built_dmg="$(find "$desktop_project_root/frontend/src-tauri/target/release/bundle/dmg" -maxdepth 1 -name '*.dmg' -print -quit)"
 desktop_dmg="$desktop_dist/Northstar-${desktop_version}-arm64.dmg"
+desktop_dmg_root="$desktop_build/dmg-root"
 /usr/bin/codesign --force --deep --sign - "$desktop_app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$desktop_app"
-cp "$desktop_built_dmg" "$desktop_dmg"
+/bin/rm -rf "$desktop_dmg_root"
+mkdir -p "$desktop_dmg_root"
+/usr/bin/ditto "$desktop_app" "$desktop_dmg_root/Northstar.app"
+/bin/ln -s /Applications "$desktop_dmg_root/Applications"
+/usr/bin/hdiutil create \
+  -volname Northstar \
+  -srcfolder "$desktop_dmg_root" \
+  -ov \
+  -format UDZO \
+  "$desktop_dmg"
 /usr/bin/shasum -a 256 "$desktop_dmg" | /usr/bin/awk '{print $1}' > "$desktop_dmg.sha256"
 $desktop_python -c 'import json,sys; from pathlib import Path; dmg=Path(sys.argv[1]); checksum=Path(str(dmg)+".sha256").read_text().strip(); info=json.loads(Path(sys.argv[2]).read_text()); Path(sys.argv[3]).write_text(json.dumps({**info,"artifact":dmg.name,"sha256":checksum},sort_keys=True,separators=(",",":")))' "$desktop_dmg" "$desktop_build/build-info.json" "$desktop_dist/Northstar-${desktop_version}-manifest.json"
+cp "$desktop_project_root/scripts/desktop-acceptance.sh" "$desktop_dist/Northstar-${desktop_version}-acceptance.sh"
+chmod +x "$desktop_dist/Northstar-${desktop_version}-acceptance.sh"
 
 print "Northstar desktop candidate: $desktop_dmg"

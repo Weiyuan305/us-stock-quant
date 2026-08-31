@@ -42,8 +42,21 @@ describe("desktop onboarding", () => {
     expect(api.desktopOnboarding).toHaveBeenCalledTimes(1);
   });
 
-  it("shows only count-driven bootstrap copy", () => {
-    render(<OnboardingPage api={{} as ApiClient} initial={{
+  it("shows exact server-owned bootstrap counts without a fabricated percentage", async () => {
+    const api = {
+      desktopTasks: vi.fn().mockResolvedValue({
+        total: 63,
+        completed: 18,
+        failed: 1,
+        rate_limited: 44,
+        current_symbol: null,
+        next_retry_at: "2026-09-01T00:00:00Z",
+        active_operation: null,
+        paused: false,
+        blockers: [],
+      }),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={{
       ...profileState,
       current_step: "bootstrap",
       profile_ready: true,
@@ -58,6 +71,8 @@ describe("desktop onboarding", () => {
     }} onComplete={vi.fn()} />);
 
     expect(screen.getByText(/不使用虚构百分比/)).toBeVisible();
+    expect(await screen.findByText("18 / 63")).toBeVisible();
+    expect(screen.getByText("失败 1 · 限流等待 44")).toBeVisible();
     expect(screen.queryByText(/10%/)).not.toBeInTheDocument();
   });
 });
