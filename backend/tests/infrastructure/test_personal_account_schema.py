@@ -41,7 +41,7 @@ def test_head_migration_installs_account_readiness_and_execution_authorities(
     with database.engine.connect() as connection:
         assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "20260828_0025"
+            "20260831_0026"
         )
 
 

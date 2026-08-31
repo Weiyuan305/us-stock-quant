@@ -27,6 +27,39 @@ class Base(DeclarativeBase):
     pass
 
 
+class ProviderConfigurationORM(Base):
+    __tablename__ = "provider_configurations"
+    __table_args__ = (
+        CheckConstraint("enabled IN (0, 1)", name="ck_provider_configuration_enabled"),
+    )
+    provider_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    non_secret_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    secret_present_json: Mapped[dict[str, bool]] = mapped_column(JSON)
+    secret_suffix_json: Mapped[dict[str, str | None]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DesktopSettingORM(Base):
+    __tablename__ = "desktop_settings"
+    setting_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[Any] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OnboardingCheckpointORM(Base):
+    __tablename__ = "onboarding_checkpoints"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'verified', 'blocked')",
+            name="ck_onboarding_checkpoint_status",
+        ),
+    )
+    checkpoint_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class DataSnapshotORM(Base):
     __tablename__ = "data_snapshots"
     __table_args__ = (
