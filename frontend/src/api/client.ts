@@ -34,6 +34,8 @@ import type {
   DataStatus,
   DesktopOnboardingState,
   DesktopOnboardingStep,
+  DesktopBackup,
+  DesktopDiagnostic,
   DesktopTaskSummary,
   DataUsageGrant,
   EquityPoint,
@@ -4953,6 +4955,47 @@ export class ApiClient {
       "/api/v1/desktop/tasks/pause",
       { method: "PUT", body: JSON.stringify({ paused }), signal },
     ));
+  }
+  async desktopBackups(signal?: AbortSignal): Promise<DesktopBackup[]> {
+    const payload = await this.request<unknown>("/api/v1/desktop/backups", { signal });
+    requiredExactObject(payload, "desktop backups", new Set(["items"]));
+    return requiredArray(payload.items, "desktop backups.items").map((item) => {
+      requiredExactObject(item, "desktop backup", new Set([
+        "backup_id", "kind", "created_at", "schema_revision", "verified",
+      ]));
+      return {
+        backup_id: requiredString(item.backup_id, "desktop backup.backup_id"),
+        kind: requiredEnum(item.kind, "desktop backup.kind", new Set(["daily", "weekly", "monthly"])),
+        created_at: requiredTimestamp(item.created_at, "desktop backup.created_at"),
+        schema_revision: requiredString(item.schema_revision, "desktop backup.schema_revision"),
+        verified: requiredBoolean(item.verified, "desktop backup.verified"),
+      };
+    });
+  }
+  async createDesktopBackup(signal?: AbortSignal): Promise<DesktopBackup> {
+    const payload = await this.request<unknown>("/api/v1/desktop/backups", {
+      method: "POST", body: "{}", signal,
+    });
+    requiredExactObject(payload, "desktop backup", new Set([
+      "backup_id", "kind", "created_at", "schema_revision", "verified",
+    ]));
+    return {
+      backup_id: requiredString(payload.backup_id, "desktop backup.backup_id"),
+      kind: requiredEnum(payload.kind, "desktop backup.kind", new Set(["daily", "weekly", "monthly"])),
+      created_at: requiredTimestamp(payload.created_at, "desktop backup.created_at"),
+      schema_revision: requiredString(payload.schema_revision, "desktop backup.schema_revision"),
+      verified: requiredBoolean(payload.verified, "desktop backup.verified"),
+    };
+  }
+  async exportDesktopDiagnostics(signal?: AbortSignal): Promise<DesktopDiagnostic> {
+    const payload = await this.request<unknown>("/api/v1/desktop/diagnostics", {
+      method: "POST", body: "{}", signal,
+    });
+    requiredExactObject(payload, "desktop diagnostic", new Set(["diagnostic_id", "path"]));
+    return {
+      diagnostic_id: requiredString(payload.diagnostic_id, "desktop diagnostic.id"),
+      path: requiredString(payload.path, "desktop diagnostic.path"),
+    };
   }
   async updateProviderConfiguration(
     providerId: ProviderId,

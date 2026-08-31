@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   autostartStatus,
+  deleteAllLocalData,
   quitNorthstar,
   refreshNow,
   setAutostart,
@@ -14,6 +15,7 @@ export interface DesktopLifecycleClient {
   refresh(): Promise<void>;
   showLogs(): Promise<void>;
   quit(): Promise<void>;
+  deleteLocalData(confirmation: string): Promise<{ directories_removed: number; keychain_items_removed: number }>;
 }
 
 const defaultClient: DesktopLifecycleClient = {
@@ -22,12 +24,14 @@ const defaultClient: DesktopLifecycleClient = {
   refresh: refreshNow,
   showLogs,
   quit: quitNorthstar,
+  deleteLocalData: deleteAllLocalData,
 };
 
 export function DesktopSettings({ desktop = defaultClient }: { desktop?: DesktopLifecycleClient }) {
   const [autostart, setAutostartState] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmation, setConfirmation] = useState("");
   useEffect(() => { desktop.status().then((value) => setAutostartState(value.enabled), () => setError("无法读取登录启动状态。")); }, [desktop]);
   const toggle = async () => {
     if (autostart === null) return;
@@ -47,6 +51,7 @@ export function DesktopSettings({ desktop = defaultClient }: { desktop?: Desktop
         <button type="button" disabled={busy} onClick={() => void desktop.showLogs()}>打开本机日志</button>
         <button type="button" className="danger-action" disabled={busy} onClick={() => void desktop.quit()}>完全退出 Northstar</button>
       </div>
+      <details className="delete-local-data"><summary>删除这台 Mac 上的全部 Northstar 数据</summary><p>该操作会停止本机服务，并删除数据库、报告、备份、日志和 Northstar 钥匙串项目，无法撤销。</p><label>输入 DELETE NORTHSTAR DATA<input value={confirmation} onChange={(event) => setConfirmation(event.target.value)} /></label><button type="button" className="danger-action" disabled={busy || confirmation !== "DELETE NORTHSTAR DATA"} onClick={() => void desktop.deleteLocalData(confirmation).catch(() => setError("本机数据未删除。"))}>永久删除本机数据</button></details>
     </div>
   </section>;
 }

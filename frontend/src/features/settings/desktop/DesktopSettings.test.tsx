@@ -7,7 +7,7 @@ it("shows actual login state and rolls back a failed toggle", async () => {
   const desktop: DesktopLifecycleClient = {
     status: vi.fn().mockResolvedValue({ enabled: true }),
     setAutostart: vi.fn().mockRejectedValue(new Error("failed")),
-    refresh: vi.fn(), showLogs: vi.fn(), quit: vi.fn(),
+    refresh: vi.fn(), showLogs: vi.fn(), quit: vi.fn(), deleteLocalData: vi.fn(),
   };
   render(<DesktopSettings desktop={desktop} />);
 

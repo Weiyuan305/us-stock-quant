@@ -143,6 +143,19 @@ export interface DesktopTaskSummary {
   blockers: DesktopOnboardingState["blockers"];
 }
 
+export interface DesktopBackup {
+  backup_id: string;
+  kind: "daily" | "weekly" | "monthly";
+  created_at: string;
+  schema_revision: string;
+  verified: boolean;
+}
+
+export interface DesktopDiagnostic {
+  diagnostic_id: string;
+  path: string;
+}
+
 export interface RealtimeQuote {
   ticker: string;
   price: number;

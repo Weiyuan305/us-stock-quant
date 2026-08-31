@@ -11,6 +11,7 @@ it("labels the settings center as real-data configuration without a demo switch"
       total: 0, completed: 0, failed: 0, rate_limited: 0, current_symbol: null,
       next_retry_at: null, active_operation: null, paused: false, blockers: [],
     }),
+    desktopBackups: vi.fn().mockResolvedValue([]),
   } as unknown as ApiClient;
   render(<ApiProvider client={api}><SettingsPage /></ApiProvider>);
 

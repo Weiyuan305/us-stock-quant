@@ -21,6 +21,13 @@ const SECRET_SPECS: &[(&str, &str, &str)] = &[
     ("openai_compatible", "api_key", "news_ai_api_key"),
 ];
 
+pub fn all_secret_accounts() -> Vec<String> {
+    SECRET_SPECS
+        .iter()
+        .filter_map(|(provider, field, _)| account_name(provider, field).ok())
+        .collect()
+}
+
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum SecretStoreError {
     #[error("provider secret target is invalid")]

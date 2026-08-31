@@ -7,8 +7,8 @@ use std::{
 use secrecy::SecretString;
 
 use crate::keychain::{
-    MacKeychainStore, SecretReceipt, SecretStore, account_name, delete_secret, load_launch_secrets,
-    restore_secret, save_secret,
+    MacKeychainStore, SecretReceipt, SecretStore, account_name, all_secret_accounts, delete_secret,
+    load_launch_secrets, restore_secret, save_secret,
 };
 use crate::sidecar::{
     CoreHealth, CoreLaunchRequest, RuntimeConnection, SessionMaterial, SidecarError,
@@ -191,6 +191,24 @@ impl DesktopState {
             .lock()
             .map_err(|_| SidecarError::ShutdownFailed)?
             .stop_core()
+    }
+
+    pub fn delete_all_provider_secrets(&self) -> Result<usize, SidecarError> {
+        let mut removed = 0;
+        for account in all_secret_accounts() {
+            if self
+                .secret_store
+                .get(&account)
+                .map_err(|_| SidecarError::SecretStoreUnavailable)?
+                .is_some()
+            {
+                self.secret_store
+                    .delete(&account)
+                    .map_err(|_| SidecarError::SecretStoreUnavailable)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn session_material(&self) -> Result<SessionMaterial, SidecarError> {

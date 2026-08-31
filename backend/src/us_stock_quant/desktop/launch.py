@@ -117,20 +117,14 @@ def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-unty
         "TRADINGAGENTS_OUTPUT_LANGUAGE": "zh-CN",
     }
     if isinstance(non_secret.get("news_ai_model"), str):
-        model_configuration["TRADINGAGENTS_QUICK_THINK_LLM"] = str(
-            non_secret["news_ai_model"]
-        )
+        model_configuration["TRADINGAGENTS_QUICK_THINK_LLM"] = str(non_secret["news_ai_model"])
         model_configuration["TRADINGAGENTS_DEEP_THINK_LLM"] = str(non_secret["news_ai_model"])
     if isinstance(non_secret.get("news_ai_base_url"), str):
-        model_configuration["TRADINGAGENTS_LLM_BACKEND_URL"] = str(
-            non_secret["news_ai_base_url"]
-        )
+        model_configuration["TRADINGAGENTS_LLM_BACKEND_URL"] = str(non_secret["news_ai_base_url"])
     agent_launcher = DesktopAgentLauncher(
         agent_executable,
         envelope.runtime,
-        secrets=(
-            {"OPENAI_COMPATIBLE_API_KEY": agent_key} if agent_key is not None else {}
-        ),
+        secrets=({"OPENAI_COMPATIBLE_API_KEY": agent_key} if agent_key is not None else {}),
         model_configuration=model_configuration,
     )
     return create_app(
@@ -155,6 +149,25 @@ def serve_desktop_from_stdin() -> int:
     envelope = DesktopLaunchEnvelope.from_json_line(line)
     envelope.runtime.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(envelope.runtime, 0o700)
+    from us_stock_quant.desktop.backup import BackupService, migrate_desktop_database
+    from us_stock_quant.desktop.diagnostics import configure_desktop_logging
+
+    project_root = Path(__file__).resolve().parents[4]
+    logger = configure_desktop_logging(Path.home() / "Library" / "Logs" / "Northstar")
+    backup = BackupService(envelope.runtime)
+    created = backup.migrate_or_restore(
+        lambda database: migrate_desktop_database(database, project_root)
+    )
+    logger.info(
+        json.dumps(
+            {
+                "event": "desktop_schema_ready",
+                "revision": backup.current_revision(),
+                "backup_created": created is not None,
+            },
+            separators=(",", ":"),
+        )
+    )
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

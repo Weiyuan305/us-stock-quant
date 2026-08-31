@@ -2,6 +2,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import type { DesktopInvoke } from "./runtime";
 
 export interface AutostartStatus { enabled: boolean }
+export interface LocalDataReceipt { directories_removed: number; keychain_items_removed: number }
 
 function decodeAutostart(value: unknown): AutostartStatus {
   if (typeof value !== "object" || value === null || Array.isArray(value)
@@ -32,4 +33,17 @@ export async function showLogs(command: DesktopInvoke = invoke): Promise<void> {
 
 export async function quitNorthstar(command: DesktopInvoke = invoke): Promise<void> {
   await command("quit_northstar");
+}
+
+export async function deleteAllLocalData(
+  confirmation: string,
+  command: DesktopInvoke = invoke,
+): Promise<LocalDataReceipt> {
+  const value = await command("delete_all_local_data", { confirmation });
+  if (typeof value !== "object" || value === null || Array.isArray(value)
+    || typeof (value as { directories_removed?: unknown }).directories_removed !== "number"
+    || typeof (value as { keychain_items_removed?: unknown }).keychain_items_removed !== "number") {
+    throw new Error("desktop_invalid_delete_receipt");
+  }
+  return value as LocalDataReceipt;
 }

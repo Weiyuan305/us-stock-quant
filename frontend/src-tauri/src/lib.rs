@@ -1,5 +1,6 @@
 pub mod keychain;
 pub mod lifecycle;
+pub mod local_data;
 pub mod sidecar;
 mod state;
 mod transport;
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 
 use keychain::SecretReceipt;
 use lifecycle::{CloseAction, LifecycleState};
+use local_data::LocalDataReceipt;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sidecar::{CoreHealth, RuntimeConnection};
@@ -197,6 +199,31 @@ fn quit_northstar(
     Ok(())
 }
 
+#[tauri::command]
+fn delete_all_local_data(
+    app: AppHandle,
+    state: tauri::State<'_, DesktopState>,
+    confirmation: String,
+) -> Result<LocalDataReceipt, String> {
+    if confirmation != local_data::CONFIRMATION {
+        return Err("local data confirmation is invalid".to_owned());
+    }
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|_| "local_data_path_unavailable")?;
+    let runtime = home.join("Library/Application Support/Northstar");
+    let logs = home.join("Library/Logs/Northstar");
+    state.stop().map_err(safe_error)?;
+    let keychain_items_removed = state.delete_all_provider_secrets().map_err(safe_error)?;
+    let directories_removed = local_data::delete_roots(&confirmation, &home, &runtime, &logs)
+        .map_err(|error| error.to_string())?;
+    Ok(LocalDataReceipt {
+        directories_removed,
+        keychain_items_removed,
+    })
+}
+
 fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -249,7 +276,8 @@ fn desktop_run() {
             show_main_window,
             show_logs,
             refresh_now,
-            quit_northstar
+            quit_northstar,
+            delete_all_local_data
         ])
         .setup(|app| {
             let state = DesktopState::new(CoreLaunchTemplate {

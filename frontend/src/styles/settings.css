@@ -37,4 +37,12 @@
 .desktop-setting-card > label span { display: grid; gap: 5px; }.desktop-setting-card small { color: #73736d; }
 .desktop-setting-card input[type="checkbox"] { width: 42px; height: 24px; }
 .provider-actions .danger-action { background: #a3382d; }
+.settings-success { padding: 12px; border-radius: 12px; background: #e9f8ee; color: #176b35; }
+.backup-list { display: grid; gap: 8px; padding: 0; list-style: none; }
+.backup-list li { display: flex; justify-content: space-between; gap: 20px; padding: 10px 0; border-top: 1px solid #ecece8; }
+.backup-list strong { color: #176b35; }
+.delete-local-data { margin-top: 22px; border-top: 1px solid #ecece8; padding-top: 16px; }
+.delete-local-data label { display: grid; gap: 6px; max-width: 420px; margin: 12px 0; }
+.delete-local-data input { min-height: 42px; border: 1px solid #c7c7c1; border-radius: 10px; padding: 0 11px; }
+.delete-local-data button { border: 0; border-radius: 999px; padding: 9px 14px; color: #fff; }
 @media (max-width: 850px) { .settings-provider-grid { grid-template-columns: 1fr; } .settings-section-heading { align-items: start; flex-direction: column; } }
