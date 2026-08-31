@@ -1,3 +1,4 @@
+pub mod keychain;
 pub mod sidecar;
 mod state;
 mod transport;
@@ -8,6 +9,9 @@ pub fn run() {
 
 use std::path::PathBuf;
 
+use keychain::SecretReceipt;
+use secrecy::SecretString;
+use serde::Deserialize;
 use sidecar::{CoreHealth, RuntimeConnection};
 use state::{CoreLaunchTemplate, DesktopState};
 use tauri::{
@@ -23,6 +27,10 @@ fn safe_error(error: sidecar::SidecarError) -> String {
         sidecar::SidecarError::RuntimeUnavailable => "desktop_runtime_unavailable",
         sidecar::SidecarError::HealthFailed => "desktop_core_unhealthy",
         sidecar::SidecarError::ShutdownFailed => "desktop_core_shutdown_failed",
+        sidecar::SidecarError::SecretTargetInvalid => "provider_secret_target_invalid",
+        sidecar::SidecarError::SecretValueInvalid => "provider_secret_value_invalid",
+        sidecar::SidecarError::SecretStoreUnavailable => "provider_keychain_unavailable",
+        sidecar::SidecarError::SecretRollbackFailed => "provider_secret_rollback_failed",
         _ => "desktop_core_start_failed",
     }
     .to_owned()
@@ -41,6 +49,43 @@ fn restart_core(state: tauri::State<'_, DesktopState>) -> Result<RuntimeConnecti
 #[tauri::command]
 fn core_health(state: tauri::State<'_, DesktopState>) -> CoreHealth {
     state.health()
+}
+
+#[derive(Deserialize)]
+struct SaveProviderSecretInput {
+    provider_id: String,
+    field: String,
+    value: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteProviderSecretInput {
+    provider_id: String,
+    field: String,
+}
+
+#[tauri::command]
+fn save_provider_secret(
+    state: tauri::State<'_, DesktopState>,
+    input: SaveProviderSecretInput,
+) -> Result<SecretReceipt, String> {
+    state
+        .save_provider_secret(
+            &input.provider_id,
+            &input.field,
+            SecretString::from(input.value),
+        )
+        .map_err(safe_error)
+}
+
+#[tauri::command]
+fn delete_provider_secret(
+    state: tauri::State<'_, DesktopState>,
+    input: DeleteProviderSecretInput,
+) -> Result<SecretReceipt, String> {
+    state
+        .delete_provider_secret(&input.provider_id, &input.field)
+        .map_err(safe_error)
 }
 
 #[tauri::command]
@@ -112,6 +157,8 @@ fn desktop_run() {
             runtime_connection,
             restart_core,
             core_health,
+            save_provider_secret,
+            delete_provider_secret,
             api_request,
             quote_stream_start,
             quote_stream_stop

@@ -58,6 +58,14 @@ pub enum SidecarError {
     ShutdownFailed,
     #[error("desktop runtime is not ready")]
     RuntimeUnavailable,
+    #[error("provider secret target is invalid")]
+    SecretTargetInvalid,
+    #[error("provider secret value is invalid")]
+    SecretValueInvalid,
+    #[error("macOS Keychain is unavailable")]
+    SecretStoreUnavailable,
+    #[error("provider secret rollback failed")]
+    SecretRollbackFailed,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
