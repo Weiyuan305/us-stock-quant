@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import asdict
 from datetime import UTC, date, datetime
 from pathlib import Path
 from statistics import median
@@ -24,6 +25,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
+from us_stock_quant.application.desktop_agent_launcher import AgentRequest, DesktopAgentLauncher
 from us_stock_quant.application.factor_research import AgentTrialLedger
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.application.research_execution import (
@@ -2102,6 +2104,7 @@ class AutoQuantHarness:
         child_environment: Callable[[], dict[str, str]] | None = None,
         trial_ledger: AgentTrialLedger | None = None,
         database_path: Path | None = None,
+        desktop_agent_launcher: DesktopAgentLauncher | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.runtime_root = runtime_root.resolve()
@@ -2113,6 +2116,7 @@ class AutoQuantHarness:
         self.child_environment = child_environment or (lambda: {})
         self.trial_ledger = trial_ledger
         self.database_path = None if database_path is None else database_path.absolute()
+        self.desktop_agent_launcher = desktop_agent_launcher
         if (trial_ledger is None) != (database_path is None):
             raise ValueError("AutoQuant durable trial dependencies must be configured together")
         self.researcher_script = (
@@ -2127,6 +2131,49 @@ class AutoQuantHarness:
         max_rounds: int,
         run_id: str,
     ) -> HarnessResult:
+        if self.desktop_agent_launcher is not None:
+            if self.database_path is None:
+                raise RuntimeError("AutoQuant durable database is unavailable")
+            authority_root = (self.runtime_root / context.relative_path).parent
+            request_root = authority_root.parent / "agent-requests" / run_id
+            request_root.mkdir(parents=True, exist_ok=True)
+            request_path = request_root / "request.json"
+            result_path = request_root / "result.json"
+            request_path.write_text(
+                _canonical_json(
+                    {
+                        "project_root": str(self.project_root),
+                        "runtime_root": str(self.runtime_root),
+                        "database_path": str(self.database_path),
+                        "context": asdict(context),
+                        "question": question,
+                        "max_rounds": max_rounds,
+                        "run_id": run_id,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.desktop_agent_launcher.submit(
+                AgentRequest(
+                    request_id=run_id,
+                    operation="autoquant_campaign",
+                    artifact_request_path=request_path,
+                    result_path=result_path,
+                )
+            )
+            try:
+                value = json.loads(result_path.read_text(encoding="utf-8"))
+                return HarnessResult(
+                    campaign_id=str(value["campaign_id"]),
+                    status=str(value["status"]),
+                    reason=str(value["reason"]),
+                    rounds_completed=int(value["rounds_completed"]),
+                    verdicts={str(key): int(count) for key, count in value["verdicts"].items()},
+                    report=dict(value["report"]),
+                    trials=tuple(value["trials"]),
+                )
+            except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+                raise RuntimeError("AutoQuant Agent result is invalid") from error
         if not (self.vendor_root / "autoquant").is_dir():
             raise RuntimeError("AutoQuant pinned source is unavailable")
         authority_root = (self.runtime_root / context.relative_path).parent

@@ -103,12 +103,41 @@ class DesktopLaunchEnvelope(BaseModel):
 
 def create_desktop_app(envelope: DesktopLaunchEnvelope):  # type: ignore[no-untyped-def]
     from us_stock_quant.api.app import create_app
+    from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 
     frontend_dist = Path(sys.executable).resolve().parent / "frontend"
+    executable_root = Path(sys.executable).resolve().parent
+    agent_executable = executable_root.parent / "northstar-agent" / "northstar-agent"
+    agent_key = envelope.secrets.get("agent_model_api_key") or envelope.secrets.get(
+        "news_ai_api_key"
+    )
+    non_secret = envelope.non_secret
+    model_configuration = {
+        "TRADINGAGENTS_LLM_PROVIDER": "openai-compatible",
+        "TRADINGAGENTS_OUTPUT_LANGUAGE": "zh-CN",
+    }
+    if isinstance(non_secret.get("news_ai_model"), str):
+        model_configuration["TRADINGAGENTS_QUICK_THINK_LLM"] = str(
+            non_secret["news_ai_model"]
+        )
+        model_configuration["TRADINGAGENTS_DEEP_THINK_LLM"] = str(non_secret["news_ai_model"])
+    if isinstance(non_secret.get("news_ai_base_url"), str):
+        model_configuration["TRADINGAGENTS_LLM_BACKEND_URL"] = str(
+            non_secret["news_ai_base_url"]
+        )
+    agent_launcher = DesktopAgentLauncher(
+        agent_executable,
+        envelope.runtime,
+        secrets=(
+            {"OPENAI_COMPATIBLE_API_KEY": agent_key} if agent_key is not None else {}
+        ),
+        model_configuration=model_configuration,
+    )
     return create_app(
         runtime_path=envelope.runtime,
         auto_seed=False,
         provider_settings=envelope.provider_settings(),
+        desktop_agent_launcher=agent_launcher,
         frontend_dist=frontend_dist if frontend_dist.is_dir() else None,
         desktop_session_token=envelope.session_token,
         allowed_origins=(),

@@ -14,6 +14,7 @@ from us_stock_quant.api.routes import ROUTERS
 from us_stock_quant.api.static_frontend import mount_static_frontend, validate_frontend_dist
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
+from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 from us_stock_quant.desktop.scheduler import DesktopScheduler
 from us_stock_quant.desktop.session_auth import DesktopSessionAuthMiddleware
 from us_stock_quant.domain.models import DataMode
@@ -26,6 +27,7 @@ def create_app(
     auto_seed: bool = False,
     inline_runs: bool = False,
     ai_research_service: TradingAgentsService | None = None,
+    desktop_agent_launcher: DesktopAgentLauncher | None = None,
     provider_settings: ProviderSettings | None = None,
     frontend_dist: Path | None = None,
     desktop_session_token: str | SecretStr | None = None,
@@ -38,6 +40,7 @@ def create_app(
         project_root=project_root,
         inline_runs=inline_runs,
         ai_research_service=ai_research_service,
+        desktop_agent_launcher=desktop_agent_launcher,
         provider_settings=provider_settings,
     )
     container.desktop_scheduler = DesktopScheduler(

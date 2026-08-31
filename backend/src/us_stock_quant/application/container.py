@@ -19,6 +19,7 @@ from us_stock_quant.application.data_authority_onboarding import DataAuthorityOn
 from us_stock_quant.application.data_bootstrap import DataBootstrapService
 from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
+from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 from us_stock_quant.application.desktop_onboarding import DesktopOnboardingService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
@@ -269,6 +270,7 @@ class Container:
         inline_runs: bool = True,
         provider_settings: ProviderSettings | None = None,
         ai_research_service: TradingAgentsService | None = None,
+        desktop_agent_launcher: DesktopAgentLauncher | None = None,
     ) -> Container:
         root = project_root or Path(__file__).resolve().parents[4]
         runtime_path.mkdir(parents=True, exist_ok=True)
@@ -279,6 +281,46 @@ class Container:
         store = SnapshotStore(runtime_path / "snapshots")
         demo_provider = DemoProvider(root / "data" / "demo" / "universe.json")
         settings = provider_settings or ProviderSettings.load(root)
+        persisted_openai = DesktopConfigurationRepository(database).get_provider(
+            "openai_compatible"
+        )
+        if persisted_openai is not None:
+            stored_base_url = persisted_openai.non_secret.get("base_url")
+            stored_model = persisted_openai.non_secret.get("model")
+            settings = settings.model_copy(
+                update={
+                    "news_ai_base_url": (
+                        stored_base_url
+                        if isinstance(stored_base_url, str)
+                        else settings.news_ai_base_url
+                    ),
+                    "news_ai_model": (
+                        stored_model if isinstance(stored_model, str) else settings.news_ai_model
+                    ),
+                }
+            )
+        if desktop_agent_launcher is not None:
+            desktop_agent_launcher.model_configuration.update(
+                {
+                    "TRADINGAGENTS_LLM_PROVIDER": "openai-compatible",
+                    "TRADINGAGENTS_OUTPUT_LANGUAGE": "zh-CN",
+                    **(
+                        {
+                            "TRADINGAGENTS_LLM_BACKEND_URL": settings.news_ai_base_url,
+                        }
+                        if settings.news_ai_base_url is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "TRADINGAGENTS_QUICK_THINK_LLM": settings.news_ai_model,
+                            "TRADINGAGENTS_DEEP_THINK_LLM": settings.news_ai_model,
+                        }
+                        if settings.news_ai_model is not None
+                        else {}
+                    ),
+                }
+            )
         market_evidence = None
         if settings.alpaca_api_key is not None and settings.alpaca_secret_key is not None:
             market_evidence = MarketEvidenceRepository(
@@ -576,6 +618,7 @@ class Container:
             root,
             runtime_root=runtime_path / "tradingagents",
             database=database,
+            desktop_agent_launcher=desktop_agent_launcher,
         )
         trading_reports = getattr(ai_research, "research_context_reports", None)
         model_environment = getattr(ai_research, "isolated_model_environment", lambda: {})
@@ -611,6 +654,7 @@ class Container:
                 child_environment=model_environment,
                 trial_ledger=trial_ledger,
                 database_path=runtime_path / "quant.sqlite3",
+                desktop_agent_launcher=desktop_agent_launcher,
             ),
             factor_research=factor_research,
             strategy_compiler=StrategyCompiler(

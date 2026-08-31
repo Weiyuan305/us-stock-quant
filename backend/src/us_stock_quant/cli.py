@@ -60,6 +60,9 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8000)
     desktop = commands.add_parser("desktop-serve", help="serve a private desktop session")
     desktop.add_argument("--launch-stdin", action="store_true", required=True)
+    agent = commands.add_parser("agent-serve", help="run one isolated research Agent request")
+    agent.add_argument("--launch-stdin", action="store_true", required=True)
+    commands.add_parser("agent-self-test", help="validate the isolated Agent executable")
     refresh_news = commands.add_parser("refresh-news", help="refresh the news event center")
     refresh_news.add_argument("--mode", choices=[item.value for item in DataMode], required=True)
     refresh_news.add_argument(
@@ -179,6 +182,14 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             return 2
+    if args.command == "agent-serve":
+        from us_stock_quant.desktop.agent_entrypoint import serve_agent_from_stdin
+
+        return serve_agent_from_stdin()
+    if args.command == "agent-self-test":
+        from us_stock_quant.desktop.agent_entrypoint import self_test
+
+        return self_test()
     if args.command == "db-upgrade":
         _upgrade(runtime)
         _print({"database": str(runtime / "quant.sqlite3"), "revision": "head"})
