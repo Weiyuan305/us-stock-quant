@@ -10,7 +10,8 @@
 
 ## Global Constraints
 
-- Do not begin product implementation until `codex/data-authority-layer` completes its real provider, 63-symbol bootstrap, ten-year publication, INTC trace, browser acceptance, and is merged into `us-stock/main`.
+- Do not begin production sidecar, credential, migration, or distributable-release implementation until `codex/data-authority-layer` completes its real provider, 63-symbol bootstrap, ten-year publication, INTC trace, browser acceptance, and is merged into `us-stock/main`.
+- A pre-merge local preview shell is allowed only when it connects to the fixed existing `http://127.0.0.1:8000` live service, loads no developer credentials, has no demo fallback, is labeled an internal preview, and is not presented as the self-contained distributable release.
 - Rebase this branch onto the resulting `us-stock/main`; the expected schema parent is `20260828_0025`, and the first desktop migration is `20260831_0026`.
 - Support only `aarch64-apple-darwin`; fail builds on Intel macOS, Rosetta, Windows, or Linux rather than publishing an untested artifact.
 - Require macOS 13.0 or newer, bundle identifier `com.northstar.desktop`, and first desktop release version `0.2.0`.
