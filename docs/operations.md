@@ -33,9 +33,9 @@ make web
 
 1. 在 [Alpaca](https://app.alpaca.markets/signup) 注册账号并创建 Market Data API key，把 key 写入本地 `.env` 的 `ALPACA_API_KEY` 与 `ALPACA_SECRET_KEY`。正式日线证据固定请求 `feed=sip`；Basic/IEX 凭据不能通过正式验收，必须确认账户具有 SIP 数据权限。
 2. 在 [Finnhub](https://finnhub.io/) 创建免费 key，写入 `FINNHUB_API_KEY`。同一密钥同时服务个股新闻与报价；报价层启动时先取得 REST 快照，再为 Alpaca 未覆盖的股票建立独立 WebSocket，最多 50 个代码。
-3. 在 [Twelve Data](https://twelvedata.com/register) 注册 Basic key，写入 `TWELVE_DATA_API_KEY`。正式链路按股票、日期范围和 request checksum 分批抓取未复权日线，与 Alpaca 逐 OHLCV 核验。内置预算为每分钟 8、每日 800 credits；达到额度时任务落盘为 `rate_limited` 并记录重试时间，下一轮继续同一任务，不会清空进度或降级成其他数据。
+3. 在 [Twelve Data](https://twelvedata.com/register) 注册 Basic key，写入 `TWELVE_DATA_API_KEY`。正式链路按股票、日期范围和 request checksum 分批抓取未复权日线，与 Alpaca 逐 OHLCV 核验。内置预算为每分钟 8、每日 800 credits；分钟额度按服务端 `Retry-After` 重试，免费日额度用尽时精确等待到下一个 UTC 00:00。任务始终落盘为 `rate_limited` 并保留进度，不会每分钟空转重试、清空进度或降级成其他数据。
 4. SEC 无需 API key，但自动访问必须可识别。在 `SEC_USER_AGENT` 填写 `Northstar your-email@example.com` 一类的“应用名 联系邮箱”，不要伪造浏览器 User-Agent。
-5. Nasdaq Trader、Wikimedia S&P 500 修订历史和 U.S. Treasury 日利率无需 API key，但仍要逐来源核对官方条款并登记用途授权。Wikimedia 成分按分析时点固定 revision 并用历史月末 revision 复核；市场风险由 Alpaca 的 SPY 复权收盘价确定性计算 RV20，不读取 CBOE VIX。Yahoo、Massive、CBOE 与 FRED 都不是新 v2 正式快照来源。
+5. Nasdaq Trader、Wikimedia S&P 500 修订历史和 U.S. Treasury 日利率无需 API key，但仍要逐来源核对官方条款并登记用途授权。Wikimedia 会同时固定分析时点的当前成分页与历史变更页 revision，逐页记录标题、时间和内容哈希，兼容只有新增或只有移除的真实变更，再用历史月末 revision 复核；市场风险由 Alpaca 的 SPY 复权收盘价确定性计算 RV20，不读取 CBOE VIX。Yahoo、Massive、CBOE 与 FRED 都不是新 v2 正式快照来源。
 
 `.env` 已被 Git 忽略；不要把密钥写进源码、截图、日志或前端 `VITE_*` 变量。检查配置状态时访问：
 
@@ -174,7 +174,7 @@ Qlib 或 AutoQuant 本地工作进程中断后，重新提交相同 authority �
 | `research_only` | 回测可复现，但退市价格覆盖、信号结果或其他检查仍受限 | 只用于研究和复核限制；不得解释为买卖指令或实盘资格 |
 | `paper_ready` | 历史检查通过且成熟 LIVE 信号结果达到门槛 | 只进入隔离的模拟观察与人工复核；仍不得自动下单或承诺收益 |
 
-新 v2 快照的历史成员来自分析时点之前的 Wikimedia 固定 revision，并逐月用当时 revision 的成分表复核重建连续性。`data/reference/sp500-source.json` 仅用于读取既有 v1 artifact；不得用于生成新的正式 authority。修改 Wikimedia 解析或重建逻辑后运行：
+新 v2 快照的历史成员来自分析时点之前的 Wikimedia 当前成分页与历史变更页两份固定 revision；每份来源独立保留 revision、时间、页面标题和原始内容哈希，并逐月用当时 revision 的成分表复核重建连续性。`data/reference/sp500-source.json` 仅用于读取既有 v1 artifact；不得用于生成新的正式 authority。修改 Wikimedia 解析或重建逻辑后运行：
 
 ```bash
 PYTHONPATH=backend/src backend/.venv/bin/python -m pytest \
@@ -340,7 +340,7 @@ npm --prefix frontend audit
 ### 限流、断线和来源异常
 
 - 429 或信用预算耗尽：不要删除 `runtime/`，也不要立即高频重试。等待供应商分钟/日窗口恢复后再运行 `make live`；上一份已提升快照和最后有效报价仍可读。
-- Alpaca/Finnhub 断线：两条流分别按 1/2/4/8/16/30 秒上限退避重连，单源失败不会停止另一源；若已配置 Twelve Data，只对缺失代码做 REST 补位。没有合格盘中报价时，网页使用带快照交易日和 Yahoo 来源的日线参考价，不显示空价格或把旧值伪装成实时。
+- Alpaca/Finnhub 断线：两条流分别按 1/2/4/8/16/30 秒上限退避重连，单源失败不会停止另一源。Twelve Data 免费额度专用于正式历史 bootstrap 和 Alpaca 双源核验，绝不参加 15 秒盘中轮询；没有合格盘中报价时，网页使用带快照交易日和来源标识的正式日线参考价，不显示空价格或把旧值伪装成实时。
 - SEC 403/429：检查 User-Agent 是否包含真实联系邮箱，停止并发抓取，等待访问恢复。SEC 官方总上限是每秒 10 次，本项目节奏更保守。
 - schema_changed：停止把新响应提升为有效快照，查看 `GET /api/v1/providers/status` 后升级映射与测试；不要靠跳过校验强行写库。
 - 新闻来源的 `schema_changed` 或单条异常数据：原响应不会直接进入可见事件，安全字段进入隔离记录；其余来源继续，运行按真实结果标记 `partial` 或 `failed`。

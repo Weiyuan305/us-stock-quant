@@ -357,8 +357,7 @@ class ReconciliationEvidence:
         if not normalized_fields or outcome not in _RECONCILIATION_OUTCOMES:
             raise ValueError("reconciliation evidence is invalid")
         mismatch = any(
-            normalized_maxima[field] > normalized_tolerance[field]
-            for field in normalized_fields
+            normalized_maxima[field] > normalized_tolerance[field] for field in normalized_fields
         )
         if (outcome == "passed" and mismatch) or (outcome == "evidence_mismatch" and not mismatch):
             raise ValueError("reconciliation evidence is invalid")

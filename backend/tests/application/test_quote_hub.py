@@ -187,6 +187,24 @@ def test_quote_hub_assigns_sixty_symbols_without_overlap(tmp_path: Path) -> None
     assert set(assignments["alpaca"]).isdisjoint(assignments["finnhub"])
 
 
+def test_quote_hub_without_fallback_never_assigns_rest_polling(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    hub = QuoteHub(
+        None,
+        None,
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        clock=lambda: NOW,
+    )
+    symbols = tuple(f"S{index:02d}" for index in range(60))
+    hub.set_monitoring_plan(MonitoringPlan(symbols[:30], symbols[30:]))
+
+    assignments = hub.provider_assignments()
+
+    assert assignments == {"alpaca": (), "finnhub": (), "twelve-data": ()}
+
+
 @pytest.mark.parametrize(
     ("primary", "secondary", "expected_primary", "expected_secondary", "expected_rest"),
     [

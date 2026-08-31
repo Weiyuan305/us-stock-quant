@@ -6,6 +6,9 @@ import pytest
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import (
     HttpWikimediaRevisionClient,
+    WikimediaParsedRevision,
+    WikimediaRevision,
+    WikimediaRevisionRef,
     WikimediaSp500Provider,
 )
 
@@ -30,13 +33,32 @@ class StubRevisionClient:
         self.revision_id = revision_id
         self.revision_timestamp = revision_timestamp
 
-    def revision_before(self, observed_at: datetime) -> tuple[int, datetime]:
-        return self.revision_id, self.revision_timestamp
+    def revision_before(self, observed_at: datetime) -> WikimediaRevisionRef:
+        return WikimediaRevisionRef(
+            self.revision_id,
+            self.revision_timestamp,
+            "List of S&P 500 companies",
+        )
 
     def parsed_revision(
-        self, revision_id: int
-    ) -> tuple[set[str], tuple[tuple[date, str, str], ...], bytes]:
-        return self.current_members, self.changes, b"revision-html"
+        self,
+        revision: WikimediaRevisionRef,
+        observed_at: datetime,
+    ) -> WikimediaParsedRevision:
+        del observed_at
+        return WikimediaParsedRevision(
+            self.current_members,
+            self.changes,
+            b"revision-html",
+            (
+                WikimediaRevision(
+                    revision.revision_id,
+                    revision.revision_timestamp,
+                    revision.page_title,
+                    "a" * 64,
+                ),
+            ),
+        )
 
     def anchor_revision_members(self, observed_at: datetime) -> set[str]:
         return self.anchor_members[observed_at.date()]
@@ -101,6 +123,22 @@ def test_revision_later_than_as_of_fails_closed() -> None:
     assert captured.value.category == "point_in_time_incomplete"
 
 
+def test_latest_revision_remains_effective_until_the_analysis_time() -> None:
+    analysis_time = datetime(2024, 3, 21, 12, tzinfo=UTC)
+    provider = WikimediaSp500Provider(
+        revision_client=StubRevisionClient(
+            current_members={"AAPL", "MSFT", "SMCI"},
+            changes=((date(2024, 3, 18), "SMCI", "WHR"),),
+            anchor_members={analysis_time.date(): {"AAPL", "MSFT", "SMCI"}},
+            revision_timestamp=datetime(2024, 3, 20, 12, tzinfo=UTC),
+        )
+    )
+
+    evidence = provider.historical(analysis_time.date(), analysis_time.date(), analysis_time)
+
+    assert evidence.membership[analysis_time.date()] == {"AAPL", "MSFT", "SMCI"}
+
+
 def test_http_revision_client_parses_component_and_change_tables() -> None:
     html = b"""
     <table>
@@ -152,11 +190,67 @@ def test_http_revision_client_parses_component_and_change_tables() -> None:
 
     client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(handler))
 
-    revision_id, revision_timestamp = client.revision_before(AS_OF)
-    members, changes, raw = client.parsed_revision(revision_id)
+    revision = client.revision_before(AS_OF)
+    parsed = client.parsed_revision(revision, AS_OF)
 
-    assert revision_id == 123
-    assert revision_timestamp == datetime(2024, 3, 20, 11, 59, tzinfo=UTC)
-    assert members == {"AAPL", "BRK-B"}
-    assert changes == ((date(2024, 3, 18), "SMCI", "WHR"),)
-    assert raw == html
+    assert revision.revision_id == 123
+    assert revision.revision_timestamp == datetime(2024, 3, 20, 11, 59, tzinfo=UTC)
+    assert parsed.members == {"AAPL", "BRK-B"}
+    assert parsed.changes == ((date(2024, 3, 18), "SMCI", "WHR"),)
+    assert html in parsed.raw_content
+
+
+def test_http_revision_client_combines_split_current_and_history_revisions() -> None:
+    component_html = b"""
+    <table><thead><tr><th>Symbol</th><th>Security</th></tr></thead>
+    <tbody><tr><td>AAPL</td><td>Apple</td></tr><tr><td>SPIN</td><td>Spin</td></tr></tbody>
+    </table>
+    """
+    history_html = b"""
+    <table><thead>
+      <tr><th rowspan='2'>Effective Date</th><th colspan='2'>Added</th>
+      <th colspan='2'>Removed</th></tr>
+      <tr><th>Ticker</th><th>Security</th><th>Ticker</th><th>Security</th></tr>
+    </thead><tbody>
+      <tr><td>March 4, 2024</td><td>SPIN</td><td>Spin</td><td></td><td></td></tr>
+      <tr><td>March 1, 2024</td><td></td><td></td><td>OLD</td><td>Old</td></tr>
+      <tr><td>February 1, 2024</td><td>SAME</td><td>New name</td><td>SAME</td><td>Old name</td></tr>
+    </tbody></table>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        action = request.url.params["action"]
+        if action == "query":
+            title = request.url.params["titles"]
+            revision = (
+                {"revid": 123, "timestamp": "2024-03-20T11:59:00Z"}
+                if title == "List of S&P 500 companies"
+                else {"revid": 456, "timestamp": "2024-03-20T11:58:00Z"}
+            )
+            return httpx.Response(
+                200,
+                json={"query": {"pages": {"1": {"title": title, "revisions": [revision]}}}},
+            )
+        revision_id = int(request.url.params["oldid"])
+        title, html = (
+            ("List of S&P 500 companies", component_html)
+            if revision_id == 123
+            else ("Historical components of the S&P 500", history_html)
+        )
+        return httpx.Response(
+            200,
+            json={"parse": {"title": title, "text": {"*": html.decode()}}},
+        )
+
+    client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(handler))
+    revision = client.revision_before(AS_OF)
+    parsed = client.parsed_revision(revision, AS_OF)
+
+    assert parsed.members == {"AAPL", "SPIN"}
+    assert parsed.changes == (
+        (date(2024, 3, 4), "SPIN", None),
+        (date(2024, 3, 1), None, "OLD"),
+    )
+    assert [item.revision_id for item in parsed.source_revisions] == [123, 456]
+    assert component_html in parsed.raw_content
+    assert history_html in parsed.raw_content

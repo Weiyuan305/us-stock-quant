@@ -57,9 +57,7 @@ def build_split_adjustment_check(
         selected = frame.loc[frame["ticker"].astype(str).eq(candidate.ticker)].copy()
         if selected.empty:
             raise ValueError("split adjustment evidence is invalid")
-        selected["session"] = pd.to_datetime(
-            selected["session"], errors="raise"
-        ).dt.date
+        selected["session"] = pd.to_datetime(selected["session"], errors="raise").dt.date
         if selected["session"].duplicated().any():
             raise ValueError("split adjustment evidence is invalid")
         for field in _SPLIT_PRICE_FIELDS:
@@ -487,8 +485,7 @@ class CorporateActionEvidenceService:
         return CorporateActionCoverage(
             matches=ordered_matches,
             formal_available=all(
-                item.status in {"confirmed", "confirmed_primary"}
-                for item in ordered_matches
+                item.status in {"confirmed", "confirmed_primary"} for item in ordered_matches
             ),
             records=records,
             receipt_ids=tuple(sorted(receipt_ids.values())),

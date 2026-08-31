@@ -116,6 +116,10 @@ def test_wikimedia_official_point_in_time_membership() -> None:
     evidence = WikimediaSp500Provider().historical(end, end, now)
     assert evidence.revision_timestamp <= now
     assert "AAPL" in set().union(*evidence.membership.values())
+    assert {item.page_title for item in evidence.source_revisions} == {
+        "List of S&P 500 companies",
+        "Historical components of the S&P 500",
+    }
     assert len(evidence.content_sha256) == 64
 
 

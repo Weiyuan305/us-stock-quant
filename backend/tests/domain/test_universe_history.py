@@ -178,6 +178,25 @@ def test_reconstruct_membership_history_undoes_changes_after_the_requested_start
     }
 
 
+def test_reconstruct_membership_history_supports_one_sided_additions_and_removals() -> None:
+    history = reconstruct_membership_history(
+        current_members={"AAPL", "SPIN"},
+        changes=(
+            UniverseMembershipChange(date(2024, 3, 1), None, "OLD"),
+            UniverseMembershipChange(date(2024, 3, 4), "SPIN", None),
+        ),
+        start=date(2024, 2, 29),
+        end=date(2024, 3, 4),
+        revision_date=date(2024, 3, 20),
+    )
+
+    assert history == {
+        date(2024, 2, 29): frozenset({"AAPL", "OLD"}),
+        date(2024, 3, 1): frozenset({"AAPL"}),
+        date(2024, 3, 4): frozenset({"AAPL", "SPIN"}),
+    }
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -186,6 +205,7 @@ def test_reconstruct_membership_history_undoes_changes_after_the_requested_start
             UniverseMembershipChange(date(2024, 3, 18), "SMCI", "WHR"),
         ),
         (UniverseMembershipChange(date(2024, 3, 18), "SMCI", "SMCI"),),
+        (UniverseMembershipChange(date(2024, 3, 18), None, None),),
         (UniverseMembershipChange(date(2024, 3, 18), "MISSING", "WHR"),),
     ],
 )

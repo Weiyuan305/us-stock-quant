@@ -581,9 +581,7 @@ class SplitAdjustmentCheck:
             raise ValueError("split adjustment check is invalid")
         normalized_ratio = _decimal(ratio, field="split adjustment ratio")
         raw_receipt = _sha256(raw_receipt_id, field="raw split adjustment receipt")
-        adjusted_receipt = _sha256(
-            adjusted_receipt_id, field="adjusted split adjustment receipt"
-        )
+        adjusted_receipt = _sha256(adjusted_receipt_id, field="adjusted split adjustment receipt")
         if raw_receipt == adjusted_receipt:
             raise ValueError("split adjustment check is invalid")
         observed = _aware(observed_at)
@@ -641,9 +639,7 @@ class CorporateActionSupport:
             "provider": provider,
             "ticker": normalized,
             "action_type": action_type,
-            "effective_date": (
-                None if effective_date is None else effective_date.isoformat()
-            ),
+            "effective_date": (None if effective_date is None else effective_date.isoformat()),
             "evidence_id": evidence,
             "available_at": observed.isoformat(),
         }

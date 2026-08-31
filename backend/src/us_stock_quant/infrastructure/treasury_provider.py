@@ -94,9 +94,7 @@ class TreasuryRateProvider:
             ) from error
         except (httpx.HTTPError, ElementTree.ParseError, TypeError, ValueError) as error:
             category = (
-                "provider_unavailable"
-                if isinstance(error, httpx.HTTPError)
-                else "schema_changed"
+                "provider_unavailable" if isinstance(error, httpx.HTTPError) else "schema_changed"
             )
             raise ProviderError(
                 "Treasury rate response failed",

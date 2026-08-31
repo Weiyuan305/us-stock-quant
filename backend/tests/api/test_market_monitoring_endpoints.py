@@ -16,12 +16,12 @@ def test_provider_status_quotes_and_alerts_have_stable_safe_shapes(client: TestC
     assert {item["provider"] for item in response.json()["providers"]} >= {
         "nasdaq-trader",
         "alpaca-sip",
-        "massive-bars",
-        "cboe-indices",
-        "sec-edgar",
-        "federal-reserve-fred",
-        "alpaca",
         "twelve-data",
+        "alpaca-corporate-actions",
+        "sec-edgar",
+        "wikimedia-sp500",
+        "us-treasury",
+        "alpaca",
     }
     assert "api_key" not in response.text.lower()
     assert "secret" not in response.text.lower()

@@ -82,8 +82,7 @@ def test_coordinator_builds_auditable_authoritative_snapshot(tmp_path: Path) -> 
     }
     assert {item.schema_version for item in candidate.authorities} == {2}
     live_receipts = {
-        (item.provider, item.dataset): item
-        for item in authorities["live_decision"].receipts
+        (item.provider, item.dataset): item for item in authorities["live_decision"].receipts
     }
     assert live_receipts[("alpaca_sip", "us_equity_daily_bars")].raw_sha256 == (
         canonical_checksum({"raw": "alpaca_sip"})
@@ -134,14 +133,17 @@ def test_v2_coordinator_uses_exactly_the_allowed_formal_sources(tmp_path: Path) 
         "wikimedia_sp500",
         "us_treasury",
     }
-    assert not {
-        "massive_bars",
-        "massive_corporate_actions",
-        "cboe_indices",
-        "federal_reserve_fred",
-        "sp500_reference",
-        "yahoo",
-    } & providers
+    assert (
+        not {
+            "massive_bars",
+            "massive_corporate_actions",
+            "cboe_indices",
+            "federal_reserve_fred",
+            "sp500_reference",
+            "yahoo",
+        }
+        & providers
+    )
 
 
 def test_secondary_evidence_gap_excludes_only_the_affected_symbol(tmp_path: Path) -> None:

@@ -18,9 +18,7 @@ _REQUIRED = frozenset({"ticker", "session", *_PRICE_FIELDS, "volume", "receipt_i
 @dataclass(frozen=True, slots=True)
 class MarketReconciliation:
     coverage_ratio: float
-    status_by_symbol: dict[
-        str, Literal["passed", "missing", "evidence_mismatch"]
-    ]
+    status_by_symbol: dict[str, Literal["passed", "missing", "evidence_mismatch"]]
     maximum_difference_by_symbol: dict[str, float | None]
     field_maxima_by_symbol: dict[str, dict[str, float | None]]
     tolerances: dict[str, float]
@@ -113,8 +111,7 @@ class MarketEvidenceReconciler:
                 if volume_ratio > self.max_volume_difference:
                     mismatch = True
             field_maxima[ticker] = {
-                field: (max(values) if values else None)
-                for field, values in measurements.items()
+                field: (max(values) if values else None) for field, values in measurements.items()
             }
             close_bps = field_maxima[ticker]["close_bps"]
             maxima[ticker] = None if close_bps is None else close_bps / 10_000
@@ -211,9 +208,7 @@ class MarketEvidenceReconciler:
         if not receipts:
             raise ValueError(f"{label} market reconciliation receipt is invalid")
         receipt = (
-            next(iter(receipts))
-            if len(receipts) == 1
-            else canonical_checksum(sorted(receipts))
+            next(iter(receipts)) if len(receipts) == 1 else canonical_checksum(sorted(receipts))
         )
         return result, receipt
 

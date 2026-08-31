@@ -77,10 +77,8 @@ def test_configured_optional_providers_without_data_are_pending_not_failed() -> 
     assert "federal-reserve-fred" not in providers
     assert providers["alpaca"]["state"] == "pending"
     assert providers["alpaca"]["message"] == ("Credentials configured; no IEX quote recorded yet")
-    assert providers["twelve-data"]["message"] == (
-        "Verified in the active formal live snapshot"
-    )
-    assert providers["twelve-data"]["usage"] == {"polling_symbols": 1}
+    assert providers["twelve-data"]["message"] == ("Verified in the active formal live snapshot")
+    assert providers["twelve-data"]["usage"] == {"bootstrap_symbols": 1}
 
 
 def test_quote_coverage_health_exposes_finnhub_and_legacy_massive_diagnostic() -> None:

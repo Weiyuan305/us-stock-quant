@@ -128,3 +128,25 @@ it("explains Finnhub overflow and Massive close validation", () => {
   expect(screen.getByText("已收到 Finnhub 实时行情")).toBeInTheDocument();
   expect(screen.getByText("当前实时快照已使用 Massive 收盘校验")).toBeInTheDocument();
 });
+
+it("describes Twelve Data as historical verification rather than quote fallback", () => {
+  const historyProviders: ProviderHealth[] = [
+    {
+      provider: "twelve-data",
+      role: "formal_secondary_bars",
+      configured: true,
+      state: "healthy",
+      last_success_at: "2026-08-28T20:00:00Z",
+      message: "Verified in the active formal live snapshot",
+      usage: { bootstrap_symbols: 60 },
+    },
+  ];
+
+  render(
+    <ProviderHealthPanel open providers={historyProviders} onClose={() => undefined} />,
+  );
+
+  expect(screen.getByText("正式股票日线独立核验")).toBeInTheDocument();
+  expect(screen.getByText("60 只历史核验")).toBeInTheDocument();
+  expect(screen.queryByText(/备用报价|回退观察/)).not.toBeInTheDocument();
+});

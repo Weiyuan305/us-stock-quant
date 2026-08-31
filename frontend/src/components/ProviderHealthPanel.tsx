@@ -36,7 +36,6 @@ const providerNames: Record<string, string> = {
 const roleLabels: Record<string, string> = {
   realtime_quotes: "盘中实时报价",
   realtime_quote_overflow: "溢出实时行情",
-  quote_fallback: "报价校验与回退",
   legacy_diagnostic: "旧快照诊断（不进入新正式链路）",
   fundamentals: "公司基本面",
   universe: "股票上市状态",
@@ -69,8 +68,6 @@ const messageLabels: Record<string, string> = {
   "IEX realtime feed": "IEX 实时行情",
   "Set Alpaca credentials to enable realtime quotes":
     "配置 Alpaca 后启用 IEX 实时行情",
-  "Add a Twelve Data credential to enable quote fallback":
-    "配置 Twelve Data 后启用备用报价",
   "SEC company facts available in active snapshot":
     "当前快照已包含 SEC 公司基本面数据",
   "SEC user agent configured; no company facts recorded yet":
@@ -83,10 +80,6 @@ const messageLabels: Record<string, string> = {
     "配置 Finnhub 后启用溢出实时行情",
   "Credential configured; no Finnhub quote recorded yet":
     "Finnhub 密钥已配置，尚未记录实时行情",
-  "Fallback quote received within REST budget":
-    "已在免费额度内收到 Twelve Data 备用报价",
-  "Credential configured; no fallback quote recorded yet":
-    "Twelve Data 密钥已配置，尚未记录备用报价",
   "Massive close validation is active in the live snapshot":
     "当前实时快照已使用 Massive 收盘校验",
   "Add a Massive credential to enable grouped close validation":
@@ -104,7 +97,7 @@ function usageText(usage: Record<string, number>): string {
   if (usage.streaming_limit !== undefined) {
     return `${usage.streaming_symbols ?? 0} / ${usage.streaming_limit} 只实时订阅`;
   }
-  if (usage.polling_symbols !== undefined) return `${usage.polling_symbols} 只回退观察`;
+  if (usage.bootstrap_symbols !== undefined) return `${usage.bootstrap_symbols} 只历史核验`;
   return "按需使用";
 }
 

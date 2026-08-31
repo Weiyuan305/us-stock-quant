@@ -193,9 +193,11 @@ def test_data_authority_requirements_and_refresh_return_only_safe_metadata(
 
     assert listed.status_code == 200, listed.text
     assert refreshed.status_code == 200, refreshed.text
-    assert listed.json() == refreshed.json() == {
-        "items": [{**item, "captured_at": "2026-08-28T12:00:00Z"}]
-    }
+    assert (
+        listed.json()
+        == refreshed.json()
+        == {"items": [{**item, "captured_at": "2026-08-28T12:00:00Z"}]}
+    )
     assert "official terms" not in listed.text.lower()
     assert "secret" not in listed.text.lower()
 

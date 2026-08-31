@@ -129,7 +129,6 @@ from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
-from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.testing.e2e_holding_provider import (
@@ -295,11 +294,6 @@ class Container:
             if settings.sec_user_agent is not None
             else None
         )
-        twelve_data = (
-            TwelveDataProvider(settings.twelve_data_api_key)
-            if settings.twelve_data_api_key is not None
-            else None
-        )
         research_universe = ResearchUniverseProvider(
             root / "data" / "reference" / "research-universe.json"
         )
@@ -309,7 +303,15 @@ class Container:
         )
         data_authority_onboarding = DataAuthorityOnboardingService(
             usage_authority,
-            TermsDocumentStore(runtime_path, clock=lambda: datetime.now(UTC)),
+            TermsDocumentStore(
+                runtime_path,
+                clock=lambda: datetime.now(UTC),
+                user_agent=(
+                    settings.sec_user_agent.get_secret_value()
+                    if settings.sec_user_agent is not None
+                    else "us-stock-quant/1.0 private-research"
+                ),
+            ),
         )
         bootstrap_repository = DataBootstrapRepository(database)
         bootstrap_evidence_store = DataBootstrapEvidenceStore(runtime_path)
@@ -433,7 +435,7 @@ class Container:
         )
         quote_hub = QuoteHub(
             alpaca,
-            twelve_data,
+            None,
             latest_quotes,
             RiskAlertService(alert_repository),
             secondary=finnhub_quotes,

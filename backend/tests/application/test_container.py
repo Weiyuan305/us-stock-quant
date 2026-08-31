@@ -62,6 +62,23 @@ def test_container_wires_sip_evidence_only_with_complete_credentials(tmp_path: P
         unconfigured.close()
 
 
+def test_container_wires_declared_sec_identity_into_terms_capture(tmp_path: Path) -> None:
+    declared_identity = "Northstar contact@example.com"
+    container = Container.for_demo(
+        tmp_path / "terms-identity",
+        inline_runs=True,
+        provider_settings=ProviderSettings(
+            sec_user_agent=SecretStr(declared_identity),
+            news_background_enabled=False,
+        ),
+    )
+    try:
+        assert container.data_authority_onboarding.terms_store._user_agent == declared_identity
+        assert declared_identity not in repr(container.data_authority_onboarding.terms_store)
+    finally:
+        container.close()
+
+
 def test_container_wires_alpaca_primary_corporate_action_authority(tmp_path: Path) -> None:
     configured = Container.for_demo(
         tmp_path / "configured-actions",

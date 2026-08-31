@@ -102,10 +102,9 @@ def receipt_from_row(row: DataSourceReceiptORM) -> SourceReceipt:
         row_count=row.row_count,
         checksum=row.id,
     )
-    if (
-        receipt.checksum != canonical_checksum(_receipt_payload(receipt))
-        or row.receipt_json != _receipt_json(receipt)
-    ):
+    if receipt.checksum != canonical_checksum(
+        _receipt_payload(receipt)
+    ) or row.receipt_json != _receipt_json(receipt):
         raise ValueError("immutable data source receipt conflict")
     return receipt
 
@@ -159,8 +158,13 @@ class DataBootstrapRepository:
             )
             if existing is not None:
                 restored = _task_from_row(existing)
-                if restored != task:
+                if restored.credit_cost != task.credit_cost:
                     raise ValueError("data bootstrap task conflict")
+                if task.priority < restored.priority:
+                    existing.priority = task.priority
+                    existing.updated_at = task.created_at
+                    session.flush()
+                    restored = _task_from_row(existing)
                 return restored
             receipt = session.scalar(
                 select(DataSourceReceiptORM)
@@ -218,9 +222,7 @@ class DataBootstrapRepository:
                 return None
             task = _task_from_row(row)
             row.state = (
-                "fetching_secondary"
-                if row.provider == "twelve_data_bars"
-                else "fetching_primary"
+                "fetching_secondary" if row.provider == "twelve_data_bars" else "fetching_primary"
             )
             row.attempts += 1
             row.next_retry_at = None
@@ -367,9 +369,7 @@ class DataBootstrapRepository:
         observed = _aware(observed_at, "bootstrap progress time")
         with self.database.session_factory() as session:
             rows = tuple(
-                session.scalars(
-                    select(DataBootstrapTaskORM).order_by(DataBootstrapTaskORM.id)
-                )
+                session.scalars(select(DataBootstrapTaskORM).order_by(DataBootstrapTaskORM.id))
             )
         completed = sum(row.state == "ready" for row in rows)
         reasons: set[AuthorityReasonCode] = set()

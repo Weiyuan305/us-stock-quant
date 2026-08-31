@@ -342,12 +342,27 @@ class DailySnapshotCoordinator:
                 provider="wikimedia_sp500",
                 dataset="historical_membership",
             )
-        history_received_at = _aware(
-            getattr(historical_evidence, "revision_timestamp", None),
-            "historical universe receipt time",
-        )
+        source_revisions = getattr(historical_evidence, "source_revisions", ())
+        if isinstance(source_revisions, tuple) and source_revisions:
+            history_received_at = max(
+                _aware(
+                    getattr(item, "revision_timestamp", None),
+                    "historical universe source revision time",
+                )
+                for item in source_revisions
+            )
+            history_version = "+".join(
+                str(getattr(item, "revision_id", "")) for item in source_revisions
+            )
+            if any(not value for value in history_version.split("+")):
+                raise ValueError("historical universe source revision is invalid")
+        else:
+            history_received_at = _aware(
+                getattr(historical_evidence, "revision_timestamp", None),
+                "historical universe receipt time",
+            )
+            history_version = str(getattr(historical_evidence, "revision_id", ""))
         history_checksum = str(getattr(historical_evidence, "normalized_members_sha256", ""))
-        history_version = str(getattr(historical_evidence, "revision_id", ""))
         history_frame = membership_frame(
             history,
             source="wikimedia_sp500",

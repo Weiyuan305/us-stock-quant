@@ -56,8 +56,10 @@ class DataBootstrapService:
         holdings = set(self._symbols(holding_symbols))
         decisions = set(self._symbols(decision_symbols))
         splits = set(self._symbols(split_candidates))
-        if not holdings <= set(normalized) or not decisions <= set(normalized) or not splits <= set(
-            normalized
+        if (
+            not holdings <= set(normalized)
+            or not decisions <= set(normalized)
+            or not splits <= set(normalized)
         ):
             raise ValueError("bootstrap priority scope is invalid")
         created_at = self._now()

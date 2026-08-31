@@ -53,12 +53,22 @@ class TermsDocumentStore:
         *,
         clock: Callable[[], datetime],
         max_bytes: int = 20 * 1024 * 1024,
+        user_agent: str = "us-stock-quant/1.0 private-research",
     ) -> None:
         if isinstance(max_bytes, bool) or type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError("terms document size limit is invalid")
+        if (
+            type(user_agent) is not str
+            or not user_agent
+            or user_agent.strip() != user_agent
+            or len(user_agent) > 512
+            or any(ord(character) < 32 or ord(character) == 127 for character in user_agent)
+        ):
+            raise ValueError("terms document user agent is invalid")
         self.directory = runtime_path / "terms"
         self.clock = clock
         self.max_bytes = max_bytes
+        self._user_agent = user_agent
 
     def capture(
         self,
@@ -76,7 +86,7 @@ class TermsDocumentStore:
                     requirement.terms_url,
                     follow_redirects=True,
                     timeout=30,
-                    headers={"User-Agent": "us-stock-quant/1.0 private-research"},
+                    headers={"User-Agent": self._user_agent},
                 )
             )
             if isinstance(result, bytes):

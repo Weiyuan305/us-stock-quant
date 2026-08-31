@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from typing import Literal
 
@@ -208,12 +208,9 @@ class TwelveDataHistoryProvider:
                 key: self._number(value[key], positive=key != "volume")
                 for key in ("open", "high", "low", "close", "volume")
             }
-            if (
-                numbers["high"] < max(numbers["open"], numbers["low"], numbers["close"])
-                or numbers["low"] > min(
-                    numbers["open"], numbers["high"], numbers["close"]
-                )
-            ):
+            if numbers["high"] < max(numbers["open"], numbers["low"], numbers["close"]) or numbers[
+                "low"
+            ] > min(numbers["open"], numbers["high"], numbers["close"]):
                 raise ValueError("bar range")
             rows.append(
                 {
@@ -254,21 +251,21 @@ class TwelveDataHistoryProvider:
         if type(value) is not str:
             raise ValueError("Twelve Data symbol is invalid")
         normalized = value.strip().upper().replace(".", "-")
-        if not normalized or len(normalized) > 15 or any(
-            not (character.isalnum() or character == "-") for character in normalized
+        if (
+            not normalized
+            or len(normalized) > 15
+            or any(not (character.isalnum() or character == "-") for character in normalized)
         ):
             raise ValueError("Twelve Data symbol is invalid")
         return normalized
 
-    @classmethod
-    def _raise_provider_payload(cls, payload: dict[str, object]) -> None:
+    def _raise_provider_payload(self, payload: dict[str, object]) -> None:
         code = payload.get("code")
         if isinstance(code, bool) or not isinstance(code, int):
             raise ValueError("provider error code")
-        cls._raise_status(code, retry_after_seconds=None)
+        self._raise_status(code, retry_after_seconds=self._daily_retry_after(payload))
 
-    @classmethod
-    def _raise_http(cls, response: httpx.Response) -> None:
+    def _raise_http(self, response: httpx.Response) -> None:
         retry_after: float | None = None
         value = response.headers.get("Retry-After")
         if value is not None:
@@ -277,7 +274,27 @@ class TwelveDataHistoryProvider:
                 retry_after = candidate if math.isfinite(candidate) and candidate > 0 else None
             except ValueError:
                 retry_after = None
-        cls._raise_status(response.status_code, retry_after_seconds=retry_after)
+        if response.status_code == 429 and retry_after is None:
+            try:
+                retry_after = self._daily_retry_after(self._payload(response.content))
+            except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+                retry_after = None
+        self._raise_status(response.status_code, retry_after_seconds=retry_after)
+
+    def _daily_retry_after(self, payload: dict[str, object]) -> float | None:
+        message = payload.get("message")
+        if (
+            payload.get("code") != 429
+            or type(message) is not str
+            or "api credits for the day" not in message.lower()
+        ):
+            return None
+        now = self._clock()
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("Twelve Data clock must be timezone-aware")
+        observed = now.astimezone(UTC)
+        next_day = datetime.combine(observed.date() + timedelta(days=1), time.min, UTC)
+        return float(max(1, math.ceil((next_day - observed).total_seconds())))
 
     @staticmethod
     def _raise_status(status: int, *, retry_after_seconds: float | None) -> None:

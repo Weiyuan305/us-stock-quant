@@ -207,9 +207,7 @@ class DataAuthorityStatusService:
     _SOURCE_ROLES = {
         ("alpaca_sip", "us_equity_daily_bars"): "primary_bars",
         ("twelve_data_bars", "us_equity_daily_bars"): "secondary_bars",
-        ("alpaca_corporate_actions", "us_equity_corporate_actions"): (
-            "corporate_actions"
-        ),
+        ("alpaca_corporate_actions", "us_equity_corporate_actions"): ("corporate_actions"),
         ("nasdaq_trader", "us_equity_listings"): "listings",
         ("sec_edgar", "company_facts"): "fundamentals",
         ("wikimedia_sp500", "historical_membership"): "historical_universe",
@@ -348,11 +346,7 @@ class DataAuthorityStatusService:
         for requirement in requirements:
             key = (str(requirement["provider"]), str(requirement["dataset"]))
             matching_blocker = next(
-                (
-                    item
-                    for item in blockers
-                    if (item["provider"], item["dataset"]) == key
-                ),
+                (item for item in blockers if (item["provider"], item["dataset"]) == key),
                 None,
             )
             latest = source_evidence.get(key)
@@ -393,9 +387,7 @@ class DataAuthorityStatusService:
             "state": state,
             "active_snapshot_id": None if snapshot is None else snapshot.id,
             "as_of": as_of,
-            "latest_session": (
-                None if snapshot is None else str(snapshot.latest_session)
-            ),
+            "latest_session": (None if snapshot is None else str(snapshot.latest_session)),
             "snapshot_age_seconds": snapshot_age,
             "progress": {
                 "completed": progress.completed,

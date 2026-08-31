@@ -123,8 +123,10 @@ class DataAuthorityOnboardingService:
     def refresh_terms(self, requirement_ids: tuple[str, ...]) -> tuple[dict[str, object], ...]:
         if type(requirement_ids) is not tuple:
             raise ValueError("data authority requirement selection is invalid")
-        selected = REQUIREMENTS if not requirement_ids else tuple(
-            self._requirement(requirement_id) for requirement_id in requirement_ids
+        selected = (
+            REQUIREMENTS
+            if not requirement_ids
+            else tuple(self._requirement(requirement_id) for requirement_id in requirement_ids)
         )
         if len({item.id for item in selected}) != len(selected):
             raise ValueError("data authority requirement selection is invalid")

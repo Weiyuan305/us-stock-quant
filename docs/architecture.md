@@ -18,9 +18,9 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
  SQLite metadata/latest quotes + immutable Parquet snapshots
                  │
  ┌────────── formal daily authority ──────────┐  ┌── intraday ──┐
- Alpaca SIP + Massive bars · dual corp actions   Alpaca IEX stream
- Nasdaq listings · SEC PIT · CBOE VIX · FRED     Finnhub stream
- fixed historical membership + immutable grants  Twelve REST fallback
+ Alpaca SIP primary + Twelve historical check    Alpaca IEX stream
+ Alpaca actions · Nasdaq listings · SEC PIT      Finnhub stream
+ Wikimedia dual revision · Treasury · grants     dated daily reference
 
  fixed slots / online incremental ──> nine news adapters
                  │

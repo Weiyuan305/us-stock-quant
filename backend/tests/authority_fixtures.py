@@ -21,7 +21,10 @@ from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
 from us_stock_quant.infrastructure.sec_provider import SecEvidenceBundle, SecEvidencePage
 from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateCapture
-from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaMembershipEvidence
+from us_stock_quant.infrastructure.wikimedia_sp500_provider import (
+    WikimediaMembershipEvidence,
+    WikimediaRevision,
+)
 
 TEST_NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
 
@@ -90,9 +93,7 @@ class FakeHistoricalUniverse:
         self.symbols = symbols
         self.fail = fail
 
-    def historical(
-        self, start: date, end: date, as_of: datetime
-    ) -> WikimediaMembershipEvidence:
+    def historical(self, start: date, end: date, as_of: datetime) -> WikimediaMembershipEvidence:
         if self.fail:
             raise RuntimeError("fixture historical membership unavailable")
         members = frozenset(str(item["ticker"]) for item in self.symbols)
@@ -109,6 +110,14 @@ class FakeHistoricalUniverse:
             membership={start: members},
             anchor_checksums={start: canonical_checksum(sorted(members))},
             raw_content=b"fixture wikimedia membership",
+            source_revisions=(
+                WikimediaRevision(
+                    revision_id=123456,
+                    revision_timestamp=as_of,
+                    page_title="List of S&P 500 companies",
+                    content_sha256="d" * 64,
+                ),
+            ),
             checksum="e" * 64,
         )
 
@@ -268,6 +277,7 @@ class FakeAuthoritativeMarketData:
                 }
             ),
         )
+
 
 class FakeSecEvidenceProvider:
     def __init__(self, *, future_fact: bool = False) -> None:

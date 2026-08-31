@@ -103,7 +103,7 @@ class ProviderHealthService:
                 "twelve_data_bars",
                 configured=twelve_configured,
                 usage={
-                    "polling_symbols": len(
+                    "bootstrap_symbols": len(
                         set(self.quote_hub.plan.streaming) | set(self.quote_hub.plan.polling)
                     )
                 },

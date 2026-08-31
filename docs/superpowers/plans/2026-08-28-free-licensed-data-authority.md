@@ -1316,7 +1316,7 @@ python -m us_stock_quant.cli --runtime "$fresh_runtime" db-upgrade
 python -m us_stock_quant.cli --runtime "$fresh_runtime" schema-audit
 ```
 
-Expected: both upgrades and audit exit 0 at revision `20260828_0023`.
+Expected: both upgrades and audit exit 0 at the repository head revision `20260828_0025`.
 
 - [ ] **Step 4: Pause for the seven explicit user confirmations**
 

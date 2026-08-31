@@ -229,8 +229,7 @@ class HoldingDataProvider:
         if (
             getattr(result, "primary_provider", None) != "alpaca_sip"
             or getattr(result, "secondary_provider", None) != "twelve_data_bars"
-            or getattr(receipt, "id", None)
-            not in set(getattr(result, "secondary_receipt_ids", ()))
+            or getattr(receipt, "id", None) not in set(getattr(result, "secondary_receipt_ids", ()))
         ):
             raise ProviderError(
                 "Holding history authority identity is invalid",

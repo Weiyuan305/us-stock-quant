@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import calendar
 import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -21,9 +22,12 @@ from us_stock_quant.infrastructure.provider_errors import ProviderError
 _PROVIDER = "wikimedia_sp500"
 _DATASET = "historical_membership"
 _PAGE_TITLE = "List of S&P 500 companies"
+_HISTORY_PAGE_TITLE = "Historical components of the S&P 500"
 _LICENSE_URL = "https://creativecommons.org/licenses/by-sa/4.0/"
-_ATTRIBUTION = "Wikipedia contributors, List of S&P 500 companies"
-_PARSER_VERSION = "wikimedia-sp500-v1"
+_ATTRIBUTION = (
+    "Wikipedia contributors, List of S&P 500 companies and Historical components of the S&P 500"
+)
+_PARSER_VERSION = "wikimedia-sp500-v2"
 
 
 def _aware(value: datetime, field: str) -> datetime:
@@ -67,6 +71,21 @@ class WikimediaRevision:
 
 
 @dataclass(frozen=True, slots=True)
+class WikimediaRevisionRef:
+    revision_id: int
+    revision_timestamp: datetime
+    page_title: str
+
+
+@dataclass(frozen=True, slots=True)
+class WikimediaParsedRevision:
+    members: set[str]
+    changes: tuple[tuple[date, str | None, str | None], ...]
+    raw_content: bytes
+    source_revisions: tuple[WikimediaRevision, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class WikimediaMembershipEvidence:
     revision_id: int
     revision_timestamp: datetime
@@ -80,15 +99,18 @@ class WikimediaMembershipEvidence:
     membership: Mapping[date, frozenset[str]]
     anchor_checksums: Mapping[date, str]
     raw_content: bytes
+    source_revisions: tuple[WikimediaRevision, ...]
     checksum: str
 
 
 class WikimediaRevisionClient(Protocol):
-    def revision_before(self, observed_at: datetime) -> tuple[int, datetime]: ...
+    def revision_before(self, observed_at: datetime) -> WikimediaRevisionRef: ...
 
     def parsed_revision(
-        self, revision_id: int
-    ) -> tuple[set[str], tuple[tuple[date, str, str], ...], bytes]: ...
+        self,
+        revision: WikimediaRevisionRef,
+        observed_at: datetime,
+    ) -> WikimediaParsedRevision: ...
 
     def anchor_revision_members(self, observed_at: datetime) -> set[str]: ...
 
@@ -113,9 +135,7 @@ class _HtmlTableParser(HTMLParser):
         self._cell_colspan = 1
         self._cell_rowspan = 1
 
-    def handle_starttag(
-        self, tag: str, attrs: list[tuple[str, str | None]]
-    ) -> None:
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
         if tag == "table":
             self._table_depth += 1
@@ -220,14 +240,18 @@ class HttpWikimediaRevisionClient:
             raise _schema_error("Wikimedia revision response schema changed")
         return payload
 
-    def revision_before(self, observed_at: datetime) -> tuple[int, datetime]:
+    def _revision_before(
+        self,
+        page_title: str,
+        observed_at: datetime,
+    ) -> WikimediaRevisionRef:
         observed_at = _aware(observed_at, "Wikimedia revision time")
         payload = self._get(
             {
                 "action": "query",
                 "format": "json",
                 "prop": "revisions",
-                "titles": _PAGE_TITLE,
+                "titles": page_title,
                 "rvprop": "ids|timestamp",
                 "rvstart": observed_at.isoformat(),
                 "rvdir": "older",
@@ -237,6 +261,7 @@ class HttpWikimediaRevisionClient:
         try:
             pages = payload["query"]["pages"]  # type: ignore[index]
             page = next(iter(pages.values()))  # type: ignore[union-attr]
+            returned_title = str(page["title"])
             revision = page["revisions"][0]
             revision_id = int(revision["revid"])
             timestamp = datetime.fromisoformat(
@@ -244,14 +269,18 @@ class HttpWikimediaRevisionClient:
             ).astimezone(UTC)
         except (KeyError, IndexError, StopIteration, TypeError, ValueError, AttributeError):
             raise _schema_error("Wikimedia revision response schema changed") from None
-        if revision_id <= 0 or timestamp > observed_at:
+        if revision_id <= 0 or timestamp > observed_at or returned_title != page_title:
             raise _point_in_time_error("Wikimedia returned a revision after the analysis time")
-        return revision_id, timestamp
+        return WikimediaRevisionRef(revision_id, timestamp, page_title)
+
+    def revision_before(self, observed_at: datetime) -> WikimediaRevisionRef:
+        return self._revision_before(_PAGE_TITLE, observed_at)
 
     @classmethod
-    def _parse_tables(
-        cls, raw: bytes
-    ) -> tuple[set[str], tuple[tuple[date, str, str], ...]]:
+    def _parse_table_parts(
+        cls,
+        raw: bytes,
+    ) -> tuple[set[str] | None, tuple[tuple[date, str | None, str | None], ...] | None]:
         try:
             parser = _HtmlTableParser()
             parser.feed(raw.decode("utf-8"))
@@ -260,7 +289,7 @@ class HttpWikimediaRevisionClient:
             raise _schema_error("Wikimedia S&P 500 tables are unreadable") from None
 
         members: set[str] | None = None
-        changes: list[tuple[date, str, str]] | None = None
+        changes: list[tuple[date, str | None, str | None]] | None = None
         for table in tables:
             matrix, header_rows = _expand_table(table)
             if not matrix or not header_rows:
@@ -294,7 +323,11 @@ class HttpWikimediaRevisionClient:
                 members = set(values)
 
             date_index = next(
-                (index for index, label in enumerate(labels) if label == "date"),
+                (
+                    index
+                    for index, label in enumerate(labels)
+                    if label in {"date", "effective date"}
+                ),
                 None,
             )
             added_index = next(
@@ -325,28 +358,40 @@ class HttpWikimediaRevisionClient:
                         effective_date = pd.Timestamp(row[date_index]).date()
                     except (TypeError, ValueError):
                         raise _schema_error("Wikimedia change date is invalid") from None
-                    added = _ticker(row[added_index])
-                    removed = _ticker(row[removed_index])
-                    if not added or not removed:
+                    added = _ticker(row[added_index]) or None
+                    removed = _ticker(row[removed_index]) or None
+                    if added is None and removed is None:
                         raise _point_in_time_error(
                             "Wikimedia change history has an incomplete transition"
                         )
+                    if added is not None and added == removed:
+                        continue
                     parsed.append((effective_date, added, removed))
                 changes = parsed
+        return members, None if changes is None else tuple(changes)
+
+    @classmethod
+    def _parse_tables(
+        cls,
+        raw: bytes,
+    ) -> tuple[set[str], tuple[tuple[date, str | None, str | None], ...]]:
+        members, changes = cls._parse_table_parts(raw)
         if members is None or changes is None or not changes:
             raise _schema_error("Wikimedia S&P 500 tables are missing")
-        return members, tuple(changes)
+        return members, changes
 
-    def parsed_revision(
-        self, revision_id: int
-    ) -> tuple[set[str], tuple[tuple[date, str, str], ...], bytes]:
-        if isinstance(revision_id, bool) or not isinstance(revision_id, int) or revision_id <= 0:
-            raise ValueError("Wikimedia revision id must be positive")
+    def _parsed_page(self, revision: WikimediaRevisionRef) -> bytes:
+        if (
+            not isinstance(revision, WikimediaRevisionRef)
+            or revision.revision_id <= 0
+            or revision.revision_timestamp.tzinfo is None
+        ):
+            raise ValueError("Wikimedia revision is invalid")
         payload = self._get(
             {
                 "action": "parse",
                 "format": "json",
-                "oldid": revision_id,
+                "oldid": revision.revision_id,
                 "prop": "text",
             }
         )
@@ -358,16 +403,72 @@ class HttpWikimediaRevisionClient:
             raw = str(html).encode("utf-8")
         except (KeyError, TypeError):
             raise _schema_error("Wikimedia parsed revision schema changed") from None
-        if title != _PAGE_TITLE or not raw:
+        if title != revision.page_title or not raw:
             raise _schema_error("Wikimedia parsed revision identity is invalid")
-        members, changes = self._parse_tables(raw)
-        return members, changes, raw
+        return raw
+
+    def parsed_revision(
+        self,
+        revision: WikimediaRevisionRef,
+        observed_at: datetime,
+    ) -> WikimediaParsedRevision:
+        observed = _aware(observed_at, "Wikimedia analysis time")
+        if revision.page_title != _PAGE_TITLE or revision.revision_timestamp > observed:
+            raise _point_in_time_error("Wikimedia component revision is invalid")
+        primary_raw = self._parsed_page(revision)
+        members, changes = self._parse_table_parts(primary_raw)
+        if members is None:
+            raise _schema_error("Wikimedia component table is missing")
+
+        raw_sources = [(revision, primary_raw)]
+        if changes is None:
+            history_revision = self._revision_before(_HISTORY_PAGE_TITLE, observed)
+            history_raw = self._parsed_page(history_revision)
+            _history_members, changes = self._parse_table_parts(history_raw)
+            if changes is None or not changes:
+                raise _schema_error("Wikimedia historical component table is missing")
+            raw_sources.append((history_revision, history_raw))
+        elif not changes:
+            raise _schema_error("Wikimedia historical component table is empty")
+
+        sources = tuple(
+            WikimediaRevision(
+                revision_id=item.revision_id,
+                revision_timestamp=item.revision_timestamp,
+                page_title=item.page_title,
+                content_sha256=hashlib.sha256(raw).hexdigest(),
+            )
+            for item, raw in raw_sources
+        )
+        manifest = json.dumps(
+            [
+                {
+                    "revision_id": item.revision_id,
+                    "revision_timestamp": item.revision_timestamp.isoformat(),
+                    "page_title": item.page_title,
+                    "content_sha256": item.content_sha256,
+                }
+                for item in sources
+            ],
+            ensure_ascii=True,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        raw_content = (
+            b"NORTHSTAR-WIKIMEDIA-V2\n"
+            + manifest
+            + b"\n"
+            + b"\n".join(raw for _item, raw in raw_sources)
+        )
+        return WikimediaParsedRevision(members, changes, raw_content, sources)
 
     def anchor_revision_members(self, observed_at: datetime) -> set[str]:
-        revision_id, revision_timestamp = self.revision_before(observed_at)
-        if revision_timestamp > _aware(observed_at, "Wikimedia anchor time"):
+        revision = self.revision_before(observed_at)
+        if revision.revision_timestamp > _aware(observed_at, "Wikimedia anchor time"):
             raise _point_in_time_error("Wikimedia anchor revision is from the future")
-        members, _changes, _raw = self.parsed_revision(revision_id)
+        members, _changes = self._parse_table_parts(self._parsed_page(revision))
+        if members is None:
+            raise _schema_error("Wikimedia anchor component table is missing")
         return members
 
 
@@ -394,9 +495,7 @@ class WikimediaSp500Provider:
         return tuple(sorted(anchors))
 
     @staticmethod
-    def _members_at(
-        history: Mapping[date, frozenset[str]], observed_on: date
-    ) -> frozenset[str]:
+    def _members_at(history: Mapping[date, frozenset[str]], observed_on: date) -> frozenset[str]:
         candidates = [effective for effective in history if effective <= observed_on]
         if not candidates:
             raise _point_in_time_error("Wikimedia membership has no anchor baseline")
@@ -414,13 +513,23 @@ class WikimediaSp500Provider:
         if end > as_of.date():
             raise _point_in_time_error("Wikimedia membership window exceeds the analysis time")
 
-        revision_id, revision_timestamp = self.revision_client.revision_before(as_of)
-        revision_timestamp = _aware(revision_timestamp, "Wikimedia revision timestamp")
-        if revision_timestamp > as_of:
-            raise _point_in_time_error("Wikimedia revision exceeds the analysis time")
-        current_members, raw_changes, raw_content = self.revision_client.parsed_revision(
-            revision_id
+        revision = self.revision_client.revision_before(as_of)
+        revision_timestamp = _aware(
+            revision.revision_timestamp,
+            "Wikimedia revision timestamp",
         )
+        if revision.page_title != _PAGE_TITLE or revision_timestamp > as_of:
+            raise _point_in_time_error("Wikimedia revision exceeds the analysis time")
+        parsed = self.revision_client.parsed_revision(revision, as_of)
+        current_members = parsed.members
+        raw_changes = parsed.changes
+        raw_content = parsed.raw_content
+        if (
+            not parsed.source_revisions
+            or parsed.source_revisions[0].revision_id != revision.revision_id
+            or any(item.revision_timestamp > as_of for item in parsed.source_revisions)
+        ):
+            raise _point_in_time_error("Wikimedia source revisions are invalid")
         try:
             changes = tuple(
                 UniverseMembershipChange(effective, added, removed)
@@ -431,7 +540,7 @@ class WikimediaSp500Provider:
                 changes=changes,
                 start=start,
                 end=end,
-                revision_date=revision_timestamp.date(),
+                revision_date=as_of.date(),
             )
         except (TypeError, ValueError):
             raise _point_in_time_error(
@@ -461,9 +570,18 @@ class WikimediaSp500Provider:
         )
         checksum = canonical_checksum(
             {
-                "revision_id": revision_id,
+                "revision_id": revision.revision_id,
                 "revision_timestamp": revision_timestamp,
                 "page_title": _PAGE_TITLE,
+                "source_revisions": [
+                    {
+                        "revision_id": item.revision_id,
+                        "revision_timestamp": item.revision_timestamp,
+                        "page_title": item.page_title,
+                        "content_sha256": item.content_sha256,
+                    }
+                    for item in parsed.source_revisions
+                ],
                 "content_sha256": content_sha256,
                 "normalized_members_sha256": normalized_members_sha256,
                 "attribution": _ATTRIBUTION,
@@ -477,7 +595,7 @@ class WikimediaSp500Provider:
             }
         )
         return WikimediaMembershipEvidence(
-            revision_id=revision_id,
+            revision_id=revision.revision_id,
             revision_timestamp=revision_timestamp,
             page_title=_PAGE_TITLE,
             content_sha256=content_sha256,
@@ -489,5 +607,6 @@ class WikimediaSp500Provider:
             membership=membership,
             anchor_checksums=anchor_checksums,
             raw_content=raw_content,
+            source_revisions=parsed.source_revisions,
             checksum=checksum,
         )

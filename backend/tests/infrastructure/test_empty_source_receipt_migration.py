@@ -26,10 +26,7 @@ def test_current_head_allows_zero_row_receipts_and_preserves_triggers(tmp_path: 
             CURRENT_SCHEMA_REVISION
         )
         ddl = connection.scalar(
-            text(
-                "SELECT sql FROM sqlite_master "
-                "WHERE type='table' AND name='data_source_receipts'"
-            )
+            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='data_source_receipts'")
         )
         triggers = {
             row[0]
@@ -51,9 +48,6 @@ def test_fresh_database_uses_zero_row_receipt_constraint(tmp_path: Path) -> None
 
     with database.engine.connect() as connection:
         ddl = connection.scalar(
-            text(
-                "SELECT sql FROM sqlite_master "
-                "WHERE type='table' AND name='data_source_receipts'"
-            )
+            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='data_source_receipts'")
         )
     assert "row_count >= 0" in ddl

@@ -1261,9 +1261,7 @@ class DataAuthoritySourceORM(Base):
 
 class DataSourceReceiptORM(Base):
     __tablename__ = "data_source_receipts"
-    __table_args__ = (
-        CheckConstraint("row_count >= 0", name="ck_data_source_receipt_row_count"),
-    )
+    __table_args__ = (CheckConstraint("row_count >= 0", name="ck_data_source_receipt_row_count"),)
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     provider: Mapped[str] = mapped_column(String(128), index=True)
     dataset: Mapped[str] = mapped_column(String(128))
@@ -1331,9 +1329,7 @@ class DataBootstrapTaskORM(Base):
 
 class DataCreditUsageORM(Base):
     __tablename__ = "data_credit_usage"
-    __table_args__ = (
-        CheckConstraint("credits > 0", name="ck_data_credit_usage_credits"),
-    )
+    __table_args__ = (CheckConstraint("credits > 0", name="ck_data_credit_usage_credits"),)
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     provider: Mapped[str] = mapped_column(String(128), index=True)
     credits: Mapped[int] = mapped_column(Integer)

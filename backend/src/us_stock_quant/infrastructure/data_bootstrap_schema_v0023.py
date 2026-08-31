@@ -89,9 +89,7 @@ _UNIQUE_CONSTRAINTS = {
 
 _FOREIGN_KEYS = {
     "data_source_receipts": set(),
-    "data_bootstrap_tasks": {
-        ("receipt_id", "data_source_receipts", "id", "NO ACTION", "RESTRICT")
-    },
+    "data_bootstrap_tasks": {("receipt_id", "data_source_receipts", "id", "NO ACTION", "RESTRICT")},
     "data_credit_usage": set(),
 }
 

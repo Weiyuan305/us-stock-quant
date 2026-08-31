@@ -189,9 +189,7 @@ class RecordingBootstrap:
         self.calls: list[dict[str, object]] = []
 
     def enqueue_scope(self, symbols, start, end, **kwargs):  # type: ignore[no-untyped-def]
-        self.calls.append(
-            {"symbols": tuple(symbols), "start": start, "end": end, **kwargs}
-        )
+        self.calls.append({"symbols": tuple(symbols), "start": start, "end": end, **kwargs})
         return ()
 
 

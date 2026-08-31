@@ -95,3 +95,51 @@ def test_daily_bars_rejects_duplicate_sessions_and_provider_errors() -> None:
     assert limited.value.category == "rate_limited"
     assert limited.value.retry_after_seconds == 3600
     assert limited.value.consumed_requests == 1
+
+
+def test_daily_credit_limit_retries_at_the_next_utc_day() -> None:
+    provider = TwelveDataHistoryProvider(
+        SecretStr("test-key"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                429,
+                json={
+                    "code": 429,
+                    "message": "You have run out of API credits for the day.",
+                    "status": "error",
+                },
+                request=request,
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        provider.daily_bars("INTC", START, END, adjust="none")
+
+    assert captured.value.category == "rate_limited"
+    assert captured.value.retry_after_seconds == 12 * 60 * 60
+
+
+def test_daily_credit_retry_rounds_up_past_the_utc_boundary() -> None:
+    observed = NOW.replace(microsecond=900_000)
+    provider = TwelveDataHistoryProvider(
+        SecretStr("test-key"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                429,
+                json={
+                    "code": 429,
+                    "message": "You have run out of API credits for the day.",
+                    "status": "error",
+                },
+                request=request,
+            )
+        ),
+        clock=lambda: observed,
+    )
+
+    with pytest.raises(ProviderError) as captured:
+        provider.daily_bars("INTC", START, END, adjust="none")
+
+    assert captured.value.retry_after_seconds == 12 * 60 * 60

@@ -14,7 +14,12 @@ NOW = datetime(2026, 8, 28, 12, tzinfo=UTC)
 NEXT_DAY = NOW + timedelta(days=1)
 
 
-def make_task(symbol: str, *, priority: int = 0) -> BootstrapTask:
+def make_task(
+    symbol: str,
+    *,
+    priority: int = 0,
+    created_at: datetime = NOW,
+) -> BootstrapTask:
     return BootstrapTask.create(
         provider="twelve_data_bars",
         dataset="us_equity_daily_bars",
@@ -24,7 +29,7 @@ def make_task(symbol: str, *, priority: int = 0) -> BootstrapTask:
         parameters={"adjust": "none", "interval": "1day"},
         priority=priority,
         credit_cost=1,
-        created_at=NOW,
+        created_at=created_at,
     )
 
 
@@ -57,6 +62,20 @@ def test_bootstrap_queue_resumes_by_request_checksum_after_restart(database: Dat
     reopened = DataBootstrapRepository(database)
     assert reopened.claim_next(NOW) is None
     assert reopened.claim_next(NEXT_DAY) == task
+
+
+def test_reenqueue_is_idempotent_and_promotes_existing_task_priority(database: Database) -> None:
+    repository = DataBootstrapRepository(database)
+    original = repository.enqueue(make_task("INTC", priority=20))
+
+    restored = repository.enqueue(
+        make_task("INTC", priority=0, created_at=NEXT_DAY),
+    )
+
+    assert restored.request_checksum == original.request_checksum
+    assert restored.created_at == NOW
+    assert restored.priority == 0
+    assert repository.claim_next(NOW) == restored
 
 
 def test_receipts_and_credit_entries_are_immutable(database: Database) -> None:
@@ -100,14 +119,17 @@ def test_receipt_for_requires_exact_symbol_range_and_adjustment(database: Databa
     task = make_task("INTC")
     receipt = repository.complete(make_receipt(task), observed_at=NOW)
 
-    assert repository.receipt_for(
-        provider="twelve_data_bars",
-        dataset="us_equity_daily_bars",
-        symbol="INTC",
-        start=task.start,
-        end=task.end,
-        parameters={"adjust": "none", "interval": "1day"},
-    ) == receipt
+    assert (
+        repository.receipt_for(
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+            symbol="INTC",
+            start=task.start,
+            end=task.end,
+            parameters={"adjust": "none", "interval": "1day"},
+        )
+        == receipt
+    )
     assert (
         repository.receipt_for(
             provider="twelve_data_bars",

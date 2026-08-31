@@ -3,6 +3,8 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from urllib.parse import urlsplit
 
+import httpx
+
 from us_stock_quant.application.data_authority_onboarding import REQUIREMENTS
 from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
 
@@ -38,3 +40,22 @@ def test_terms_capture_rejects_empty_or_oversized_documents(tmp_path) -> None:  
             assert "terms document" in str(error)
         else:
             raise AssertionError("invalid terms document was accepted")
+
+
+def test_terms_capture_uses_the_configured_declared_user_agent(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    captured: dict[str, str] = {}
+
+    def fake_get(url: str, **kwargs: object) -> httpx.Response:
+        captured.update(kwargs["headers"])  # type: ignore[arg-type]
+        return httpx.Response(200, content=b"official terms", request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    store = TermsDocumentStore(
+        tmp_path,
+        clock=lambda: NOW,
+        user_agent="Northstar contact@example.com",
+    )
+
+    store.capture(next(item for item in REQUIREMENTS if item.provider == "sec_edgar"))
+
+    assert captured == {"User-Agent": "Northstar contact@example.com"}

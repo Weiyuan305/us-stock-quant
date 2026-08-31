@@ -171,9 +171,7 @@ class AuthoritativeMarketDataService:
             completed_at,
         )
         primary_latest_available_at = max(row.available_at for row in rows)
-        secondary_latest_available_at = max(
-            item.available_at for item in secondary_receipts
-        )
+        secondary_latest_available_at = max(item.available_at for item in secondary_receipts)
         evidence_as_of = max(
             observed,
             *evidence_times,
@@ -201,9 +199,7 @@ class AuthoritativeMarketDataService:
                 excluded.add(ticker)
 
         confirmed = tuple(
-            item
-            for item in coverage.matches
-            if item.status in {"confirmed", "confirmed_primary"}
+            item for item in coverage.matches if item.status in {"confirmed", "confirmed_primary"}
         )
         action_factors: dict[tuple[str, str], Decimal] = {}
         for ticker in request.symbols:
@@ -340,9 +336,7 @@ class AuthoritativeMarketDataService:
             corporate_action_parser_versions=action_parser_versions,
             corporate_action_row_counts=action_row_counts,
             corporate_action_received_at=(
-                completed_at
-                if coverage.received_at is None
-                else _aware(coverage.received_at)
+                completed_at if coverage.received_at is None else _aware(coverage.received_at)
             ),
             evidence_as_of=evidence_as_of,
             exclusions=ordered_exclusions,
@@ -519,10 +513,7 @@ class AuthoritativeMarketDataService:
                 available_at = pd.to_datetime(frame["available_at"], utc=True, errors="raise")
             except (TypeError, ValueError):
                 raise ValueError("Twelve Data bootstrap evidence is invalid") from None
-            if (
-                set(frame["ticker"].astype(str)) != {symbol}
-                or available_at.gt(as_of).any()
-            ):
+            if set(frame["ticker"].astype(str)) != {symbol} or available_at.gt(as_of).any():
                 raise ValueError("Twelve Data bootstrap evidence is invalid")
             frame["available_at"] = [item.to_pydatetime() for item in available_at]
             frame["receipt_id"] = receipt.id

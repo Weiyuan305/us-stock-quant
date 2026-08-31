@@ -84,9 +84,7 @@ def refresh_data_authority_requirements(
     container: Container = Depends(get_container),
 ) -> dict:
     try:
-        items = container.data_authority_onboarding.refresh_terms(
-            tuple(request.requirement_ids)
-        )
+        items = container.data_authority_onboarding.refresh_terms(tuple(request.requirement_ids))
     except AuthorityRequirementError:
         raise ApiError(
             422,

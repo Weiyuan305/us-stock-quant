@@ -177,9 +177,10 @@ class DataBootstrapEvidenceStore:
                 ):
                     raise ValueError("file metadata")
                 content = (destination / name).read_bytes()
-                if len(content) != metadata["size"] or sha256(content).hexdigest() != metadata[
-                    "sha256"
-                ]:
+                if (
+                    len(content) != metadata["size"]
+                    or sha256(content).hexdigest() != metadata["sha256"]
+                ):
                     raise ValueError("file checksum")
                 if isinstance(receipt, SourceReceipt) and (
                     (name == "raw.json" and metadata["sha256"] != receipt.raw_sha256)

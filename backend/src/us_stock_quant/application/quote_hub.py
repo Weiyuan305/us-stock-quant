@@ -74,7 +74,7 @@ class QuoteHub:
         return {
             "alpaca": primary,
             "finnhub": secondary,
-            "twelve-data": remaining[secondary_count:],
+            "twelve-data": remaining[secondary_count:] if self.fallback is not None else (),
         }
 
     def set_monitoring_plan(self, plan: MonitoringPlan) -> None:

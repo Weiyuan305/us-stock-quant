@@ -335,12 +335,8 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert len(result.secondary_receipt_ids) == 1
     assert result.reconciliation.status_by_symbol == {"ABC": "passed"}
     assert result.evidence_as_of == AS_OF
-    assert result.corporate_action_receipts == (
-        ("alpaca_corporate_actions", "a" * 64),
-    )
-    assert result.corporate_action_row_counts == (
-        ("alpaca_corporate_actions", 2),
-    )
+    assert result.corporate_action_receipts == (("alpaca_corporate_actions", "a" * 64),)
+    assert result.corporate_action_row_counts == (("alpaca_corporate_actions", 2),)
 
 
 def test_unconfirmed_corporate_action_blocks_only_affected_symbol() -> None:

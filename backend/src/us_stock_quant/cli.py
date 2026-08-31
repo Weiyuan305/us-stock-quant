@@ -10,7 +10,7 @@ from typing import Any
 
 import uvicorn
 from alembic.config import Config
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 
 from alembic import command
 from us_stock_quant.api.app import create_app
@@ -48,6 +48,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime", type=Path, default=_project_root() / "runtime")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("db-upgrade", help="upgrade the local SQLite schema")
+    commands.add_parser("schema-audit", help="audit the current local SQLite schema")
     commands.add_parser("seed-demo", help="install the deterministic offline data snapshot")
     refresh = commands.add_parser("refresh-live", help="refresh the formal licensed LIVE snapshot")
     refresh.add_argument("--years", type=int, default=10)
@@ -120,6 +121,29 @@ def _upgrade(runtime: Path) -> None:
     command.upgrade(config, "head")
 
 
+def _schema_audit(runtime: Path) -> dict[str, str]:
+    database_path = runtime / "quant.sqlite3"
+    if not database_path.is_file():
+        raise RuntimeError("runtime database is missing")
+    database = Database.from_path(database_path)
+    try:
+        database.initialize()
+        with database.engine.connect() as connection:
+            revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
+            integrity = connection.exec_driver_sql("PRAGMA integrity_check").scalar_one()
+            foreign_keys = connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+        if revision != CURRENT_SCHEMA_REVISION or integrity != "ok" or foreign_keys:
+            raise RuntimeError("runtime schema audit failed")
+        return {
+            "database": str(database_path),
+            "revision": CURRENT_SCHEMA_REVISION,
+            "integrity": "ok",
+            "foreign_keys": "ok",
+        }
+    finally:
+        database.engine.dispose()
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parser().parse_args(argv)
@@ -139,6 +163,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "db-upgrade":
         _upgrade(runtime)
         _print({"database": str(runtime / "quant.sqlite3"), "revision": "head"})
+        return 0
+    if args.command == "schema-audit":
+        try:
+            output = _schema_audit(runtime)
+        except Exception:
+            _print(
+                {
+                    "error": {
+                        "code": "schema_audit_failed",
+                        "message": "The local runtime schema audit failed.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+            )
+            return 2
+        _print(output)
         return 0
     if args.command == "serve":
         frontend_dist = _project_root() / "frontend" / "dist"
