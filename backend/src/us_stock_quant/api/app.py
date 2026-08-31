@@ -14,6 +14,7 @@ from us_stock_quant.api.routes import ROUTERS
 from us_stock_quant.api.static_frontend import mount_static_frontend, validate_frontend_dist
 from us_stock_quant.application.ai_research import TradingAgentsService
 from us_stock_quant.application.container import Container
+from us_stock_quant.desktop.scheduler import DesktopScheduler
 from us_stock_quant.desktop.session_auth import DesktopSessionAuthMiddleware
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.settings import ProviderSettings
@@ -39,6 +40,11 @@ def create_app(
         ai_research_service=ai_research_service,
         provider_settings=provider_settings,
     )
+    container.desktop_scheduler = DesktopScheduler(
+        bootstrap=container.data_bootstrap,
+        operations=container.operations,
+        settings=container.desktop_onboarding.repository,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -52,15 +58,20 @@ def create_app(
             if container.realtime_enabled:
                 await container.quote_hub.start()
             await container.news_scheduler.start()
+            if desktop_session_token is not None:
+                container.desktop_scheduler.start()
             yield
         finally:
             try:
-                await container.news_scheduler.stop()
+                await container.desktop_scheduler.stop()
             finally:
                 try:
-                    await container.quote_hub.stop()
+                    await container.news_scheduler.stop()
                 finally:
-                    container.close()
+                    try:
+                        await container.quote_hub.stop()
+                    finally:
+                        container.close()
 
     app = FastAPI(
         title="US Stock Quant API",

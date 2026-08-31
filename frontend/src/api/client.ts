@@ -34,6 +34,7 @@ import type {
   DataStatus,
   DesktopOnboardingState,
   DesktopOnboardingStep,
+  DesktopTaskSummary,
   DataUsageGrant,
   EquityPoint,
   ErrorBody,
@@ -413,6 +414,55 @@ function decodeDesktopOnboarding(value: unknown): DesktopOnboardingState {
         recovery_action: requiredEnum(item.recovery_action, `${label}.recovery_action`, ONBOARDING_RECOVERY),
       };
     }),
+  };
+}
+
+function decodeDesktopBlockers(value: unknown): DesktopOnboardingState["blockers"] {
+  return requiredArray(value, "desktop blockers").map((item, index) => {
+    const label = `desktop blockers[${index}]`;
+    requiredExactObject(item, label, new Set([
+      "code", "provider_id", "requirement_id", "recovery_action",
+    ]));
+    return {
+      code: requiredEnum(item.code, `${label}.code`, ONBOARDING_BLOCKERS),
+      provider_id: nullableString(item.provider_id, `${label}.provider_id`),
+      requirement_id: nullableString(item.requirement_id, `${label}.requirement_id`),
+      recovery_action: requiredEnum(item.recovery_action, `${label}.recovery_action`, ONBOARDING_RECOVERY),
+    };
+  });
+}
+
+function decodeDesktopTasks(value: unknown): DesktopTaskSummary {
+  requiredExactObject(value, "desktop tasks", new Set([
+    "total", "completed", "failed", "rate_limited", "current_symbol", "next_retry_at",
+    "active_operation", "paused", "blockers",
+  ]));
+  const total = requiredInteger(value.total, "desktop tasks.total");
+  const completed = requiredInteger(value.completed, "desktop tasks.completed");
+  const failed = requiredInteger(value.failed, "desktop tasks.failed");
+  const rateLimited = requiredInteger(value.rate_limited, "desktop tasks.rate_limited");
+  if ([total, completed, failed, rateLimited].some((item) => item < 0)
+    || completed > total || failed > total || rateLimited > total) {
+    throw new ApiError(500, "invalid_response", "Desktop task counts are invalid.");
+  }
+  let activeOperation: DesktopTaskSummary["active_operation"] = null;
+  if (value.active_operation !== null) {
+    requiredExactObject(value.active_operation, "desktop tasks.active_operation", new Set(["id", "state"]));
+    activeOperation = {
+      id: requiredString(value.active_operation.id, "desktop tasks.active_operation.id"),
+      state: requiredString(value.active_operation.state, "desktop tasks.active_operation.state"),
+    };
+  }
+  return {
+    total,
+    completed,
+    failed,
+    rate_limited: rateLimited,
+    current_symbol: nullableString(value.current_symbol, "desktop tasks.current_symbol"),
+    next_retry_at: validDateOrNull(value.next_retry_at, "desktop tasks.next_retry_at"),
+    active_operation: activeOperation,
+    paused: requiredBoolean(value.paused, "desktop tasks.paused"),
+    blockers: decodeDesktopBlockers(value.blockers),
   };
 }
 
@@ -4886,6 +4936,22 @@ export class ApiClient {
     return decodeDesktopOnboarding(await this.request<unknown>(
       "/api/v1/desktop/onboarding",
       { method: "PUT", body: JSON.stringify({ requested_step: requestedStep }), signal },
+    ));
+  }
+  async desktopTasks(signal?: AbortSignal): Promise<DesktopTaskSummary> {
+    return decodeDesktopTasks(await this.request<unknown>("/api/v1/desktop/tasks", { signal }));
+  }
+  async refreshDesktopTasks(signal?: AbortSignal): Promise<DesktopTaskSummary> {
+    return decodeDesktopTasks(await this.request<unknown>(
+      "/api/v1/desktop/tasks/refresh",
+      { method: "POST", body: "{}", signal },
+    ));
+  }
+  async pauseDesktopTasks(paused: boolean, signal?: AbortSignal): Promise<DesktopTaskSummary> {
+    requiredBoolean(paused, "desktop tasks pause");
+    return decodeDesktopTasks(await this.request<unknown>(
+      "/api/v1/desktop/tasks/pause",
+      { method: "PUT", body: JSON.stringify({ paused }), signal },
     ));
   }
   async updateProviderConfiguration(

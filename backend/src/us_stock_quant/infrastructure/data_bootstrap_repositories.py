@@ -392,6 +392,27 @@ class DataBootstrapRepository:
             blocking_reasons=tuple(sorted(reasons)),
         )
 
+    def task_summary(self) -> dict[str, object]:
+        with self.database.session_factory() as session:
+            rows = tuple(
+                session.scalars(select(DataBootstrapTaskORM).order_by(DataBootstrapTaskORM.id))
+            )
+        current = next(
+            (
+                row.symbol
+                for row in rows
+                if row.state in {"fetching_primary", "fetching_secondary", "reconciling"}
+            ),
+            None,
+        )
+        return {
+            "total": len(rows),
+            "completed": sum(row.state == "ready" for row in rows),
+            "failed": sum(row.state in {"retryable_failed", "blocked"} for row in rows),
+            "rate_limited": sum(row.state == "rate_limited" for row in rows),
+            "current_symbol": current,
+        }
+
     def credits_used(self, provider: str, observed_at: datetime) -> tuple[int, int]:
         observed = _aware(observed_at, "credit observation time")
         if type(provider) is not str or not provider or provider.strip() != provider:

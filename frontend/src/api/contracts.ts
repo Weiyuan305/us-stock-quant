@@ -131,6 +131,18 @@ export interface DesktopOnboardingState {
   }>;
 }
 
+export interface DesktopTaskSummary {
+  total: number;
+  completed: number;
+  failed: number;
+  rate_limited: number;
+  current_symbol: string | null;
+  next_retry_at: string | null;
+  active_operation: { id: string; state: string } | null;
+  paused: boolean;
+  blockers: DesktopOnboardingState["blockers"];
+}
+
 export interface RealtimeQuote {
   ticker: string;
   price: number;

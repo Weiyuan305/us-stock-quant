@@ -1387,6 +1387,27 @@ class DesktopOnboardingUpdateRequest(StrictApiModel):
     requested_step: Literal["profile", "providers", "terms", "bootstrap", "complete"]
 
 
+class DesktopActiveOperation(StrictApiModel):
+    id: str = Field(min_length=1, max_length=128)
+    state: str = Field(min_length=1, max_length=32)
+
+
+class DesktopTaskSummary(StrictApiModel):
+    total: int = Field(ge=0)
+    completed: int = Field(ge=0)
+    failed: int = Field(ge=0)
+    rate_limited: int = Field(ge=0)
+    current_symbol: str | None
+    next_retry_at: datetime | None
+    active_operation: DesktopActiveOperation | None
+    paused: bool
+    blockers: list[SafeDesktopBlocker]
+
+
+class DesktopTaskPauseRequest(StrictApiModel):
+    paused: bool
+
+
 class DataAuthorityAvailability(StrictApiModel):
     live_decision: bool
     historical_backtest: bool
