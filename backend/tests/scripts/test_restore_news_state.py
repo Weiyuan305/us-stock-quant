@@ -36,7 +36,7 @@ def artifact(
     run_id: int,
     created: str,
     expired: bool = False,
-    expires_at: str = "2026-09-01T00:00:00Z",
+    expires_at: str = "2099-09-01T00:00:00Z",
     conclusion: str | None = None,
     archive_url: str | None = None,
 ) -> dict[str, Any]:
