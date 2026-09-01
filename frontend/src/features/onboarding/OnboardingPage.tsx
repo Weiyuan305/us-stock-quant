@@ -193,7 +193,8 @@ export function OnboardingPage({
           <div className="onboarding-provider-list">
             {providers.filter((item) => item.required).map((provider) => (
               <article key={provider.provider_id}>
-                <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficialLink(provider.registration_url)}>注册 / 获取凭据</button></div>
+                <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficialLink(provider.registration_url)}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</button></div>
+                {provider.credential_fields.length === 0 && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
                 <form onSubmit={(event) => void saveAndTest(provider, event)}>
                   {provider.credential_fields.map((field) => (
                     <label key={field.field}>{field.label}
@@ -206,7 +207,7 @@ export function OnboardingPage({
                       />
                     </label>
                   ))}
-                  <button disabled={busy !== null}>保存并测试</button>
+                  <button disabled={busy !== null}>{provider.credential_fields.length ? "保存并测试" : "测试连接"}</button>
                 </form>
                 {tests[provider.provider_id] && (
                   <p className={`provider-test-${tests[provider.provider_id].state}`}>

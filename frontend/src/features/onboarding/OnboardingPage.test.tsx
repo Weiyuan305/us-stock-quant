@@ -75,4 +75,34 @@ describe("desktop onboarding", () => {
     expect(screen.getByText("失败 1 · 限流等待 44")).toBeVisible();
     expect(screen.queryByText(/10%/)).not.toBeInTheDocument();
   });
+
+  it("labels public official providers as credential-free and offers a connection test", async () => {
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([{
+        provider_id: "nasdaq_trader",
+        display_name: "Nasdaq Trader",
+        registration_url: "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs",
+        help_url: "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs",
+        capabilities: ["symbol_master"],
+        credential_fields: [],
+        required: true,
+        enabled: true,
+        non_secret: {},
+        secret_present: {},
+        secret_suffix: {},
+        updated_at: null,
+      }]),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={{
+      ...profileState,
+      current_step: "providers",
+      profile_ready: true,
+      blockers: [],
+    }} onComplete={vi.fn()} />);
+
+    expect(await screen.findByText("无需凭据 · 公开官方来源")).toBeVisible();
+    expect(screen.getByRole("button", { name: "查看官方来源" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "保存并测试" })).not.toBeInTheDocument();
+  });
 });

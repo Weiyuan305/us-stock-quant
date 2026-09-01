@@ -34,6 +34,7 @@
 .onboarding-card button:disabled { opacity: .5; cursor: wait; }
 .onboarding-provider-list { display: grid; gap: 18px; }
 .onboarding-provider-list article { padding: 20px; border: 1px solid #e1e1dc; border-radius: 16px; }
+.onboarding-provider-list .provider-no-credentials { color: #6f6f69; font-size: 13px; }
 .onboarding-provider-list article > div { display: flex; justify-content: space-between; gap: 16px; align-items: center; }
 .onboarding-card .link-button { padding: 0; min-height: auto; background: transparent; color: #176fd1; }
 .onboarding-bootstrap-counts { display: grid; gap: 6px; margin: 20px 0; padding: 18px; border-radius: 14px; background: #f5f5f2; }

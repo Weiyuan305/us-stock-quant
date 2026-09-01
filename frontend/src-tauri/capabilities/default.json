@@ -9,7 +9,42 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
-        { "url": "https://github.com/Weiyuan305/us-stock-quant/releases" }
+        { "url": "https://app.alpaca.markets/signup" },
+        { "url": "https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/" },
+        { "url": "https://docs.alpaca.markets/docs/getting-started" },
+        { "url": "https://files.alpaca.markets/disclosures/library/TermsAndConditions.pdf" },
+        { "url": "https://finance.yahoo.com/" },
+        { "url": "https://finnhub.io/docs/api" },
+        { "url": "https://finnhub.io/register" },
+        { "url": "https://fiscaldata.treasury.gov/" },
+        { "url": "https://fiscaldata.treasury.gov/api-documentation/" },
+        { "url": "https://foundation.wikimedia.org/wiki/Policy:Terms_of_Use" },
+        { "url": "https://github.com/Weiyuan305/us-stock-quant/releases" },
+        { "url": "https://home.treasury.gov/treasury-daily-interest-rate-xml-feed" },
+        { "url": "https://legal.yahoo.com/us/en/yahoo/terms/product-atos/apiforydn/index.html" },
+        { "url": "https://massive.com/dashboard/signup" },
+        { "url": "https://massive.com/docs" },
+        { "url": "https://nasdaqtrader.com/Trader.aspx?id=symbollookup" },
+        { "url": "https://open.fda.gov/" },
+        { "url": "https://open.fda.gov/apis/" },
+        { "url": "https://platform.openai.com/docs/api-reference" },
+        { "url": "https://platform.openai.com/signup" },
+        { "url": "https://twelvedata.com/docs" },
+        { "url": "https://twelvedata.com/register" },
+        { "url": "https://twelvedata.com/terms" },
+        { "url": "https://www.alphavantage.co/documentation/" },
+        { "url": "https://www.alphavantage.co/support/#api-key" },
+        { "url": "https://www.federalreserve.gov/" },
+        { "url": "https://www.federalreserve.gov/feeds/feeds.htm" },
+        { "url": "https://www.gdeltproject.org/" },
+        { "url": "https://www.marketaux.com/documentation" },
+        { "url": "https://www.marketaux.com/register" },
+        { "url": "https://www.mediawiki.org/wiki/API:Etiquette" },
+        { "url": "https://www.mediawiki.org/wiki/API:Main_page" },
+        { "url": "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs" },
+        { "url": "https://www.sec.gov/about/webmaster-frequently-asked-questions" },
+        { "url": "https://www.sec.gov/edgar/sec-api-documentation" },
+        { "url": "https://www.sec.gov/os/accessing-edgar-data" }
       ]
     }
   ]

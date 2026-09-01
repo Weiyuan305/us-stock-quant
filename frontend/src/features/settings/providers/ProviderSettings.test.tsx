@@ -57,4 +57,31 @@ describe("provider settings", () => {
     expect(screen.queryByDisplayValue("test-secret-1234")).not.toBeInTheDocument();
     expect(screen.getByText("全部能力已验证")).toBeVisible();
   });
+
+  it("does not offer an empty credential editor for public official providers", async () => {
+    const publicProvider: ProviderConfiguration = {
+      provider_id: "us_treasury",
+      display_name: "U.S. Treasury",
+      registration_url: "https://fiscaldata.treasury.gov/",
+      help_url: "https://fiscaldata.treasury.gov/api-documentation/",
+      capabilities: ["risk_free_rate"],
+      credential_fields: [],
+      required: true,
+      enabled: true,
+      non_secret: {},
+      secret_present: {},
+      secret_suffix: {},
+      updated_at: null,
+    };
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([publicProvider]),
+    } as unknown as ApiClient;
+
+    render(<ProviderSettings api={api} />);
+
+    expect(await screen.findByText("无需凭据 · 公开官方来源")).toBeVisible();
+    expect(screen.getByRole("button", { name: "查看官方来源 ↗" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "配置" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
+  });
 });

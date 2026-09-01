@@ -17,12 +17,20 @@ fn desktop_capability_allows_required_runtime_plugins_only() {
             .iter()
             .any(|item| item == "notification:default")
     );
-    assert!(permissions.iter().any(|item| {
-        item["identifier"] == "opener:allow-open-url"
-            && item["allow"]
-                == serde_json::json!([
-                    {"url": "https://github.com/Weiyuan305/us-stock-quant/releases"}
-                ])
+    let opener = permissions
+        .iter()
+        .find(|item| item["identifier"] == "opener:allow-open-url")
+        .expect("official URL opener capability");
+    let allowed_urls = opener["allow"].as_array().expect("official URL allowlist");
+    assert!(
+        allowed_urls
+            .iter()
+            .any(|item| { item["url"] == "https://github.com/Weiyuan305/us-stock-quant/releases" })
+    );
+    assert!(allowed_urls.iter().all(|item| {
+        item["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://") && !url.contains('*'))
     }));
     assert!(!permissions.iter().any(|item| item == "opener:default"));
 }

@@ -24,6 +24,7 @@
 .provider-test-result.healthy { background: #e9f8ee; }
 .provider-test-result.unavailable, .provider-test-result.unconfigured { background: #fff0ec; }
 .provider-test-result small { display: block; margin-top: 4px; }
+.provider-no-credentials { color: #6f6f69; font-size: 13px; }
 .settings-error { padding: 12px; border-radius: 12px; background: #fff0ec; color: #9d3023; }
 .task-summary-card { padding: 24px; border: 1px solid #deded8; border-radius: 20px; background: #fff; }
 .task-summary-card > div:first-child { display: flex; align-items: baseline; gap: 12px; }

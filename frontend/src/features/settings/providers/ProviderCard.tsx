@@ -19,6 +19,7 @@ export function ProviderCard({
   onTest: () => Promise<void>;
 }) {
   const [editing, setEditing] = useState(false);
+  const hasCredentials = provider.credential_fields.length > 0;
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void onSave(event.currentTarget).then(() => setEditing(false));
@@ -34,9 +35,10 @@ export function ProviderCard({
         <span>{provider.required ? "必需" : "可选"}</span>
       </header>
       <div className="provider-actions">
-        <button type="button" className="text-action" onClick={() => void official(provider.registration_url)}>注册 / 获取凭据 ↗</button>
+        <button type="button" className="text-action" onClick={() => void official(provider.registration_url)}>{hasCredentials ? "注册 / 获取凭据 ↗" : "查看官方来源 ↗"}</button>
         <button type="button" className="text-action" onClick={() => void official(provider.help_url)}>官方文档 ↗</button>
       </div>
+      {!hasCredentials && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
       <ul className="capability-list">
         {provider.capabilities.map((capability) => (
           <li key={capability} data-state={result?.capabilities[capability] ?? "unknown"}>
@@ -69,7 +71,7 @@ export function ProviderCard({
           <div><button disabled={busy}>保存并测试</button><button type="button" disabled={busy} onClick={() => setEditing(false)}>取消</button></div>
         </form>
       )}
-      {!editing && <div className="provider-actions"><button type="button" disabled={busy} onClick={() => setEditing(true)}>配置</button><button type="button" disabled={busy} onClick={() => void onTest()}>测试连接</button></div>}
+      {!editing && <div className="provider-actions">{hasCredentials && <button type="button" disabled={busy} onClick={() => setEditing(true)}>配置</button>}<button type="button" disabled={busy} onClick={() => void onTest()}>测试连接</button></div>}
       {result && <div className={`provider-test-result ${result.state}`}>
         <strong>{result.state === "healthy" ? "全部能力已验证" : result.state === "degraded" ? "部分能力可用" : "连接未通过"}</strong>
         {result.quota && <small>本次探测请求 {result.quota.credits_used} 次</small>}
