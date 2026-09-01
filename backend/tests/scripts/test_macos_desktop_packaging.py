@@ -3,7 +3,6 @@ import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -14,9 +13,7 @@ def _png_size(path: Path) -> tuple[int, int]:
 
 
 def test_tauri_dmg_layout_matches_approved_design() -> None:
-    config = json.loads(
-        (PROJECT_ROOT / "frontend/src-tauri/tauri.conf.json").read_text()
-    )
+    config = json.loads((PROJECT_ROOT / "frontend/src-tauri/tauri.conf.json").read_text())
     macos = config["bundle"]["macOS"]
     assert macos["signingIdentity"] == "-"
     assert macos["hardenedRuntime"] is False

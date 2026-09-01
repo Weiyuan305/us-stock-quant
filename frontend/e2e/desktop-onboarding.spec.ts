@@ -171,18 +171,22 @@ test("@desktop packaged onboarding uses user credentials, exact counts, and reac
     for (const [, label] of fields) {
       await card.getByLabel(label).fill(`${providerId}-private-1234`);
     }
-    await card.getByRole("button", { name: "保存并测试" }).click();
+    const testButtonName = fields.length ? "保存并测试" : "测试连接";
+    await card.getByRole("button", { name: testButtonName }).click();
     if (providerId !== "wikimedia_sp500") await expect(card.getByText("全部能力已验证")).toBeVisible();
   }
 
+  await page.getByRole("button", { name: "下一步：官方条款" }).click();
   await expect(page.getByRole("heading", { name: "官方条款" })).toBeVisible();
   await expect(page.getByRole("button", { name: /查看官方条款/ })).toHaveCount(7);
   await page.getByRole("button", { name: "我已逐项阅读并确认" }).click();
 
+  await page.getByRole("button", { name: "下一步：真实数据初始化" }).click();
   await expect(page.getByRole("heading", { name: "真实数据初始化" })).toBeVisible();
   await expect(page.getByText("18 / 63")).toBeVisible();
   await expect(page.getByText("失败 0 · 限流等待 45")).toBeVisible();
   await page.getByRole("button", { name: "检查进度" }).click();
+  await page.getByRole("button", { name: "进入 Northstar" }).click();
 
   await expect(page.getByRole("link", { name: "Northstar 首页" })).toBeVisible();
   expect(new URL(page.url()).pathname).toBe("/today");
