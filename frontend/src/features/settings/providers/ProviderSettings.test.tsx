@@ -26,6 +26,25 @@ const provider: ProviderConfiguration = {
   updated_at: null,
 };
 
+const modelProvider: ProviderConfiguration = {
+  provider_id: "openai_compatible",
+  display_name: "OpenAI-compatible model",
+  registration_url: "https://platform.openai.com/signup",
+  help_url: "https://platform.openai.com/docs/api-reference",
+  capabilities: ["news_analysis", "agent_research"],
+  credential_fields: [
+    { field: "base_url", label: "API Base URL", secret: false, required: true },
+    { field: "model", label: "Model", secret: false, required: true },
+    { field: "api_key", label: "API Key", secret: true, required: true },
+  ],
+  required: false,
+  enabled: false,
+  non_secret: {},
+  secret_present: { api_key: false },
+  secret_suffix: { api_key: null },
+  updated_at: null,
+};
+
 describe("provider settings", () => {
   beforeEach(() => vi.clearAllMocks());
 
@@ -83,5 +102,65 @@ describe("provider settings", () => {
     expect(screen.getByRole("button", { name: "查看官方来源 ↗" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "配置" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
+  });
+
+  it("presents model credentials in a dedicated expanded section instead of burying them in data sources", async () => {
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([provider, modelProvider]),
+    } as unknown as ApiClient;
+
+    render(<ProviderSettings api={api} />);
+
+    expect(await screen.findByRole("heading", { name: "模型服务" })).toBeVisible();
+    expect(screen.getByText(/同一套配置供新闻分析与 Agent 投研共用/)).toBeVisible();
+    expect(screen.getByLabelText("API Base URL")).toBeVisible();
+    expect(screen.getByLabelText("Model")).toBeVisible();
+    expect(screen.getByLabelText("API Key")).toBeVisible();
+    expect(screen.getAllByText("OpenAI-compatible model")).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "配置" })).toHaveLength(1);
+  });
+
+  it("persists model endpoint and model name before saving the Keychain secret that restarts Core", async () => {
+    const updated = {
+      ...modelProvider,
+      enabled: true,
+      non_secret: { base_url: "https://api.openai.com/v1", model: "gpt-5-mini" },
+      secret_present: { api_key: true },
+      secret_suffix: { api_key: "1234" },
+    };
+    const updateProviderConfiguration = vi.fn().mockResolvedValue(updated);
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([modelProvider]),
+      updateProviderConfiguration,
+      testProviderConfiguration: vi.fn().mockResolvedValue({
+        provider_id: "openai_compatible",
+        state: "healthy",
+        capabilities: { news_analysis: "available", agent_research: "available" },
+        quota: { credits_used: 1, credits_left: null, resets_at: null },
+        checked_at: "2026-09-01T12:00:00Z",
+        error: null,
+      }),
+    } as unknown as ApiClient;
+
+    render(<ProviderSettings api={api} />);
+
+    await userEvent.type(await screen.findByLabelText("API Base URL"), "https://api.openai.com/v1");
+    await userEvent.type(screen.getByLabelText("Model"), "gpt-5-mini");
+    await userEvent.type(screen.getByLabelText("API Key"), "test-model-key-1234");
+    await userEvent.click(screen.getByRole("button", { name: "保存并测试" }));
+
+    await waitFor(() => expect(api.updateProviderConfiguration).toHaveBeenCalledTimes(2));
+    expect(api.updateProviderConfiguration).toHaveBeenNthCalledWith(1, "openai_compatible", expect.objectContaining({
+      enabled: true,
+      non_secret: { base_url: "https://api.openai.com/v1", model: "gpt-5-mini" },
+      secret_suffix: {},
+    }));
+    expect(api.updateProviderConfiguration).toHaveBeenNthCalledWith(2, "openai_compatible", expect.objectContaining({
+      secret_suffix: { api_key: "1234" },
+    }));
+    expect(updateProviderConfiguration.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(saveProviderSecret).mock.invocationCallOrder[0],
+    );
+    expect(screen.getByText("全部能力已验证")).toBeVisible();
   });
 });

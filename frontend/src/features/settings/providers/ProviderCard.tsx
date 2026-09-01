@@ -10,6 +10,7 @@ export function ProviderCard({
   onSave,
   onDelete,
   onTest,
+  expanded = false,
 }: {
   provider: ProviderConfiguration;
   result: ProviderConnectionResult | null;
@@ -17,12 +18,16 @@ export function ProviderCard({
   onSave: (form: HTMLFormElement) => Promise<void>;
   onDelete: (field: string) => Promise<void>;
   onTest: () => Promise<void>;
+  expanded?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const hasCredentials = provider.credential_fields.length > 0;
+  const showEditor = expanded || editing;
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    void onSave(event.currentTarget).then(() => setEditing(false));
+    void onSave(event.currentTarget).then(() => {
+      if (!expanded) setEditing(false);
+    });
   };
   const official = async (url: string) => {
     if ("__TAURI_INTERNALS__" in window) await openUrl(url);
@@ -55,23 +60,23 @@ export function ProviderCard({
           </p>
         ))}
       </div>
-      {editing && (
+      {showEditor && (
         <form onSubmit={submit}>
           {provider.credential_fields.map((field) => (
             <label key={field.field}>{field.label}
               <input
                 name={field.field}
-                type={field.secret ? "password" : "text"}
+                type={field.secret ? "password" : field.field === "base_url" ? "url" : "text"}
                 autoComplete="off"
-                required={field.required && field.secret && !provider.secret_present[field.field]}
+                required={field.required && (!field.secret || !provider.secret_present[field.field])}
                 defaultValue={field.secret ? "" : String(provider.non_secret[field.field] ?? "")}
               />
             </label>
           ))}
-          <div><button disabled={busy}>保存并测试</button><button type="button" disabled={busy} onClick={() => setEditing(false)}>取消</button></div>
+          <div><button disabled={busy}>保存并测试</button>{!expanded && <button type="button" disabled={busy} onClick={() => setEditing(false)}>取消</button>}</div>
         </form>
       )}
-      {!editing && <div className="provider-actions">{hasCredentials && <button type="button" disabled={busy} onClick={() => setEditing(true)}>配置</button>}<button type="button" disabled={busy} onClick={() => void onTest()}>测试连接</button></div>}
+      {!showEditor && <div className="provider-actions">{hasCredentials && <button type="button" disabled={busy} onClick={() => setEditing(true)}>配置</button>}<button type="button" disabled={busy} onClick={() => void onTest()}>测试连接</button></div>}
       {result && <div className={`provider-test-result ${result.state}`}>
         <strong>{result.state === "healthy" ? "全部能力已验证" : result.state === "degraded" ? "部分能力可用" : "连接未通过"}</strong>
         {result.quota && <small>本次探测请求 {result.quota.credits_used} 次</small>}

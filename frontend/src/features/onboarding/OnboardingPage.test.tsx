@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../../api/client";
 import type { DesktopOnboardingState } from "../../api/contracts";
+import { saveProviderSecret } from "../../desktop/keychain";
 import { OnboardingPage } from "./OnboardingPage";
 
 vi.mock("../../desktop/keychain", () => ({
@@ -104,5 +105,79 @@ describe("desktop onboarding", () => {
     expect(screen.getByRole("button", { name: "查看官方来源" })).toBeVisible();
     expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "保存并测试" })).not.toBeInTheDocument();
+  });
+
+  it("shows an optional model service with all editable OpenAI-compatible fields", async () => {
+    const modelProvider = {
+      provider_id: "openai_compatible" as const,
+      display_name: "OpenAI-compatible model",
+      registration_url: "https://platform.openai.com/signup",
+      help_url: "https://platform.openai.com/docs/api-reference",
+      capabilities: ["news_analysis", "agent_research"],
+      credential_fields: [
+        { field: "base_url", label: "API Base URL", secret: false, required: true },
+        { field: "model", label: "Model", secret: false, required: true },
+        { field: "api_key", label: "API Key", secret: true, required: true },
+      ],
+      required: false,
+      enabled: false,
+      non_secret: {},
+      secret_present: { api_key: false },
+      secret_suffix: { api_key: null },
+      updated_at: null,
+    };
+    const updateProviderConfiguration = vi.fn().mockResolvedValue({
+      ...modelProvider,
+      enabled: true,
+      non_secret: { base_url: "https://api.openai.com/v1", model: "gpt-5-mini" },
+      secret_present: { api_key: true },
+      secret_suffix: { api_key: "1234" },
+    });
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([modelProvider]),
+      updateProviderConfiguration,
+      testProviderConfiguration: vi.fn().mockResolvedValue({
+        provider_id: "openai_compatible",
+        state: "healthy",
+        capabilities: { news_analysis: "available", agent_research: "available" },
+        quota: { credits_used: 1, credits_left: null, resets_at: null },
+        checked_at: "2026-09-01T12:00:00Z",
+        error: null,
+      }),
+      desktopOnboarding: vi.fn().mockResolvedValue({
+        ...profileState,
+        current_step: "providers",
+        profile_ready: true,
+        blockers: [],
+      }),
+    } as unknown as ApiClient;
+
+    render(<OnboardingPage api={api} initial={{
+      ...profileState,
+      current_step: "providers",
+      profile_ready: true,
+      blockers: [],
+    }} onComplete={vi.fn()} />);
+
+    expect(await screen.findByRole("heading", { name: "模型服务（可选）" })).toBeVisible();
+    expect(screen.getByLabelText("API Base URL")).toBeVisible();
+    expect(screen.getByLabelText("Model")).toBeVisible();
+    expect(screen.getByLabelText("API Key")).toBeVisible();
+    expect(screen.getByText(/新闻分析与 Agent 投研共用/)).toBeVisible();
+
+    await userEvent.type(screen.getByLabelText("API Base URL"), "https://api.openai.com/v1");
+    await userEvent.type(screen.getByLabelText("Model"), "gpt-5-mini");
+    await userEvent.type(screen.getByLabelText("API Key"), "test-model-key-1234");
+    await userEvent.click(screen.getByRole("button", { name: "保存并测试" }));
+
+    expect(await screen.findByText("全部能力已验证")).toBeVisible();
+    expect(updateProviderConfiguration).toHaveBeenCalledTimes(2);
+    expect(updateProviderConfiguration).toHaveBeenNthCalledWith(1, "openai_compatible", expect.objectContaining({
+      non_secret: { base_url: "https://api.openai.com/v1", model: "gpt-5-mini" },
+      secret_suffix: {},
+    }));
+    expect(updateProviderConfiguration.mock.invocationCallOrder[0]).toBeLessThan(
+      vi.mocked(saveProviderSecret).mock.invocationCallOrder[0],
+    );
   });
 });

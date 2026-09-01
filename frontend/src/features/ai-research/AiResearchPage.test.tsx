@@ -81,7 +81,7 @@ it("shows the truthful unavailable state and never pretends analysis can run", a
 
   expect(await screen.findByText("独立环境尚未安装")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "开始 AI 分析" })).toBeDisabled();
-  expect(screen.getByText(/模型与密钥由 TradingAgents 原生环境管理/)).toBeInTheDocument();
+  expect(screen.getByText(/本机设置.*模型服务/)).toBeInTheDocument();
 });
 
 it("shows the exact configured provider and model pair after truthful preflight", async () => {

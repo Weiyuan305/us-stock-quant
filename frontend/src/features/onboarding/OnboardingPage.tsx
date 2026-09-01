@@ -103,21 +103,36 @@ export function OnboardingPage({
     const form = new FormData(element);
     const suffixes = { ...provider.secret_suffix };
     const nonSecret = { ...provider.non_secret };
+    const pendingSecrets: Array<{ field: string; value: string }> = [];
     try {
       for (const field of provider.credential_fields) {
         const raw = String(form.get(field.field) ?? "").trim();
-        if (field.secret && raw) {
-          const receipt = await saveProviderSecret({
-            provider_id: provider.provider_id,
-            field: field.field,
-            value: raw,
-          });
-          suffixes[field.field] = receipt.suffix;
-        } else if (!field.secret && raw) {
+        if (field.secret && raw) pendingSecrets.push({ field: field.field, value: raw });
+        else if (!field.secret && raw) {
           nonSecret[field.field] = raw;
         }
       }
-      element.reset();
+      if (provider.provider_id === "openai_compatible" && pendingSecrets.length > 0) {
+        await api.updateProviderConfiguration(provider.provider_id, {
+          enabled: true,
+          non_secret: nonSecret,
+          secret_suffix: Object.fromEntries(
+            Object.entries(suffixes).filter(([, suffix]) => suffix !== null),
+          ),
+        });
+      }
+      for (const secret of pendingSecrets) {
+        const receipt = await saveProviderSecret({
+          provider_id: provider.provider_id,
+          field: secret.field,
+          value: secret.value,
+        });
+        suffixes[secret.field] = receipt.suffix;
+      }
+      for (const field of provider.credential_fields.filter((item) => item.secret)) {
+        const input = element.elements.namedItem(field.field);
+        if (input instanceof HTMLInputElement) input.value = "";
+      }
       const updated = await api.updateProviderConfiguration(provider.provider_id, {
         enabled: true,
         non_secret: nonSecret,
@@ -128,7 +143,10 @@ export function OnboardingPage({
       setTests((items) => ({ ...items, [provider.provider_id]: result }));
       await refresh();
     } catch (reason) {
-      element.reset();
+      for (const field of provider.credential_fields.filter((item) => item.secret)) {
+        const input = element.elements.namedItem(field.field);
+        if (input instanceof HTMLInputElement) input.value = "";
+      }
       setError(safeMessage(reason));
     } finally {
       setBusy(null);
@@ -161,6 +179,33 @@ export function OnboardingPage({
     }
   };
 
+  const providerCard = (provider: ProviderConfiguration) => (
+    <article key={provider.provider_id}>
+      <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficialLink(provider.registration_url)}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</button></div>
+      {provider.credential_fields.length === 0 && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
+      <form onSubmit={(event) => void saveAndTest(provider, event)}>
+        {provider.credential_fields.map((field) => (
+          <label key={field.field}>{field.label}
+            <input
+              name={field.field}
+              type={field.secret ? "password" : field.field === "base_url" ? "url" : "text"}
+              required={field.required && (!field.secret || !provider.secret_present[field.field])}
+              autoComplete="off"
+              defaultValue={field.secret ? "" : String(provider.non_secret[field.field] ?? "")}
+              placeholder={field.secret && provider.secret_suffix[field.field] ? `已保存 · ••••${provider.secret_suffix[field.field]}` : ""}
+            />
+          </label>
+        ))}
+        <button disabled={busy !== null}>{provider.credential_fields.length ? "保存并测试" : "测试连接"}</button>
+      </form>
+      {tests[provider.provider_id] && (
+        <p className={`provider-test-${tests[provider.provider_id].state}`}>
+          {tests[provider.provider_id].state === "healthy" ? "全部能力已验证" : "仍有能力未通过，请按明细修复"}
+        </p>
+      )}
+    </article>
+  );
+
   return (
     <main className="onboarding-shell">
       <header>
@@ -191,32 +236,13 @@ export function OnboardingPage({
         <section className="onboarding-card">
           <h2>数据源</h2><p>每位用户填写自己的凭据；密钥只写入 macOS 钥匙串。</p>
           <div className="onboarding-provider-list">
-            {providers.filter((item) => item.required).map((provider) => (
-              <article key={provider.provider_id}>
-                <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficialLink(provider.registration_url)}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</button></div>
-                {provider.credential_fields.length === 0 && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
-                <form onSubmit={(event) => void saveAndTest(provider, event)}>
-                  {provider.credential_fields.map((field) => (
-                    <label key={field.field}>{field.label}
-                      <input
-                        name={field.field}
-                        type={field.secret ? "password" : "text"}
-                        required={field.required && !provider.secret_present[field.field]}
-                        autoComplete="off"
-                        placeholder={field.secret && provider.secret_suffix[field.field] ? `已保存 · ••••${provider.secret_suffix[field.field]}` : ""}
-                      />
-                    </label>
-                  ))}
-                  <button disabled={busy !== null}>{provider.credential_fields.length ? "保存并测试" : "测试连接"}</button>
-                </form>
-                {tests[provider.provider_id] && (
-                  <p className={`provider-test-${tests[provider.provider_id].state}`}>
-                    {tests[provider.provider_id].state === "healthy" ? "全部能力已验证" : "仍有能力未通过，请按明细修复"}
-                  </p>
-                )}
-              </article>
-            ))}
+            {providers.filter((item) => item.required).map(providerCard)}
           </div>
+          {providers.find((item) => item.provider_id === "openai_compatible") && <div className="onboarding-model-service">
+            <h3>模型服务（可选）</h3>
+            <p>新闻分析与 Agent 投研共用这套 OpenAI-compatible 配置；也可以稍后在“本机设置 → 模型服务”填写。</p>
+            <div className="onboarding-provider-list">{providerCard(providers.find((item) => item.provider_id === "openai_compatible")!)}</div>
+          </div>}
         </section>
       )}
 

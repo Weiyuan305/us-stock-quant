@@ -35,22 +35,47 @@ export function ProviderSettings({ api: suppliedApi }: { api?: ApiClient } = {})
     const data = new FormData(form);
     const suffixes = { ...provider.secret_suffix };
     const nonSecret = { ...provider.non_secret };
+    const pendingSecrets: Array<{ field: string; value: string }> = [];
     try {
       for (const field of provider.credential_fields) {
         const value = String(data.get(field.field) ?? "").trim();
-        if (field.secret && value) {
-          const receipt = await saveProviderSecret({ provider_id: provider.provider_id, field: field.field, value });
-          suffixes[field.field] = receipt.suffix;
-        } else if (!field.secret && value) nonSecret[field.field] = value;
+        if (field.secret && value) pendingSecrets.push({ field: field.field, value });
+        else if (!field.secret && value) nonSecret[field.field] = value;
       }
-      form.reset();
+      if (provider.provider_id === "openai_compatible" && pendingSecrets.length > 0) {
+        await api.updateProviderConfiguration(provider.provider_id, {
+          enabled: true,
+          non_secret: nonSecret,
+          secret_suffix: Object.fromEntries(
+            Object.entries(suffixes).filter(([, suffix]) => suffix !== null),
+          ),
+        });
+      }
+      for (const secret of pendingSecrets) {
+        const receipt = await saveProviderSecret({
+          provider_id: provider.provider_id,
+          field: secret.field,
+          value: secret.value,
+        });
+        suffixes[secret.field] = receipt.suffix;
+      }
+      for (const field of provider.credential_fields.filter((item) => item.secret)) {
+        const input = form.elements.namedItem(field.field);
+        if (input instanceof HTMLInputElement) input.value = "";
+      }
       const updated = await api.updateProviderConfiguration(provider.provider_id, {
         enabled: true, non_secret: nonSecret, secret_suffix: suffixes,
       });
       setProviders((items) => items.map((item) => item.provider_id === updated.provider_id ? updated : item));
       const result = await api.testProviderConfiguration(provider.provider_id);
       setTests((values) => ({ ...values, [provider.provider_id]: result }));
-    } catch (reason) { form.reset(); setError(safeError(reason)); }
+    } catch (reason) {
+      for (const field of provider.credential_fields.filter((item) => item.secret)) {
+        const input = form.elements.namedItem(field.field);
+        if (input instanceof HTMLInputElement) input.value = "";
+      }
+      setError(safeError(reason));
+    }
     finally { setBusy(null); }
   };
 
@@ -68,11 +93,9 @@ export function ProviderSettings({ api: suppliedApi }: { api?: ApiClient } = {})
     finally { setBusy(null); }
   };
 
-  return <section aria-labelledby="provider-settings-title">
-    <header className="settings-section-heading"><div><p className="eyebrow">REAL DATA</p><h2 id="provider-settings-title">数据源</h2></div><p>密钥保存在 macOS 钥匙串，Northstar 只显示末四位与真实能力探测结果。</p></header>
-    {error && <p role="alert" className="settings-error">{error}</p>}
-    <div className="settings-provider-grid">
-      {providers.map((provider) => <ProviderCard
+  const modelProvider = providers.find((provider) => provider.provider_id === "openai_compatible");
+  const dataProviders = providers.filter((provider) => provider.provider_id !== "openai_compatible");
+  const card = (provider: ProviderConfiguration, expanded = false) => <ProviderCard
         key={provider.provider_id}
         provider={provider}
         result={tests[provider.provider_id] ?? null}
@@ -80,7 +103,18 @@ export function ProviderSettings({ api: suppliedApi }: { api?: ApiClient } = {})
         onSave={(form) => save(provider, form)}
         onDelete={(field) => remove(provider, field)}
         onTest={() => test(provider.provider_id)}
-      />)}
-    </div>
-  </section>;
+        expanded={expanded}
+      />;
+
+  return <>
+    {error && <p role="alert" className="settings-error">{error}</p>}
+    {modelProvider && <section aria-labelledby="model-settings-title">
+      <header className="settings-section-heading"><div><p className="eyebrow">AI MODEL</p><h2 id="model-settings-title">模型服务</h2></div><p>同一套配置供新闻分析与 Agent 投研共用。API Key 保存在 macOS 钥匙串，Base URL 与模型名保存在本机 SQLite。</p></header>
+      {card(modelProvider, true)}
+    </section>}
+    <section aria-labelledby="provider-settings-title">
+      <header className="settings-section-heading"><div><p className="eyebrow">REAL DATA</p><h2 id="provider-settings-title">数据源</h2></div><p>密钥保存在 macOS 钥匙串，Northstar 只显示末四位与真实能力探测结果。</p></header>
+      <div className="settings-provider-grid">{dataProviders.map((provider) => card(provider))}</div>
+    </section>
+  </>;
 }
