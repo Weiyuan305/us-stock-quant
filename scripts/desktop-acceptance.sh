@@ -33,6 +33,26 @@ accept_cleanup() {
 trap accept_cleanup EXIT INT TERM
 trap 'print -u2 "Northstar packaged acceptance failed during: $accept_stage"' ERR
 
+accept_attach_dmg() {
+  local accept_image="$1"
+  local accept_mountpoint="$2"
+  local accept_attach_attempt
+
+  for accept_attach_attempt in 1 2 3; do
+    if /usr/bin/hdiutil attach "$accept_image" -mountpoint "$accept_mountpoint" -nobrowse -readonly; then
+      return 0
+    fi
+    print -u2 "DMG attach attempt $accept_attach_attempt of 3 failed."
+    /usr/bin/hdiutil detach "$accept_mountpoint" -force >/dev/null 2>&1 || true
+    if (( accept_attach_attempt < 3 )); then
+      /bin/sleep "$accept_attach_attempt"
+    fi
+  done
+
+  print -u2 "Unable to attach the Northstar DMG after 3 attempts."
+  return 1
+}
+
 accept_stage="artifact integrity"
 test "$(uname -s)" = Darwin
 test "$(uname -m)" = arm64
@@ -47,7 +67,7 @@ accept_manifest_target="$(/usr/bin/plutil -extract target raw -o - "$accept_mani
 [[ "$accept_actual" = "$accept_expected" && "$accept_actual" = "$accept_manifest_checksum" ]]
 [[ "$accept_manifest_target" = "aarch64-apple-darwin" ]]
 
-/usr/bin/hdiutil attach "$accept_dmg" -mountpoint "$accept_mount" -nobrowse -readonly -quiet
+accept_attach_dmg "$accept_dmg" "$accept_mount"
 accept_stage="bundle structure"
 accept_app="$accept_mount/Northstar.app"
 accept_core="$accept_app/Contents/Resources/northstar-core/northstar-core"

@@ -78,6 +78,16 @@ def test_verifier_checks_drag_install_volume_contract() -> None:
     assert '"$verify_mount/.DS_Store"' in script
 
 
+def test_dmg_gates_retry_transient_disk_image_attach_failures() -> None:
+    verifier = (PROJECT_ROOT / "scripts/verify-macos-desktop.sh").read_text()
+    acceptance = (PROJECT_ROOT / "scripts/desktop-acceptance.sh").read_text()
+
+    assert "for verify_attach_attempt in 1 2 3" in verifier
+    assert 'verify_attach_dmg "$verify_dmg" "$verify_mount"' in verifier
+    assert "for accept_attach_attempt in 1 2 3" in acceptance
+    assert 'accept_attach_dmg "$accept_dmg" "$accept_mount"' in acceptance
+
+
 def test_macos_ci_builds_real_resources_before_rust_contracts() -> None:
     workflow = (PROJECT_ROOT / ".github/workflows/macos-desktop.yml").read_text()
     build = workflow.index("make desktop-build-ci")

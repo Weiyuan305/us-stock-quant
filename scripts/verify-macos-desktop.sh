@@ -9,10 +9,30 @@ verify_mount="$(mktemp -d /private/tmp/northstar-dmg.XXXXXX)"
 verify_home="$(mktemp -d /private/tmp/northstar-home.XXXXXX)"
 trap '/usr/bin/hdiutil detach "$verify_mount" -quiet >/dev/null 2>&1 || true; rm -rf "$verify_mount" "$verify_home"' EXIT
 
+verify_attach_dmg() {
+  local verify_image="$1"
+  local verify_mountpoint="$2"
+  local verify_attach_attempt
+
+  for verify_attach_attempt in 1 2 3; do
+    if /usr/bin/hdiutil attach "$verify_image" -mountpoint "$verify_mountpoint" -nobrowse -readonly; then
+      return 0
+    fi
+    print -u2 "DMG attach attempt $verify_attach_attempt of 3 failed."
+    /usr/bin/hdiutil detach "$verify_mountpoint" -force >/dev/null 2>&1 || true
+    if (( verify_attach_attempt < 3 )); then
+      /bin/sleep "$verify_attach_attempt"
+    fi
+  done
+
+  print -u2 "Unable to attach the Northstar DMG after 3 attempts."
+  return 1
+}
+
 test -f "$verify_dmg"
 test -f "$verify_manifest"
 /usr/bin/shasum -a 256 -c <(/bin/echo "$(cat "$verify_dmg.sha256")  $verify_dmg")
-/usr/bin/hdiutil attach "$verify_dmg" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
+verify_attach_dmg "$verify_dmg" "$verify_mount"
 verify_mounted_app="$verify_mount/Northstar.app"
 test -d "$verify_mounted_app"
 test -L "$verify_mount/Applications"
