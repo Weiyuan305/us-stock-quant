@@ -34,3 +34,19 @@ def test_dmg_background_is_release_sized_and_has_editable_source() -> None:
     assert "投资研究，从这里开始" in svg.read_text()
     assert "将 Northstar 拖到“应用程序”文件夹" in svg.read_text()
     assert _png_size(png) == (680, 420)
+
+
+def test_release_build_uses_signed_tauri_dmg_bundler() -> None:
+    script = (PROJECT_ROOT / "scripts/build-macos-desktop.sh").read_text()
+    assert "npx tauri bundle --bundles dmg" in script
+    assert "--no-sign" not in script
+    assert "Northstar_${desktop_version}_aarch64.dmg" in script
+    assert "hdiutil create" not in script
+    assert "-srcfolder" not in script
+
+
+def test_verifier_checks_drag_install_volume_contract() -> None:
+    script = (PROJECT_ROOT / "scripts/verify-macos-desktop.sh").read_text()
+    assert 'readlink "$verify_mount/Applications"' in script
+    assert '"$verify_mount/.background/background.png"' in script
+    assert '"$verify_mount/.DS_Store"' in script
