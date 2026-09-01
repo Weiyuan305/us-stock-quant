@@ -28,7 +28,16 @@ import type {
   DataMode,
   DataLicenseAttestation,
   DataLicenseAttestationInput,
+  DataAuthorityPermission,
+  DataAuthorityRequirement,
+  DataAuthorityStatus,
   DataStatus,
+  DesktopOnboardingState,
+  DesktopOnboardingStep,
+  DesktopBackup,
+  DesktopDiagnostic,
+  DesktopTaskSummary,
+  DataUsageGrant,
   EquityPoint,
   ErrorBody,
   Experiment,
@@ -65,6 +74,10 @@ import type {
   QuantResearchRunState,
   QuantResearchTimelineItem,
   ProviderHealth,
+  ProviderConfiguration,
+  ProviderConfigurationUpdate,
+  ProviderConnectionResult,
+  ProviderId,
   ProviderStatusResponse,
   QuotesResponse,
   RealtimeQuote,
@@ -214,9 +227,369 @@ const OPERATIONS_LIMITATIONS = new Set([
   "observations_immature",
 ] as const);
 const OPERATIONS_PHASES = new Set([
-  "schema_audit", "pre_backup", "live_publication", "holding_overlay", "news",
+  "schema_audit", "pre_backup", "data_bootstrap", "live_publication", "strategy_validation", "holding_overlay", "news",
   "evidence", "capital_readiness", "health", "post_backup",
 ]);
+
+const AUTHORITY_REASONS = new Set([
+  "license_missing", "reauthorization_required", "rate_limited", "bootstrap_in_progress",
+  "provider_unavailable", "schema_changed", "evidence_mismatch", "point_in_time_incomplete",
+] as const);
+const AUTHORITY_STATES = new Set([
+  "ready", "partial", "using_last_qualified", ...AUTHORITY_REASONS,
+] as const);
+const AUTHORITY_SOURCE_STATES = new Set(["ready", "awaiting", "blocked", "stale"] as const);
+const AUTHORITY_PERMISSIONS = new Set<DataAuthorityPermission>([
+  "live_decision", "historical_backtest", "raw_storage", "derived_storage",
+]);
+
+const PROVIDER_IDS = new Set<ProviderId>([
+  "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
+  "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
+  "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+]);
+const PROVIDER_CONNECTION_STATES = new Set([
+  "healthy", "degraded", "unavailable", "unconfigured",
+] as const);
+const PROVIDER_CAPABILITY_STATES = new Set([
+  "available", "unavailable", "unknown",
+] as const);
+const PROVIDER_SAFE_ERRORS = new Set([
+  "credential_missing", "authentication_failed", "entitlement_missing", "rate_limited",
+  "network_unavailable", "schema_changed", "internal_failure",
+] as const);
+const ONBOARDING_STEPS = new Set([
+  "profile", "providers", "terms", "bootstrap", "complete",
+] as const);
+const ONBOARDING_BLOCKERS = new Set([
+  "profile_missing", "credential_missing", "provider_unhealthy", "terms_missing",
+  "terms_changed", "bootstrap_in_progress", "rate_limited", "critical_task_failed",
+] as const);
+const ONBOARDING_RECOVERY = new Set([
+  "complete_profile", "configure_provider", "test_provider", "confirm_terms",
+  "wait_until_retry", "retry_task",
+] as const);
+
+function validDateOrNull(value: unknown, label: string): string | null {
+  const result = nullableString(value, label);
+  if (result !== null && Number.isNaN(Date.parse(result))) {
+    throw new ApiError(500, "invalid_response", `${label} is not a timestamp.`);
+  }
+  return result;
+}
+
+function safeScalarRecord(
+  value: unknown,
+  label: string,
+): Record<string, string | boolean | number | null> {
+  requiredObject(value, label);
+  if (Object.keys(value).some((key) => /secret|token|password|api[_-]?key/i.test(key))) {
+    throw new ApiError(500, "invalid_response", `${label} contains a secret field.`);
+  }
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    if (item !== null && typeof item !== "string" && typeof item !== "boolean"
+      && (typeof item !== "number" || !Number.isFinite(item))) {
+      throw new ApiError(500, "invalid_response", `${label}.${key} is invalid.`);
+    }
+    return [key, item as string | boolean | number | null];
+  }));
+}
+
+function decodeProviderConfiguration(value: unknown): ProviderConfiguration {
+  requiredExactObject(value, "provider configuration", new Set([
+    "provider_id", "display_name", "registration_url", "help_url", "capabilities",
+    "credential_fields", "required", "enabled", "non_secret", "secret_present",
+    "secret_suffix", "updated_at",
+  ]));
+  const providerId = requiredEnum(value.provider_id, "provider configuration.provider_id", PROVIDER_IDS);
+  const registrationUrl = requiredString(value.registration_url, "provider configuration.registration_url");
+  const helpUrl = requiredString(value.help_url, "provider configuration.help_url");
+  if (!/^https:\/\/[^?#\s]+(?:[/?#][^\s]*)?$/.test(registrationUrl)
+    || !/^https:\/\/[^?#\s]+(?:[/?#][^\s]*)?$/.test(helpUrl)) {
+    throw new ApiError(500, "invalid_response", "Provider links must use HTTPS.");
+  }
+  requiredObject(value.secret_present, "provider configuration.secret_present");
+  requiredObject(value.secret_suffix, "provider configuration.secret_suffix");
+  const secretPresent = Object.fromEntries(Object.entries(value.secret_present).map(([key, item]) => [
+    key, requiredBoolean(item, `provider configuration.secret_present.${key}`),
+  ]));
+  const secretSuffix = Object.fromEntries(Object.entries(value.secret_suffix).map(([key, item]) => {
+    const suffix = nullableString(item, `provider configuration.secret_suffix.${key}`);
+    if (suffix !== null && !/^\S{4}$/u.test(suffix)) {
+      throw new ApiError(500, "invalid_response", "Provider secret suffix is invalid.");
+    }
+    return [key, suffix];
+  }));
+  return {
+    provider_id: providerId,
+    display_name: requiredString(value.display_name, "provider configuration.display_name"),
+    registration_url: registrationUrl,
+    help_url: helpUrl,
+    capabilities: requiredArray(value.capabilities, "provider configuration.capabilities").map(
+      (item, index) => requiredString(item, `provider configuration.capabilities[${index}]`),
+    ),
+    credential_fields: requiredArray(value.credential_fields, "provider configuration.credential_fields").map((item, index) => {
+      const label = `provider configuration.credential_fields[${index}]`;
+      requiredExactObject(item, label, new Set(["field", "label", "secret", "required"]));
+      return {
+        field: requiredString(item.field, `${label}.field`),
+        label: requiredString(item.label, `${label}.label`),
+        secret: requiredBoolean(item.secret, `${label}.secret`),
+        required: requiredBoolean(item.required, `${label}.required`),
+      };
+    }),
+    required: requiredBoolean(value.required, "provider configuration.required"),
+    enabled: requiredBoolean(value.enabled, "provider configuration.enabled"),
+    non_secret: safeScalarRecord(value.non_secret, "provider configuration.non_secret"),
+    secret_present: secretPresent,
+    secret_suffix: secretSuffix,
+    updated_at: validDateOrNull(value.updated_at, "provider configuration.updated_at"),
+  };
+}
+
+function decodeProviderConnection(value: unknown): ProviderConnectionResult {
+  requiredExactObject(value, "provider connection", new Set([
+    "provider_id", "state", "capabilities", "quota", "checked_at", "error",
+  ]));
+  requiredObject(value.capabilities, "provider connection.capabilities");
+  const capabilities = Object.fromEntries(Object.entries(value.capabilities).map(([key, item]) => [
+    key, requiredEnum(item, `provider connection.capabilities.${key}`, PROVIDER_CAPABILITY_STATES),
+  ]));
+  let quota: ProviderConnectionResult["quota"] = null;
+  if (value.quota !== null) {
+    requiredExactObject(value.quota, "provider connection.quota", new Set([
+      "credits_used", "credits_left", "resets_at",
+    ]));
+    const creditsUsed = requiredInteger(value.quota.credits_used, "provider connection.quota.credits_used");
+    const creditsLeft = value.quota.credits_left === null
+      ? null : requiredInteger(value.quota.credits_left, "provider connection.quota.credits_left");
+    if (creditsUsed < 0 || (creditsLeft !== null && creditsLeft < 0)) {
+      throw new ApiError(500, "invalid_response", "Provider quota is invalid.");
+    }
+    quota = {
+      credits_used: creditsUsed,
+      credits_left: creditsLeft,
+      resets_at: validDateOrNull(value.quota.resets_at, "provider connection.quota.resets_at"),
+    };
+  }
+  let error: ProviderConnectionResult["error"] = null;
+  if (value.error !== null) {
+    requiredExactObject(value.error, "provider connection.error", new Set([
+      "code", "retryable", "retry_at",
+    ]));
+    error = {
+      code: requiredEnum(value.error.code, "provider connection.error.code", PROVIDER_SAFE_ERRORS),
+      retryable: requiredBoolean(value.error.retryable, "provider connection.error.retryable"),
+      retry_at: validDateOrNull(value.error.retry_at, "provider connection.error.retry_at"),
+    };
+  }
+  return {
+    provider_id: requiredEnum(value.provider_id, "provider connection.provider_id", PROVIDER_IDS),
+    state: requiredEnum(value.state, "provider connection.state", PROVIDER_CONNECTION_STATES),
+    capabilities,
+    quota,
+    checked_at: requiredString(value.checked_at, "provider connection.checked_at"),
+    error,
+  };
+}
+
+function decodeDesktopOnboarding(value: unknown): DesktopOnboardingState {
+  requiredExactObject(value, "desktop onboarding", new Set([
+    "current_step", "profile_ready", "providers_ready", "terms_ready",
+    "bootstrap_ready", "blockers",
+  ]));
+  return {
+    current_step: requiredEnum(value.current_step, "desktop onboarding.current_step", ONBOARDING_STEPS),
+    profile_ready: requiredBoolean(value.profile_ready, "desktop onboarding.profile_ready"),
+    providers_ready: requiredBoolean(value.providers_ready, "desktop onboarding.providers_ready"),
+    terms_ready: requiredBoolean(value.terms_ready, "desktop onboarding.terms_ready"),
+    bootstrap_ready: requiredBoolean(value.bootstrap_ready, "desktop onboarding.bootstrap_ready"),
+    blockers: requiredArray(value.blockers, "desktop onboarding.blockers").map((item, index) => {
+      const label = `desktop onboarding.blockers[${index}]`;
+      requiredExactObject(item, label, new Set([
+        "code", "provider_id", "requirement_id", "recovery_action",
+      ]));
+      return {
+        code: requiredEnum(item.code, `${label}.code`, ONBOARDING_BLOCKERS),
+        provider_id: nullableString(item.provider_id, `${label}.provider_id`),
+        requirement_id: nullableString(item.requirement_id, `${label}.requirement_id`),
+        recovery_action: requiredEnum(item.recovery_action, `${label}.recovery_action`, ONBOARDING_RECOVERY),
+      };
+    }),
+  };
+}
+
+function decodeDesktopBlockers(value: unknown): DesktopOnboardingState["blockers"] {
+  return requiredArray(value, "desktop blockers").map((item, index) => {
+    const label = `desktop blockers[${index}]`;
+    requiredExactObject(item, label, new Set([
+      "code", "provider_id", "requirement_id", "recovery_action",
+    ]));
+    return {
+      code: requiredEnum(item.code, `${label}.code`, ONBOARDING_BLOCKERS),
+      provider_id: nullableString(item.provider_id, `${label}.provider_id`),
+      requirement_id: nullableString(item.requirement_id, `${label}.requirement_id`),
+      recovery_action: requiredEnum(item.recovery_action, `${label}.recovery_action`, ONBOARDING_RECOVERY),
+    };
+  });
+}
+
+function decodeDesktopTasks(value: unknown): DesktopTaskSummary {
+  requiredExactObject(value, "desktop tasks", new Set([
+    "total", "completed", "failed", "rate_limited", "current_symbol", "next_retry_at",
+    "active_operation", "paused", "blockers",
+  ]));
+  const total = requiredInteger(value.total, "desktop tasks.total");
+  const completed = requiredInteger(value.completed, "desktop tasks.completed");
+  const failed = requiredInteger(value.failed, "desktop tasks.failed");
+  const rateLimited = requiredInteger(value.rate_limited, "desktop tasks.rate_limited");
+  if ([total, completed, failed, rateLimited].some((item) => item < 0)
+    || completed > total || failed > total || rateLimited > total) {
+    throw new ApiError(500, "invalid_response", "Desktop task counts are invalid.");
+  }
+  let activeOperation: DesktopTaskSummary["active_operation"] = null;
+  if (value.active_operation !== null) {
+    requiredExactObject(value.active_operation, "desktop tasks.active_operation", new Set(["id", "state"]));
+    activeOperation = {
+      id: requiredString(value.active_operation.id, "desktop tasks.active_operation.id"),
+      state: requiredString(value.active_operation.state, "desktop tasks.active_operation.state"),
+    };
+  }
+  return {
+    total,
+    completed,
+    failed,
+    rate_limited: rateLimited,
+    current_symbol: nullableString(value.current_symbol, "desktop tasks.current_symbol"),
+    next_retry_at: validDateOrNull(value.next_retry_at, "desktop tasks.next_retry_at"),
+    active_operation: activeOperation,
+    paused: requiredBoolean(value.paused, "desktop tasks.paused"),
+    blockers: decodeDesktopBlockers(value.blockers),
+  };
+}
+
+function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
+  requiredExactObject(value, "data authority status", new Set([
+    "state", "active_snapshot_id", "as_of", "latest_session", "snapshot_age_seconds",
+    "progress", "blockers", "sources",
+  ]));
+  requiredExactObject(value.progress, "data authority progress", new Set([
+    "completed", "total", "next_retry_at",
+  ]));
+  const completed = requiredInteger(value.progress.completed, "data authority completed");
+  const total = requiredInteger(value.progress.total, "data authority total");
+  if (completed < 0 || total < 0 || completed > total) {
+    throw new ApiError(500, "invalid_response", "data authority progress is invalid.");
+  }
+  const blockers = requiredArray(value.blockers, "data authority blockers").map((item, index) => {
+    requiredExactObject(item, `data authority blocker ${index}`, new Set([
+      "code", "provider", "dataset", "ticker",
+    ]));
+    return {
+      code: requiredEnum(item.code, `data authority blocker ${index}.code`, AUTHORITY_REASONS),
+      provider: nullableString(item.provider, `data authority blocker ${index}.provider`),
+      dataset: nullableString(item.dataset, `data authority blocker ${index}.dataset`),
+      ticker: nullableString(item.ticker, `data authority blocker ${index}.ticker`),
+    };
+  });
+  const sources = requiredArray(value.sources, "data authority sources").map((item, index) => {
+    requiredExactObject(item, `data authority source ${index}`, new Set([
+      "provider", "dataset", "role", "state", "latest_available_at",
+    ]));
+    return {
+      provider: requiredString(item.provider, `data authority source ${index}.provider`),
+      dataset: requiredString(item.dataset, `data authority source ${index}.dataset`),
+      role: requiredString(item.role, `data authority source ${index}.role`),
+      state: requiredEnum(item.state, `data authority source ${index}.state`, AUTHORITY_SOURCE_STATES),
+      latest_available_at: item.latest_available_at === null
+        ? null
+        : requiredTimestamp(item.latest_available_at, `data authority source ${index}.latest_available_at`),
+    };
+  });
+  if (sources.length > 7) {
+    throw new ApiError(500, "invalid_response", "data authority sources exceed the formal manifest.");
+  }
+  const snapshotAge = nullableNumber(value.snapshot_age_seconds, "data authority snapshot age");
+  if (snapshotAge !== null && (!Number.isInteger(snapshotAge) || snapshotAge < 0)) {
+    throw new ApiError(500, "invalid_response", "data authority snapshot age is invalid.");
+  }
+  return {
+    state: requiredEnum(value.state, "data authority state", AUTHORITY_STATES),
+    active_snapshot_id: nullableString(value.active_snapshot_id, "data authority snapshot id"),
+    as_of: value.as_of === null ? null : requiredTimestamp(value.as_of, "data authority as of"),
+    latest_session: value.latest_session === null ? null : requiredDateString(value.latest_session, "data authority session"),
+    snapshot_age_seconds: snapshotAge,
+    progress: {
+      completed,
+      total,
+      next_retry_at: value.progress.next_retry_at === null
+        ? null
+        : requiredTimestamp(value.progress.next_retry_at, "data authority retry time"),
+    },
+    blockers,
+    sources,
+  };
+}
+
+function decodeDataAuthorityRequirement(value: unknown, index: number): DataAuthorityRequirement {
+  requiredExactObject(value, `data authority requirement ${index}`, new Set([
+    "requirement_id", "provider", "dataset", "terms_url", "permissions",
+    "document_checksum", "captured_at",
+  ]));
+  const checksum = nullableString(value.document_checksum, `data authority requirement ${index}.checksum`);
+  if (checksum !== null && !/^[0-9a-f]{64}$/.test(checksum)) {
+    throw new ApiError(500, "invalid_response", "data authority checksum is invalid.");
+  }
+  const termsUrl = requiredString(value.terms_url, `data authority requirement ${index}.terms_url`);
+  if (!termsUrl.startsWith("https://")) {
+    throw new ApiError(500, "invalid_response", "data authority terms URL is invalid.");
+  }
+  return {
+    requirement_id: requiredString(value.requirement_id, `data authority requirement ${index}.id`),
+    provider: requiredString(value.provider, `data authority requirement ${index}.provider`),
+    dataset: requiredString(value.dataset, `data authority requirement ${index}.dataset`),
+    terms_url: termsUrl,
+    permissions: requiredArray(value.permissions, `data authority requirement ${index}.permissions`).map(
+      (item) => requiredEnum(item, `data authority requirement ${index}.permission`, AUTHORITY_PERMISSIONS),
+    ),
+    document_checksum: checksum,
+    captured_at: value.captured_at === null
+      ? null
+      : requiredTimestamp(value.captured_at, `data authority requirement ${index}.captured_at`),
+  };
+}
+
+function decodeDataAuthorityRequirements(value: unknown): { items: DataAuthorityRequirement[] } {
+  requiredExactObject(value, "data authority requirements", new Set(["items"]));
+  const items = requiredArray(value.items, "data authority requirements.items").map(
+    decodeDataAuthorityRequirement,
+  );
+  if (items.length > 7) {
+    throw new ApiError(500, "invalid_response", "data authority requirements exceed the manifest.");
+  }
+  return { items };
+}
+
+function decodeDataUsageGrant(value: unknown): DataUsageGrant {
+  requiredExactObject(value, "data usage grant", new Set([
+    "provider", "dataset", "license_attestation_id", "permissions", "expires_at", "checksum",
+  ]));
+  const license = requiredString(value.license_attestation_id, "data usage grant attestation");
+  const checksum = requiredString(value.checksum, "data usage grant checksum");
+  if (!/^[0-9a-f]{64}$/.test(license) || !/^[0-9a-f]{64}$/.test(checksum)) {
+    throw new ApiError(500, "invalid_response", "data usage grant checksum is invalid.");
+  }
+  return {
+    provider: requiredString(value.provider, "data usage grant provider"),
+    dataset: requiredString(value.dataset, "data usage grant dataset"),
+    license_attestation_id: license,
+    permissions: requiredArray(value.permissions, "data usage grant permissions").map(
+      (item) => requiredEnum(item, "data usage grant permission", AUTHORITY_PERMISSIONS),
+    ),
+    expires_at: requiredTimestamp(value.expires_at, "data usage grant expiry"),
+    checksum,
+  };
+}
 
 function requiredDateString(value: unknown, label: string): string {
   const item = requiredString(value, label);
@@ -482,8 +855,6 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
 
 const READINESS_STATES = new Set(["manual_actionable", "research_only", "unavailable"] as const);
 const CAPITAL_STATES = new Set(["immature", "historically_qualified", "capital_reference_ready"] as const);
-const FACTOR_GROUPS = new Set(["momentum", "quality", "value", "risk"] as const);
-
 function decodeDecisionReadiness(value: unknown, label: string) {
   requiredExactObject(value, label, new Set([
     "policy_version", "state", "capital_state", "reason_codes", "missing_factor_groups",
@@ -495,9 +866,7 @@ function decodeDecisionReadiness(value: unknown, label: string) {
     state: requiredEnum(value.state, `${label}.state`, READINESS_STATES),
     capital_state: requiredEnum(value.capital_state, `${label}.capital_state`, CAPITAL_STATES),
     reason_codes: stringArray(value.reason_codes, `${label}.reason_codes`),
-    missing_factor_groups: requiredArray(value.missing_factor_groups, `${label}.missing_factor_groups`).map(
-      (item, index) => requiredEnum(item, `${label}.missing_factor_groups[${index}]`, FACTOR_GROUPS),
-    ),
+    missing_factor_groups: stringArray(value.missing_factor_groups, `${label}.missing_factor_groups`),
     checksum: checksum(value.checksum, `${label}.checksum`),
     authority: value.authority,
     ...(value.created_at === undefined
@@ -798,7 +1167,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
   requiredExactObject(value.market.regime, "today decision.market.regime", new Set([
     "score", "label", "components", "explanations", "ten_year_yield",
   ]));
-  requiredExactObject(value.market.indices, "today decision.market.indices", new Set(["SPY", "QQQ", "VIX", "TNX"]));
+  requiredExactObject(value.market.indices, "today decision.market.indices", new Set(["SPY", "QQQ", "SPY_RV20", "SPY_RV20_PERCENTILE", "TNX"]));
   requiredExactObject(value.screening, "today decision.screening", new Set([
     "id", "snapshot_id", "mode", "session", "strategy", "strategy_version_id",
     "eligible_count", "excluded_count", "rows", "created_at",
@@ -960,7 +1329,8 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       indices: {
         SPY: requiredNumber(value.market.indices.SPY, "today decision.market.indices.SPY"),
         QQQ: requiredNumber(value.market.indices.QQQ, "today decision.market.indices.QQQ"),
-        VIX: requiredNumber(value.market.indices.VIX, "today decision.market.indices.VIX"),
+        SPY_RV20: requiredNumber(value.market.indices.SPY_RV20, "today decision.market.indices.SPY_RV20"),
+        SPY_RV20_PERCENTILE: requiredNumber(value.market.indices.SPY_RV20_PERCENTILE, "today decision.market.indices.SPY_RV20_PERCENTILE"),
         TNX: requiredNumber(value.market.indices.TNX, "today decision.market.indices.TNX"),
       },
       breadth: requiredNumber(value.market.breadth, "today decision.market.breadth"),
@@ -4543,6 +4913,111 @@ export class ApiClient {
       generated_at: requiredString(payload.generated_at, "provider status.generated_at"),
     };
   }
+  async providerConfigurations(signal?: AbortSignal): Promise<ProviderConfiguration[]> {
+    const payload = await this.request<unknown>("/api/v1/provider-configurations", { signal });
+    requiredExactObject(payload, "provider configurations", new Set(["items"]));
+    const items = requiredArray(payload.items, "provider configurations.items").map(
+      decodeProviderConfiguration,
+    );
+    if (items.length !== PROVIDER_IDS.size || new Set(items.map((item) => item.provider_id)).size !== PROVIDER_IDS.size) {
+      throw new ApiError(500, "invalid_response", "Provider registry is incomplete.");
+    }
+    return items;
+  }
+  async desktopOnboarding(signal?: AbortSignal): Promise<DesktopOnboardingState> {
+    return decodeDesktopOnboarding(await this.request<unknown>(
+      "/api/v1/desktop/onboarding",
+      { signal },
+    ));
+  }
+  async visitDesktopOnboarding(
+    requestedStep: DesktopOnboardingStep,
+    signal?: AbortSignal,
+  ): Promise<DesktopOnboardingState> {
+    requiredEnum(requestedStep, "desktop onboarding step", ONBOARDING_STEPS);
+    return decodeDesktopOnboarding(await this.request<unknown>(
+      "/api/v1/desktop/onboarding",
+      { method: "PUT", body: JSON.stringify({ requested_step: requestedStep }), signal },
+    ));
+  }
+  async desktopTasks(signal?: AbortSignal): Promise<DesktopTaskSummary> {
+    return decodeDesktopTasks(await this.request<unknown>("/api/v1/desktop/tasks", { signal }));
+  }
+  async refreshDesktopTasks(signal?: AbortSignal): Promise<DesktopTaskSummary> {
+    return decodeDesktopTasks(await this.request<unknown>(
+      "/api/v1/desktop/tasks/refresh",
+      { method: "POST", body: "{}", signal },
+    ));
+  }
+  async pauseDesktopTasks(paused: boolean, signal?: AbortSignal): Promise<DesktopTaskSummary> {
+    requiredBoolean(paused, "desktop tasks pause");
+    return decodeDesktopTasks(await this.request<unknown>(
+      "/api/v1/desktop/tasks/pause",
+      { method: "PUT", body: JSON.stringify({ paused }), signal },
+    ));
+  }
+  async desktopBackups(signal?: AbortSignal): Promise<DesktopBackup[]> {
+    const payload = await this.request<unknown>("/api/v1/desktop/backups", { signal });
+    requiredExactObject(payload, "desktop backups", new Set(["items"]));
+    return requiredArray(payload.items, "desktop backups.items").map((item) => {
+      requiredExactObject(item, "desktop backup", new Set([
+        "backup_id", "kind", "created_at", "schema_revision", "verified",
+      ]));
+      return {
+        backup_id: requiredString(item.backup_id, "desktop backup.backup_id"),
+        kind: requiredEnum(item.kind, "desktop backup.kind", new Set(["daily", "weekly", "monthly"])),
+        created_at: requiredTimestamp(item.created_at, "desktop backup.created_at"),
+        schema_revision: requiredString(item.schema_revision, "desktop backup.schema_revision"),
+        verified: requiredBoolean(item.verified, "desktop backup.verified"),
+      };
+    });
+  }
+  async createDesktopBackup(signal?: AbortSignal): Promise<DesktopBackup> {
+    const payload = await this.request<unknown>("/api/v1/desktop/backups", {
+      method: "POST", body: "{}", signal,
+    });
+    requiredExactObject(payload, "desktop backup", new Set([
+      "backup_id", "kind", "created_at", "schema_revision", "verified",
+    ]));
+    return {
+      backup_id: requiredString(payload.backup_id, "desktop backup.backup_id"),
+      kind: requiredEnum(payload.kind, "desktop backup.kind", new Set(["daily", "weekly", "monthly"])),
+      created_at: requiredTimestamp(payload.created_at, "desktop backup.created_at"),
+      schema_revision: requiredString(payload.schema_revision, "desktop backup.schema_revision"),
+      verified: requiredBoolean(payload.verified, "desktop backup.verified"),
+    };
+  }
+  async exportDesktopDiagnostics(signal?: AbortSignal): Promise<DesktopDiagnostic> {
+    const payload = await this.request<unknown>("/api/v1/desktop/diagnostics", {
+      method: "POST", body: "{}", signal,
+    });
+    requiredExactObject(payload, "desktop diagnostic", new Set(["diagnostic_id", "path"]));
+    return {
+      diagnostic_id: requiredString(payload.diagnostic_id, "desktop diagnostic.id"),
+      path: requiredString(payload.path, "desktop diagnostic.path"),
+    };
+  }
+  async updateProviderConfiguration(
+    providerId: ProviderId,
+    input: ProviderConfigurationUpdate,
+    signal?: AbortSignal,
+  ): Promise<ProviderConfiguration> {
+    requiredEnum(providerId, "provider id", PROVIDER_IDS);
+    return decodeProviderConfiguration(await this.request<unknown>(
+      `/api/v1/provider-configurations/${encodeURIComponent(providerId)}`,
+      { method: "PUT", body: JSON.stringify(input), signal },
+    ));
+  }
+  async testProviderConfiguration(
+    providerId: ProviderId,
+    signal?: AbortSignal,
+  ): Promise<ProviderConnectionResult> {
+    requiredEnum(providerId, "provider id", PROVIDER_IDS);
+    return decodeProviderConnection(await this.request<unknown>(
+      `/api/v1/provider-configurations/${encodeURIComponent(providerId)}/test`,
+      { method: "POST", body: "{}", signal },
+    ));
+  }
   async operationsStatus(signal?: AbortSignal): Promise<OperationsStatus> {
     return decodeOperationsStatus(
       await this.request<unknown>("/api/v1/operations/status", { signal }),
@@ -4637,6 +5112,33 @@ export class ApiClient {
     });
   }
   dataStatus(signal?: AbortSignal) { return this.request<DataStatus>(this.modePath("/api/v1/data/status"), { signal }); }
+  async dataAuthorityStatus(signal?: AbortSignal): Promise<DataAuthorityStatus> {
+    return decodeDataAuthorityStatus(
+      await this.request<unknown>("/api/v1/providers/data-authority/status", { signal }),
+    );
+  }
+  async dataAuthorityRequirements(signal?: AbortSignal): Promise<{ items: DataAuthorityRequirement[] }> {
+    return decodeDataAuthorityRequirements(
+      await this.request<unknown>("/api/v1/providers/data-authority/requirements", { signal }),
+    );
+  }
+  async refreshDataAuthorityRequirements(requirementIds: string[]): Promise<{ items: DataAuthorityRequirement[] }> {
+    return decodeDataAuthorityRequirements(
+      await this.post<unknown>("/api/v1/providers/data-authority/requirements/refresh", {
+        requirement_ids: requirementIds,
+      }),
+    );
+  }
+  async confirmDataAuthority(input: {
+    requirement_id: string;
+    document_checksum: string;
+    expires_at: string;
+    confirmed: true;
+  }): Promise<DataUsageGrant> {
+    return decodeDataUsageGrant(
+      await this.post<unknown>("/api/v1/providers/data-authority/confirmations", input),
+    );
+  }
   refreshData(mode: DataMode = this.dataMode) { return this.accepted("/api/v1/data/refresh", { mode }); }
   marketOverview(signal?: AbortSignal) { return this.request<MarketOverview>(this.modePath("/api/v1/market/overview"), { signal }); }
   async todayDecision(signal?: AbortSignal): Promise<TodayDecision> {

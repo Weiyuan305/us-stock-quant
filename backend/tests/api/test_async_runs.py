@@ -145,6 +145,9 @@ def test_lifespan_start_failure_still_stops_started_resources(monkeypatch, tmp_p
         realtime_enabled=True,
         quote_hub=AsyncResource("quote"),
         news_scheduler=AsyncResource("news_scheduler", fail_start=True),
+        data_bootstrap=None,
+        operations=None,
+        desktop_onboarding=SimpleNamespace(repository=SimpleNamespace()),
         close=lambda: calls.append("container.close"),
     )
     monkeypatch.setattr(
@@ -181,6 +184,9 @@ def test_lifespan_auto_seed_and_shutdown_order_is_exact(monkeypatch, tmp_path) -
         realtime_enabled=True,
         quote_hub=AsyncResource("quote"),
         news_scheduler=AsyncResource("news_scheduler"),
+        data_bootstrap=None,
+        operations=None,
+        desktop_onboarding=SimpleNamespace(repository=SimpleNamespace()),
         close=lambda: calls.append("container.close"),
     )
     monkeypatch.setattr(

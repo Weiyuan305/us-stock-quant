@@ -17,6 +17,9 @@ const secretNames = [
   "MARKETAUX_API_TOKEN",
   "ALPHA_VANTAGE_API_KEY",
   "NEWS_AI_API_KEY",
+  "AGENT_MODEL_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENAI_COMPATIBLE_API_KEY",
   "GITHUB_TOKEN",
 ];
 
@@ -180,6 +183,12 @@ async function main() {
           ],
           allowMissing: true,
         }),
+        ...await scanPaths([
+          "build/desktop/core/northstar-core/northstar-core",
+          "build/desktop/agent/northstar-agent/northstar-agent",
+          "build/desktop/build-info.json",
+          "dist/Northstar-0.2.0-manifest.json",
+        ], { allowMissing: true }),
       ];
   } catch {
     console.error("Secret scan could not complete.");

@@ -52,7 +52,9 @@ _SEC_COLUMNS = (
     "fiscal_year",
     "fiscal_period",
     "form",
-    "filed_at",
+    "filing_date",
+    "accepted_at",
+    "available_at",
     "accession",
 )
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -313,6 +315,26 @@ def _datetime_series(frame: pd.DataFrame, column: str) -> pd.Series:
     if column not in frame:
         raise ValueError(f"{column} is required")
     values = [_require_aware(value, column) for value in frame[column]]
+    return pd.Series(pd.to_datetime(values, utc=True), index=frame.index, name=column)
+
+
+def _date_series(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame:
+        raise ValueError(f"{column} is required")
+    try:
+        values = pd.to_datetime(frame[column], errors="raise").dt.date
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"{column} must contain valid dates") from None
+    return pd.Series(values, index=frame.index, name=column)
+
+
+def _optional_datetime_series(frame: pd.DataFrame, column: str) -> pd.Series:
+    if column not in frame:
+        raise ValueError(f"{column} is required")
+    values = [
+        pd.NaT if value is None or pd.isna(value) else _require_aware(value, column)
+        for value in frame[column]
+    ]
     return pd.Series(pd.to_datetime(values, utc=True), index=frame.index, name=column)
 
 
@@ -1246,7 +1268,9 @@ class PointInTimePanelBuilder:
             raise ValueError("SEC facts schema is invalid")
         facts = facts.copy(deep=True)
         facts["ticker"] = facts["ticker"].astype(str).str.upper()
-        facts["filed_at"] = _datetime_series(facts, "filed_at")
+        facts["filing_date"] = _date_series(facts, "filing_date")
+        facts["accepted_at"] = _optional_datetime_series(facts, "accepted_at")
+        facts["available_at"] = _datetime_series(facts, "available_at")
         _validate_finite(facts, ("value", "fiscal_year"))
         facts = facts.drop_duplicates(list(_SEC_COLUMNS), keep="first")
         derived_columns = tuple(
@@ -1284,16 +1308,16 @@ class PointInTimePanelBuilder:
                 decision_at = _require_aware(decision.decision_at, "decision_at")
                 visible = observations.loc[
                     observations["ticker"].eq(decision.ticker)
-                    & observations["filed_at"].le(decision_at)
+                    & observations["available_at"].le(decision_at)
                 ]
                 if visible.empty:
                     selected_rows.append({"session": decision.session, "ticker": decision.ticker})
                     continue
                 latest_period = visible["period_end"].max()
                 period_rows = visible.loc[visible["period_end"].eq(latest_period)]
-                latest_filed_at = period_rows["filed_at"].max()
+                latest_available_at = period_rows["available_at"].max()
                 terminal_identity = period_rows.loc[
-                    period_rows["filed_at"].eq(latest_filed_at)
+                    period_rows["available_at"].eq(latest_available_at)
                 ].drop_duplicates(list(_SEC_COLUMNS))
                 if len(terminal_identity) != 1:
                     raise ValueError("SEC period selection is ambiguous")
@@ -1303,8 +1327,8 @@ class PointInTimePanelBuilder:
                         "session": decision.session,
                         "ticker": decision.ticker,
                         feature: terminal["value"],
-                        available_name: terminal["filed_at"],
-                        filed_name: terminal["filed_at"],
+                        available_name: terminal["available_at"],
+                        filed_name: terminal["available_at"],
                         period_name: terminal["period_end"],
                         observed_name: terminal["period_end"],
                         unit_name: terminal["unit"],
@@ -1764,7 +1788,7 @@ class PointInTimePanelBuilder:
                 "fiscal_year",
                 "fiscal_period",
                 "form",
-                "filed_at",
+                "available_at",
             }
             if not visible_facts.empty and required_fact_columns <= set(visible_facts):
                 visible_facts["feature_tag"] = visible_facts["tag"].map(_snake)
@@ -1772,9 +1796,9 @@ class PointInTimePanelBuilder:
             else:
                 visible_facts = pd.DataFrame(columns=[*required_fact_columns, "feature_tag"])
             if "decision_at" in features and not features.empty and not visible_facts.empty:
-                visible_facts["filed_at"] = _datetime_series(visible_facts, "filed_at")
+                visible_facts["available_at"] = _datetime_series(visible_facts, "available_at")
                 latest_decision = _datetime_series(features, "decision_at").max()
-                visible_facts = visible_facts.loc[visible_facts["filed_at"].le(latest_decision)]
+                visible_facts = visible_facts.loc[visible_facts["available_at"].le(latest_decision)]
             if not visible_facts.empty:
                 base_form = visible_facts["form"].astype(str).str.removesuffix("/A")
                 period = visible_facts["fiscal_period"].astype(str)

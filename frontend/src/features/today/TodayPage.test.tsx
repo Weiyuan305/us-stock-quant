@@ -90,7 +90,7 @@ const decision = {
   market: {
     snapshot_id: "live-1", session: "2026-08-20",
     regime: { score: 76, label: "risk_on", components: {}, explanations: {}, ten_year_yield: 4.1 },
-    indices: { SPY: 632, QQQ: 571, VIX: 16.2, TNX: 4.1 }, breadth: 0.68,
+    indices: { SPY: 632, QQQ: 571, SPY_RV20: 0.162, SPY_RV20_PERCENTILE: 0.42, TNX: 4.1 }, breadth: 0.68,
   },
   screening: {
     id: "screening-1", snapshot_id: "live-1", mode: "live", session: "2026-08-20",
@@ -130,6 +130,11 @@ const decision = {
 function makeClient(payload: TodayDecision = decision): ApiClient {
   return {
     todayDecision: async () => payload,
+    dataAuthorityStatus: async () => ({
+      state: "ready", active_snapshot_id: "live-1", as_of: "2026-08-21T00:00:00Z",
+      latest_session: "2026-08-20", snapshot_age_seconds: 3600,
+      progress: { completed: 12, total: 12, next_retry_at: null }, blockers: [], sources: [],
+    }),
     capitalReadiness: async () => { throw new Error("Today must not recompute capital evidence"); },
     providerStatus: async () => ({
       usage_tier: "personal_research", generated_at: "now",
@@ -203,6 +208,24 @@ it("keeps one manual recommendation while capital evidence is still maturing", a
   expect(summary).toHaveTextContent("现金约束后的手动建议");
 });
 
+it("explains missing capital maturity evidence without presenting the product as broken", async () => {
+  const payload = {
+    ...decision,
+    capital_evidence: {
+      state: "unavailable",
+      checksum: "c".repeat(64),
+      limitations: ["capital_evidence_missing"],
+    },
+  } as unknown as TodayDecision;
+  render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
+
+  const capital = await screen.findByRole("region", { name: "资本参考边界" });
+  expect(capital).toHaveTextContent("资本成熟度尚未建立");
+  expect(capital).toHaveTextContent("尚未生成资本成熟度证据，请到策略研究运行固定 Judge");
+  expect(capital).toHaveTextContent("这不会被冒充为已验证收益");
+  expect(capital).not.toHaveTextContent("资本验证暂不可用");
+});
+
 it("keeps stable holdings collapsed until the user asks to inspect them", async () => {
   render(<ApiProvider client={makeClient()}><TodayPage /></ApiProvider>);
 
@@ -231,6 +254,35 @@ it("does not fabricate personalized actions when no persisted decision exists", 
   expect(await screen.findByText("尚未生成个人正式决策")).toBeInTheDocument();
   expect(screen.getByRole("link", { name: "导入我的持仓" })).toHaveAttribute("href", "/portfolio");
   expect(screen.queryByText(/买入 \d+ 股/)).not.toBeInTheDocument();
+});
+
+it("turns readiness reason codes into concrete repair guidance", async () => {
+  const payload = {
+    ...decision,
+    execution_plan_id: null,
+    account_authority: null,
+    decision_readiness: {
+      ...decision.decision_readiness,
+      state: "research_only",
+      reason_codes: [
+        "formal_backtest_missing",
+        "promotion_gates_incomplete",
+        "account_snapshot_missing",
+        "execution_profile_missing",
+      ],
+    },
+  } as unknown as TodayDecision;
+
+  render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
+
+  const readiness = await screen.findByRole("region", { name: "决策可执行性" });
+  expect(readiness).toHaveTextContent("当前快照还没有绑定正式回测");
+  expect(readiness).toHaveTextContent("正式验证门槛尚未全部通过");
+  expect(readiness).toHaveTextContent("账户账本尚未启用或估值不完整");
+  expect(readiness).toHaveTextContent("尚未保存手动执行配置");
+  expect(readiness).not.toHaveTextContent("formal_backtest_missing");
+  expect(screen.getByRole("link", { name: "补齐账户与执行配置" })).toHaveAttribute("href", "/portfolio");
+  expect(screen.getByRole("link", { name: "查看正式回测与验证" })).toHaveAttribute("href", "/research");
 });
 
 it("strictly decodes the persisted Today envelope and rejects unknown nested data", async () => {

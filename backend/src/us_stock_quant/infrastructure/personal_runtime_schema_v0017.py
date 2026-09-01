@@ -122,7 +122,7 @@ def _metadata() -> sa.MetaData:
         sa.Column("source_event_checksums_json", sa.JSON(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.CheckConstraint(
-            "status IN ('confirmed', 'single_source', 'conflict', "
+            "status IN ('confirmed', 'confirmed_primary', 'single_source', 'conflict', "
             "'ambiguous', 'late', 'incomplete')",
             name="ck_corporate_action_match_status",
         ),

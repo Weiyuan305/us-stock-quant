@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Northstar",
+  "version": "0.2.0",
+  "identifier": "com.northstar.desktop",
+  "build": {
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Northstar",
+        "url": "index.html",
+        "visible": false,
+        "width": 1440,
+        "height": 920,
+        "minWidth": 1080,
+        "minHeight": 720
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "resources": {
+      "../../build/desktop/core/northstar-core": "northstar-core",
+      "../../build/desktop/agent/northstar-agent": "northstar-agent",
+      "../../build/desktop/build-info.json": "build-info.json"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "signingIdentity": "-",
+      "hardenedRuntime": false,
+      "dmg": {
+        "background": "dmg/background.png",
+        "windowSize": { "width": 680, "height": 420 },
+        "appPosition": { "x": 180, "y": 260 },
+        "applicationFolderPosition": { "x": 500, "y": 260 }
+      }
+    }
+  }
+}

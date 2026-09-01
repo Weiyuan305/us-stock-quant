@@ -39,6 +39,24 @@ test("detects a configured Massive key through the default environment list", as
   }
 });
 
+test("detects an Agent model key through the default environment list", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-agent-secret-"));
+  const fixture = path.join(directory, "agent.log");
+  const secret = "agent-model-test-provider-value-123456";
+  const previous = process.env.OPENAI_COMPATIBLE_API_KEY;
+  process.env.OPENAI_COMPATIBLE_API_KEY = secret;
+  await writeFile(fixture, `agent=${secret}\n`);
+  try {
+    const findings = await scanPaths([fixture]);
+    assert.deepEqual(findings, [fixture]);
+    assert.equal(findings.join("\n").includes(secret), false);
+  } finally {
+    if (previous === undefined) delete process.env.OPENAI_COMPATIBLE_API_KEY;
+    else process.env.OPENAI_COMPATIBLE_API_KEY = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("allows the documented example environment file", async () => {
   const findings = await scanPaths([path.resolve(".env.example")]);
   assert.deepEqual(findings, []);

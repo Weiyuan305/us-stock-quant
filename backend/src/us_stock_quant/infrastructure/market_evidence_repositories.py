@@ -21,6 +21,7 @@ from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceSt
 from us_stock_quant.infrastructure.orm import MarketEvidenceReceiptORM, MarketEvidenceRowORM
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_PARSER_VERSION = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 class MarketEvidenceProvider(Protocol):
@@ -80,6 +81,10 @@ def _request_from_json(value: object) -> EvidenceRequest:
     end = date.fromisoformat(value["end"])
     if value["provider"] == "alpaca_sip" and value["kind"] == "daily_bars":
         request = EvidenceRequest.sip_daily_bars(symbols, start, end)
+    elif value["provider"] == "massive_bars" and value["kind"] == "daily_bars":
+        request = EvidenceRequest.massive_daily_bars(symbols, start, end)
+    elif value["provider"] == "cboe_indices" and value["kind"] == "daily_bars":
+        request = EvidenceRequest.cboe_vix_daily_bars(start, end)
     elif (
         value["provider"]
         in {
@@ -125,6 +130,8 @@ class MarketEvidenceRepository:
         captured = selected.fetch(request)
         if not isinstance(captured, CapturedEvidence) or captured.request != request:
             raise ValueError("provider returned a different request")
+        if _PARSER_VERSION.fullmatch(captured.parser_version) is None:
+            raise ValueError("market evidence parser version is invalid")
         for page in captured.pages:
             if hashlib.sha256(page.content).hexdigest() != page.sha256:
                 raise ValueError("provider page checksum is invalid")
@@ -251,6 +258,7 @@ class MarketEvidenceRepository:
             or not pages
             or type(received_at) is not datetime
             or type(parser_version) is not str
+            or _PARSER_VERSION.fullmatch(parser_version) is None
         ):
             raise ValueError("raw market evidence capture is invalid")
         for page in pages:

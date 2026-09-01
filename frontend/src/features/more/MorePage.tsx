@@ -1,7 +1,13 @@
 import type { ApiClient } from "../../api/client";
 import { OperationsStatusPanel } from "./OperationsStatusPanel";
+import { DataAuthorityPanel } from "./DataAuthorityPanel";
 
 const moreDestinations = [
+  {
+    to: "/settings/providers",
+    title: "本机设置",
+    description: "配置自己的数据源、查看能力探测与后台任务。",
+  },
   {
     to: "/news",
     title: "新闻事件",
@@ -33,6 +39,7 @@ export function MorePage({ client }: { client?: ApiClient } = {}) {
           </a>
         ))}
       </nav>
+      <DataAuthorityPanel client={client} />
       <OperationsStatusPanel client={client} />
     </main>
   );

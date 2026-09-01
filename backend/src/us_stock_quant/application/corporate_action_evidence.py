@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
+import pandas as pd
 from sqlalchemy import select
 
 from us_stock_quant.domain.market_evidence import (
     CorporateActionCandidate,
     CorporateActionMatch,
     CorporateActionRecord,
+    CorporateActionSupport,
+    SplitAdjustmentCheck,
 )
 from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
@@ -21,6 +24,109 @@ from us_stock_quant.infrastructure.orm import (
     CorporateActionMatchORM,
     MarketEvidenceReceiptORM,
 )
+from us_stock_quant.infrastructure.provider_errors import ProviderError
+
+_SPLIT_PRICE_FIELDS = ("open", "high", "low", "close")
+
+
+def build_split_adjustment_check(
+    candidate: CorporateActionCandidate,
+    raw: pd.DataFrame,
+    adjusted: pd.DataFrame,
+    *,
+    raw_receipt_id: str,
+    adjusted_receipt_id: str,
+    observed_at: datetime,
+) -> SplitAdjustmentCheck:
+    required = {"session", "ticker", *_SPLIT_PRICE_FIELDS}
+    if (
+        not isinstance(candidate, CorporateActionCandidate)
+        or candidate.provider != "alpaca_corporate_actions"
+        or candidate.action_type != "split"
+        or candidate.ratio is None
+        or not isinstance(raw, pd.DataFrame)
+        or not isinstance(adjusted, pd.DataFrame)
+        or raw.empty
+        or adjusted.empty
+        or not required <= set(raw)
+        or not required <= set(adjusted)
+    ):
+        raise ValueError("split adjustment evidence is invalid")
+
+    def normalize(frame: pd.DataFrame) -> pd.DataFrame:
+        selected = frame.loc[frame["ticker"].astype(str).eq(candidate.ticker)].copy()
+        if selected.empty:
+            raise ValueError("split adjustment evidence is invalid")
+        selected["session"] = pd.to_datetime(selected["session"], errors="raise").dt.date
+        if selected["session"].duplicated().any():
+            raise ValueError("split adjustment evidence is invalid")
+        for field in _SPLIT_PRICE_FIELDS:
+            selected[field] = pd.to_numeric(selected[field], errors="raise").astype(float)
+            if selected[field].le(0).any():
+                raise ValueError("split adjustment evidence is invalid")
+        return selected[["session", *_SPLIT_PRICE_FIELDS]]
+
+    try:
+        raw_values = normalize(raw)
+        adjusted_values = normalize(adjusted)
+    except (TypeError, ValueError):
+        raise ValueError("split adjustment evidence is invalid") from None
+    joined = raw_values.merge(
+        adjusted_values,
+        on="session",
+        how="inner",
+        validate="one_to_one",
+        suffixes=("_raw", "_adjusted"),
+    )
+    before = joined.loc[joined["session"].lt(candidate.effective_date)].tail(3)
+    after = joined.loc[joined["session"].ge(candidate.effective_date)].head(3)
+    if before.empty or after.empty:
+        raise ProviderError(
+            "Twelve Data split window is incomplete",
+            category="point_in_time_incomplete",
+            retryable=False,
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+        )
+
+    def ratios(frame: pd.DataFrame) -> tuple[float, ...]:
+        return tuple(
+            float(row[f"{field}_raw"]) / float(row[f"{field}_adjusted"])
+            for _index, row in frame.iterrows()
+            for field in _SPLIT_PRICE_FIELDS
+        )
+
+    before_ratios = ratios(before)
+    after_ratios = ratios(after)
+    before_median = float(pd.Series(before_ratios).median())
+    after_median = float(pd.Series(after_ratios).median())
+    inferred = before_median / after_median
+    tolerance = 0.001
+    stable = all(
+        abs(value / median - 1) <= tolerance
+        for values, median in (
+            (before_ratios, before_median),
+            (after_ratios, after_median),
+        )
+        for value in values
+    )
+    expected = float(candidate.ratio)
+    if not stable or abs(inferred / expected - 1) > tolerance:
+        raise ProviderError(
+            "Alpaca split does not match Twelve Data adjustment evidence",
+            category="evidence_mismatch",
+            retryable=False,
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+        )
+    return SplitAdjustmentCheck.create(
+        ticker=candidate.ticker,
+        effective_date=candidate.effective_date,
+        ratio=candidate.ratio,
+        raw_receipt_id=raw_receipt_id,
+        adjusted_receipt_id=adjusted_receipt_id,
+        observed_at=observed_at,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +143,8 @@ class CorporateActionCoverage:
     records: tuple[CorporateActionRecord, ...] = ()
     receipt_ids: tuple[str, ...] = ()
     provider_failures: tuple[CorporateActionProviderFailure, ...] = ()
+    receipt_by_provider: tuple[tuple[str, str], ...] = ()
+    received_at: datetime | None = None
 
 
 def _aware(value: datetime) -> datetime:
@@ -68,7 +176,88 @@ class CorporateActionEvidenceService:
         start: date,
         end: date,
         alpaca: object | None = None,
+        twelve_split_checks: tuple[SplitAdjustmentCheck, ...] = (),
+        support_records: tuple[CorporateActionSupport, ...] = (),
         massive: object | None = None,
+    ) -> CorporateActionCoverage:
+        if massive is None:
+            return self._refresh_formal(
+                symbols=symbols,
+                start=start,
+                end=end,
+                alpaca=alpaca,
+                twelve_split_checks=twelve_split_checks,
+                support_records=support_records,
+            )
+        if twelve_split_checks or support_records:
+            raise ValueError("corporate action evidence modes cannot be mixed")
+        return self._refresh_legacy_v1(
+            symbols=symbols,
+            start=start,
+            end=end,
+            alpaca=alpaca,
+            massive=massive,
+        )
+
+    def _refresh_formal(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        alpaca: object | None,
+        twelve_split_checks: tuple[SplitAdjustmentCheck, ...],
+        support_records: tuple[CorporateActionSupport, ...],
+    ) -> CorporateActionCoverage:
+        normalized = tuple(sorted({symbol.strip().upper().replace(".", "-") for symbol in symbols}))
+        if not normalized or type(start) is not date or type(end) is not date or start > end:
+            raise ValueError("corporate action refresh scope is invalid")
+        provider = alpaca or self.alpaca_provider
+        fetch = getattr(provider, "fetch", None)
+        if not callable(fetch):
+            raise ValueError("corporate action provider is invalid")
+        try:
+            captured = fetch(symbols=normalized, start=start, end=end)
+        except EvidenceProviderError as error:
+            return CorporateActionCoverage(
+                (),
+                False,
+                provider_failures=(
+                    CorporateActionProviderFailure(
+                        "alpaca_corporate_actions", error.code, error.retryable
+                    ),
+                ),
+            )
+        request = getattr(captured, "request", None)
+        if request is None or getattr(request, "provider", None) != "alpaca_corporate_actions":
+            raise ValueError("corporate action provider identity is invalid")
+        if self.receipt_repository is None:
+            raise ValueError("captured corporate actions require a receipt repository")
+        receipt = self.receipt_repository.capture_raw(captured)
+        coverage = self.persist(
+            alpaca=tuple(captured.items),
+            twelve_split_checks=twelve_split_checks,
+            support_records=support_records,
+            receipt_ids={"alpaca_corporate_actions": receipt.id},
+            as_of=captured.received_at,
+        )
+        return CorporateActionCoverage(
+            matches=coverage.matches,
+            formal_available=coverage.formal_available,
+            records=coverage.records,
+            receipt_ids=coverage.receipt_ids,
+            receipt_by_provider=coverage.receipt_by_provider,
+            received_at=captured.received_at,
+        )
+
+    def _refresh_legacy_v1(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        alpaca: object | None,
+        massive: object,
     ) -> CorporateActionCoverage:
         normalized = tuple(sorted({symbol.strip().upper().replace(".", "-") for symbol in symbols}))
         if not normalized or type(start) is not date or type(end) is not date or start > end:
@@ -127,9 +316,184 @@ class CorporateActionEvidenceService:
             coverage.records,
             coverage.receipt_ids,
             tuple(failures),
+            tuple(sorted(by_provider.items())),
+            max(captured.received_at for captured in captures),
         )
 
     def persist(
+        self,
+        *,
+        alpaca: tuple[CorporateActionCandidate, ...],
+        as_of: datetime,
+        receipt_ids: dict[str, str],
+        twelve_split_checks: tuple[SplitAdjustmentCheck, ...] | None = None,
+        support_records: tuple[CorporateActionSupport, ...] | None = None,
+        massive: tuple[CorporateActionCandidate, ...] | None = None,
+    ) -> CorporateActionCoverage:
+        if massive is not None:
+            if twelve_split_checks is not None or support_records is not None:
+                raise ValueError("corporate action evidence modes cannot be mixed")
+            return self._persist_legacy_v1(
+                alpaca=alpaca,
+                massive=massive,
+                receipt_ids=receipt_ids,
+                as_of=as_of,
+            )
+        return self._persist_formal(
+            alpaca=alpaca,
+            twelve_split_checks=twelve_split_checks or (),
+            support_records=support_records or (),
+            receipt_ids=receipt_ids,
+            as_of=as_of,
+        )
+
+    def _persist_formal(
+        self,
+        *,
+        alpaca: tuple[CorporateActionCandidate, ...],
+        twelve_split_checks: tuple[SplitAdjustmentCheck, ...],
+        support_records: tuple[CorporateActionSupport, ...],
+        receipt_ids: dict[str, str],
+        as_of: datetime,
+    ) -> CorporateActionCoverage:
+        cutoff = _aware(as_of)
+        if (
+            not isinstance(alpaca, tuple)
+            or not isinstance(twelve_split_checks, tuple)
+            or not isinstance(support_records, tuple)
+            or any(
+                not isinstance(item, CorporateActionCandidate)
+                or item.provider != "alpaca_corporate_actions"
+                for item in alpaca
+            )
+            or any(not isinstance(item, SplitAdjustmentCheck) for item in twelve_split_checks)
+            or any(not isinstance(item, CorporateActionSupport) for item in support_records)
+        ):
+            raise ValueError("corporate action candidates are invalid")
+        if set(receipt_ids) - {"alpaca_corporate_actions"} or (
+            alpaca and "alpaca_corporate_actions" not in receipt_ids
+        ):
+            raise ValueError("corporate action receipt identities are invalid")
+        if not alpaca:
+            return CorporateActionCoverage(
+                matches=(),
+                formal_available=bool(receipt_ids),
+                receipt_ids=tuple(sorted(receipt_ids.values())),
+                receipt_by_provider=tuple(sorted(receipt_ids.items())),
+                received_at=cutoff,
+            )
+
+        records = tuple(
+            sorted(
+                (
+                    CorporateActionRecord.from_candidate(
+                        candidate,
+                        receipt_id=receipt_ids["alpaca_corporate_actions"],
+                    )
+                    for candidate in alpaca
+                ),
+                key=lambda item: (
+                    item.ticker,
+                    item.effective_date,
+                    item.action_type,
+                    item.checksum,
+                ),
+            )
+        )
+        grouped: dict[tuple[str, str, date], list[CorporateActionRecord]] = defaultdict(list)
+        for record in records:
+            grouped[(record.ticker, record.action_type, record.effective_date)].append(record)
+        checks: dict[tuple[str, date], list[SplitAdjustmentCheck]] = defaultdict(list)
+        for check in twelve_split_checks:
+            checks[(check.ticker, check.effective_date)].append(check)
+
+        matches: list[CorporateActionMatch] = []
+        for key in sorted(grouped):
+            group = tuple(sorted(grouped[key], key=lambda item: item.checksum))
+            primary = group[0]
+            attached_support = tuple(
+                sorted(
+                    item.checksum
+                    for item in support_records
+                    if item.ticker == primary.ticker
+                    and item.action_type == primary.action_type
+                    and item.available_at <= cutoff
+                    and item.effective_date in {None, primary.effective_date}
+                )
+            )
+            status: str
+            supporting = attached_support
+            if len(group) != 1:
+                status = "ambiguous"
+            elif primary.received_at > cutoff:
+                status = "late"
+            elif primary.action_type == "dividend":
+                status = "confirmed_primary"
+            else:
+                split_checks = tuple(
+                    sorted(
+                        checks.get((primary.ticker, primary.effective_date), ()),
+                        key=lambda item: item.checksum,
+                    )
+                )
+                supporting = tuple(
+                    sorted({*attached_support, *(item.checksum for item in split_checks)})
+                )
+                if not split_checks:
+                    status = "single_source"
+                elif len(split_checks) != 1:
+                    status = "ambiguous"
+                elif split_checks[0].observed_at > cutoff:
+                    status = "late"
+                elif split_checks[0].ratio != primary.ratio:
+                    status = "conflict"
+                else:
+                    status = "confirmed"
+            matches.append(
+                CorporateActionMatch.from_primary(
+                    status=status,  # type: ignore[arg-type]
+                    record=primary,
+                    supporting_checksums=supporting,
+                )
+            )
+        ordered_matches = tuple(
+            sorted(matches, key=lambda item: (item.ticker, item.effective_date, item.action_type))
+        )
+
+        with self.database.session_factory.begin() as session:
+            for provider, receipt_id in receipt_ids.items():
+                receipt = session.get(MarketEvidenceReceiptORM, receipt_id)
+                if receipt is None or receipt.provider != provider:
+                    raise ValueError("corporate action receipt authority is invalid")
+            for record in records:
+                existing = session.get(CorporateActionEventORM, record.checksum)
+                values = self._event_values(record)
+                if existing is None:
+                    session.add(CorporateActionEventORM(**values))
+                elif not self._stored_values_match(existing, values):
+                    raise ValueError("immutable corporate action event conflict")
+            for match in ordered_matches:
+                existing = session.get(CorporateActionMatchORM, match.checksum)
+                values = self._match_values(match, cutoff)
+                if existing is None:
+                    session.add(CorporateActionMatchORM(**values))
+                elif not self._stored_values_match(existing, values):
+                    raise ValueError("immutable corporate action match conflict")
+            session.flush()
+            if self._fail_before_commit is not None:
+                self._fail_before_commit()
+        return CorporateActionCoverage(
+            matches=ordered_matches,
+            formal_available=all(
+                item.status in {"confirmed", "confirmed_primary"} for item in ordered_matches
+            ),
+            records=records,
+            receipt_ids=tuple(sorted(receipt_ids.values())),
+            receipt_by_provider=tuple(sorted(receipt_ids.items())),
+            received_at=cutoff,
+        )
+
+    def _persist_legacy_v1(
         self,
         *,
         alpaca: tuple[CorporateActionCandidate, ...],
@@ -204,7 +568,6 @@ class CorporateActionEvidenceService:
             providers = [item.provider for item in group]
             economics = {
                 (
-                    item.declaration_date,
                     item.record_date,
                     item.payable_date,
                     item.ratio,
@@ -215,10 +578,7 @@ class CorporateActionEvidenceService:
             }
             if len(providers) != len(set(providers)) or len(group) > 2:
                 status = "ambiguous"
-            elif any(
-                item.received_at > cutoff or item.declaration_date >= item.effective_date
-                for item in group
-            ):
+            elif any(item.received_at > cutoff for item in group):
                 status = "late"
             elif len(group) == 1:
                 status = "single_source"
@@ -259,6 +619,8 @@ class CorporateActionEvidenceService:
             and all(item.status == "confirmed" for item in ordered_matches),
             records,
             tuple(sorted(receipt_ids.values())),
+            receipt_by_provider=tuple(sorted(receipt_ids.items())),
+            received_at=cutoff,
         )
 
     def confirmed_coverage(
@@ -325,21 +687,40 @@ class CorporateActionEvidenceService:
             )
         )
         record_by_checksum = {record.checksum: record for record in records}
-        if set(record_by_checksum) != set(event_checksums):
-            raise ValueError("corporate action match authority is invalid")
         matches: list[CorporateActionMatch] = []
         for row in match_rows:
-            sources = tuple(record_by_checksum[item] for item in row.source_event_checksums_json)
-            restored = CorporateActionMatch.create(row.status, sources)
+            sources = tuple(
+                record_by_checksum[item]
+                for item in row.source_event_checksums_json
+                if item in record_by_checksum
+            )
+            if len(sources) == 1 and row.status in {"confirmed", "confirmed_primary"}:
+                restored = CorporateActionMatch.from_primary(
+                    status=row.status,
+                    record=sources[0],
+                    supporting_checksums=tuple(
+                        item
+                        for item in row.source_event_checksums_json
+                        if item not in record_by_checksum
+                    ),
+                )
+            else:
+                restored = CorporateActionMatch.create(row.status, sources)
             if restored.checksum != row.checksum:
                 raise ValueError("corporate action match authority is invalid")
             matches.append(restored)
         receipt_ids = tuple(sorted({record.receipt_id for record in records}))
+        receipt_by_provider = tuple(
+            sorted({(record.provider, record.receipt_id) for record in records})
+        )
         return CorporateActionCoverage(
             tuple(matches),
-            bool(matches) and all(item.status == "confirmed" for item in matches),
+            bool(matches)
+            and all(item.status in {"confirmed", "confirmed_primary"} for item in matches),
             records,
             receipt_ids,
+            receipt_by_provider=receipt_by_provider,
+            received_at=cutoff,
         )
 
     @staticmethod
@@ -444,4 +825,5 @@ __all__ = [
     "CorporateActionCoverage",
     "CorporateActionEvidenceService",
     "CorporateActionProviderFailure",
+    "build_split_adjustment_check",
 ]

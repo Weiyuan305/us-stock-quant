@@ -381,7 +381,7 @@ export function AiResearchPage() {
         <form className="ai-analysis-form" onSubmit={submit}>
           <div className="section-heading">
             <div><p className="section-kicker">01 · ANALYSIS INPUT</p><h2 id="ai-form-heading">个股研究设置</h2></div>
-            <p>模型与密钥由 TradingAgents 原生环境管理，不会通过此页面传输。</p>
+            <p>模型与 API Key 在“本机设置 → 模型服务”统一管理，供新闻分析与 Agent 投研共用。</p>
           </div>
           <div className="ai-primary-fields">
             <label>股票代码<input aria-label="股票代码" value={ticker} maxLength={16} required pattern="[A-Za-z0-9.-]+" onChange={(event) => setTicker(event.target.value)} onBlur={() => setTicker((value) => value.trim().toUpperCase())} /></label>

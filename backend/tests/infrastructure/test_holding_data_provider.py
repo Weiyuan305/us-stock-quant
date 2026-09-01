@@ -98,6 +98,34 @@ class Fundamentals:
         )
 
 
+class FormalHistory:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def build(self, **scope: object):  # type: ignore[no-untyped-def]
+        self.calls.append(scope)
+        return type(
+            "FormalResult",
+            (),
+            {
+                "bars": _bars(),
+                "primary_provider": "alpaca_sip",
+                "secondary_provider": "twelve_data_bars",
+                "secondary_receipt_ids": ("a" * 64,),
+                "exclusions": (),
+            },
+        )()
+
+
+class SecondaryHistory:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def receipt_for(self, **scope: object):  # type: ignore[no-untyped-def]
+        self.calls.append(scope)
+        return type("Receipt", (), {"id": "a" * 64})()
+
+
 def test_validate_accepts_active_us_listing_and_rejects_unknown_or_inactive() -> None:
     provider = HoldingDataProvider(Listings(), History(), fundamental_provider=None)
 
@@ -134,6 +162,44 @@ def test_fetch_uses_yahoo_then_sec_without_position_egress() -> None:
     assert "shares" not in serialized
     assert "cost_basis" not in serialized
     assert "cash_balance" not in serialized
+
+
+def test_fetch_uses_shared_alpaca_twelve_authority_without_legacy_fallback() -> None:
+    formal = FormalHistory()
+    secondary = SecondaryHistory()
+    sec = Fundamentals()
+    provider = HoldingDataProvider(
+        Listings(),
+        formal,
+        secondary_history=secondary,
+        fundamental_provider=sec,
+    )
+
+    bundle = provider.fetch("INTC", date(2025, 8, 1), date(2026, 8, 14), NOW)
+
+    assert bundle.sources == {
+        "history": "alpaca_sip+twelve_data_bars",
+        "fundamentals": "sec-edgar",
+    }
+    assert formal.calls == [
+        {
+            "symbols": ("INTC",),
+            "start": date(2025, 8, 1),
+            "end": date(2026, 8, 14),
+            "as_of": NOW,
+            "purpose": "live_decision",
+        }
+    ]
+    assert secondary.calls == [
+        {
+            "provider": "twelve_data_bars",
+            "dataset": "us_equity_daily_bars",
+            "symbol": "INTC",
+            "start": date(2025, 8, 1),
+            "end": date(2026, 8, 14),
+            "parameters": {"adjust": "none", "interval": "1day"},
+        }
+    ]
 
 
 def test_retryable_yahoo_failure_uses_massive_history() -> None:

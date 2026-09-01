@@ -27,6 +27,135 @@ export interface ProviderStatusResponse {
   generated_at: string;
 }
 
+export type ProviderId =
+  | "alpaca"
+  | "twelve_data"
+  | "finnhub"
+  | "massive"
+  | "sec"
+  | "marketaux"
+  | "alpha_vantage"
+  | "openai_compatible"
+  | "nasdaq_trader"
+  | "us_treasury"
+  | "wikimedia_sp500"
+  | "gdelt"
+  | "yahoo"
+  | "federal_reserve"
+  | "openfda";
+
+export interface ProviderCredentialField {
+  field: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+}
+
+export interface ProviderConfiguration {
+  provider_id: ProviderId;
+  display_name: string;
+  registration_url: string;
+  help_url: string;
+  capabilities: string[];
+  credential_fields: ProviderCredentialField[];
+  required: boolean;
+  enabled: boolean;
+  non_secret: Record<string, string | boolean | number | null>;
+  secret_present: Record<string, boolean>;
+  secret_suffix: Record<string, string | null>;
+  updated_at: string | null;
+}
+
+export interface ProviderConfigurationUpdate {
+  enabled: boolean;
+  non_secret: Record<string, string | boolean | number | null>;
+  secret_suffix: Record<string, string | null>;
+}
+
+export interface ProviderConnectionResult {
+  provider_id: ProviderId;
+  state: "healthy" | "degraded" | "unavailable" | "unconfigured";
+  capabilities: Record<string, "available" | "unavailable" | "unknown">;
+  quota: {
+    credits_used: number;
+    credits_left: number | null;
+    resets_at: string | null;
+  } | null;
+  checked_at: string;
+  error: {
+    code:
+      | "credential_missing"
+      | "authentication_failed"
+      | "entitlement_missing"
+      | "rate_limited"
+      | "network_unavailable"
+      | "schema_changed"
+      | "internal_failure";
+    retryable: boolean;
+    retry_at: string | null;
+  } | null;
+}
+
+export type DesktopOnboardingStep =
+  | "profile"
+  | "providers"
+  | "terms"
+  | "bootstrap"
+  | "complete";
+
+export interface DesktopOnboardingState {
+  current_step: DesktopOnboardingStep;
+  profile_ready: boolean;
+  providers_ready: boolean;
+  terms_ready: boolean;
+  bootstrap_ready: boolean;
+  blockers: Array<{
+    code:
+      | "profile_missing"
+      | "credential_missing"
+      | "provider_unhealthy"
+      | "terms_missing"
+      | "terms_changed"
+      | "bootstrap_in_progress"
+      | "rate_limited"
+      | "critical_task_failed";
+    provider_id: string | null;
+    requirement_id: string | null;
+    recovery_action:
+      | "complete_profile"
+      | "configure_provider"
+      | "test_provider"
+      | "confirm_terms"
+      | "wait_until_retry"
+      | "retry_task";
+  }>;
+}
+
+export interface DesktopTaskSummary {
+  total: number;
+  completed: number;
+  failed: number;
+  rate_limited: number;
+  current_symbol: string | null;
+  next_retry_at: string | null;
+  active_operation: { id: string; state: string } | null;
+  paused: boolean;
+  blockers: DesktopOnboardingState["blockers"];
+}
+
+export interface DesktopBackup {
+  backup_id: string;
+  kind: "daily" | "weekly" | "monthly";
+  created_at: string;
+  schema_revision: string;
+  verified: boolean;
+}
+
+export interface DesktopDiagnostic {
+  diagnostic_id: string;
+  path: string;
+}
+
 export interface RealtimeQuote {
   ticker: string;
   price: number;
@@ -136,6 +265,73 @@ export interface DataStatus {
   partial_count: number;
   exclusions: Array<{ ticker?: string; code: string; message: string }>;
   can_generate: boolean;
+}
+
+export type AuthorityReasonCode =
+  | "license_missing"
+  | "reauthorization_required"
+  | "rate_limited"
+  | "bootstrap_in_progress"
+  | "provider_unavailable"
+  | "schema_changed"
+  | "evidence_mismatch"
+  | "point_in_time_incomplete";
+
+export type DataAuthorityStatusState =
+  | "ready"
+  | "partial"
+  | "using_last_qualified"
+  | AuthorityReasonCode;
+
+export interface DataAuthorityStatus {
+  state: DataAuthorityStatusState;
+  active_snapshot_id: string | null;
+  as_of: string | null;
+  latest_session: string | null;
+  snapshot_age_seconds: number | null;
+  progress: {
+    completed: number;
+    total: number;
+    next_retry_at: string | null;
+  };
+  blockers: Array<{
+    code: AuthorityReasonCode;
+    provider: string | null;
+    dataset: string | null;
+    ticker: string | null;
+  }>;
+  sources: Array<{
+    provider: string;
+    dataset: string;
+    role: string;
+    state: "ready" | "awaiting" | "blocked" | "stale";
+    latest_available_at: string | null;
+  }>;
+}
+
+export type DataAuthorityPermission =
+  | "live_decision"
+  | "historical_backtest"
+  | "raw_storage"
+  | "derived_storage";
+
+export interface DataAuthorityRequirement {
+  requirement_id: string;
+  provider: string;
+  dataset: string;
+  terms_url: string;
+  permissions: DataAuthorityPermission[];
+  document_checksum: string | null;
+  captured_at: string | null;
+}
+
+export interface DataUsageGrant {
+  provider: string;
+  dataset: string;
+  license_attestation_id: string;
+  permissions: DataAuthorityPermission[];
+  expires_at: string;
+  checksum: string;
 }
 
 export interface Run {
@@ -666,7 +862,7 @@ export interface MarketOverview {
     explanations: Record<string, string>;
     ten_year_yield: number;
   };
-  indices: Record<"SPY" | "QQQ" | "VIX" | "TNX", number>;
+  indices: Record<"SPY" | "QQQ" | "SPY_RV20" | "SPY_RV20_PERCENTILE" | "TNX", number>;
   breadth: number;
 }
 
@@ -1059,7 +1255,7 @@ export interface DecisionReadiness {
   state: "manual_actionable" | "research_only" | "unavailable";
   capital_state: "immature" | "historically_qualified" | "capital_reference_ready";
   reason_codes: string[];
-  missing_factor_groups: Array<"momentum" | "quality" | "value" | "risk">;
+  missing_factor_groups: string[];
   checksum: string;
   authority: Record<string, unknown>;
   created_at?: string;

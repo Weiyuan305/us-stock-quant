@@ -27,6 +27,39 @@ class Base(DeclarativeBase):
     pass
 
 
+class ProviderConfigurationORM(Base):
+    __tablename__ = "provider_configurations"
+    __table_args__ = (
+        CheckConstraint("enabled IN (0, 1)", name="ck_provider_configuration_enabled"),
+    )
+    provider_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean)
+    non_secret_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    secret_present_json: Mapped[dict[str, bool]] = mapped_column(JSON)
+    secret_suffix_json: Mapped[dict[str, str | None]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DesktopSettingORM(Base):
+    __tablename__ = "desktop_settings"
+    setting_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value_json: Mapped[Any] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class OnboardingCheckpointORM(Base):
+    __tablename__ = "onboarding_checkpoints"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'verified', 'blocked')",
+            name="ck_onboarding_checkpoint_status",
+        ),
+    )
+    checkpoint_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(16))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class DataSnapshotORM(Base):
     __tablename__ = "data_snapshots"
     __table_args__ = (
@@ -1191,6 +1224,153 @@ class DataLicenseAttestationORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class DataUsageAuthorityORM(Base):
+    __tablename__ = "data_usage_authorities"
+    __table_args__ = (
+        UniqueConstraint("checksum", name="uq_data_usage_authority_checksum"),
+        UniqueConstraint(
+            "provider",
+            "dataset",
+            "license_attestation_id",
+            "checksum",
+            name="uq_data_usage_authority_identity",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    dataset: Mapped[str] = mapped_column(String(128), index=True)
+    license_attestation_id: Mapped[str] = mapped_column(
+        ForeignKey("data_license_attestations.id", ondelete="RESTRICT")
+    )
+    permissions_json: Mapped[list[str]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DataAuthorityManifestORM(Base):
+    __tablename__ = "data_authority_manifests"
+    __table_args__ = (
+        UniqueConstraint(
+            "snapshot_id",
+            "purpose",
+            name="uq_data_authority_snapshot_purpose",
+        ),
+        UniqueConstraint("checksum", name="uq_data_authority_manifest_checksum"),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("data_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    purpose: Mapped[str] = mapped_column(String(32))
+    as_of: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    universe_checksum: Mapped[str] = mapped_column(String(64))
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DataAuthoritySourceORM(Base):
+    __tablename__ = "data_authority_sources"
+    __table_args__ = (
+        UniqueConstraint(
+            "manifest_id",
+            "provider",
+            "dataset",
+            name="uq_data_authority_source",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    manifest_id: Mapped[str] = mapped_column(
+        ForeignKey("data_authority_manifests.id", ondelete="RESTRICT"), index=True
+    )
+    usage_authority_id: Mapped[str] = mapped_column(
+        ForeignKey("data_usage_authorities.id", ondelete="RESTRICT")
+    )
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    dataset: Mapped[str] = mapped_column(String(128))
+    source_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    checksum: Mapped[str] = mapped_column(String(64))
+
+
+class DataSourceReceiptORM(Base):
+    __tablename__ = "data_source_receipts"
+    __table_args__ = (CheckConstraint("row_count >= 0", name="ck_data_source_receipt_row_count"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    dataset: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    request_checksum: Mapped[str] = mapped_column(String(64), index=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    coverage_start: Mapped[date] = mapped_column(Date)
+    coverage_end: Mapped[date] = mapped_column(Date)
+    raw_sha256: Mapped[str] = mapped_column(String(64))
+    normalized_sha256: Mapped[str] = mapped_column(String(64))
+    parser_version: Mapped[str] = mapped_column(String(128))
+    license_ref: Mapped[str] = mapped_column(String(64))
+    row_count: Mapped[int] = mapped_column(Integer)
+    receipt_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class DataBootstrapTaskORM(Base):
+    __tablename__ = "data_bootstrap_tasks"
+    __table_args__ = (
+        UniqueConstraint("request_checksum", name="uq_data_bootstrap_task_request"),
+        CheckConstraint("priority >= 0", name="ck_data_bootstrap_task_priority"),
+        CheckConstraint("credit_cost > 0", name="ck_data_bootstrap_task_credit_cost"),
+        CheckConstraint("attempts >= 0", name="ck_data_bootstrap_task_attempts"),
+        CheckConstraint(
+            "state IN ('queued', 'fetching_primary', 'fetching_secondary', 'reconciling', "
+            "'ready', 'rate_limited', 'retryable_failed', 'blocked')",
+            name="ck_data_bootstrap_task_state",
+        ),
+        CheckConstraint(
+            "last_reason_code IS NULL OR last_reason_code IN ("
+            "'license_missing', 'reauthorization_required', 'rate_limited', "
+            "'bootstrap_in_progress', 'provider_unavailable', 'schema_changed', "
+            "'evidence_mismatch', 'point_in_time_incomplete')",
+            name="ck_data_bootstrap_task_reason",
+        ),
+        CheckConstraint(
+            "state != 'ready' OR receipt_id IS NOT NULL",
+            name="ck_data_bootstrap_task_ready_receipt",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    dataset: Mapped[str] = mapped_column(String(128))
+    symbol: Mapped[str] = mapped_column(String(32), index=True)
+    start_date: Mapped[date] = mapped_column(Date)
+    end_date: Mapped[date] = mapped_column(Date)
+    parameters_json: Mapped[dict[str, str]] = mapped_column(JSON)
+    priority: Mapped[int] = mapped_column(Integer, index=True)
+    credit_cost: Mapped[int] = mapped_column(Integer)
+    request_checksum: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(32), index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_reason_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    receipt_id: Mapped[str | None] = mapped_column(
+        ForeignKey("data_source_receipts.id", ondelete="RESTRICT"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class DataCreditUsageORM(Base):
+    __tablename__ = "data_credit_usage"
+    __table_args__ = (CheckConstraint("credits > 0", name="ck_data_credit_usage_credits"),)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    provider: Mapped[str] = mapped_column(String(128), index=True)
+    credits: Mapped[int] = mapped_column(Integer)
+    request_checksum: Mapped[str] = mapped_column(String(64), index=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class ExecutionObservationORM(Base):
     __tablename__ = "execution_observations"
     __table_args__ = (
@@ -1545,7 +1725,7 @@ class CorporateActionMatchORM(Base):
     __tablename__ = "corporate_action_matches"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('confirmed', 'single_source', 'conflict', "
+            "status IN ('confirmed', 'confirmed_primary', 'single_source', 'conflict', "
             "'ambiguous', 'late', 'incomplete')",
             name="ck_corporate_action_match_status",
         ),

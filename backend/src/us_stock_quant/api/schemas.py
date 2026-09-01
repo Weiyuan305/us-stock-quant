@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.money import validate_cash_balance_usd
+from us_stock_quant.domain.provider_configuration import ProviderId
 
 
 class RefreshRequest(BaseModel):
@@ -1287,6 +1288,266 @@ class ProviderStatusResponse(BaseModel):
     generated_at: datetime
 
 
+class ProviderCredentialFieldRead(StrictApiModel):
+    field: str = Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_]*$")
+    label: str = Field(min_length=1, max_length=100)
+    secret: bool
+    required: bool
+
+
+class ProviderConfigurationRead(StrictApiModel):
+    provider_id: ProviderId
+    display_name: str = Field(min_length=1, max_length=100)
+    registration_url: str = Field(pattern=r"^https://\S+$", max_length=2048)
+    help_url: str = Field(pattern=r"^https://\S+$", max_length=2048)
+    capabilities: list[str] = Field(min_length=1, max_length=16)
+    credential_fields: list[ProviderCredentialFieldRead] = Field(max_length=8)
+    required: bool
+    enabled: bool
+    non_secret: dict[str, str | bool | int | float | None] = Field(max_length=8)
+    secret_present: dict[str, bool] = Field(max_length=8)
+    secret_suffix: dict[str, str | None] = Field(max_length=8)
+    updated_at: datetime | None
+
+
+class ProviderConfigurationResponse(StrictApiModel):
+    items: list[ProviderConfigurationRead] = Field(min_length=15, max_length=15)
+
+
+class ProviderConfigurationUpdateRequest(StrictApiModel):
+    enabled: bool
+    non_secret: dict[str, str | bool | int | float | None] = Field(max_length=8)
+    secret_suffix: dict[str, str | None] = Field(max_length=8)
+
+
+class SafeQuotaRead(StrictApiModel):
+    credits_used: int = Field(ge=0)
+    credits_left: int | None = Field(default=None, ge=0)
+    resets_at: datetime | None = None
+
+
+class SafeProviderErrorRead(StrictApiModel):
+    code: Literal[
+        "credential_missing",
+        "authentication_failed",
+        "entitlement_missing",
+        "rate_limited",
+        "network_unavailable",
+        "schema_changed",
+        "internal_failure",
+    ]
+    retryable: bool
+    retry_at: datetime | None = None
+
+
+class ProviderConnectionResponse(StrictApiModel):
+    provider_id: ProviderId
+    state: Literal["healthy", "degraded", "unavailable", "unconfigured"]
+    capabilities: dict[str, Literal["available", "unavailable", "unknown"]] = Field(
+        min_length=1, max_length=16
+    )
+    quota: SafeQuotaRead | None
+    checked_at: datetime
+    error: SafeProviderErrorRead | None
+
+
+class SafeDesktopBlocker(StrictApiModel):
+    code: Literal[
+        "profile_missing",
+        "credential_missing",
+        "provider_unhealthy",
+        "terms_missing",
+        "terms_changed",
+        "bootstrap_in_progress",
+        "rate_limited",
+        "critical_task_failed",
+    ]
+    provider_id: str | None
+    requirement_id: str | None
+    recovery_action: Literal[
+        "complete_profile",
+        "configure_provider",
+        "test_provider",
+        "confirm_terms",
+        "wait_until_retry",
+        "retry_task",
+    ]
+
+
+class DesktopOnboardingRead(StrictApiModel):
+    current_step: Literal["profile", "providers", "terms", "bootstrap", "complete"]
+    profile_ready: bool
+    providers_ready: bool
+    terms_ready: bool
+    bootstrap_ready: bool
+    blockers: list[SafeDesktopBlocker]
+
+
+class DesktopOnboardingUpdateRequest(StrictApiModel):
+    requested_step: Literal["profile", "providers", "terms", "bootstrap", "complete"]
+
+
+class DesktopActiveOperation(StrictApiModel):
+    id: str = Field(min_length=1, max_length=128)
+    state: str = Field(min_length=1, max_length=32)
+
+
+class DesktopTaskSummary(StrictApiModel):
+    total: int = Field(ge=0)
+    completed: int = Field(ge=0)
+    failed: int = Field(ge=0)
+    rate_limited: int = Field(ge=0)
+    current_symbol: str | None
+    next_retry_at: datetime | None
+    active_operation: DesktopActiveOperation | None
+    paused: bool
+    blockers: list[SafeDesktopBlocker]
+
+
+class DesktopTaskPauseRequest(StrictApiModel):
+    paused: bool
+
+
+class DataAuthorityAvailability(StrictApiModel):
+    live_decision: bool
+    historical_backtest: bool
+
+
+class DataAuthorityExclusionRead(StrictApiModel):
+    ticker: str
+    code: str
+
+
+class ActiveDataAuthorityResponse(StrictApiModel):
+    snapshot_id: str
+    authority_manifest_checksums: dict[str, str]
+    formal_data_available: DataAuthorityAvailability
+    as_of: datetime | None
+    sources: list[str]
+    exclusions: list[DataAuthorityExclusionRead]
+
+
+AuthorityReasonCode = Literal[
+    "license_missing",
+    "reauthorization_required",
+    "rate_limited",
+    "bootstrap_in_progress",
+    "provider_unavailable",
+    "schema_changed",
+    "evidence_mismatch",
+    "point_in_time_incomplete",
+]
+
+
+class DataAuthorityProgressRead(StrictApiModel):
+    completed: int = Field(ge=0)
+    total: int = Field(ge=0)
+    next_retry_at: datetime | None
+
+
+class DataAuthorityBlockerRead(StrictApiModel):
+    code: AuthorityReasonCode
+    provider: str | None
+    dataset: str | None
+    ticker: str | None
+
+
+class DataAuthoritySourceRead(StrictApiModel):
+    provider: str
+    dataset: str
+    role: str
+    state: Literal["ready", "awaiting", "blocked", "stale"]
+    latest_available_at: datetime | None
+
+
+class DataAuthorityStatusResponse(StrictApiModel):
+    state: Literal[
+        "ready",
+        "partial",
+        "using_last_qualified",
+        "license_missing",
+        "reauthorization_required",
+        "rate_limited",
+        "bootstrap_in_progress",
+        "provider_unavailable",
+        "schema_changed",
+        "evidence_mismatch",
+        "point_in_time_incomplete",
+    ]
+    active_snapshot_id: str | None
+    as_of: datetime | None
+    latest_session: str | None
+    snapshot_age_seconds: int | None = Field(default=None, ge=0)
+    progress: DataAuthorityProgressRead
+    blockers: list[DataAuthorityBlockerRead]
+    sources: list[DataAuthoritySourceRead] = Field(max_length=7)
+
+
+class DataUsageGrantRequest(StrictApiModel):
+    provider: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    dataset: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    license_attestation_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    permissions: list[
+        Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
+    ] = Field(min_length=1, max_length=4)
+
+
+class DataUsageGrantRead(StrictApiModel):
+    provider: str
+    dataset: str
+    license_attestation_id: str
+    permissions: list[
+        Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
+    ]
+    expires_at: datetime
+    checksum: str
+
+
+class DataAuthorityRequirementRead(StrictApiModel):
+    requirement_id: str = Field(
+        min_length=3,
+        max_length=257,
+        pattern=r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$",
+    )
+    provider: str = Field(min_length=1, max_length=128)
+    dataset: str = Field(min_length=1, max_length=128)
+    terms_url: str = Field(min_length=9, max_length=2048, pattern=r"^https://\S+$")
+    permissions: list[
+        Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
+    ] = Field(min_length=1, max_length=4)
+    document_checksum: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    captured_at: datetime | None = None
+
+
+class DataAuthorityRequirementsResponse(StrictApiModel):
+    items: list[DataAuthorityRequirementRead] = Field(max_length=7)
+
+
+class DataAuthorityTermsRefreshRequest(StrictApiModel):
+    requirement_ids: list[str] = Field(default_factory=list, max_length=7)
+
+
+class DataAuthorityConfirmationRequest(StrictApiModel):
+    requirement_id: str = Field(
+        min_length=3,
+        max_length=257,
+        pattern=r"^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$",
+    )
+    document_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expires_at: datetime
+    confirmed: Literal[True]
+
+    @field_validator("expires_at", mode="before")
+    @classmethod
+    def parse_authority_expiry(cls, value: object) -> object:
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return value
+        return value
+
+
 class QuoteRead(BaseModel):
     ticker: str
     price: float
@@ -1952,7 +2213,7 @@ class OperationsCurrentRunRead(StrictResearchApiModel):
     id: str = Field(min_length=1, max_length=64)
     target_session: date
     status: Literal["queued", "running", "succeeded", "partial", "failed", "skipped"]
-    phases: list[str] = Field(max_length=9)
+    phases: list[str] = Field(max_length=11)
 
 
 class OperationsEvidenceRead(StrictResearchApiModel):

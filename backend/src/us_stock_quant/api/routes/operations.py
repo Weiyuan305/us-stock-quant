@@ -75,7 +75,7 @@ def _corporate_state(
             required.update(str(item["ticker"]).upper() for item in portfolio.get("positions", ()))
         required.update({"SPY", "QQQ"})
         valid_providers: set[str] = set()
-        expected = {"alpaca_corporate_actions", "massive_corporate_actions"}
+        expected = {"alpaca_corporate_actions"}
         for receipt in latest_receipts:
             if receipt.provider not in expected:
                 continue
@@ -111,7 +111,10 @@ def _corporate_state(
             )
             if current is None or order > current_order:
                 latest_matches[key] = item
-        if any(item.status != "confirmed" for item in latest_matches.values()):
+        if any(
+            item.status not in {"confirmed", "confirmed_primary"}
+            for item in latest_matches.values()
+        ):
             return "partial"
         return "healthy"
     except (FileNotFoundError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError):
@@ -132,22 +135,16 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
             .order_by(MarketEvidenceReceiptORM.received_at.desc())
             .limit(1)
         )
-        corporate_receipts = tuple(
-            item
-            for provider in ("alpaca_corporate_actions", "massive_corporate_actions")
-            if (
-                item := session.scalar(
-                    select(MarketEvidenceReceiptORM)
-                    .where(
-                        MarketEvidenceReceiptORM.provider == provider,
-                        MarketEvidenceReceiptORM.kind == "corporate_actions",
-                    )
-                    .order_by(MarketEvidenceReceiptORM.received_at.desc())
-                    .limit(1)
-                )
+        corporate_receipt = session.scalar(
+            select(MarketEvidenceReceiptORM)
+            .where(
+                MarketEvidenceReceiptORM.provider == "alpaca_corporate_actions",
+                MarketEvidenceReceiptORM.kind == "corporate_actions",
             )
-            is not None
+            .order_by(MarketEvidenceReceiptORM.received_at.desc())
+            .limit(1)
         )
+        corporate_receipts = () if corporate_receipt is None else (corporate_receipt,)
         matches = tuple(
             session.scalars(
                 select(CorporateActionMatchORM).order_by(CorporateActionMatchORM.created_at.desc())

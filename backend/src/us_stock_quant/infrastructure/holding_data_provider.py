@@ -83,14 +83,16 @@ class HoldingDataProvider:
     def __init__(
         self,
         listing_provider: Any,
-        yahoo_history: Any,
+        authoritative_history: Any,
         *,
+        secondary_history: Any | None = None,
         massive_history: Any | None = None,
         fundamental_provider: Any | None = None,
         clock: Any = lambda: datetime.now(UTC),
     ) -> None:
         self.listing_provider = listing_provider
-        self.yahoo_history = yahoo_history
+        self.authoritative_history = authoritative_history
+        self.secondary_history = secondary_history
         self.massive_history = massive_history
         self.fundamental_provider = fundamental_provider
         self.clock = clock
@@ -176,9 +178,82 @@ class HoldingDataProvider:
             return None
         return result.sort_values("session").reset_index(drop=True)
 
-    def _history(self, ticker: str, start: date, end: date) -> tuple[pd.DataFrame, str]:
+    def _formal_history(
+        self,
+        ticker: str,
+        start: date,
+        end: date,
+        decision_time: datetime,
+    ) -> tuple[pd.DataFrame, str]:
+        receipt_for = getattr(self.secondary_history, "receipt_for", None)
+        build = getattr(self.authoritative_history, "build", None)
+        if not callable(receipt_for) or not callable(build):
+            raise ValueError("formal holding history dependencies are invalid")
+        receipt = receipt_for(
+            provider="twelve_data_bars",
+            dataset="us_equity_daily_bars",
+            symbol=ticker,
+            start=start,
+            end=end,
+            parameters={"adjust": "none", "interval": "1day"},
+        )
+        if receipt is None:
+            raise ProviderError(
+                "Holding history bootstrap is still in progress",
+                category="bootstrap_in_progress",
+                retryable=True,
+                provider="twelve_data_bars",
+                dataset="us_equity_daily_bars",
+            )
+        result = build(
+            symbols=(ticker,),
+            start=start,
+            end=end,
+            as_of=decision_time,
+            purpose="live_decision",
+        )
+        exclusions = dict(getattr(result, "exclusions", ()))
+        if ticker in exclusions:
+            reason = exclusions[ticker]
+            raise ProviderError(
+                "Holding history did not pass formal evidence checks",
+                category=(
+                    reason
+                    if reason in {"evidence_mismatch", "point_in_time_incomplete"}
+                    else "bootstrap_in_progress"
+                ),
+                retryable=reason != "evidence_mismatch",
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        if (
+            getattr(result, "primary_provider", None) != "alpaca_sip"
+            or getattr(result, "secondary_provider", None) != "twelve_data_bars"
+            or getattr(receipt, "id", None) not in set(getattr(result, "secondary_receipt_ids", ()))
+        ):
+            raise ProviderError(
+                "Holding history authority identity is invalid",
+                category="schema_changed",
+                retryable=False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        frame = self._usable_bars(getattr(result, "bars", None), ticker)
+        if frame is None:
+            raise ProviderError(
+                "Holding history is unavailable",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        return frame, "alpaca_sip+twelve_data_bars"
+
+    def _legacy_history(self, ticker: str, start: date, end: date) -> tuple[pd.DataFrame, str]:
         try:
-            frame = self._usable_bars(self.yahoo_history.prices([ticker], start, end), ticker)
+            frame = self._usable_bars(
+                self.authoritative_history.prices([ticker], start, end), ticker
+            )
             if frame is not None:
                 return frame, "yahoo"
         except ProviderError as error:
@@ -207,7 +282,11 @@ class HoldingDataProvider:
     ) -> HoldingDataBundle:
         decision = _aware(decision_time)
         identity = self.validate(ticker)
-        bars, history_source = self._history(identity.ticker, start, end)
+        bars, history_source = (
+            self._formal_history(identity.ticker, start, end, decision)
+            if self.secondary_history is not None
+            else self._legacy_history(identity.ticker, start, end)
+        )
         latest_price = float(bars.iloc[-1]["adjusted_close"])
         fundamental: Mapping[str, Any] | None = None
         fundamental_source = "unavailable"

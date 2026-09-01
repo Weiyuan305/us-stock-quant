@@ -144,12 +144,25 @@ class MassiveCorporateActionsProvider:
                 received_at,
                 "massive-corporate-actions-v2",
             )
-        except EvidenceProviderError:
-            raise
+        except EvidenceProviderError as error:
+            raise error.for_source(
+                "massive_corporate_actions",
+                "us_equity_corporate_actions",
+            ) from error
         except httpx.HTTPError as error:
-            raise EvidenceProviderError("evidence_provider_unavailable", True) from error
+            raise EvidenceProviderError(
+                "evidence_provider_unavailable",
+                True,
+                provider="massive_corporate_actions",
+                dataset="us_equity_corporate_actions",
+            ) from error
         except (KeyError, TypeError, ValueError, OverflowError, json.JSONDecodeError):
-            raise EvidenceProviderError("evidence_invalid_response", False) from None
+            raise EvidenceProviderError(
+                "evidence_invalid_response",
+                False,
+                provider="massive_corporate_actions",
+                dataset="us_equity_corporate_actions",
+            ) from None
 
     @staticmethod
     def _raise_http(status: int) -> None:

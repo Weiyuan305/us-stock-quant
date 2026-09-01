@@ -1,7 +1,7 @@
 PYTHON := backend/.venv/bin/python
 PIP := backend/.venv/bin/pip
 
-.PHONY: install db-upgrade test lint api web demo live e2e smoke verify verify-all
+.PHONY: install db-upgrade test lint api web demo live e2e smoke verify verify-all desktop-build desktop-build-ci desktop-verify desktop-acceptance
 
 install:
 	$(PIP) install -e 'backend[dev]'
@@ -40,3 +40,15 @@ verify: test lint
 	cd frontend && npm run build
 
 verify-all: verify e2e
+
+desktop-build:
+	./scripts/build-macos-desktop.sh
+
+desktop-build-ci:
+	NORTHSTAR_ALLOW_DIRTY_BUILD=1 ./scripts/build-macos-desktop.sh
+
+desktop-verify:
+	./scripts/verify-macos-desktop.sh
+
+desktop-acceptance:
+	./scripts/desktop-acceptance.sh

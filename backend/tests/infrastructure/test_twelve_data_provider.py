@@ -1,9 +1,11 @@
 from datetime import UTC, datetime, timedelta
 
 import httpx
+import pytest
 from pydantic import SecretStr
 
 from us_stock_quant.domain.market_data import QuoteLatency
+from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.twelve_data_provider import CreditBudget, TwelveDataProvider
 
 NOW = datetime(2026, 8, 7, 15, 0, tzinfo=UTC)
@@ -62,7 +64,7 @@ def test_latest_quotes_preserve_source_and_market_time() -> None:
     )
 
 
-def test_local_budget_rejection_makes_no_request() -> None:
+def test_local_budget_rejection_makes_no_request_and_is_not_an_empty_success() -> None:
     called = False
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -77,5 +79,10 @@ def test_local_budget_rejection_makes_no_request() -> None:
         clock=lambda: NOW,
     )
 
-    assert provider.latest_quotes(["AAPL"]) == []
+    with pytest.raises(ProviderError) as limited:
+        provider.latest_quotes(["AAPL"])
+
+    assert limited.value.category == "rate_limited"
+    assert limited.value.retryable is True
+    assert limited.value.consumed_requests == 0
     assert called is False

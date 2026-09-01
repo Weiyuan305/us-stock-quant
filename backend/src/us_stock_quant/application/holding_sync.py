@@ -61,6 +61,7 @@ class HoldingSyncService:
         portfolios: Any,
         *,
         runs: Any | None = None,
+        bootstrap: Any | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         on_portfolio_ready: Callable[[str], None] | None = None,
     ) -> None:
@@ -70,6 +71,7 @@ class HoldingSyncService:
         self.screenings = screenings
         self.portfolios = portfolios
         self.runs = runs
+        self.bootstrap = bootstrap
         self.clock = clock
         self.on_portfolio_ready = on_portfolio_ready
 
@@ -88,6 +90,16 @@ class HoldingSyncService:
             raise ValueError("portfolio contains no holdings")
         run_id = f"run-holding-{uuid4().hex[:32]}"
         now = _aware(self.clock())
+        if self.bootstrap is not None:
+            enqueue = getattr(self.bootstrap, "enqueue_scope", None)
+            if not callable(enqueue):
+                raise ValueError("holding bootstrap service is invalid")
+            enqueue(
+                queued_tickers,
+                now.date() - timedelta(days=800),
+                now.date(),
+                holding_symbols=queued_tickers,
+            )
         self.repository.queue_portfolio(portfolio_id, queued_tickers, run_id=run_id, now=now)
         try:
             return self.runs.submit(

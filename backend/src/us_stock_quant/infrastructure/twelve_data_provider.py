@@ -55,7 +55,13 @@ class TwelveDataProvider:
     def _request(self, tickers: list[str]) -> dict:
         now = self.clock()
         if not self.budget.reserve(len(tickers), now):
-            return {}
+            raise ProviderError(
+                "Twelve Data local credit budget is exhausted",
+                category="rate_limited",
+                retryable=True,
+                retry_after_seconds=60,
+                consumed_requests=0,
+            )
         headers = {"Authorization": f"apikey {self.api_key.get_secret_value()}"}
         try:
             with httpx.Client(timeout=30, transport=self.transport) as client:
@@ -66,9 +72,23 @@ class TwelveDataProvider:
                 )
                 response.raise_for_status()
                 payload = response.json()
-                if not isinstance(payload, dict) or payload.get("status") == "error":
+                if not isinstance(payload, dict):
+                    raise ValueError("unexpected response")
+                if payload.get("status") == "error":
+                    code = payload.get("code")
+                    if code == 429:
+                        raise ProviderError(
+                            "Twelve Data request was rate limited",
+                            category="rate_limited",
+                            retryable=True,
+                            status_code=429,
+                            retry_after_seconds=60,
+                            consumed_requests=1,
+                        )
                     raise ValueError("unexpected response")
                 return payload
+        except ProviderError:
+            raise
         except httpx.HTTPStatusError as error:
             status = error.response.status_code
             category = {401: "authentication", 403: "license", 429: "rate_limited"}.get(
@@ -79,16 +99,22 @@ class TwelveDataProvider:
                 category=category,
                 retryable=status == 429 or status >= 500,
                 status_code=status,
+                retry_after_seconds=60 if status == 429 else None,
+                consumed_requests=1,
             ) from error
         except httpx.HTTPError as error:
             raise ProviderError(
-                "Twelve Data network request failed", category="network", retryable=True
+                "Twelve Data network request failed",
+                category="network",
+                retryable=True,
+                consumed_requests=1,
             ) from error
         except (TypeError, ValueError) as error:
             raise ProviderError(
                 "Twelve Data response schema changed",
                 category="schema_changed",
                 retryable=False,
+                consumed_requests=1,
             ) from error
 
     def latest_quotes(self, tickers: list[str]) -> list[NormalizedQuote]:

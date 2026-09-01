@@ -1,0 +1,29 @@
+# -*- mode: python ; coding: utf-8 -*-
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_submodules
+
+root = Path(SPECPATH).resolve().parent
+datas = [
+    (str(root / "data"), "data"),
+    (str(root / "backend" / "alembic.ini"), "backend"),
+    (str(root / "backend" / "alembic"), "backend/alembic"),
+    (str(root / "frontend" / "dist"), "frontend"),
+    (str(root / "third_party" / "tradingagents"), "third_party/tradingagents"),
+    (str(root / "third_party" / "autoquant-v2"), "third_party/autoquant-v2"),
+]
+hidden = collect_submodules("us_stock_quant")
+
+a = Analysis(
+    [str(root / "packaging" / "core_entry.py")],
+    pathex=[str(root / "backend" / "src")],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hidden,
+    hookspath=[str(root / "packaging" / "desktop-hooks")],
+    excludes=["pytest", "IPython", "notebook"],
+    noarchive=False,
+)
+pyz = PYZ(a.pure)
+exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="northstar-core", console=True)
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="northstar-core")

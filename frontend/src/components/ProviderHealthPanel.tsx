@@ -8,8 +8,13 @@ const providerLinks: Record<string, string> = {
   "twelve-data": "https://twelvedata.com/",
   "sec-edgar": "https://www.sec.gov/edgar/sec-api-documentation",
   "nasdaq-trader": "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs",
-  "us-treasury": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates",
-  "yahoo-finance": "https://finance.yahoo.com/",
+  "alpaca-sip": "https://docs.alpaca.markets/docs/about-market-data-api",
+  "massive-bars": "https://massive.com/docs/rest/stocks/aggregates",
+  "cboe-indices": "https://www.cboe.com/tradable_products/vix/vix_historical_data/",
+  "federal-reserve-fred": "https://fred.stlouisfed.org/series/DGS10",
+  "alpaca-corporate-actions": "https://docs.alpaca.markets/docs/corporate-actions-api",
+  "wikimedia-sp500": "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
+  "us-treasury": "https://home.treasury.gov/treasury-daily-interest-rate-xml-feed",
 };
 
 const providerNames: Record<string, string> = {
@@ -19,18 +24,26 @@ const providerNames: Record<string, string> = {
   "twelve-data": "Twelve Data",
   "sec-edgar": "SEC EDGAR",
   "nasdaq-trader": "Nasdaq Trader",
-  "us-treasury": "U.S. Treasury",
-  "yahoo-finance": "Yahoo Finance",
+  "alpaca-sip": "Alpaca SIP",
+  "massive-bars": "Massive 股票日线",
+  "cboe-indices": "CBOE 指数",
+  "federal-reserve-fred": "Federal Reserve FRED",
+  "alpaca-corporate-actions": "Alpaca 公司行动",
+  "wikimedia-sp500": "Wikimedia S&P 500 历史成分",
+  "us-treasury": "美国财政部",
 };
 
 const roleLabels: Record<string, string> = {
   realtime_quotes: "盘中实时报价",
   realtime_quote_overflow: "溢出实时行情",
-  quote_fallback: "报价校验与回退",
-  daily_close_validation: "收盘价批量校验",
+  legacy_diagnostic: "旧快照诊断（不进入新正式链路）",
   fundamentals: "公司基本面",
   universe: "股票上市状态",
-  daily_bars: "日线价格",
+  listings: "股票上市状态",
+  formal_primary_bars: "正式股票日线主证据",
+  formal_secondary_bars: "正式股票日线独立核验",
+  corporate_actions: "公司行动点时证据",
+  historical_universe: "历史成分股点时证据",
   macro_rates: "利率与宏观",
 };
 
@@ -45,14 +58,16 @@ const stateLabels = {
 const messageLabels: Record<string, string> = {
   "Active live snapshot": "当前多来源快照正常",
   "No successful live snapshot is active yet": "尚无已完成的免费行情快照",
+  "Verified in the active formal live snapshot": "当前正式 LIVE 快照已验证",
+  "Configured; no verified formal live snapshot is active yet":
+    "来源已配置，但尚无通过权威校验的正式 LIVE 快照",
+  "Required credentials are not configured": "正式数据凭据尚未配置",
   "Add a declared SEC user agent": "填写 SEC User-Agent 后启用公司基本面",
   "Add a declared SEC user agent to enable company facts":
     "填写 SEC User-Agent 后启用公司基本面",
   "IEX realtime feed": "IEX 实时行情",
   "Set Alpaca credentials to enable realtime quotes":
     "配置 Alpaca 后启用 IEX 实时行情",
-  "Add a Twelve Data credential to enable quote fallback":
-    "配置 Twelve Data 后启用备用报价",
   "SEC company facts available in active snapshot":
     "当前快照已包含 SEC 公司基本面数据",
   "SEC user agent configured; no company facts recorded yet":
@@ -65,10 +80,6 @@ const messageLabels: Record<string, string> = {
     "配置 Finnhub 后启用溢出实时行情",
   "Credential configured; no Finnhub quote recorded yet":
     "Finnhub 密钥已配置，尚未记录实时行情",
-  "Fallback quote received within REST budget":
-    "已在免费额度内收到 Twelve Data 备用报价",
-  "Credential configured; no fallback quote recorded yet":
-    "Twelve Data 密钥已配置，尚未记录备用报价",
   "Massive close validation is active in the live snapshot":
     "当前实时快照已使用 Massive 收盘校验",
   "Add a Massive credential to enable grouped close validation":
@@ -86,7 +97,7 @@ function usageText(usage: Record<string, number>): string {
   if (usage.streaming_limit !== undefined) {
     return `${usage.streaming_symbols ?? 0} / ${usage.streaming_limit} 只实时订阅`;
   }
-  if (usage.polling_symbols !== undefined) return `${usage.polling_symbols} 只回退观察`;
+  if (usage.bootstrap_symbols !== undefined) return `${usage.bootstrap_symbols} 只历史核验`;
   return "按需使用";
 }
 
@@ -161,7 +172,7 @@ export function ProviderHealthPanel({
         </div>
         <footer>
           <p>实时行情只用于盘中观察；筛选、排名和回测仍固定在每日快照。</p>
-          <span>配置说明：docs/operations.md</span>
+          <a href="/settings/providers">管理数据源与真实能力测试 →</a>
         </footer>
       </section>
     </div>

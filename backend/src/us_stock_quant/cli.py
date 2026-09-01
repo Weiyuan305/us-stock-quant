@@ -3,13 +3,16 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import runpy
 import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import uvicorn
 from alembic.config import Config
+from sqlalchemy import inspect, text
 
 from alembic import command
 from us_stock_quant.api.app import create_app
@@ -18,6 +21,10 @@ from us_stock_quant.application.news_universe import NewsUniverseUnavailableErro
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
+from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.provider_errors import ProviderError
+from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 
 class _CliValidationError(ValueError):
@@ -43,8 +50,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--runtime", type=Path, default=_project_root() / "runtime")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("db-upgrade", help="upgrade the local SQLite schema")
+    commands.add_parser("schema-audit", help="audit the current local SQLite schema")
     commands.add_parser("seed-demo", help="install the deterministic offline data snapshot")
-    refresh = commands.add_parser("refresh-live", help="refresh the optional free Yahoo snapshot")
+    refresh = commands.add_parser("refresh-live", help="refresh the formal licensed LIVE snapshot")
     refresh.add_argument("--years", type=int, default=10)
     for name in ("screen", "backtest"):
         action = commands.add_parser(name)
@@ -52,6 +60,15 @@ def _parser() -> argparse.ArgumentParser:
     serve = commands.add_parser("serve", help="run the API server")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    desktop = commands.add_parser("desktop-serve", help="serve a private desktop session")
+    desktop.add_argument("--launch-stdin", action="store_true", required=True)
+    agent = commands.add_parser("agent-serve", help="run one isolated research Agent request")
+    agent.add_argument("--launch-stdin", action="store_true", required=True)
+    commands.add_parser("agent-self-test", help="validate the isolated Agent executable")
+    researcher = commands.add_parser(
+        "autoquant-researcher", help="run the isolated AutoQuant model worker"
+    )
+    researcher.add_argument("researcher_args", nargs=argparse.REMAINDER)
     refresh_news = commands.add_parser("refresh-news", help="refresh the news event center")
     refresh_news.add_argument("--mode", choices=[item.value for item in DataMode], required=True)
     refresh_news.add_argument(
@@ -98,12 +115,44 @@ def _parser() -> argparse.ArgumentParser:
 
 def _upgrade(runtime: Path) -> None:
     runtime.mkdir(parents=True, exist_ok=True)
+    database_path = runtime / "quant.sqlite3"
     backend_root = _project_root() / "backend"
     config = Config(str(backend_root / "alembic.ini"))
-    config.cmd_opts = argparse.Namespace(
-        x=[f"db_url=sqlite:///{(runtime / 'quant.sqlite3').resolve()}"]
-    )
+    config.cmd_opts = argparse.Namespace(x=[f"db_url=sqlite:///{database_path.resolve()}"])
+    database = Database.from_path(database_path)
+    try:
+        tables = set(inspect(database.engine).get_table_names())
+        unmanaged_runtime = bool(tables) and "alembic_version" not in tables
+        if unmanaged_runtime:
+            database.initialize()
+    finally:
+        database.engine.dispose()
+    if unmanaged_runtime:
+        command.stamp(config, CURRENT_SCHEMA_REVISION)
     command.upgrade(config, "head")
+
+
+def _schema_audit(runtime: Path) -> dict[str, str]:
+    database_path = runtime / "quant.sqlite3"
+    if not database_path.is_file():
+        raise RuntimeError("runtime database is missing")
+    database = Database.from_path(database_path)
+    try:
+        database.initialize()
+        with database.engine.connect() as connection:
+            revision = connection.scalar(text("SELECT version_num FROM alembic_version"))
+            integrity = connection.exec_driver_sql("PRAGMA integrity_check").scalar_one()
+            foreign_keys = connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+        if revision != CURRENT_SCHEMA_REVISION or integrity != "ok" or foreign_keys:
+            raise RuntimeError("runtime schema audit failed")
+        return {
+            "database": str(database_path),
+            "revision": CURRENT_SCHEMA_REVISION,
+            "integrity": "ok",
+            "foreign_keys": "ok",
+        }
+    finally:
+        database.engine.dispose()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -122,9 +171,79 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     runtime = args.runtime.resolve()
+    if args.command == "desktop-serve":
+        from us_stock_quant.desktop.launch import (
+            desktop_launch_error_code,
+            serve_desktop_from_stdin,
+        )
+
+        try:
+            return serve_desktop_from_stdin()
+        except Exception as error:
+            code = desktop_launch_error_code(error)
+            _print(
+                {
+                    "error": {
+                        "code": code,
+                        "message": "The desktop core could not be started.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+            )
+            return 2
+    if args.command == "agent-serve":
+        from us_stock_quant.desktop.agent_entrypoint import serve_agent_from_stdin
+
+        return serve_agent_from_stdin()
+    if args.command == "agent-self-test":
+        from us_stock_quant.desktop.agent_entrypoint import self_test
+
+        return self_test()
+    if args.command == "autoquant-researcher":
+        bundled_root = Path(getattr(sys, "_MEIPASS", _project_root()))
+        script = bundled_root / "backend" / "scripts" / "autoquant_model_researcher.py"
+        if not script.is_file():
+            _print(
+                {
+                    "error": {
+                        "code": "agent_worker_unavailable",
+                        "message": "The isolated AutoQuant worker is unavailable.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+            )
+            return 2
+        previous = sys.argv
+        try:
+            sys.argv = [str(script), *args.researcher_args]
+            runpy.run_path(str(script), run_name="__main__")
+        except SystemExit as error:
+            return int(error.code or 0)
+        finally:
+            sys.argv = previous
+        return 0
     if args.command == "db-upgrade":
         _upgrade(runtime)
         _print({"database": str(runtime / "quant.sqlite3"), "revision": "head"})
+        return 0
+    if args.command == "schema-audit":
+        try:
+            output = _schema_audit(runtime)
+        except Exception:
+            _print(
+                {
+                    "error": {
+                        "code": "schema_audit_failed",
+                        "message": "The local runtime schema audit failed.",
+                        "details": {},
+                        "retryable": False,
+                    }
+                }
+            )
+            return 2
+        _print(output)
         return 0
     if args.command == "serve":
         frontend_dist = _project_root() / "frontend" / "dist"
@@ -353,13 +472,46 @@ def main(argv: list[str] | None = None) -> int:
                     ]
                 }
     except Exception as error:
-        code = error.code if isinstance(error, DomainError) else "cli_validation_failed"
+        details: dict[str, Any] = {}
+        retryable = False
+        if isinstance(error, EvidenceProviderError):
+            code = error.code
+            retryable = error.retryable
+            if error.provider is not None and error.dataset is not None:
+                details = {
+                    "provider": error.provider,
+                    "dataset": error.dataset,
+                }
+        elif isinstance(error, ProviderError):
+            code = {
+                "configuration": "formal_provider_configuration_missing",
+                "network": "formal_provider_network_unavailable",
+                "rate_limited": "formal_provider_rate_limited",
+                "schema_changed": "formal_provider_schema_changed",
+                "unavailable": "formal_provider_unavailable",
+            }.get(error.category, "formal_provider_unavailable")
+            retryable = error.retryable
+            details = {"category": error.category}
+            if error.provider is not None and error.dataset is not None:
+                details.update(
+                    {
+                        "provider": error.provider,
+                        "dataset": error.dataset,
+                    }
+                )
+        elif args.command == "refresh-live" and isinstance(error, LookupError):
+            code = "data_usage_authority_missing"
+        elif isinstance(error, DomainError):
+            code = error.code
+            details = error.details
+        else:
+            code = "cli_validation_failed"
         output = {
             "error": {
                 "code": code,
                 "message": "The command could not be completed.",
-                "details": {},
-                "retryable": False,
+                "details": details,
+                "retryable": retryable,
             }
         }
         exit_code = 2

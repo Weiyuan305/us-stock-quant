@@ -13,6 +13,11 @@ from uuid import uuid4
 from dotenv import dotenv_values
 from sqlalchemy import select
 
+from us_stock_quant.application.desktop_agent_launcher import (
+    AgentRequest,
+    DesktopAgentError,
+    DesktopAgentLauncher,
+)
 from us_stock_quant.domain.errors import DomainError
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import RunORM
@@ -174,6 +179,7 @@ class TradingAgentsService:
         runner: Runner = subprocess.run,
         timeout_seconds: int = 1800,
         database: Database | None = None,
+        desktop_agent_launcher: DesktopAgentLauncher | None = None,
     ) -> None:
         self.project_root = project_root.resolve()
         self.vendor_root = self.project_root / "third_party" / "tradingagents"
@@ -200,6 +206,7 @@ class TradingAgentsService:
         self.runner = runner
         self.timeout_seconds = timeout_seconds
         self.database = database
+        self.desktop_agent_launcher = desktop_agent_launcher
 
     def _child_environment(self) -> dict[str, str]:
         environment = {
@@ -381,7 +388,24 @@ class TradingAgentsService:
         deep_model: str | None = None
         error_code: str | None = None
         preflight_error: AiResearchExecutionError | None = None
-        if source_installed and self.python_executable.is_file():
+        if (
+            source_installed
+            and self.desktop_agent_launcher is not None
+            and self.desktop_agent_launcher.self_test()
+        ):
+            configured = self.desktop_agent_launcher.model_configuration
+            provider = configured.get("TRADINGAGENTS_LLM_PROVIDER")
+            quick_model = configured.get("TRADINGAGENTS_QUICK_THINK_LLM")
+            deep_model = configured.get("TRADINGAGENTS_DEEP_THINK_LLM")
+            environment_ready = bool(
+                provider and quick_model and deep_model and self.desktop_agent_launcher.secrets
+            )
+            if not environment_ready:
+                preflight_error = AiResearchConfigurationError(
+                    "Agent 模型配置不完整，请在数据源设置中补齐接口、模型与密钥。",
+                    details={"category": "configuration"},
+                )
+        elif source_installed and self.python_executable.is_file():
             try:
                 probe = self.runner(
                     [
@@ -457,6 +481,56 @@ class TradingAgentsService:
         result_dir = self.runtime_root / "runs" / result_id
         result_file = result_dir / "result.json"
         result_dir.mkdir(parents=True, exist_ok=False)
+        if self.desktop_agent_launcher is not None:
+            request_file = result_dir / "request.json"
+            request_file.write_text(
+                json.dumps(
+                    {
+                        "vendor_root": str(self.vendor_root),
+                        "run_dir": str(result_dir),
+                        "result_id": result_id,
+                        "ticker": ticker,
+                        "analysis_date": analysis_date,
+                        "depth": depth,
+                        "analysts": list(analysts),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                encoding="utf-8",
+            )
+            try:
+                self.desktop_agent_launcher.submit(
+                    AgentRequest(
+                        request_id=result_id,
+                        operation="ai_single_stock",
+                        artifact_request_path=request_file,
+                        result_path=result_file,
+                    )
+                )
+            except DesktopAgentError as error:
+                if error.code == "agent_timeout":
+                    raise AiResearchTimeoutError(
+                        f"Agent 分析超过 {self.timeout_seconds} 秒，任务已停止。"
+                    ) from error
+                if error.code == "model_authentication":
+                    raise AiResearchAuthenticationError(
+                        "模型服务拒绝了认证，请检查 Agent API 密钥。"
+                    ) from error
+                if error.code == "model_rate_limited":
+                    raise AiResearchRateLimitError(
+                        "模型服务触发限流或额度保护，请稍后重试。"
+                    ) from error
+                if error.code == "model_output_invalid":
+                    raise AiResearchModelError("Agent 模型输出格式无效。") from error
+                raise AiResearchExecutionError(
+                    "隔离 Agent 执行失败，Core 服务仍保持运行。",
+                    details={"category": error.code},
+                ) from error
+            finally:
+                request_file.unlink(missing_ok=True)
+            self.result(result_id)
+            return result_id
         command = [
             str(self.python_executable),
             str(self.bridge_script),

@@ -5,10 +5,15 @@ import { useQuotes } from "../../api/useQuotes";
 import { AppLink } from "../../app/App";
 import { useApi } from "../../app/ApiProvider";
 import { ErrorState, LoadingState } from "../../components/AsyncState";
-import { DataStatusBanner } from "../../components/DataStatusBanner";
+import { AuthorityStatusBanner } from "../../components/AuthorityStatusBanner";
 import { MetricTile } from "../../components/MetricTile";
 import { RegimeGauge } from "../../components/RegimeGauge";
 import { RealtimeMonitor } from "./RealtimeMonitor";
+import {
+  hasAccountRemediation,
+  hasResearchRemediation,
+  readinessReasonLabel,
+} from "../readiness/presentation";
 
 const actionLabel: Record<TodayAction["action"], string> = {
   exit: "退出持仓",
@@ -51,7 +56,20 @@ function capitalMaturity(state: NonNullable<TodayDecision["capital_evidence"]>["
   if (state === "capital_reference_ready") return "资本验证完成";
   if (state === "shadow_observing") return "影子观察中";
   if (state === "historically_qualified") return "历史验证通过，等待后续观察";
-  return state === "blocked" ? "资本验证未通过" : "资本验证暂不可用";
+  return state === "blocked" ? "资本验证未通过" : "资本成熟度尚未建立";
+}
+
+function capitalMaturityDetail(evidence: NonNullable<TodayDecision["capital_evidence"]>): string {
+  if (evidence.state === "capital_reference_ready") {
+    return "资本证据已达到参考阶段；是否可执行仍以本页就绪校验和账户执行配置为准。";
+  }
+  if (evidence.limitations.includes("capital_evidence_missing")) {
+    return "尚未生成资本成熟度证据，请到策略研究运行固定 Judge；这不会被冒充为已验证收益。";
+  }
+  if (evidence.state === "historically_qualified" || evidence.state === "shadow_observing") {
+    return "历史验证已有记录，仍需完成影子观察与固定门槛；这不会被提前包装成实盘资格。";
+  }
+  return "固定 Judge 已记录未通过项，请在策略研究查看逐项证据；研究目标不会被包装成买卖订单。";
 }
 
 function ActionCard({ action, decisionId, executionPlanId, actionable }: {
@@ -86,7 +104,9 @@ export function TodayPage() {
   const [holdsOpen, setHoldsOpen] = useState(false);
   const api = useApi();
   const load = useCallback((signal: AbortSignal) => api.todayDecision(signal), [api]);
+  const loadAuthority = useCallback((signal: AbortSignal) => api.dataAuthorityStatus(signal), [api]);
   const remote = useRemote(load, [load]);
+  const authority = useRemote(loadAuthority, [loadAuthority]);
   const monitoringRows = remote.data?.screening.rows.filter((row) => row.status === "candidate") ?? [];
   const realtime = useQuotes(monitoringRows.map((row) => row.ticker));
 
@@ -116,6 +136,7 @@ export function TodayPage() {
   const executableSells = actions
     .filter((item) => item.executable_side === "sell")
     .reduce((sum, item) => sum + Math.abs(item.executable_notional ?? 0), 0);
+  const readinessReasons = readiness.reason_codes.map(readinessReasonLabel);
 
   return (
     <main className="page-shell today-page" id="main-content">
@@ -128,7 +149,12 @@ export function TodayPage() {
         <div className="session-stamp"><span>决策快照</span><strong>{status.latest_session}</strong><small>仅真实数据 · 不自动下单</small></div>
       </header>
 
-      <DataStatusBanner status={status} />
+      {authority.data ? <AuthorityStatusBanner status={authority.data} /> : authority.error ? (
+        <aside className="data-status status-provider_unavailable" role="alert">
+          <span className="status-glyph" aria-hidden="true">!</span>
+          <div><strong>正式数据状态读取失败</strong><p>今日决策仍保持当前快照，不会切换到演示数据。</p></div>
+        </aside>
+      ) : null}
 
       <section className={`today-readiness ${actionable ? "is-ready" : "is-research"}`} aria-label="决策可执行性">
         <div>
@@ -136,7 +162,13 @@ export function TodayPage() {
           <strong>{actionable ? "已具备可追溯的手动执行建议" : "当前只展示研究目标，不冒充可执行订单"}</strong>
           <p>{actionable
             ? "股数和美元金额同时绑定账户估值快照、执行配置、价格快照与就绪校验。"
-            : `阻断项：${readiness.reason_codes.join(" · ") || "当前证据不足"}${readiness.missing_factor_groups.length ? `；缺失因子：${readiness.missing_factor_groups.join("、")}` : ""}`}</p>
+            : `阻断项：${readinessReasons.join("；") || "当前证据不足"}${readiness.missing_factor_groups.length ? `；缺失因子：${readiness.missing_factor_groups.join("、")}` : ""}`}</p>
+          {!actionable && (hasAccountRemediation(readiness.reason_codes) || hasResearchRemediation(readiness.reason_codes)) ? (
+            <div className="today-readiness-actions">
+              {hasAccountRemediation(readiness.reason_codes) ? <AppLink className="text-link" to="/portfolio" label="补齐账户与执行配置">补齐账户与执行配置 →</AppLink> : null}
+              {hasResearchRemediation(readiness.reason_codes) ? <AppLink className="text-link" to="/research" label="查看正式回测与验证">查看正式回测与验证 →</AppLink> : null}
+            </div>
+          ) : null}
         </div>
         <code>{readiness.checksum.slice(0, 12)}</code>
       </section>
@@ -145,7 +177,7 @@ export function TodayPage() {
         <section className={`today-capital-boundary ${capitalReady ? "is-ready" : "is-blocked"}`} aria-label="资本参考边界">
           <div>
             <strong>{capitalMaturity(capitalEvidence.state)}</strong>
-            <p>{capitalReady ? "资本证据已达到参考阶段；是否可执行仍以本页就绪校验和账户执行配置为准。" : "资本成熟度单独展示；未通过完整就绪校验时，研究目标不会被包装成买卖订单。"}</p>
+            <p>{capitalMaturityDetail(capitalEvidence)}</p>
           </div>
           <AppLink className="text-link" to="/research">查看固定 Judge 与资本证据 →</AppLink>
         </section>
@@ -186,7 +218,7 @@ export function TodayPage() {
 
       <section className="priority-section regime-section" aria-labelledby="market-heading">
         <div className="section-heading"><div><p className="section-kicker">MARKET CONTEXT</p><h2 id="market-heading">市场环境</h2></div><p>{regimeCopy}</p></div>
-        <div className="regime-card"><RegimeGauge score={market.regime.score} label={market.regime.label} /><div className="metric-grid market-metrics"><MetricTile label="SPY" value={market.indices.SPY.toFixed(2)} detail="标普 500" /><MetricTile label="QQQ" value={market.indices.QQQ.toFixed(2)} detail="纳斯达克 100" /><MetricTile label="VIX" value={market.indices.VIX.toFixed(1)} detail="波动率指数" tone={market.indices.VIX < 20 ? "positive" : "negative"} /><MetricTile label="市场宽度" value={`${Math.round(market.breadth * 100)}%`} detail="站上 MA200" /></div></div>
+        <div className="regime-card"><RegimeGauge score={market.regime.score} label={market.regime.label} /><div className="metric-grid market-metrics"><MetricTile label="SPY" value={market.indices.SPY.toFixed(2)} detail="标普 500" /><MetricTile label="QQQ" value={market.indices.QQQ.toFixed(2)} detail="纳斯达克 100" /><MetricTile label="SPY RV20" value={`${(market.indices.SPY_RV20 * 100).toFixed(1)}%`} detail={`近 252 日第 ${Math.round(market.indices.SPY_RV20_PERCENTILE * 100)} 百分位`} tone={market.indices.SPY_RV20_PERCENTILE < 0.75 ? "positive" : "negative"} /><MetricTile label="市场宽度" value={`${Math.round(market.breadth * 100)}%`} detail="站上 MA200" /></div></div>
       </section>
 
       <section className="priority-section" aria-labelledby="candidates-heading">
