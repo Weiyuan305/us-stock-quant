@@ -11,7 +11,16 @@ import { ApiClient, ApiError } from "../../api/client";
 import { saveProviderSecret } from "../../desktop/keychain";
 import { setAutostart } from "../../desktop/lifecycle";
 import { useApi } from "../../app/ApiProvider";
-import { onboardingSteps } from "./onboardingModel";
+import {
+  initialOnboardingView,
+  mayVisitStep,
+  nextOnboardingStep,
+  onboardingBlockerCopy,
+  onboardingSteps,
+  previousOnboardingStep,
+  stepIsComplete,
+  type OnboardingViewStep,
+} from "./onboardingModel";
 
 const stepCopy = {
   profile: "本机资料",
@@ -44,6 +53,9 @@ export function OnboardingPage({
   const contextApi = useApi();
   const api = suppliedApi ?? contextApi;
   const [state, setState] = useState(initial);
+  const [activeStep, setActiveStep] = useState<OnboardingViewStep>(() =>
+    initialOnboardingView(initial)
+  );
   const [providers, setProviders] = useState<ProviderConfiguration[]>([]);
   const [requirements, setRequirements] = useState<DataAuthorityRequirement[]>([]);
   const [tests, setTests] = useState<Record<string, ProviderConnectionResult>>({});
@@ -54,24 +66,24 @@ export function OnboardingPage({
   const refresh = async () => {
     const next = await api.desktopOnboarding();
     setState(next);
-    if (next.current_step === "complete") onComplete();
+    setActiveStep((current) => mayVisitStep(next, current) ? current : initialOnboardingView(next));
     return next;
   };
 
   useEffect(() => {
-    if (state.current_step === "providers") {
+    if (activeStep === "providers") {
       api.providerConfigurations().then(setProviders, (reason) => setError(safeMessage(reason)));
     }
-    if (state.current_step === "terms") {
+    if (activeStep === "terms") {
       api.dataAuthorityRequirements().then(
         (result) => setRequirements(result.items),
         (reason) => setError(safeMessage(reason)),
       );
     }
-    if (state.current_step === "bootstrap") {
+    if (activeStep === "bootstrap") {
       api.desktopTasks().then(setTasks, (reason) => setError(safeMessage(reason)));
     }
-  }, [api, state.current_step]);
+  }, [activeStep, api]);
 
   const createProfile = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -84,7 +96,8 @@ export function OnboardingPage({
         portfolio_id: null,
         activate_legacy: false,
       });
-      await refresh();
+      const next = await refresh();
+      setActiveStep(initialOnboardingView(next));
     } catch (reason) {
       setError(safeMessage(reason));
     } finally {
@@ -206,6 +219,22 @@ export function OnboardingPage({
     </article>
   );
 
+  const previousStep = previousOnboardingStep(activeStep);
+  const nextStep = nextOnboardingStep(activeStep);
+  const currentStepComplete = stepIsComplete(state, activeStep);
+  const nextLabel = activeStep === "bootstrap"
+    ? "进入 Northstar"
+    : `下一步：${stepCopy[nextStep!]}`;
+
+  const goForward = () => {
+    if (!currentStepComplete) return;
+    if (nextStep !== null && mayVisitStep(state, nextStep)) {
+      setActiveStep(nextStep);
+      return;
+    }
+    if (activeStep === "bootstrap") onComplete();
+  };
+
   return (
     <main className="onboarding-shell">
       <header>
@@ -214,15 +243,22 @@ export function OnboardingPage({
       </header>
       <ol className="onboarding-steps" aria-label="初始化步骤">
         {onboardingSteps.map((step) => (
-          <li key={step} aria-current={state.current_step === step ? "step" : undefined}>
-            {stepCopy[step]}
+          <li key={step}>
+            <button
+              type="button"
+              aria-current={activeStep === step ? "step" : undefined}
+              disabled={!mayVisitStep(state, step)}
+              onClick={() => setActiveStep(step)}
+            >
+              {stepCopy[step]}
+            </button>
           </li>
         ))}
       </ol>
 
       {error && <p role="alert" className="onboarding-error">{error}</p>}
 
-      {state.current_step === "profile" && (
+      {activeStep === "profile" && (
         <section className="onboarding-card">
           <h2>本机资料</h2><p>创建只保存在这台 Mac 上的账户资料。</p>
           <form onSubmit={createProfile}>
@@ -232,7 +268,7 @@ export function OnboardingPage({
         </section>
       )}
 
-      {state.current_step === "providers" && (
+      {activeStep === "providers" && (
         <section className="onboarding-card">
           <h2>数据源</h2><p>每位用户填写自己的凭据；密钥只写入 macOS 钥匙串。</p>
           <div className="onboarding-provider-list">
@@ -246,7 +282,7 @@ export function OnboardingPage({
         </section>
       )}
 
-      {state.current_step === "terms" && (
+      {activeStep === "terms" && (
         <section className="onboarding-card">
           <h2>官方条款</h2><p>确认仅用于本人私有研究。系统保存条款校验值，不代替你的判断。</p>
           <ul>{requirements.map((item) => <li key={item.requirement_id}><button className="link-button" type="button" onClick={() => void openOfficialLink(item.terms_url)}>{item.provider} · 查看官方条款</button></li>)}</ul>
@@ -254,7 +290,7 @@ export function OnboardingPage({
         </section>
       )}
 
-      {state.current_step === "bootstrap" && (
+      {activeStep === "bootstrap" && (
         <section className="onboarding-card">
           <h2>真实数据初始化</h2>
           <p>核心正在按数据源额度分批获取历史证据。完成数量由服务端记录，不使用虚构百分比。</p>
@@ -266,6 +302,24 @@ export function OnboardingPage({
           <button disabled={busy !== null} onClick={() => void Promise.all([refresh(), api.desktopTasks().then(setTasks)])}>检查进度</button>
         </section>
       )}
+
+      <nav className="onboarding-navigation" aria-label="初始化导航">
+        <button
+          type="button"
+          disabled={previousStep === null || busy !== null}
+          onClick={() => previousStep !== null && setActiveStep(previousStep)}
+        >
+          上一步
+        </button>
+        <p role="status">{onboardingBlockerCopy(state, activeStep)}</p>
+        <button
+          type="button"
+          disabled={!currentStepComplete || busy !== null}
+          onClick={goForward}
+        >
+          {nextLabel}
+        </button>
+      </nav>
     </main>
   );
 }

@@ -28,7 +28,101 @@ const profileState: DesktopOnboardingState = {
   }],
 };
 
+const termsState: DesktopOnboardingState = {
+  current_step: "terms",
+  profile_ready: true,
+  providers_ready: true,
+  terms_ready: false,
+  bootstrap_ready: false,
+  blockers: [{
+    code: "terms_missing",
+    provider_id: null,
+    requirement_id: "alpaca_terms",
+    recovery_action: "confirm_terms",
+  }],
+};
+
+const providersBlockedState: DesktopOnboardingState = {
+  current_step: "providers",
+  profile_ready: true,
+  providers_ready: false,
+  terms_ready: false,
+  bootstrap_ready: false,
+  blockers: [
+    { code: "provider_unhealthy", provider_id: "alpaca", requirement_id: null, recovery_action: "test_provider" },
+    { code: "provider_unhealthy", provider_id: "twelve_data", requirement_id: null, recovery_action: "test_provider" },
+    { code: "rate_limited", provider_id: "openai_compatible", requirement_id: null, recovery_action: "wait_until_retry" },
+  ],
+};
+
+const completeState: DesktopOnboardingState = {
+  current_step: "complete",
+  profile_ready: true,
+  providers_ready: true,
+  terms_ready: true,
+  bootstrap_ready: true,
+  blockers: [],
+};
+
 describe("desktop onboarding", () => {
+  it("moves backward and forward only through unlocked steps", async () => {
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([]),
+      dataAuthorityRequirements: vi.fn().mockResolvedValue({ items: [] }),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={termsState} onComplete={vi.fn()} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "上一步" }));
+    expect(screen.getByRole("heading", { name: "数据源" })).toBeVisible();
+
+    await userEvent.click(screen.getByRole("button", { name: "下一步：官方条款" }));
+    expect(screen.getByRole("heading", { name: "官方条款" })).toBeVisible();
+  });
+
+  it("keeps next disabled and explains unresolved required providers", async () => {
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([]),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={providersBlockedState} onComplete={vi.fn()} />);
+
+    expect(screen.getByRole("button", { name: "下一步：官方条款" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("还需验证 2 个必需数据源");
+  });
+
+  it("enters Northstar only after the explicit final action", async () => {
+    const onComplete = vi.fn();
+    const api = {
+      desktopTasks: vi.fn().mockResolvedValue({
+        total: 0,
+        completed: 0,
+        failed: 0,
+        rate_limited: 0,
+        current_symbol: null,
+        next_retry_at: null,
+        active_operation: null,
+        paused: false,
+        blockers: [],
+      }),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={completeState} onComplete={onComplete} />);
+
+    expect(onComplete).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "进入 Northstar" }));
+    expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+
+  it("makes completed top steps visitable and future steps disabled", () => {
+    const api = {
+      dataAuthorityRequirements: vi.fn().mockResolvedValue({ items: [] }),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={termsState} onComplete={vi.fn()} />);
+
+    expect(screen.getByRole("button", { name: "本机资料" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "数据源" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "官方条款" })).toHaveAttribute("aria-current", "step");
+    expect(screen.getByRole("button", { name: "真实数据初始化" })).toBeDisabled();
+  });
+
   it("cannot advance when the server still reports the profile blocker", async () => {
     const api = {
       createAccount: vi.fn().mockResolvedValue({}),
