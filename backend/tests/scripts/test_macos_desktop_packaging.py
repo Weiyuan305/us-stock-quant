@@ -1,4 +1,5 @@
 import json
+import runpy
 import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -62,19 +63,48 @@ def test_dmg_background_preserves_contrast_under_finder_labels() -> None:
     ]
 
 
-def test_release_build_uses_signed_tauri_dmg_bundler() -> None:
+def test_release_build_uses_headless_dmgbuild_for_finder_layout() -> None:
     script = (PROJECT_ROOT / "scripts/build-macos-desktop.sh").read_text()
-    assert "npx tauri bundle --bundles dmg" in script
-    assert "--no-sign" not in script
-    assert "Northstar_${desktop_version}_aarch64.dmg" in script
+    pyproject = (PROJECT_ROOT / "backend/pyproject.toml").read_text()
+
+    assert 'desktop = ["dmgbuild==1.6.7", "pyinstaller>=6.22,<7"]' in pyproject
+    assert '"$desktop_python" -m dmgbuild' in script
+    assert "npx tauri bundle --bundles dmg" not in script
     assert "hdiutil create" not in script
     assert "-srcfolder" not in script
+
+
+def test_dmgbuild_settings_match_approved_design() -> None:
+    app = "/tmp/Northstar.app"
+    background = "/tmp/background.png"
+    volume_icon = "/tmp/icon.icns"
+    settings = runpy.run_path(
+        PROJECT_ROOT / "packaging/northstar-dmg-settings.py",
+        init_globals={
+            "defines": {
+                "app": app,
+                "background": background,
+                "volume_icon": volume_icon,
+            }
+        },
+    )
+
+    assert settings["files"] == [(app, "Northstar.app")]
+    assert settings["symlinks"] == {"Applications": "/Applications"}
+    assert "hide_extensions" not in settings
+    assert settings["background"] == background
+    assert settings["icon"] == volume_icon
+    assert settings["window_rect"][1] == (680, 420)
+    assert settings["icon_locations"] == {
+        "Northstar.app": (180, 260),
+        "Applications": (500, 260),
+    }
 
 
 def test_verifier_checks_drag_install_volume_contract() -> None:
     script = (PROJECT_ROOT / "scripts/verify-macos-desktop.sh").read_text()
     assert 'readlink "$verify_mount/Applications"' in script
-    assert '"$verify_mount/.background/background.png"' in script
+    assert '"$verify_mount/.background.png"' in script
     assert '"$verify_mount/.DS_Store"' in script
 
 

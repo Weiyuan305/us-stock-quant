@@ -75,18 +75,23 @@ npx tauri build --bundles app
 
 desktop_app="$desktop_project_root/frontend/src-tauri/target/release/bundle/macos/Northstar.app"
 desktop_dmg="$desktop_dist/Northstar-${desktop_version}-arm64.dmg"
-desktop_tauri_dmg="$desktop_project_root/frontend/src-tauri/target/release/bundle/dmg/Northstar_${desktop_version}_aarch64.dmg"
+desktop_dmg_settings="$desktop_project_root/packaging/northstar-dmg-settings.py"
+desktop_dmg_background="$desktop_project_root/frontend/src-tauri/dmg/background.png"
+desktop_volume_icon="$desktop_project_root/frontend/src-tauri/icons/icon.icns"
 /usr/bin/codesign --force --deep --sign - "$desktop_app"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$desktop_app"
-/bin/rm -rf "$desktop_project_root/frontend/src-tauri/target/release/bundle/dmg"
-cd "$desktop_project_root/frontend"
-npx tauri bundle --bundles dmg
-cd "$desktop_project_root"
-if [[ ! -f "$desktop_tauri_dmg" ]]; then
-  print -u2 "Tauri did not produce the expected Apple Silicon DMG."
+/bin/rm -f "$desktop_dmg"
+"$desktop_python" -m dmgbuild \
+  -s "$desktop_dmg_settings" \
+  -D "app=$desktop_app" \
+  -D "background=$desktop_dmg_background" \
+  -D "volume_icon=$desktop_volume_icon" \
+  Northstar \
+  "$desktop_dmg"
+if [[ ! -f "$desktop_dmg" ]]; then
+  print -u2 "dmgbuild did not produce the expected Apple Silicon DMG."
   exit 1
 fi
-/bin/cp "$desktop_tauri_dmg" "$desktop_dmg"
 /usr/bin/shasum -a 256 "$desktop_dmg" | /usr/bin/awk '{print $1}' > "$desktop_dmg.sha256"
 $desktop_python -c 'import json,sys; from pathlib import Path; dmg=Path(sys.argv[1]); checksum=Path(str(dmg)+".sha256").read_text().strip(); info=json.loads(Path(sys.argv[2]).read_text()); Path(sys.argv[3]).write_text(json.dumps({**info,"artifact":dmg.name,"sha256":checksum},sort_keys=True,separators=(",",":")))' "$desktop_dmg" "$desktop_build/build-info.json" "$desktop_dist/Northstar-${desktop_version}-manifest.json"
 cp "$desktop_project_root/scripts/desktop-acceptance.sh" "$desktop_dist/Northstar-${desktop_version}-acceptance.sh"

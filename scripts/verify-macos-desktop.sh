@@ -37,7 +37,7 @@ verify_mounted_app="$verify_mount/Northstar.app"
 test -d "$verify_mounted_app"
 test -L "$verify_mount/Applications"
 [[ "$(/usr/bin/readlink "$verify_mount/Applications")" = "/Applications" ]]
-test -f "$verify_mount/.background/background.png"
+test -f "$verify_mount/.background.png"
 test -f "$verify_mount/.DS_Store"
 /usr/bin/file "$verify_mounted_app/Contents/MacOS/northstar-desktop" | /usr/bin/grep -q arm64
 /usr/bin/lipo -archs "$verify_mounted_app/Contents/MacOS/northstar-desktop" | /usr/bin/grep -qx arm64
