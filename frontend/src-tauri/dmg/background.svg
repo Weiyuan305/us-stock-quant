@@ -37,6 +37,12 @@
   <text x="340" y="121" text-anchor="middle" fill="#AAB7C8"
         font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Helvetica Neue, sans-serif"
         font-size="13">将 Northstar 拖到“应用程序”文件夹</text>
+  <g id="finder-label-plates">
+    <rect x="118" y="330" width="124" height="36" rx="18"
+          fill="#E8F1FC" fill-opacity="0.88"/>
+    <rect x="428" y="330" width="144" height="36" rx="18"
+          fill="#E8F1FC" fill-opacity="0.88"/>
+  </g>
   <path d="M276 260 H407" stroke="#70AAFF" stroke-width="12" opacity="0.16"
         stroke-linecap="round" filter="url(#softGlow)"/>
   <path d="M276 260 H402" stroke="url(#arrow)" stroke-width="2" stroke-linecap="round"/>

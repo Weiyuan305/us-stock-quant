@@ -1,5 +1,6 @@
 import json
 import struct
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -34,6 +35,34 @@ def test_dmg_background_is_release_sized_and_has_editable_source() -> None:
     assert "投资研究，从这里开始" in svg.read_text()
     assert "将 Northstar 拖到“应用程序”文件夹" in svg.read_text()
     assert _png_size(png) == (680, 420)
+
+
+def test_dmg_background_preserves_contrast_under_finder_labels() -> None:
+    svg = PROJECT_ROOT / "frontend/src-tauri/dmg/background.svg"
+    namespace = {"svg": "http://www.w3.org/2000/svg"}
+    root = ET.parse(svg).getroot()
+    plates = root.find("svg:g[@id='finder-label-plates']", namespace)
+    assert plates is not None
+    assert [rect.attrib for rect in plates.findall("svg:rect", namespace)] == [
+        {
+            "x": "118",
+            "y": "330",
+            "width": "124",
+            "height": "36",
+            "rx": "18",
+            "fill": "#E8F1FC",
+            "fill-opacity": "0.88",
+        },
+        {
+            "x": "428",
+            "y": "330",
+            "width": "144",
+            "height": "36",
+            "rx": "18",
+            "fill": "#E8F1FC",
+            "fill-opacity": "0.88",
+        },
+    ]
 
 
 def test_release_build_uses_signed_tauri_dmg_bundler() -> None:
