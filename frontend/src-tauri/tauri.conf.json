@@ -39,7 +39,15 @@
       "icons/icon.icns"
     ],
     "macOS": {
-      "minimumSystemVersion": "13.0"
+      "minimumSystemVersion": "13.0",
+      "signingIdentity": "-",
+      "hardenedRuntime": false,
+      "dmg": {
+        "background": "dmg/background.png",
+        "windowSize": { "width": 680, "height": 420 },
+        "appPosition": { "x": 180, "y": 260 },
+        "applicationFolderPosition": { "x": 500, "y": 260 }
+      }
     }
   }
 }
