@@ -52,7 +52,7 @@ jobs:
           backend/.venv/bin/pip install -e "backend[dev,desktop]" -e third_party/tradingagents -e third_party/autoquant-v2
           npm ci --prefix frontend
           npx --prefix frontend playwright install chromium
-      - name: Verify source and desktop contracts
+      - name: Verify source and web contracts
         shell: bash
         run: |
           set -euo pipefail
@@ -63,11 +63,19 @@ jobs:
           npm --prefix frontend run typecheck
           npm --prefix frontend run build
           cargo fmt --manifest-path frontend/src-tauri/Cargo.toml -- --check
+      - name: Build private DMG
+        env:
+          NORTHSTAR_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: make desktop-build-ci
+      - name: Verify desktop contracts
+        shell: bash
+        run: |
+          set -euo pipefail
           cargo test --manifest-path frontend/src-tauri/Cargo.toml
           cargo clippy --manifest-path frontend/src-tauri/Cargo.toml --all-targets -- -D warnings
           npm --prefix frontend run e2e -- desktop-onboarding.spec.ts desktop-lifecycle.spec.ts
-      - name: Build and verify private DMG
-        run: make desktop-build-ci desktop-verify desktop-acceptance
+      - name: Verify private DMG
+        run: make desktop-verify desktop-acceptance
       - name: Scan source and built artifacts for secrets
         run: node scripts/verify-no-secret.mjs
       - name: Upload sanitized desktop candidate

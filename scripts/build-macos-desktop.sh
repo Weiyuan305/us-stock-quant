@@ -7,6 +7,7 @@ desktop_pyinstaller="$desktop_project_root/backend/.venv/bin/pyinstaller"
 desktop_version="0.2.0"
 desktop_release_url="https://github.com/Weiyuan305/us-stock-quant/releases"
 desktop_commit="$(git -C "$desktop_project_root" rev-parse HEAD)"
+desktop_base_ref="${NORTHSTAR_BASE_REF:-us-stock/main}"
 desktop_dirty="$(git -C "$desktop_project_root" status --porcelain)"
 desktop_dist="$desktop_project_root/dist"
 desktop_build="$desktop_project_root/build/desktop"
@@ -24,8 +25,12 @@ if [[ "$($desktop_python -c 'import sys; print(f"{sys.version_info.major}.{sys.v
   print -u2 "Northstar sidecars require Python 3.12."
   exit 1
 fi
-if ! git -C "$desktop_project_root" merge-base --is-ancestor us-stock/main HEAD; then
-  print -u2 "The desktop branch must include us-stock/main."
+if ! git -C "$desktop_project_root" rev-parse --verify --quiet "$desktop_base_ref^{commit}" >/dev/null; then
+  print -u2 "Northstar could not resolve the required base commit: $desktop_base_ref"
+  exit 1
+fi
+if ! git -C "$desktop_project_root" merge-base --is-ancestor "$desktop_base_ref" HEAD; then
+  print -u2 "The desktop branch must include $desktop_base_ref."
   exit 1
 fi
 for desktop_secret_name in ALPACA_API_KEY ALPACA_SECRET_KEY TWELVE_DATA_API_KEY FINNHUB_API_KEY MASSIVE_API_KEY MARKETAUX_API_TOKEN ALPHA_VANTAGE_API_KEY SEC_USER_AGENT NEWS_AI_API_KEY OPENAI_API_KEY OPENAI_COMPATIBLE_API_KEY; do

@@ -76,3 +76,21 @@ def test_verifier_checks_drag_install_volume_contract() -> None:
     assert 'readlink "$verify_mount/Applications"' in script
     assert '"$verify_mount/.background/background.png"' in script
     assert '"$verify_mount/.DS_Store"' in script
+
+
+def test_macos_ci_builds_real_resources_before_rust_contracts() -> None:
+    workflow = (PROJECT_ROOT / ".github/workflows/macos-desktop.yml").read_text()
+    build = workflow.index("make desktop-build-ci")
+    cargo_test = workflow.index("cargo test --manifest-path frontend/src-tauri/Cargo.toml")
+
+    assert build < cargo_test
+    assert workflow.count("make desktop-build-ci") == 1
+
+
+def test_release_build_accepts_ci_base_commit_without_local_remote_name() -> None:
+    workflow = (PROJECT_ROOT / ".github/workflows/macos-desktop.yml").read_text()
+    script = (PROJECT_ROOT / "scripts/build-macos-desktop.sh").read_text()
+
+    assert "NORTHSTAR_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}" in workflow
+    assert 'desktop_base_ref="${NORTHSTAR_BASE_REF:-us-stock/main}"' in script
+    assert 'merge-base --is-ancestor "$desktop_base_ref" HEAD' in script
