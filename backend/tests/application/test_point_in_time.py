@@ -133,6 +133,9 @@ def _write_context(
     news_evidence: dict[str, object] | None = None,
     tickers: tuple[str, ...] = ("AAPL", "MSFT"),
     missing_sessions_by_ticker: dict[str, set[date]] | None = None,
+    corporate_action_evidence: dict[str, object] | None = None,
+    corporate_action_payload: dict[str, object] | None = None,
+    membership_by_session: dict[date, tuple[str, ...]] | None = None,
 ) -> None:
     run_id = f"run-{context_id}"
     context_root = root / "runs" / run_id / "context"
@@ -186,6 +189,54 @@ def _write_context(
                 "sha256": _sha256(news_path),
             }
         )
+    if corporate_action_payload is not None:
+        action_path = context_root / "market-evidence" / "corporate-actions.json"
+        action_path.parent.mkdir()
+        action_path.write_text(
+            json.dumps(corporate_action_payload, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        files.append(
+            {
+                "path": "market-evidence/corporate-actions.json",
+                "rows": len(corporate_action_payload["actions"]),
+                "bytes": action_path.stat().st_size,
+                "sha256": _sha256(action_path),
+            }
+        )
+    membership_symbols: list[str] | None = None
+    if membership_by_session is not None:
+        membership_symbols = sorted(
+            {ticker for members in membership_by_session.values() for ticker in members}
+        )
+        membership_payload = {
+            "schema_version": 2,
+            "calendar": "XNYS",
+            "first_session": sessions[0].isoformat(),
+            "last_session": sessions[-1].isoformat(),
+            "asset_union": membership_symbols,
+            "selection": {"method": "test_frozen_membership"},
+            "membership": [
+                {
+                    "session": session.isoformat(),
+                    "symbols": list(membership_by_session[session]),
+                }
+                for session in sessions
+            ],
+        }
+        membership_path = context_root / "development-membership.json"
+        membership_path.write_text(
+            json.dumps(membership_payload, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        files.append(
+            {
+                "path": "development-membership.json",
+                "rows": len(sessions),
+                "bytes": membership_path.stat().st_size,
+                "sha256": _sha256(membership_path),
+            }
+        )
     base_manifest = {
         "schema_version": 1,
         "mode": mode,
@@ -199,10 +250,20 @@ def _write_context(
             "price_basis": "raw_tradeable",
             "volume_basis": "raw_shares",
             "adjusted_close_basis": "split_and_dividend_adjusted",
-            "corporate_action_evidence": {
+            "corporate_action_evidence": corporate_action_evidence
+            or {
                 "status": "unavailable",
                 "reason": "source_does_not_publish_point_in_time_actions",
             },
+            **(
+                {
+                    "membership_manifest": "development-membership.json",
+                    "symbols": membership_symbols,
+                    "prediction_assets": membership_symbols,
+                }
+                if membership_symbols is not None
+                else {}
+            ),
         },
         "files": files,
     }
@@ -613,6 +674,42 @@ def test_sec_newer_period_is_not_overridden_by_late_older_period_amendment(
     assert result.loc[0, "sec_margin_period_end"] == date(2025, 6, 30)
 
 
+def test_sec_duration_fact_selects_single_quarter_over_same_filing_ytd_value(
+    panel_setup: dict[str, Any],
+) -> None:
+    decision = datetime(2025, 11, 2, 20, tzinfo=UTC)
+    features = pd.DataFrame(
+        [{"session": date(2025, 11, 2), "ticker": "AAPL", "decision_at": decision}]
+    )
+    base = {
+        "ticker": "AAPL",
+        "tag": "NetIncomeLoss",
+        "unit": "USD",
+        "period_end": date(2025, 9, 30),
+        "fiscal_year": 2025,
+        "fiscal_period": "Q3",
+        "form": "10-Q",
+        "filing_date": date(2025, 11, 1),
+        "accepted_at": datetime(2025, 11, 1, 20, tzinfo=UTC),
+        "available_at": datetime(2025, 11, 1, 20, tzinfo=UTC),
+        "accession": "q3",
+    }
+    facts = pd.DataFrame(
+        [
+            {**base, "value": 900.0, "period_start": date(2025, 1, 1)},
+            {**base, "value": 400.0, "period_start": date(2025, 7, 1)},
+        ],
+        columns=_SEC_COLUMNS,
+    )
+
+    result = panel_setup["builder"]._sec_features(
+        features, facts, _recipe(FactorSource.SEC, "sec_net_income_loss")
+    )
+
+    assert result.loc[0, "sec_net_income_loss"] == pytest.approx(400.0)
+    assert result.loc[0, "sec_net_income_loss_accession"] == "q3"
+
+
 def test_sec_same_period_and_filed_at_with_different_accessions_fails_closed(
     panel_setup: dict[str, Any],
 ) -> None:
@@ -674,6 +771,35 @@ def test_panel_keeps_universe_members_without_price_outcomes(
     )
     assert missing_outcomes["outcome_session_60d"].notna().all()
     assert missing_outcomes["forward_return_60d"].isna().all()
+
+
+def test_builder_uses_checksum_bound_frozen_membership_instead_of_broad_source_universe(
+    panel_setup: dict[str, Any],
+) -> None:
+    sessions = panel_setup["sessions"]
+    _write_context(
+        panel_setup["context_root"],
+        panel_setup["database"],
+        context_id="context-frozen-aapl-membership",
+        snapshot_manifest=panel_setup["pinned"],
+        sessions=sessions,
+        tickers=("AAPL",),
+        membership_by_session={session: ("AAPL",) for session in sessions},
+    )
+    factor_id = _add_factor(
+        panel_setup["database"],
+        _recipe(FactorSource.PRICE_VOLUME, "adjusted_close"),
+    )
+
+    panel = panel_setup["builder"].build(
+        factor_id,
+        "context-frozen-aapl-membership",
+        agent_visible=False,
+    )
+
+    assert set(panel.universe["ticker"]) == {"AAPL"}
+    assert panel.coverage.price_market_sessions == len(panel.development_sessions)
+    assert panel.coverage.median_coverage == 1.0
 
 
 def test_expected_session_axis_keeps_missing_day_and_stable_final_holdout(tmp_path: Path) -> None:
@@ -833,6 +959,55 @@ def test_builder_uses_pinned_context_not_active_snapshot(panel_setup: dict[str, 
     assert panel.features["sec_margin"].max() == pytest.approx(0.30)
 
 
+def test_builder_accepts_checksum_bound_complete_corporate_action_evidence(
+    panel_setup: dict[str, Any],
+) -> None:
+    payload = {
+        "schema_version": 1,
+        "source": "alpaca-twelve-corporate-actions-v2",
+        "symbols": ["AAPL", "MSFT"],
+        "start": panel_setup["sessions"][0].isoformat(),
+        "end": panel_setup["sessions"][-1].isoformat(),
+        "receipt_ids": ["a" * 64],
+        "match_checksums": ["b" * 64],
+        "actions": [
+            {
+                "match_checksum": "b" * 64,
+                "kind": "split",
+                "ticker": "AAPL",
+                "ex_session": panel_setup["sessions"][300].isoformat(),
+                "record_session": None,
+                "payable_date": None,
+                "available_at": "2021-03-12T14:30:00+00:00",
+                "ratio": "4",
+                "cash_per_share": None,
+            }
+        ],
+    }
+    _write_context(
+        panel_setup["context_root"],
+        panel_setup["database"],
+        context_id="context-complete-actions",
+        snapshot_manifest=panel_setup["pinned"],
+        sessions=panel_setup["sessions"],
+        corporate_action_evidence={
+            "status": "complete",
+            "source": payload["source"],
+            "artifact": "market-evidence/corporate-actions.json",
+            "match_checksums": payload["match_checksums"],
+            "receipt_ids": payload["receipt_ids"],
+        },
+        corporate_action_payload=payload,
+    )
+
+    panel = panel_setup["builder"].build(
+        panel_setup["price_factor"], "context-complete-actions", agent_visible=False
+    )
+
+    assert panel.features.empty is False
+    assert "context:market-evidence/corporate-actions.json" in panel.manifest["inputs"]
+
+
 def test_manifest_is_deterministic_and_covers_schema_factor_context_and_policy(
     panel_setup: dict[str, Any],
 ) -> None:
@@ -843,6 +1018,7 @@ def test_manifest_is_deterministic_and_covers_schema_factor_context_and_policy(
         panel_setup["price_factor"], "context-pinned", agent_visible=False
     )
 
+    assert first is second
     assert first.manifest_checksum == second.manifest_checksum
     assert first.manifest["factor_version_id"] == panel_setup["price_factor"]
     assert first.manifest["context_snapshot_id"] == "context-pinned"
@@ -856,6 +1032,62 @@ def test_manifest_is_deterministic_and_covers_schema_factor_context_and_policy(
     assert set(first.manifest["inputs"]) >= {"context", "market", "universe_history"}
     assert "sec_facts" not in first.manifest["inputs"]
     assert all("schema" in item and "sha256" in item for item in first.manifest["inputs"].values())
+
+
+def test_builder_reuses_verified_price_features_within_one_frozen_context(
+    panel_setup: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builder = panel_setup["builder"]
+    calls = {"context_prices": 0, "universe": 0, "price_features": 0, "forward_returns": 0}
+    for name in calls:
+        original = getattr(builder, f"_{name}")
+
+        def counted(*args, _name=name, _original=original, **kwargs):  # type: ignore[no-untyped-def]
+            calls[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(builder, f"_{name}", counted)
+
+    builder.build(panel_setup["price_factor"], "context-pinned", agent_visible=True)
+    builder.build(panel_setup["sec_factor"], "context-pinned", agent_visible=True)
+
+    assert calls == {
+        "context_prices": 1,
+        "universe": 1,
+        "price_features": 1,
+        "forward_returns": 1,
+    }
+
+
+def test_builder_reuses_complete_price_panel_for_distinct_price_recipes(
+    panel_setup: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builder = panel_setup["builder"]
+    second_factor = _add_factor(
+        panel_setup["database"],
+        _recipe(FactorSource.PRICE_VOLUME, "volatility_63d"),
+    )
+    calls = {"context_prices": 0, "universe": 0, "forward_returns": 0}
+
+    for name in calls:
+        original = getattr(builder, f"_{name}")
+
+        def counted(*args, _name=name, _original=original, **kwargs):  # type: ignore[no-untyped-def]
+            calls[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(builder, f"_{name}", counted)
+
+    first = builder.build(panel_setup["price_factor"], "context-pinned", agent_visible=True)
+    second = builder.build(second_factor, "context-pinned", agent_visible=True)
+
+    assert calls == {"context_prices": 1, "universe": 1, "forward_returns": 1}
+    assert first.factor_version_id == panel_setup["price_factor"]
+    assert second.factor_version_id == second_factor
+    assert first.features.equals(second.features)
+    assert second.manifest["factor_version_id"] == second_factor
+    assert set(second.coverage.missing_by_feature) == {"volatility_63d"}
+    assert 0.0 < second.coverage.missing_by_feature["volatility_63d"] < 1.0
 
 
 def test_research_panel_deep_copies_constructor_inputs(panel_setup: dict[str, Any]) -> None:
@@ -1917,6 +2149,7 @@ def test_price_and_market_source_session_proofs_are_independent() -> None:
 
 
 def test_tampering_with_pinned_context_file_fails_checksum(panel_setup: dict[str, Any]) -> None:
+    panel_setup["builder"].build(panel_setup["price_factor"], "context-pinned", agent_visible=False)
     path = panel_setup["context_root"] / "runs/run-context-pinned/context/ohlcv/AAPL.csv"
     path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
 

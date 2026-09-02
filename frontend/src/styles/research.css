@@ -1076,6 +1076,12 @@
 .gate-not_applicable { color: var(--ink-tertiary); }
 
 .backtest-workspace { display: grid; gap: 28px; }
+.backtest-shadow-gate { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; border-left: 3px solid var(--warning); background: var(--border); }
+.backtest-shadow-gate.is-ready { border-left-color: var(--success); }
+.backtest-shadow-gate > div { display: grid; gap: 7px; padding: 15px; background: var(--surface); }
+.backtest-shadow-gate span, .backtest-shadow-gate small { color: var(--ink-secondary); font-size: .62rem; }
+.backtest-shadow-gate strong { overflow-wrap: anywhere; font-size: .72rem; }
+.backtest-shadow-gate > small { grid-column: 1 / -1; padding: 10px 14px; background: var(--surface); }
 .backtest-comparison { border-top: 1px solid var(--border); padding-top: 24px; }
 .backtest-comparison dl { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; margin: 0; background: var(--border); }
 .backtest-comparison dl > div { min-width: 0; padding: 16px; background: var(--surface); }
@@ -1125,6 +1131,32 @@
 .strategy-event-timeline time,
 .strategy-event-timeline span { color: var(--ink-tertiary); }
 
+.factor-filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 22px; }
+.factor-filter-bar button { border: 1px solid var(--border); border-radius: 999px; padding: 8px 13px; background: var(--surface); color: var(--ink-secondary); cursor: pointer; }
+.factor-filter-bar button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.factor-lifecycle-summary { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; margin: 20px 0; background: var(--border); }
+.factor-lifecycle-summary > div { display: grid; min-width: 0; gap: 7px; padding: 14px; background: var(--surface); }
+.factor-lifecycle-summary span { color: var(--ink-tertiary); font-size: .62rem; }
+.factor-lifecycle-summary strong { overflow-wrap: anywhere; font-size: .7rem; }
+.factor-evidence-chart { margin: 22px 0; border-top: 1px solid var(--border); padding-top: 20px; }
+.factor-evidence-chart header { display: flex; align-items: end; justify-content: space-between; gap: 20px; }
+.factor-evidence-chart header span { color: var(--accent); font-size: .58rem; letter-spacing: .12em; }
+.factor-evidence-chart h4 { margin: 5px 0 0; font-size: 1rem; }
+.factor-evidence-chart svg { display: block; width: 100%; min-height: 180px; margin: 18px 0; border: 1px solid var(--border); background: linear-gradient(180deg, var(--surface), var(--surface-muted)); }
+.factor-evidence-chart polyline { stroke-width: 2; }
+.factor-line-candidate { stroke: var(--accent); background: var(--accent); }
+.factor-line-spy { stroke: var(--ink); background: var(--ink); }
+.factor-line-equal { stroke: var(--warning); background: var(--warning); }
+.factor-evidence-legend { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 0; }
+.factor-evidence-legend > div { display: flex; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+.factor-evidence-legend dt { display: flex; gap: 8px; align-items: center; color: var(--ink-secondary); font-size: .65rem; }
+.factor-evidence-legend i { width: 18px; height: 3px; }
+.factor-evidence-legend dd { margin: 0; font-variant-numeric: tabular-nums; font-weight: 650; }
+.factor-partition-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 20px 0; }
+.factor-partition-grid article { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--border); }
+.factor-partition-grid strong { font-family: var(--font-mono); font-size: .66rem; }
+.factor-partition-grid span, .factor-partition-grid small { color: var(--ink-secondary); font-size: .6rem; }
+
 @media (max-width: 900px) {
   .research-gate-groups { grid-template-columns: repeat(2, 1fr); }
   .research-run-strip { grid-template-columns: 1fr 1fr; }
@@ -1132,6 +1164,8 @@
   .backtest-metric-strip { grid-template-columns: repeat(3, 1fr); }
   .strategy-version-workspace { grid-template-columns: minmax(210px, .55fr) minmax(0, 1.45fr); }
   .capital-metric-grid { grid-template-columns: repeat(2, 1fr); }
+  .factor-lifecycle-summary { grid-template-columns: repeat(2, 1fr); }
+  .factor-evidence-legend, .factor-partition-grid { grid-template-columns: 1fr; }
   .execution-calibration form { grid-template-columns: 1fr 1fr 1fr; }
 }
 
@@ -1163,7 +1197,8 @@
   .factor-gate-table > div { min-width: 620px; }
   .backtest-comparison dl,
   .backtest-metric-strip,
-  .backtest-diff-grid { grid-template-columns: 1fr 1fr; }
+  .backtest-diff-grid,
+  .backtest-shadow-gate { grid-template-columns: 1fr 1fr; }
   .strategy-version-workspace { grid-template-columns: 1fr; }
   .strategy-version-list { grid-template-columns: 1fr 1fr; }
   .strategy-version-list button { border-right: 1px solid var(--border); }

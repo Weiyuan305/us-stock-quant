@@ -35,6 +35,10 @@ def test_whole_share_sizing_reserves_cash_and_never_overspends() -> None:
             target_weights={"AAPL": Decimal("0.50"), "MSFT": Decimal("0.50")},
             sectors={"AAPL": "Technology", "MSFT": "Technology"},
             profile=_profile(),
+            risk_exits={"AAPL": Decimal("180"), "MSFT": Decimal("390")},
+            kelly_caps={"AAPL": Decimal("0.50"), "MSFT": Decimal("0.50")},
+            opening_equity=Decimal("1000"),
+            current_equity=Decimal("1000"),
         )
     )
 
@@ -75,6 +79,10 @@ def test_sizing_sells_above_band_before_buying_and_honors_fractional_increment()
             target_weights={"AAPL": Decimal("0.50"), "MSFT": Decimal("0.50")},
             sectors={"AAPL": "Technology", "MSFT": "Technology"},
             profile=_profile(ShareMode.FRACTIONAL, allow_unsettled_sale_proceeds=True),
+            risk_exits={"MSFT": Decimal("90")},
+            kelly_caps={"MSFT": Decimal("0.50")},
+            opening_equity=Decimal("1010"),
+            current_equity=Decimal("1010"),
         )
     )
 
@@ -96,3 +104,48 @@ def test_sizing_rejects_an_unpriced_current_position_instead_of_omitting_it() ->
                 profile=_profile(),
             )
         )
+
+
+def test_buy_quantity_never_exceeds_two_percent_planned_loss() -> None:
+    result = size_manual_actions(
+        SizingRequest(
+            readiness=DecisionReadinessState.MANUAL_ACTIONABLE,
+            settled_cash=Decimal("100000"),
+            positions=(),
+            prices={"AAPL": Decimal("100")},
+            target_weights={"AAPL": Decimal("0.50")},
+            sectors={"AAPL": "Technology"},
+            profile=_profile(),
+            risk_exits={"AAPL": Decimal("90")},
+            kelly_caps={"AAPL": Decimal("0.50")},
+            opening_equity=Decimal("100000"),
+            current_equity=Decimal("100000"),
+        )
+    )
+
+    order = result.orders[0]
+    assert order.quantity == Decimal("200")
+    assert order.planned_max_loss == Decimal("2000")
+    assert order.risk_budget == Decimal("2000")
+
+
+def test_daily_five_percent_halt_blocks_buys_but_keeps_manual_sell_advice() -> None:
+    result = size_manual_actions(
+        SizingRequest(
+            readiness=DecisionReadinessState.MANUAL_ACTIONABLE,
+            settled_cash=Decimal("84999"),
+            positions=(PositionInput("AAPL", Decimal("100")),),
+            prices={"AAPL": Decimal("100"), "MSFT": Decimal("100")},
+            target_weights={"AAPL": Decimal("0"), "MSFT": Decimal("0.50")},
+            sectors={"AAPL": "Technology", "MSFT": "Technology"},
+            profile=_profile(allow_unsettled_sale_proceeds=True),
+            risk_exits={"MSFT": Decimal("90")},
+            kelly_caps={"MSFT": Decimal("0.50")},
+            opening_equity=Decimal("100000"),
+            current_equity=Decimal("94999"),
+        )
+    )
+
+    assert result.orders
+    assert all(order.side == "sell" for order in result.orders)
+    assert "daily_risk_halt" in result.reason_codes

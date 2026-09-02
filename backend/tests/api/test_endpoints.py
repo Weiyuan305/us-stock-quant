@@ -258,6 +258,7 @@ def _company_decision_payload() -> dict[str, object]:
         "price_source": "latest_adjusted_close",
         "positive_drivers": ["盈利质量"],
         "risk_driver": "集中度",
+        "factor_contributions": [],
         "factor_details": {
             "group_scores": {
                 "momentum": 80.0,
@@ -287,6 +288,10 @@ def _company_decision_payload() -> dict[str, object]:
         "executable_notional": None,
         "executable_side": None,
         "execution_reason_codes": ["formal_backtest_missing"],
+        "risk_exit": None,
+        "planned_max_loss": None,
+        "risk_budget": None,
+        "kelly_cap": None,
     }
     return {
         "authority": {
@@ -354,6 +359,7 @@ def _company_decision_payload() -> dict[str, object]:
             "coverage": 0.95,
             "positive_drivers": ["盈利质量"],
             "risk_driver": "集中度",
+            "factor_contributions": [],
             "factor_details": action["factor_details"],
         },
         "strategy_evidence": {

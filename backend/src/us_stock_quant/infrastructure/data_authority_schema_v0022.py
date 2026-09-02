@@ -195,6 +195,7 @@ def assert_data_authority_schema_v0022(
     connection: Connection,
     *,
     require_triggers: bool,
+    check_data: bool = True,
 ) -> str:
     inspector = inspect(connection)
     present = TABLES.intersection(inspector.get_table_names())
@@ -242,8 +243,10 @@ def assert_data_authority_schema_v0022(
         if actual_triggers != set(expected_triggers):
             raise RuntimeError("data authority schema mismatch: triggers")
 
-    violations = tuple(connection.exec_driver_sql("PRAGMA foreign_key_check"))
-    if violations:
+    if check_data and any(
+        connection.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+        for table in TABLES
+    ):
         raise RuntimeError("data authority foreign keys are invalid")
     return "current"
 

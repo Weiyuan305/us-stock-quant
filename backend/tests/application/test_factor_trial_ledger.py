@@ -14,15 +14,21 @@ from us_stock_quant.infrastructure.orm import (
     AgentTrialAttemptCompletionORM,
     AgentTrialAttemptORM,
     AgentTrialProposalORM,
+    FactorTrialFamilyORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
 )
 
 
-def proposal_payload(period: int = 20) -> dict[str, object]:
+def proposal_payload(
+    period: int = 20,
+    *,
+    family: str = "momentum",
+    name: str | None = None,
+) -> dict[str, object]:
     recipe = FactorRecipe.create(
-        name=f"Momentum {period}",
-        family="momentum",
+        name=name or f"Momentum {period}",
+        family=family,
         source_dependencies=(FactorSource.PRICE_VOLUME,),
         expression={
             "operator": "return",
@@ -247,5 +253,64 @@ def test_all_trial_write_entries_reject_a_cancelled_run_without_new_rows(tmp_pat
             assert session.query(AgentTrialAttemptORM).count() == 1
             assert session.query(AgentTrialProposalORM).count() == 0
             assert session.query(AgentTrialAttemptCompletionORM).count() == 0
+    finally:
+        database.engine.dispose()
+
+
+def test_semantic_family_counts_renames_and_parameter_variants_as_trials(
+    tmp_path: Path,
+) -> None:
+    database = database_with_context(tmp_path / "semantic-families.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        first = ledger.reserve("quant-run-1", "context-1", 1)
+        ledger.record_proposal(
+            first.id,
+            proposal_payload(20, family="Momentum", name="First label"),
+        )
+        ledger.complete(first.id, verdict="REVERT")
+        second = ledger.reserve("quant-run-1", "context-1", 2)
+        ledger.record_proposal(
+            second.id,
+            proposal_payload(21, family=" momentum ", name="Renamed label"),
+        )
+
+        assert ledger.family_trial_count("MOMENTUM") == 2
+        trials = ledger.family_trials("momentum")
+        assert tuple(trial.attempt_id for trial in trials) == (first.id, second.id)
+        assert all(trial.family == "momentum" for trial in trials)
+    finally:
+        database.engine.dispose()
+
+
+def test_semantic_family_is_written_atomically_with_proposal(tmp_path: Path) -> None:
+    database = database_with_context(tmp_path / "family-atomic.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        attempt = ledger.reserve("quant-run-1", "context-1", 1)
+
+        ledger.record_proposal(attempt.id, proposal_payload())
+
+        with database.session_factory() as session:
+            assert session.query(AgentTrialProposalORM).count() == 1
+            assert session.query(FactorTrialFamilyORM).count() == 1
+    finally:
+        database.engine.dispose()
+
+
+def test_semantic_family_read_rejects_tampered_checksum(tmp_path: Path) -> None:
+    database = database_with_context(tmp_path / "family-tamper.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        attempt = ledger.reserve("quant-run-1", "context-1", 1)
+        ledger.record_proposal(attempt.id, proposal_payload())
+        with database.engine.begin() as connection:
+            connection.exec_driver_sql("DROP TRIGGER trg_factor_trial_families_update_immutable")
+            connection.exec_driver_sql(
+                "UPDATE factor_trial_families SET semantic_checksum = '" + "f" * 64 + "'"
+            )
+
+        with pytest.raises(ValueError, match="factor trial family authority is invalid"):
+            ledger.family_trials("momentum")
     finally:
         database.engine.dispose()

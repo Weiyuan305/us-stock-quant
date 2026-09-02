@@ -21,6 +21,7 @@ export function ProviderCard({
   expanded?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
+  const [officialError, setOfficialError] = useState<string | null>(null);
   const hasCredentials = provider.credential_fields.length > 0;
   const showEditor = expanded || editing;
   const submit = (event: FormEvent<HTMLFormElement>) => {
@@ -30,8 +31,15 @@ export function ProviderCard({
     });
   };
   const official = async (url: string) => {
-    if ("__TAURI_INTERNALS__" in window) await openUrl(url);
-    else window.open(url, "_blank", "noopener,noreferrer");
+    setOfficialError(null);
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== "https:") throw new Error("invalid_official_link");
+      if ("__TAURI_INTERNALS__" in window) await openUrl(url);
+      else window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      setOfficialError("未能打开官方页面，请检查系统默认浏览器后重试。");
+    }
   };
   return (
     <article className={`settings-provider-card ${provider.required ? "required" : "optional"}`}>
@@ -43,6 +51,7 @@ export function ProviderCard({
         <button type="button" className="text-action" onClick={() => void official(provider.registration_url)}>{hasCredentials ? "注册 / 获取凭据 ↗" : "查看官方来源 ↗"}</button>
         <button type="button" className="text-action" onClick={() => void official(provider.help_url)}>官方文档 ↗</button>
       </div>
+      {officialError && <p role="alert" className="provider-link-error">{officialError}</p>}
       {!hasCredentials && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
       <ul className="capability-list">
         {provider.capabilities.map((capability) => (

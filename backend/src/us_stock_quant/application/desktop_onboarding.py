@@ -78,6 +78,20 @@ class DesktopOnboardingService:
         return not blockers, blockers
 
     @staticmethod
+    def _bootstrap_is_ready(progress: object | None) -> bool:
+        if progress is None:
+            return False
+        completed = getattr(progress, "completed", 0)
+        total = getattr(progress, "total", 0)
+        reasons = set(getattr(progress, "blocking_reasons", ()))
+        next_retry_at = getattr(progress, "next_retry_at", None)
+        if total <= 0 or completed <= 0:
+            return False
+        if completed == total and not reasons:
+            return True
+        return next_retry_at is None and reasons == {"schema_changed"}
+
+    @staticmethod
     def _blocker(
         code: str,
         *,
@@ -118,12 +132,7 @@ class DesktopOnboardingService:
         blockers.extend(terms_blockers)
 
         progress = self.bootstrap.progress() if self.bootstrap is not None else None
-        bootstrap_ready = bool(
-            progress is not None
-            and progress.total > 0
-            and progress.completed == progress.total
-            and not progress.blocking_reasons
-        )
+        bootstrap_ready = self._bootstrap_is_ready(progress)
         if not bootstrap_ready:
             if progress is not None and "rate_limited" in progress.blocking_reasons:
                 blockers.append(self._blocker("rate_limited", recovery_action="wait_until_retry"))

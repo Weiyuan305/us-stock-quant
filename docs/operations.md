@@ -207,6 +207,35 @@ sqlite3 runtime/quant.sqlite3 \
 
 研究工作台的四个页签分别展示运行总览、因子版本、固定回测和策略版本。正式流程是：启动 Agent 研究 → 人工批准运行 → Agent 在开发数据内提出结构化因子 → 固定 Judge 登记每一次尝试 → 编译候选策略 → 固定五场景组合回测 → 人工申请启用 → 下一次成功 LIVE 刷新原子发布。Agent 不能修改门槛、成本、purge/embargo、最终 252 日留出集、硬风险规则或试验计数。
 
+自动因子生命周期完成后，可用只读验收器复核已经落盘的权威记录；它不会重跑模型、回测或数据抓取，也不会读取或输出密钥：
+
+```bash
+backend/.venv/bin/python scripts/verify-factor-lifecycle.py \
+  --mode live \
+  --runtime runtime \
+  --run-id <研究运行 ID> \
+  --max-rounds 15 \
+  --negative-control-evaluation-id <随机噪声负对照评估 ID> \
+  --output /private/tmp/northstar-factor-lifecycle.json
+```
+
+`--max-rounds` 默认是 15，可在 3–20 之间设置，并且必须与落盘运行的锁定值一致。`--negative-control-evaluation-id` 在正式验收时应提供：该评估必须是随机噪声负对照、结论必须为 `blocked` 或 `failed`，并且已经进入不可修改的失败因子库；未提供时，报告会明确把负对照门禁标为“未请求”，不会伪装成已验证。
+
+报告包含上下文与数据 checksum、因子/评估/策略/回测/trial/lifecycle ID、固定五情景、SPY 与点时可投资等权双基准、负对照门禁、active strategy 前后 checksum、同一决策快照 ID，以及可选安装包 checksum。只有 `verified=true` 才表示这条既有记录的结构和权威绑定完整；它不等于因子必然盈利，也不绕过影子期限和人工激活。
+
+工作日美东收盘后的 `.github/workflows/factor-lifecycle-nightly.yml` 只做有界真实来源诊断，不调用模型、不生成交易结论。其脱敏报告把失败固定分成 `authentication`、`entitlement`、`rate_limit`、`provider_outage`、`stale_data` 和 `product_defect`；外部额度或权限阻断会保留为真实状态，绝不改用 Demo。可在本机使用自己的环境配置执行严格验收：
+
+```bash
+backend/.venv/bin/python scripts/verify-official-providers.py \
+  --project-root . \
+  --output /private/tmp/northstar-provider-acceptance.json \
+  --strict
+```
+
+该命令会消费少量供应商请求额度；输出只含来源名、行数、最新交易日、收据 checksum 和安全错误码。Massive 在这里作为独立交叉核验诊断，不能替代正式快照当前固定的 Alpaca SIP 主证据与 Twelve Data 次证据，也不能绕过数据许可授权。
+
+诊断中 `authentication` 表示密钥无效或认证失败（HTTP 401），`entitlement` 表示密钥有效但套餐或数据权限不足（HTTP 402/403）。两者不能合并，也不能用缓存、IEX 或演示数据掩盖。
+
 “申请启用”成功后页面只显示“等待下一次 LIVE 刷新”，此时 Today 决策和正式策略仍是旧版本。刷新成功后，`/api/v1/research/overview` 返回新的 `active_strategy.activation_id`，页面才显示新的当前正式策略和“申请回滚”。回滚请求也不会立即改变指针；下一次成功 LIVE 刷新才重新启用 `replaced_strategy_version_id`。刷新、激活或回滚中任一步失败，旧活动快照、筛选、信号批次、Today 决策和正式策略一起保留，pending 请求可安全重试，既有历史记录不可修改。
 
 常见安全错误：

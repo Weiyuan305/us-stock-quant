@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from bisect import bisect_right
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -7,7 +9,10 @@ from typing import Literal
 
 import pandas as pd
 
-from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
+from us_stock_quant.application.corporate_action_evidence import (
+    CorporateActionCoverage,
+    build_split_adjustment_check,
+)
 from us_stock_quant.application.market_reconciliation import (
     MarketEvidenceReconciler,
     MarketReconciliation,
@@ -16,11 +21,14 @@ from us_stock_quant.domain.data_authority import DataPermission, DataPurpose
 from us_stock_quant.domain.data_bootstrap import SourceReceipt
 from us_stock_quant.domain.market_evidence import (
     AuthoritativeMarketBar,
+    CorporateActionCandidate,
     CorporateActionMatch,
     EvidenceRequest,
     MarketEvidenceRow,
+    SplitAdjustmentCheck,
 )
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _BAR_COLUMNS = [
@@ -107,6 +115,7 @@ class AuthoritativeMarketDataService:
         reconciler: MarketEvidenceReconciler,
         bootstrap_repository: object | None = None,
         bootstrap_evidence_store: object | None = None,
+        data_bootstrap: object | None = None,
         massive_provider: object | None = None,
         index_provider: object | None = None,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
@@ -116,6 +125,7 @@ class AuthoritativeMarketDataService:
         self.corporate_actions = corporate_actions
         self.bootstrap_repository = bootstrap_repository
         self.bootstrap_evidence_store = bootstrap_evidence_store
+        self.data_bootstrap = data_bootstrap
         self._legacy_massive_provider = massive_provider
         self.index_provider = index_provider
         self.reconciler = reconciler
@@ -153,9 +163,27 @@ class AuthoritativeMarketDataService:
             raise ValueError("authoritative market data dependencies are invalid")
         receipt = capture(request)
         rows = tuple(load_bars(receipt.id))
-        coverage = refresh_actions(symbols=request.symbols, start=start, end=end)
+        coverage = refresh_actions(
+            symbols=request.symbols,
+            start=start,
+            end=end,
+            split_check_builder=lambda candidates, received_at: self._split_adjustment_checks(
+                candidates,
+                start=start,
+                end=end,
+                observed_at=received_at,
+            ),
+        )
         if not isinstance(coverage, CorporateActionCoverage):
             raise ValueError("corporate action coverage is invalid")
+        if coverage.provider_failures:
+            failure = coverage.provider_failures[0]
+            raise EvidenceProviderError(
+                failure.code,
+                failure.retryable,
+                provider=failure.provider,
+                dataset="us_equity_corporate_actions",
+            )
         completed_at = _aware(self.clock())
         evidence_times = [receipt.received_at]
         if coverage.received_at is not None:
@@ -187,10 +215,11 @@ class AuthoritativeMarketDataService:
             *reconciliation.exclusions,
         ]
         excluded = {ticker for ticker, _reason in exclusions}
+        grouped_rows: dict[str, list[MarketEvidenceRow]] = defaultdict(list)
+        for row in rows:
+            grouped_rows[row.ticker].append(row)
         by_ticker = {
-            ticker: tuple(
-                sorted((row for row in rows if row.ticker == ticker), key=lambda row: row.session)
-            )
+            ticker: tuple(sorted(grouped_rows.get(ticker, ()), key=lambda row: row.session))
             for ticker in request.symbols
         }
         for ticker, ticker_rows in by_ticker.items():
@@ -202,10 +231,13 @@ class AuthoritativeMarketDataService:
             item for item in coverage.matches if item.status in {"confirmed", "confirmed_primary"}
         )
         action_factors: dict[tuple[str, str], Decimal] = {}
+        confirmed_by_ticker: dict[str, list[CorporateActionMatch]] = defaultdict(list)
+        for match in confirmed:
+            confirmed_by_ticker[match.ticker].append(match)
         for ticker in request.symbols:
             if ticker in excluded:
                 continue
-            ticker_matches = tuple(item for item in confirmed if item.ticker == ticker)
+            ticker_matches = tuple(confirmed_by_ticker.get(ticker, ()))
             try:
                 for match in ticker_matches:
                     action_factors[(ticker, match.checksum)] = self._action_factor(
@@ -216,25 +248,53 @@ class AuthoritativeMarketDataService:
                 exclusions.append((ticker, "corporate_action_incomplete"))
                 excluded.add(ticker)
 
+        adjustment_timeline: dict[
+            str,
+            tuple[
+                tuple[date, ...],
+                tuple[Decimal, ...],
+                tuple[tuple[str, ...], ...],
+            ],
+        ] = {}
+        for ticker, ticker_matches in confirmed_by_ticker.items():
+            if ticker in excluded:
+                continue
+            ordered = tuple(
+                sorted(
+                    ticker_matches,
+                    key=lambda item: (
+                        item.effective_date,
+                        item.action_type,
+                        item.checksum,
+                    ),
+                )
+            )
+            suffix_factors: list[Decimal] = [Decimal("1")] * (len(ordered) + 1)
+            suffix_checksums: list[tuple[str, ...]] = [()] * (len(ordered) + 1)
+            for index in range(len(ordered) - 1, -1, -1):
+                match = ordered[index]
+                suffix_factors[index] = (
+                    action_factors[(ticker, match.checksum)] * suffix_factors[index + 1]
+                )
+                suffix_checksums[index] = (match.checksum, *suffix_checksums[index + 1])
+            adjustment_timeline[ticker] = (
+                tuple(item.effective_date for item in ordered),
+                tuple(suffix_factors),
+                tuple(suffix_checksums),
+            )
+
         output: list[AuthoritativeMarketBar] = []
         for row in sorted(rows, key=lambda item: (item.session, item.ticker)):
             if row.ticker in excluded:
                 continue
-            applicable = tuple(
-                sorted(
-                    (
-                        item
-                        for item in confirmed
-                        if item.ticker == row.ticker and row.session < item.effective_date
-                    ),
-                    key=lambda item: (item.effective_date, item.action_type, item.checksum),
-                )
+            dates, suffix_factors, suffix_checksums = adjustment_timeline.get(
+                row.ticker,
+                ((), (Decimal("1"),), ((),)),
             )
-            factor = Decimal("1")
-            for match in applicable:
-                factor *= action_factors[(row.ticker, match.checksum)]
+            index = bisect_right(dates, row.session)
+            factor = suffix_factors[index]
             action_checksum = canonical_checksum(
-                {"corporate_action_matches": [item.checksum for item in applicable]}
+                {"corporate_action_matches": list(suffix_checksums[index])}
             )
             output.append(
                 AuthoritativeMarketBar.create(
@@ -251,28 +311,32 @@ class AuthoritativeMarketDataService:
         load_receipt = getattr(self.market_evidence, "receipt", None)
         if not callable(load_receipt):
             raise ValueError("market evidence receipt loader is invalid")
+        action_evidence_receipts = tuple(
+            (provider, load_receipt(receipt_id))
+            for provider, receipt_id in coverage.receipt_by_provider
+        )
         action_content_checksums = tuple(
             sorted(
                 (
                     provider,
-                    load_receipt(receipt_id).content_checksum,
+                    action_receipt.content_checksum,
                 )
-                for provider, receipt_id in coverage.receipt_by_provider
+                for provider, action_receipt in action_evidence_receipts
             )
         )
         action_raw_checksums = tuple(
             sorted(
                 (
                     provider,
-                    canonical_checksum(list(load_receipt(receipt_id).page_checksums)),
+                    canonical_checksum(list(action_receipt.page_checksums)),
                 )
-                for provider, receipt_id in coverage.receipt_by_provider
+                for provider, action_receipt in action_evidence_receipts
             )
         )
         action_parser_versions = tuple(
             sorted(
-                (provider, load_receipt(receipt_id).parser_version)
-                for provider, receipt_id in coverage.receipt_by_provider
+                (provider, action_receipt.parser_version)
+                for provider, action_receipt in action_evidence_receipts
             )
         )
         action_row_counts = tuple(
@@ -335,8 +399,12 @@ class AuthoritativeMarketDataService:
             corporate_action_raw_checksums=action_raw_checksums,
             corporate_action_parser_versions=action_parser_versions,
             corporate_action_row_counts=action_row_counts,
-            corporate_action_received_at=(
-                completed_at if coverage.received_at is None else _aware(coverage.received_at)
+            corporate_action_received_at=max(
+                (
+                    _aware(action_receipt.received_at)
+                    for _provider, action_receipt in action_evidence_receipts
+                ),
+                default=completed_at,
             ),
             evidence_as_of=evidence_as_of,
             exclusions=ordered_exclusions,
@@ -533,6 +601,68 @@ class AuthoritativeMarketDataService:
             tuple(sorted(receipts, key=lambda item: (item.symbol, item.id))),
             pd.concat(frames, ignore_index=True),
         )
+
+    def _split_adjustment_checks(
+        self,
+        candidates: tuple[CorporateActionCandidate, ...],
+        *,
+        start: date,
+        end: date,
+        observed_at: datetime,
+    ) -> tuple[SplitAdjustmentCheck, ...]:
+        receipt_for = getattr(self.bootstrap_repository, "receipt_for", None)
+        load_normalized = getattr(self.bootstrap_evidence_store, "load_normalized", None)
+        if not callable(receipt_for) or not callable(load_normalized):
+            raise ValueError("Twelve Data bootstrap dependencies are invalid")
+        checks: list[SplitAdjustmentCheck] = []
+        missing: set[str] = set()
+        for candidate in candidates:
+            if candidate.action_type != "split":
+                continue
+            receipts = {}
+            for adjust in ("none", "splits"):
+                receipt = receipt_for(
+                    provider="twelve_data_bars",
+                    dataset="us_equity_daily_bars",
+                    symbol=candidate.ticker,
+                    start=start,
+                    end=end,
+                    parameters={"adjust": adjust, "interval": "1day"},
+                )
+                if receipt is None:
+                    missing.add(candidate.ticker)
+                    break
+                if not isinstance(receipt, SourceReceipt) or receipt.available_at > observed_at:
+                    raise ValueError("Twelve Data split adjustment receipt is invalid")
+                receipts[adjust] = receipt
+            if len(receipts) != 2:
+                continue
+            raw = load_normalized(receipts["none"])
+            adjusted = load_normalized(receipts["splits"])
+            try:
+                check = build_split_adjustment_check(
+                    candidate,
+                    raw,
+                    adjusted,
+                    raw_receipt_id=receipts["none"].id,
+                    adjusted_receipt_id=receipts["splits"].id,
+                    observed_at=observed_at,
+                )
+            except ProviderError as error:
+                if error.category not in {"evidence_mismatch", "point_in_time_incomplete"}:
+                    raise
+            else:
+                checks.append(check)
+        enqueue_scope = getattr(self.data_bootstrap, "enqueue_scope", None)
+        if missing and callable(enqueue_scope):
+            symbols = tuple(sorted(missing))
+            enqueue_scope(
+                symbols,
+                start,
+                end,
+                split_candidates=symbols,
+            )
+        return tuple(checks)
 
     @staticmethod
     def _validate_rows(

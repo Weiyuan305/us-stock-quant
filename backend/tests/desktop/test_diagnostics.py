@@ -10,7 +10,7 @@ def test_diagnostic_export_is_allowlisted_and_redacts_sensitive_fields(tmp_path:
     secret = "sk-never-print-this-secret"
     archive = DiagnosticExporter(tmp_path).export_safe(
         build={"version": "0.2.0", "api_key": secret},
-        schema_revision="20260831_0026",
+        schema_revision="20260902_0029",
         provider_states={"alpaca": "healthy", "request_payload": secret},
         task_counts={"queued": 2, "balance": 99},
         known_secrets=(secret,),

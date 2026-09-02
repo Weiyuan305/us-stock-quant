@@ -8,11 +8,15 @@ import pytest
 from us_stock_quant.application.authoritative_market_data import (
     AuthoritativeMarketDataService,
 )
-from us_stock_quant.application.corporate_action_evidence import CorporateActionCoverage
+from us_stock_quant.application.corporate_action_evidence import (
+    CorporateActionCoverage,
+    CorporateActionProviderFailure,
+)
 from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.domain.data_authority import DataUsageGrant
 from us_stock_quant.domain.data_bootstrap import BootstrapTask, SourceReceipt
 from us_stock_quant.domain.market_evidence import (
+    CorporateActionCandidate,
     CorporateActionMatch,
     CorporateActionRecord,
     EvidenceReceipt,
@@ -20,6 +24,7 @@ from us_stock_quant.domain.market_evidence import (
     MarketEvidenceRow,
 )
 from us_stock_quant.domain.signals import canonical_checksum
+from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.twelve_data_history_provider import normalized_frame_records
 
@@ -123,7 +128,12 @@ class Resolver:
 
 
 class Evidence:
-    def __init__(self, rows: tuple[MarketEvidenceRow, ...]) -> None:
+    def __init__(
+        self,
+        rows: tuple[MarketEvidenceRow, ...],
+        *,
+        action_receipt_received_at: datetime = AS_OF,
+    ) -> None:
         self.rows = {
             "alpaca_sip": rows,
             "cboe_indices": rows,
@@ -131,6 +141,7 @@ class Evidence:
         self.requests: list[EvidenceRequest] = []
         self.receipt_rows: dict[str, tuple[MarketEvidenceRow, ...]] = {}
         self.receipts: dict[str, EvidenceReceipt] = {}
+        self.action_receipt_received_at = action_receipt_received_at
 
     def capture(self, request: EvidenceRequest, provider=None) -> EvidenceReceipt:  # type: ignore[no-untyped-def]
         assert (request.provider != "alpaca_sip") is (provider is not None)
@@ -156,7 +167,7 @@ class Evidence:
                 content_checksum=receipt_id,
                 page_checksums=(receipt_id,),
                 parser_version="fixture-action-v1",
-                received_at=AS_OF,
+                received_at=self.action_receipt_received_at,
             ),
         )
 
@@ -166,20 +177,20 @@ class Actions:
         self.coverage = coverage
         self.scope = None
 
-    def refresh(self, *, symbols, start, end):  # type: ignore[no-untyped-def]
+    def refresh(self, *, symbols, start, end, split_check_builder=None):  # type: ignore[no-untyped-def]
         self.scope = (symbols, start, end)
         return self.coverage
 
 
 class BootstrapRepository:
     def __init__(self, receipts: tuple[SourceReceipt, ...]) -> None:
-        self.receipts = {item.symbol: item for item in receipts}
+        self.receipts = {(item.symbol, "none"): item for item in receipts}
 
     def receipt_for(self, **scope):  # type: ignore[no-untyped-def]
         assert scope["provider"] == "twelve_data_bars"
         assert scope["dataset"] == "us_equity_daily_bars"
-        assert scope["parameters"] == {"adjust": "none", "interval": "1day"}
-        return self.receipts.get(scope["symbol"])
+        assert scope["parameters"]["interval"] == "1day"
+        return self.receipts.get((scope["symbol"], scope["parameters"]["adjust"]))
 
 
 class BootstrapStore:
@@ -244,10 +255,11 @@ def _service(
     coverage: CorporateActionCoverage,
     *,
     secondary_rows: tuple[MarketEvidenceRow, ...] | None = None,
+    action_receipt_received_at: datetime = AS_OF,
     clock=lambda: AS_OF,  # type: ignore[no-untyped-def]
 ) -> tuple[AuthoritativeMarketDataService, Resolver, Evidence, Actions]:
     resolver = Resolver()
-    evidence = Evidence(rows)
+    evidence = Evidence(rows, action_receipt_received_at=action_receipt_received_at)
     actions = Actions(coverage)
     bootstrap_repository, bootstrap_store = _bootstrap(secondary_rows or rows)
     return (
@@ -296,6 +308,7 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
             receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
             received_at=AS_OF,
         ),
+        action_receipt_received_at=AS_OF - timedelta(minutes=5),
     )
 
     result = service.build(
@@ -337,6 +350,216 @@ def test_confirmed_split_and_dividend_create_total_return_adjusted_bars() -> Non
     assert result.evidence_as_of == AS_OF
     assert result.corporate_action_receipts == (("alpaca_corporate_actions", "a" * 64),)
     assert result.corporate_action_row_counts == (("alpaca_corporate_actions", 2),)
+    assert result.corporate_action_received_at == AS_OF - timedelta(minutes=5)
+
+
+def test_build_wires_raw_and_split_adjusted_twelve_receipts_into_action_refresh() -> None:
+    rows = (
+        _row(START, "ABC", open_price=100.0, close=100.0),
+        _row(date(2026, 1, 5), "ABC", open_price=100.0, close=100.0),
+        _row(END, "ABC", open_price=50.0, close=50.0),
+    )
+    primary = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-abc-split",
+        ticker="ABC",
+        action_type="split",
+        declaration_date=date(2025, 12, 15),
+        effective_date=END,
+        record_date=END,
+        payable_date=END,
+        ratio=Decimal("2"),
+        cash=None,
+        currency=None,
+        received_at=AS_OF,
+    )
+    record = CorporateActionRecord.from_candidate(primary, receipt_id="a" * 64)
+    bootstrap_repository, bootstrap_store = _bootstrap(rows)
+    raw_receipt = bootstrap_repository.receipts[("ABC", "none")]
+    adjusted_frame = bootstrap_store.frames[raw_receipt.id].copy()
+    adjusted_frame.loc[adjusted_frame["session"].lt(END), ["open", "high", "low", "close"]] /= 2
+    split_task = BootstrapTask.create(
+        provider="twelve_data_bars",
+        dataset="us_equity_daily_bars",
+        symbol="ABC",
+        start=START,
+        end=END,
+        parameters={"adjust": "splits", "interval": "1day"},
+        priority=0,
+        credit_cost=1,
+        created_at=AS_OF,
+    )
+    split_receipt = SourceReceipt.create(
+        task=split_task,
+        received_at=AS_OF,
+        available_at=AS_OF,
+        raw_sha256=canonical_checksum({"symbol": "ABC", "kind": "splits"}),
+        normalized_sha256=canonical_checksum(normalized_frame_records(adjusted_frame)),
+        parser_version="twelve-daily-v1",
+        license_ref="d" * 64,
+        row_count=len(adjusted_frame),
+    )
+    bootstrap_repository.receipts[("ABC", "splits")] = split_receipt
+    bootstrap_store.frames[split_receipt.id] = adjusted_frame
+
+    class SplitActions(Actions):
+        def refresh(self, *, symbols, start, end, split_check_builder=None):  # type: ignore[no-untyped-def]
+            assert callable(split_check_builder)
+            checks = split_check_builder((primary,), AS_OF)
+            assert len(checks) == 1
+            return CorporateActionCoverage(
+                matches=(
+                    CorporateActionMatch.from_primary(
+                        status="confirmed",
+                        record=record,
+                        supporting_checksums=(checks[0].checksum,),
+                    ),
+                ),
+                formal_available=True,
+                records=(record,),
+                receipt_ids=("a" * 64,),
+                receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+                received_at=AS_OF,
+            )
+
+    resolver = Resolver()
+    evidence = Evidence(rows)
+    actions = SplitActions(CorporateActionCoverage((), False))
+    service = AuthoritativeMarketDataService(
+        usage_authority=resolver,
+        market_evidence=evidence,
+        corporate_actions=actions,
+        bootstrap_repository=bootstrap_repository,
+        bootstrap_evidence_store=bootstrap_store,
+        reconciler=MarketEvidenceReconciler(),
+        clock=lambda: AS_OF,
+    )
+
+    result = service.build(symbols=("ABC",), start=START, end=END, as_of=AS_OF)
+
+    assert result.exclusions == ()
+    assert result.bars["ticker"].unique().tolist() == ["ABC"]
+
+
+def test_missing_historical_split_receipt_is_enqueued_and_only_that_symbol_isolated() -> None:
+    rows = (
+        _row(START, "ABC", open_price=100.0, close=100.0),
+        _row(END, "ABC", open_price=50.0, close=50.0),
+        _row(START, "MSFT", open_price=200.0, close=200.0),
+        _row(END, "MSFT", open_price=201.0, close=201.0),
+    )
+    primary = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-abc-split-missing-secondary",
+        ticker="ABC",
+        action_type="split",
+        declaration_date=date(2025, 12, 15),
+        effective_date=END,
+        record_date=END,
+        payable_date=END,
+        ratio=Decimal("2"),
+        cash=None,
+        currency=None,
+        received_at=AS_OF,
+    )
+    record = CorporateActionRecord.from_candidate(primary, receipt_id="a" * 64)
+
+    class SplitActions(Actions):
+        def refresh(self, *, symbols, start, end, split_check_builder=None):  # type: ignore[no-untyped-def]
+            assert callable(split_check_builder)
+            assert split_check_builder((primary,), AS_OF) == ()
+            return CorporateActionCoverage(
+                matches=(CorporateActionMatch.create("single_source", (record,)),),
+                formal_available=False,
+                records=(record,),
+                receipt_ids=("a" * 64,),
+                receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+                received_at=AS_OF,
+            )
+
+    class Bootstrap:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def enqueue_scope(self, *_args, **kwargs):  # type: ignore[no-untyped-def]
+            self.calls.append(kwargs)
+            return ()
+
+    resolver = Resolver()
+    evidence = Evidence(rows)
+    actions = SplitActions(CorporateActionCoverage((), False))
+    repository, store = _bootstrap(rows)
+    bootstrap = Bootstrap()
+    service = AuthoritativeMarketDataService(
+        usage_authority=resolver,
+        market_evidence=evidence,
+        corporate_actions=actions,
+        bootstrap_repository=repository,
+        bootstrap_evidence_store=store,
+        data_bootstrap=bootstrap,
+        reconciler=MarketEvidenceReconciler(),
+        clock=lambda: AS_OF,
+    )
+
+    result = service.build(symbols=("ABC", "MSFT"), start=START, end=END, as_of=AS_OF)
+
+    assert result.bars["ticker"].unique().tolist() == ["MSFT"]
+    assert result.exclusions == (("ABC", "corporate_action_unconfirmed"),)
+    assert bootstrap.calls == [{"split_candidates": ("ABC",)}]
+
+
+def test_conflicting_split_adjustment_is_left_unconfirmed_instead_of_blocking_dataset() -> None:
+    rows = (
+        _row(START, "ABC", open_price=100.0, close=100.0),
+        _row(END, "ABC", open_price=50.0, close=50.0),
+    )
+    candidate = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-abc-conflicting-split",
+        ticker="ABC",
+        action_type="split",
+        declaration_date=date(2025, 12, 15),
+        effective_date=END,
+        record_date=END,
+        payable_date=END,
+        ratio=Decimal("2"),
+        cash=None,
+        currency=None,
+        received_at=AS_OF,
+    )
+    service, _, _, _ = _service(
+        rows,
+        CorporateActionCoverage((), True, receipt_ids=("a" * 64,)),
+    )
+    raw_receipt = service.bootstrap_repository.receipts[("ABC", "none")]
+    raw_frame = service.bootstrap_evidence_store.frames[raw_receipt.id].copy()
+    split_task = BootstrapTask.create(
+        provider="twelve_data_bars",
+        dataset="us_equity_daily_bars",
+        symbol="ABC",
+        start=START,
+        end=END,
+        parameters={"adjust": "splits", "interval": "1day"},
+        priority=0,
+        credit_cost=1,
+        created_at=AS_OF,
+    )
+    split_receipt = SourceReceipt.create(
+        task=split_task,
+        received_at=AS_OF,
+        available_at=AS_OF,
+        raw_sha256=canonical_checksum({"kind": "unchanged-splits"}),
+        normalized_sha256=canonical_checksum(normalized_frame_records(raw_frame)),
+        parser_version="twelve-daily-v1",
+        license_ref="d" * 64,
+        row_count=len(raw_frame),
+    )
+    service.bootstrap_repository.receipts[("ABC", "splits")] = split_receipt
+    service.bootstrap_evidence_store.frames[split_receipt.id] = raw_frame
+
+    result = service._split_adjustment_checks((candidate,), start=START, end=END, observed_at=AS_OF)
+
+    assert result == ()
 
 
 def test_unconfirmed_corporate_action_blocks_only_affected_symbol() -> None:
@@ -364,6 +587,31 @@ def test_unconfirmed_corporate_action_blocks_only_affected_symbol() -> None:
 
     assert result.bars["ticker"].unique().tolist() == ["MSFT"]
     assert result.exclusions == (("ABC", "corporate_action_unconfirmed"),)
+
+
+def test_corporate_action_provider_failure_preserves_exact_source() -> None:
+    row = _row(START, "ABC", open_price=100.0, close=100.0)
+    service, _, _, _ = _service(
+        (row,),
+        CorporateActionCoverage(
+            matches=(),
+            formal_available=False,
+            provider_failures=(
+                CorporateActionProviderFailure(
+                    "alpaca_corporate_actions",
+                    "evidence_invalid_response",
+                    False,
+                ),
+            ),
+        ),
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        service.build(symbols=("ABC",), start=START, end=END, as_of=AS_OF)
+
+    assert captured.value.code == "evidence_invalid_response"
+    assert captured.value.provider == "alpaca_corporate_actions"
+    assert captured.value.dataset == "us_equity_corporate_actions"
 
 
 def test_future_available_bar_and_duplicate_pair_fail_closed() -> None:

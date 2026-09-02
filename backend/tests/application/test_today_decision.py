@@ -643,6 +643,7 @@ def test_today_persists_the_same_full_personalized_actions_it_returns(tmp_path: 
         "state": "capital_reference_ready",
         "checksum": "c" * 64,
         "limitations": [],
+        "kelly_cap": None,
     }
     assert historical is not None
     assert historical["schema_version"] == 2

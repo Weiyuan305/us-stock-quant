@@ -142,6 +142,140 @@ def test_two_exact_sources_confirm_split_and_dividend_atomically(tmp_path: Path)
     assert restored == result
 
 
+def test_primary_dividend_round_trips_unknown_settlement_dates(tmp_path: Path) -> None:
+    evidence = service(tmp_path)
+    candidate = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-dividend-without-settlement-dates",
+        ticker="AAPL",
+        action_type="dividend",
+        declaration_date=date(2024, 5, 2),
+        effective_date=date(2024, 5, 10),
+        record_date=None,
+        payable_date=None,
+        ratio=None,
+        cash=Decimal("0.25"),
+        currency="USD",
+        received_at=NOW,
+    )
+
+    persisted = evidence.persist(
+        alpaca=(candidate,),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+    restored = evidence.confirmed_coverage(
+        symbols=("AAPL",),
+        start=date(2024, 5, 1),
+        end=date(2024, 5, 31),
+        as_of=NOW,
+    )
+
+    assert persisted.formal_available is True
+    assert restored.records[0].record_date is None
+    assert restored.records[0].payable_date is None
+
+
+def test_primary_foreign_dividend_without_currency_is_incomplete(tmp_path: Path) -> None:
+    evidence = service(tmp_path)
+    candidate = CorporateActionCandidate.create(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-foreign-dividend-without-currency",
+        ticker="ACN",
+        action_type="dividend",
+        declaration_date=date(2024, 5, 2),
+        effective_date=date(2024, 5, 10),
+        record_date=date(2024, 5, 13),
+        payable_date=date(2024, 5, 16),
+        ratio=None,
+        cash=Decimal("0.25"),
+        currency=None,
+        received_at=NOW,
+    )
+
+    result = evidence.persist(
+        alpaca=(candidate,),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+
+    assert result.formal_available is False
+    assert result.matches[0].status == "incomplete"
+    assert result.matches[0].currency is None
+
+
+def test_primary_duplicate_dividend_economics_preserve_all_source_records(
+    tmp_path: Path,
+) -> None:
+    def candidate(event_id: str, payable_date: date) -> CorporateActionCandidate:
+        return CorporateActionCandidate.create(
+            provider="alpaca_corporate_actions",
+            provider_event_id=event_id,
+            ticker="QQQ",
+            action_type="dividend",
+            declaration_date=date(2022, 9, 1),
+            effective_date=date(2022, 9, 19),
+            record_date=date(2022, 9, 20),
+            payable_date=payable_date,
+            ratio=None,
+            cash=Decimal("0.51856"),
+            currency="USD",
+            received_at=NOW,
+        )
+
+    service_instance = service(tmp_path)
+    result = service_instance.persist(
+        alpaca=(
+            candidate("alpaca-qqq-dividend-original", date(2022, 9, 23)),
+            candidate("alpaca-qqq-dividend-corrected", date(2022, 10, 31)),
+        ),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+
+    assert result.formal_available is True
+    assert result.matches[0].status == "confirmed_primary"
+    assert len(result.matches[0].source_event_checksums) == 2
+    assert len(result.records) == 2
+    restored = service_instance.confirmed_coverage(
+        symbols=("QQQ",),
+        start=date(2022, 9, 19),
+        end=date(2022, 9, 19),
+        as_of=NOW,
+    )
+    assert restored.matches == result.matches
+
+
+def test_primary_same_day_dividends_with_different_cash_remain_ambiguous(
+    tmp_path: Path,
+) -> None:
+    result = service(tmp_path).persist(
+        alpaca=(
+            dividend("alpaca_corporate_actions", "0.25"),
+            CorporateActionCandidate.create(
+                provider="alpaca_corporate_actions",
+                provider_event_id="alpaca-special-dividend",
+                ticker="AAPL",
+                action_type="dividend",
+                declaration_date=date(2024, 5, 2),
+                effective_date=date(2024, 5, 10),
+                record_date=date(2024, 5, 13),
+                payable_date=date(2024, 5, 16),
+                ratio=None,
+                cash=Decimal("0.50"),
+                currency="USD",
+                received_at=NOW,
+            ),
+        ),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+
+    assert result.formal_available is False
+    assert result.matches[0].status == "ambiguous"
+    assert len(result.matches[0].source_event_checksums) == 2
+
+
 def test_sources_can_confirm_economics_with_different_processing_dates(tmp_path: Path) -> None:
     result = service(tmp_path).persist(
         alpaca=(
@@ -233,6 +367,74 @@ def test_exact_retry_is_idempotent_and_returns_same_match(tmp_path: Path) -> Non
     with evidence.database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(CorporateActionEventORM)) == 2
         assert session.scalar(select(func.count()).select_from(CorporateActionMatchORM)) == 1
+
+
+def test_formal_retry_with_new_receipt_time_reuses_immutable_event(tmp_path: Path) -> None:
+    evidence = service(tmp_path)
+    first_candidate = dividend("alpaca_corporate_actions")
+    second_candidate = CorporateActionCandidate.create(
+        provider=first_candidate.provider,
+        provider_event_id=first_candidate.provider_event_id,
+        ticker=first_candidate.ticker,
+        action_type=first_candidate.action_type,
+        declaration_date=first_candidate.declaration_date,
+        effective_date=first_candidate.effective_date,
+        record_date=first_candidate.record_date,
+        payable_date=first_candidate.payable_date,
+        ratio=first_candidate.ratio,
+        cash=first_candidate.cash,
+        currency=first_candidate.currency,
+        received_at=NOW + timedelta(minutes=1),
+    )
+    first = evidence.persist(
+        alpaca=(first_candidate,),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+    second = evidence.persist(
+        alpaca=(second_candidate,),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW + timedelta(minutes=1),
+    )
+
+    assert second.matches == first.matches
+    assert second.records == first.records
+    with evidence.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(CorporateActionEventORM)) == 1
+        assert session.scalar(select(func.count()).select_from(CorporateActionMatchORM)) == 1
+
+
+def test_formal_retry_rejects_changed_economics_for_same_provider_event(
+    tmp_path: Path,
+) -> None:
+    evidence = service(tmp_path)
+    original = dividend("alpaca_corporate_actions")
+    evidence.persist(
+        alpaca=(original,),
+        receipt_ids={"alpaca_corporate_actions": "a" * 64},
+        as_of=NOW,
+    )
+    changed = CorporateActionCandidate.create(
+        provider=original.provider,
+        provider_event_id=original.provider_event_id,
+        ticker=original.ticker,
+        action_type=original.action_type,
+        declaration_date=original.declaration_date,
+        effective_date=original.effective_date,
+        record_date=original.record_date,
+        payable_date=original.payable_date,
+        ratio=None,
+        cash=Decimal("0.30"),
+        currency=original.currency,
+        received_at=NOW + timedelta(minutes=1),
+    )
+
+    with pytest.raises(ValueError, match="immutable corporate action event conflict"):
+        evidence.persist(
+            alpaca=(changed,),
+            receipt_ids={"alpaca_corporate_actions": "a" * 64},
+            as_of=NOW + timedelta(minutes=1),
+        )
 
 
 def test_later_two_source_confirmation_supersedes_prior_single_source_state(
@@ -412,6 +614,59 @@ def test_split_requires_alpaca_primary_and_twelve_split_confirmation(
     assert coverage.formal_available
     assert coverage.matches[0].status == "confirmed"
     assert secondary.checksum in coverage.matches[0].source_event_checksums
+
+
+def test_formal_refresh_builds_split_checks_after_capturing_alpaca(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    repository = MarketEvidenceRepository(database, MarketEvidenceStore(tmp_path / "runtime"))
+    evidence = CorporateActionEvidenceService(database, receipt_repository=repository)
+    primary = split("alpaca_corporate_actions")
+
+    class Provider:
+        def fetch(self, **_scope: object) -> CorporateActionCapture:
+            request = EvidenceRequest.corporate_actions(
+                "alpaca_corporate_actions", ("NVDA",), date(2024, 5, 1), date(2024, 6, 30)
+            )
+            raw = b'{"provider":"alpaca_corporate_actions"}'
+            return CorporateActionCapture(
+                request=request,
+                pages=(CapturedPage(1, raw, hashlib.sha256(raw).hexdigest()),),
+                items=(primary,),
+                received_at=NOW,
+                parser_version="alpaca-corporate-actions-v4",
+            )
+
+    calls: list[tuple[tuple[CorporateActionCandidate, ...], datetime]] = []
+
+    def build_checks(
+        candidates: tuple[CorporateActionCandidate, ...], observed_at: datetime
+    ) -> tuple[SplitAdjustmentCheck, ...]:
+        calls.append((candidates, observed_at))
+        return (
+            SplitAdjustmentCheck.create(
+                ticker="NVDA",
+                effective_date=primary.effective_date,
+                ratio=Decimal("10"),
+                raw_receipt_id="b" * 64,
+                adjusted_receipt_id="c" * 64,
+                observed_at=observed_at,
+            ),
+        )
+
+    result = evidence.refresh(
+        symbols=("NVDA",),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+        alpaca=Provider(),
+        split_check_builder=build_checks,
+    )
+
+    assert calls == [((primary,), NOW)]
+    assert result.formal_available is True
+    assert [item.status for item in result.matches] == ["confirmed"]
 
 
 def test_alpaca_dividend_with_complete_economics_is_confirmed_primary(

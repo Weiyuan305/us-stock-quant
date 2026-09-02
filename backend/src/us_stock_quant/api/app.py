@@ -50,6 +50,7 @@ def create_app(
     container.desktop_scheduler = DesktopScheduler(
         bootstrap=container.data_bootstrap,
         operations=container.operations,
+        lifecycle=container.factor_lifecycle,
         settings=container.desktop_onboarding.repository,
     )
 

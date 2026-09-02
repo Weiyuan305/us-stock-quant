@@ -122,6 +122,8 @@ function OfficialDecision({ decision }: { decision: CompanyDecision }) {
             <div><span>当前市值</span><strong>{action.current_value === null ? "待定" : currency.format(action.current_value)}</strong><small>权重 {percent(action.current_weight)}</small></div>
             <div><span>{actionable ? "可执行调整" : "执行状态"}</span><strong>{actionable ? `${shares.format(Math.abs(action.executable_shares ?? 0))} 股` : "当前不可执行"}</strong><small>{actionable ? currency.format(Math.abs(action.executable_notional ?? 0)) : decision.decision_readiness?.reason_codes.map(readinessReasonLabel).join("；") || "缺少执行权威"}</small></div>
             <div><span>研究目标持仓</span><strong>{action.research_target_notional === null ? "待定" : currency.format(action.research_target_notional)}</strong><small>权重 {percent(action.target_weight)}</small></div>
+            <div><span>风险退出参考</span><strong>{action.risk_exit === null ? "不可用" : currency.format(action.risk_exit)}</strong><small>仅作风险计算，不会自动提交止损单</small></div>
+            <div><span>计划最大亏损</span><strong>{action.planned_max_loss === null ? "不可用" : currency.format(action.planned_max_loss)}</strong><small>预算 {action.risk_budget === null ? "不可用" : currency.format(action.risk_budget)} · Kelly {action.kelly_cap === null ? "未成熟" : percent(action.kelly_cap)}</small></div>
           </div>
         </div>
         <aside className="company-decision-side">

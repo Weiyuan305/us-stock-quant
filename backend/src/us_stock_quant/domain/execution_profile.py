@@ -32,6 +32,8 @@ class ExecutionProfile:
     fee_fixed: Decimal
     fee_rate: Decimal
     allow_unsettled_sale_proceeds: bool
+    single_trade_risk_ratio: Decimal
+    daily_loss_halt_ratio: Decimal
     checksum: str
 
     @classmethod
@@ -47,6 +49,8 @@ class ExecutionProfile:
         fee_fixed: Decimal = Decimal("0"),
         fee_rate: Decimal = Decimal("0"),
         allow_unsettled_sale_proceeds: bool = False,
+        single_trade_risk_ratio: Decimal = Decimal("0.02"),
+        daily_loss_halt_ratio: Decimal = Decimal("0.05"),
     ) -> ExecutionProfile:
         if not account_id:
             raise ValueError("account id is required")
@@ -58,12 +62,26 @@ class ExecutionProfile:
         band = _decimal(rebalance_band_ratio, "rebalance band")
         fixed = _decimal(fee_fixed, "fixed fee")
         rate = _decimal(fee_rate, "fee rate")
+        single_trade_risk = _decimal(
+            single_trade_risk_ratio,
+            "single trade risk ratio",
+            allow_zero=False,
+        )
+        daily_loss_halt = _decimal(
+            daily_loss_halt_ratio,
+            "daily loss halt ratio",
+            allow_zero=False,
+        )
         if buffer >= 1:
             raise ValueError("cash buffer must be below one")
         if band >= 1:
             raise ValueError("rebalance band must be below one")
         if rate >= 1:
             raise ValueError("fee rate must be below one")
+        if single_trade_risk > Decimal("0.02"):
+            raise ValueError("single trade risk ratio cannot exceed 2%")
+        if daily_loss_halt > Decimal("0.05"):
+            raise ValueError("daily loss halt ratio cannot exceed 5%")
         payload = {
             "account_id": account_id,
             "share_mode": share_mode.value,
@@ -74,6 +92,8 @@ class ExecutionProfile:
             "fee_fixed": str(fixed),
             "fee_rate": str(rate),
             "allow_unsettled_sale_proceeds": bool(allow_unsettled_sale_proceeds),
+            "single_trade_risk_ratio": str(single_trade_risk),
+            "daily_loss_halt_ratio": str(daily_loss_halt),
         }
         checksum = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -89,6 +109,8 @@ class ExecutionProfile:
             fee_fixed=fixed,
             fee_rate=rate,
             allow_unsettled_sale_proceeds=bool(allow_unsettled_sale_proceeds),
+            single_trade_risk_ratio=single_trade_risk,
+            daily_loss_halt_ratio=daily_loss_halt,
             checksum=checksum,
         )
 
@@ -104,5 +126,7 @@ class ExecutionProfile:
             "fee_fixed": str(self.fee_fixed),
             "fee_rate": str(self.fee_rate),
             "allow_unsettled_sale_proceeds": self.allow_unsettled_sale_proceeds,
+            "single_trade_risk_ratio": str(self.single_trade_risk_ratio),
+            "daily_loss_halt_ratio": str(self.daily_loss_halt_ratio),
             "checksum": self.checksum,
         }

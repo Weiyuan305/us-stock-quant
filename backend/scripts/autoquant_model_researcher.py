@@ -44,12 +44,12 @@ def _development_values(
     execution_fence: int | None,
 ) -> pd.DataFrame | None:
     proposal = decode_agent_proposal(proposal_json)
-    if all(
-        recipe.source_dependencies == (FactorSource.PRICE_VOLUME,)
-        for recipe in proposal.factor_recipes
-    ):
-        return None
     if not quant_research_root or not snapshot_root:
+        if all(
+            recipe.source_dependencies == (FactorSource.PRICE_VOLUME,)
+            for recipe in proposal.factor_recipes
+        ):
+            return None
         raise ValueError("researcher_workspace_error")
     token = None
     if execution_owner_id is not None and execution_fence is not None:

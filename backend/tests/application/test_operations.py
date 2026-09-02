@@ -204,6 +204,100 @@ def test_local_bootstrap_handler_persists_exact_safe_reason() -> None:
     assert outcome.output_checksum is not None
 
 
+def test_local_bootstrap_enqueues_split_adjustment_tasks_from_alpaca_actions() -> None:
+    calls: list[dict[str, object]] = []
+
+    class Bootstrap:
+        def enqueue_scope(self, *_args, **kwargs):  # type: ignore[no-untyped-def]
+            calls.append(kwargs)
+            return ()
+
+        def run_once(self, *, limit: int):  # type: ignore[no-untyped-def]
+            assert limit == 100
+            return SimpleNamespace(
+                completed=3,
+                total=3,
+                next_retry_at=None,
+                blocking_reasons=(),
+                checksum="c" * 64,
+            )
+
+    class Universe:
+        def symbols(self):  # type: ignore[no-untyped-def]
+            return ({"ticker": "AAPL"}, {"ticker": "NVDA"})
+
+    class CorporateActions:
+        def refresh(self, **_scope):  # type: ignore[no-untyped-def]
+            return SimpleNamespace(
+                records=(
+                    SimpleNamespace(ticker="AAPL", action_type="dividend"),
+                    SimpleNamespace(ticker="NVDA", action_type="split"),
+                ),
+                provider_failures=(),
+            )
+
+    handlers = LocalResearchOperationHandlers(
+        database=None,
+        live_publication=None,
+        portfolios=SimpleNamespace(default=lambda _mode: None),
+        holding_sync=None,
+        news=None,
+        data=None,
+        market_evidence=None,
+        corporate_actions=CorporateActions(),
+        capital_reference=None,
+        health=lambda: True,
+        data_bootstrap=Bootstrap(),
+        research_universe=Universe(),
+    )
+
+    outcome = handlers.bootstrap_data(date(2026, 8, 27), "input")
+
+    assert outcome.status == "succeeded"
+    assert calls[0]["split_candidates"] == ("NVDA",)
+
+
+def test_local_bootstrap_handler_isolates_terminal_schema_drift() -> None:
+    class Bootstrap:
+        def enqueue_scope(self, *_args, **_kwargs):  # type: ignore[no-untyped-def]
+            return ()
+
+        def run_once(self, *, limit: int):  # type: ignore[no-untyped-def]
+            assert limit == 100
+            return SimpleNamespace(
+                completed=11,
+                total=12,
+                next_retry_at=None,
+                blocking_reasons=("schema_changed",),
+                checksum="b" * 64,
+            )
+
+    class Universe:
+        def symbols(self):  # type: ignore[no-untyped-def]
+            return ({"ticker": "AAPL"}, {"ticker": "DE"})
+
+    handlers = LocalResearchOperationHandlers(
+        database=None,
+        live_publication=None,
+        portfolios=SimpleNamespace(default=lambda _mode: None),
+        holding_sync=None,
+        news=None,
+        data=None,
+        market_evidence=None,
+        corporate_actions=None,
+        capital_reference=None,
+        health=lambda: True,
+        data_bootstrap=Bootstrap(),
+        research_universe=Universe(),
+    )
+
+    outcome = handlers.bootstrap_data(date(2026, 8, 27), "input")
+
+    assert outcome.status == "succeeded"
+    assert outcome.failure is None
+    assert outcome.output_checksum == "b" * 64
+
+
 def test_corporate_action_provider_failure_preserves_sip_receipt_as_safe_partial() -> None:
     class MarketEvidence:
         def capture(self, _request):  # type: ignore[no-untyped-def]

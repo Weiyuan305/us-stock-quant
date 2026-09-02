@@ -13,7 +13,7 @@ from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_PAGE_BYTES = 16 * 1024 * 1024
-_MAX_PAGES = 100
+_MAX_PAGES = 2_000
 _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 
 
@@ -133,15 +133,27 @@ def _request_value(request: EvidenceRequest) -> dict[str, object]:
     }
 
 
+def _row_checksums_sha256(checksums: tuple[str, ...]) -> str:
+    digest = hashlib.sha256()
+    digest.update(b"northstar-market-evidence-row-checksums-v2\0")
+    for checksum in checksums:
+        if _SHA256.fullmatch(checksum) is None:
+            raise ValueError("market evidence row checksum is invalid")
+        digest.update(checksum.encode("ascii"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
 def _manifest(receipt: EvidenceReceipt, captured: CapturedEvidence) -> dict[str, object]:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "receipt_id": receipt.id,
         "request": _request_value(captured.request),
         "content_checksum": receipt.content_checksum,
         "received_at": receipt.received_at.isoformat(),
         "parser_version": receipt.parser_version,
-        "row_checksums": list(receipt.row_checksums),
+        "row_count": len(receipt.row_checksums),
+        "row_checksums_sha256": _row_checksums_sha256(receipt.row_checksums),
         "pages": [
             {
                 "name": f"page-{page.sequence:04d}.json",
@@ -255,25 +267,34 @@ class MarketEvidenceStore:
             raise ValueError("market evidence integrity validation failed") from None
         if manifest_raw != _canonical(value) or not isinstance(value, dict):
             raise ValueError("market evidence integrity validation failed")
-        expected_keys = {
+        common_keys = {
             "schema_version",
             "receipt_id",
             "request",
             "content_checksum",
             "received_at",
             "parser_version",
-            "row_checksums",
             "pages",
         }
-        if set(value) != expected_keys or value.get("schema_version") != 1:
+        version = value.get("schema_version")
+        expected_keys = common_keys | (
+            {"row_checksums"} if version == 1 else {"row_count", "row_checksums_sha256"}
+        )
+        if version not in {1, 2} or set(value) != expected_keys:
             raise ValueError("market evidence integrity validation failed")
+        valid_rows = (
+            value["row_checksums"] == list(receipt.row_checksums)
+            if version == 1
+            else value["row_count"] == len(receipt.row_checksums)
+            and value["row_checksums_sha256"] == _row_checksums_sha256(receipt.row_checksums)
+        )
         if (
             value["receipt_id"] != receipt.id
             or value["request"] != _request_value(request)
             or value["content_checksum"] != receipt.content_checksum
             or value["received_at"] != receipt.received_at.isoformat()
             or value["parser_version"] != receipt.parser_version
-            or value["row_checksums"] != list(receipt.row_checksums)
+            or not valid_rows
             or not isinstance(value["pages"], list)
             or len(value["pages"]) != len(receipt.page_checksums)
         ):

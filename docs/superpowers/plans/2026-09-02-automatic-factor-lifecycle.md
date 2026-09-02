@@ -637,7 +637,9 @@ git commit -m "feat: show complete factor lifecycle evidence"
 - Modify: `scripts/build-macos-desktop.sh`
 
 **Interfaces:**
-- Adds a CI-only `validation` extra pinned to `quantstats==0.0.78` and `skfolio==1.0.0`.
+- Adds a CI-only `validation` extra pinned to `quantstats==0.0.81` and `skfolio==1.0.0`.
+  QuantStats 0.0.78 was replaced because it is not published on PyPI and its upstream
+  release has a confirmed circular-import defect fixed by 0.0.81.
 - Produces deterministic parity reports; it does not silently switch the packaged formal runtime.
 - Qlib and exchange-calendars continue to use the project's existing adapters and Python 3.12 environment.
 
@@ -732,7 +734,7 @@ PR CI runs offline backend/frontend/Rust, migrations, numerical fixtures, and E2
 
 Run: `backend/.venv/bin/ruff check backend/src backend/tests`
 
-Run: `backend/.venv/bin/pytest -q`
+Run: `backend/.venv/bin/pytest -q backend/tests`
 
 Run: `cd frontend && npm test -- --run && npm run build`
 

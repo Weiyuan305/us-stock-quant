@@ -180,37 +180,35 @@ class FakeAuthoritativeMarketData:
                             "receipt_id": secondary_receipt,
                         }
                     )
-                    rows.append(
-                        {
-                            "session": session,
-                            "ticker": ticker,
-                            "open": price,
-                            "high": price + 1.0,
-                            "low": price - 1.0,
-                            "close": price + 0.2,
-                            "adjustment_factor": 1.0,
-                            "adjusted_open": price,
-                            "adjusted_high": price + 1.0,
-                            "adjusted_low": price - 1.0,
-                            "adjusted_close": price + 0.2,
-                            "volume": 2_000_000,
-                            "trade_count": 20_000,
-                            "vwap": price + 0.1,
-                            "available_at": as_of,
-                            "receipt_id": primary_receipt,
-                            "action_checksum": canonical_checksum(
-                                {"ticker": ticker, "actions": []}
-                            ),
-                            "row_checksum": canonical_checksum(
-                                {
-                                    "ticker": ticker,
-                                    "session": session,
-                                    "price": price,
-                                    "shift": self.shift,
-                                }
-                            ),
-                        }
-                    )
+                rows.append(
+                    {
+                        "session": session,
+                        "ticker": ticker,
+                        "open": price,
+                        "high": price + 1.0,
+                        "low": price - 1.0,
+                        "close": price + 0.2,
+                        "adjustment_factor": 1.0,
+                        "adjusted_open": price,
+                        "adjusted_high": price + 1.0,
+                        "adjusted_low": price - 1.0,
+                        "adjusted_close": price + 0.2,
+                        "volume": 2_000_000,
+                        "trade_count": 20_000,
+                        "vwap": price + 0.1,
+                        "available_at": as_of,
+                        "receipt_id": primary_receipt,
+                        "action_checksum": canonical_checksum({"ticker": ticker, "actions": []}),
+                        "row_checksum": canonical_checksum(
+                            {
+                                "ticker": ticker,
+                                "session": session,
+                                "price": price,
+                                "shift": self.shift,
+                            }
+                        ),
+                    }
+                )
         reconciliation = MarketEvidenceReconciler().reconcile(
             pd.DataFrame(primary_crosscheck),
             pd.DataFrame(secondary_crosscheck),

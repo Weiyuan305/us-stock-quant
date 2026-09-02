@@ -226,6 +226,10 @@ def test_company_detail_uses_the_exact_persisted_official_action(company) -> Non
             "executable_notional": None,
             "executable_side": None,
             "execution_reason_codes": [],
+            "risk_exit": None,
+            "planned_max_loss": None,
+            "risk_budget": None,
+            "kelly_cap": None,
         }
     )
     assert result["official_decision"] == expected

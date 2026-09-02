@@ -11,12 +11,25 @@ from tests.support.backtest_evidence import InMemoryPortfolioBacktestEvidenceRep
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
 from us_stock_quant.domain.strategy_backtest import (
+    CorporateAction,
     ExecutionScenario,
     PortfolioBacktester,
     SimulationBounds,
     execution_session_for,
     rebalance_sessions,
 )
+
+
+def test_corporate_action_preserves_non_session_record_date_without_fabrication() -> None:
+    action = CorporateAction.split(
+        ticker="NVDA",
+        ex_session=date(2024, 6, 10),
+        record_session=date(2024, 6, 8),
+        available_at=datetime(2024, 5, 20, 20, tzinfo=UTC),
+        ratio=10,
+    )
+
+    assert action.record_session == date(2024, 6, 8)
 
 
 def _session_close(session: date) -> datetime:

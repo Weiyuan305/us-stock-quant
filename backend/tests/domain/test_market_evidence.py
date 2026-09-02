@@ -221,6 +221,25 @@ def test_confirmed_match_rejects_different_economics() -> None:
         CorporateActionMatch.confirmed(first, second)
 
 
+def test_dividend_record_preserves_unknown_record_and_payable_dates() -> None:
+    record = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="dividend-without-settlement-dates",
+        ticker="AAPL",
+        declaration_date=date(2024, 1, 1),
+        effective_date=date(2024, 2, 1),
+        record_date=None,
+        payable_date=None,
+        cash=Decimal("0.25"),
+        currency="USD",
+        received_at=RECEIVED_AT,
+        receipt_id="a" * 64,
+    )
+
+    assert record.record_date is None
+    assert record.payable_date is None
+
+
 def test_split_adjustment_check_binds_both_twelve_receipts() -> None:
     check = SplitAdjustmentCheck.create(
         ticker="intc",

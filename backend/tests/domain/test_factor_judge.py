@@ -43,6 +43,7 @@ from us_stock_quant.domain.factor_judge import (
     purged_walk_forward,
     rank_ic_gate,
 )
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
     FactorRecipe,
@@ -1549,6 +1550,29 @@ def test_judge_returns_canonical_evaluation_without_secret_or_order_side_effects
         .to_pydatetime()
         .astimezone(UTC)
     )
+    assert evaluation.verdict == "qualified"
+
+
+def test_judge_accepts_the_canonical_live_mode_emitted_by_point_in_time_builder(
+    golden_panel: ResearchPanel,
+) -> None:
+    manifest = dict(golden_panel.manifest)
+    manifest["mode"] = DataMode.LIVE.value
+    production_panel = ResearchPanel(
+        factor_version_id=golden_panel.factor_version_id,
+        context_snapshot_id=golden_panel.context_snapshot_id,
+        features=golden_panel.features,
+        forward_returns=golden_panel.forward_returns,
+        universe=golden_panel.universe,
+        coverage=golden_panel.coverage,
+        manifest_checksum=canonical_checksum(manifest),
+        development_sessions=golden_panel.development_sessions,
+        holdout_sessions=golden_panel.holdout_sessions,
+        manifest=manifest,
+    )
+
+    evaluation = _judge(production_panel).evaluate(_recipe(), production_panel)
+
     assert evaluation.verdict == "qualified"
 
 

@@ -1975,6 +1975,138 @@ class StrategyBacktestService:
         self.artifact_root = artifact_root.resolve()
         self.final_write_hook = lambda: None
 
+    def trial_id_for_run(self, backtest_id: str) -> str:
+        """Return the completed immutable promotion trial behind a backtest run."""
+        if type(backtest_id) is not str or not backtest_id.strip():
+            raise ValueError("strategy backtest id is invalid")
+        with self.database.session_factory() as session:
+            parent = session.get(BacktestORM, backtest_id)
+            if parent is None:
+                raise KeyError(backtest_id)
+            rows = tuple(
+                session.execute(
+                    select(
+                        BacktestScenarioPartitionORM.trial_id,
+                        BacktestScenarioPartitionORM.scenario_code,
+                        BacktestScenarioPartitionORM.partition,
+                    )
+                    .join(
+                        BacktestScenarioORM,
+                        BacktestScenarioORM.id == BacktestScenarioPartitionORM.scenario_id,
+                    )
+                    .where(BacktestScenarioORM.backtest_id == backtest_id)
+                ).all()
+            )
+            trial_ids = {row.trial_id for row in rows}
+            if len(trial_ids) != 1:
+                raise ValueError("immutable strategy backtest trial authority is incomplete")
+            trial_id = next(iter(trial_ids))
+            trial = session.scalar(
+                select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == trial_id)
+            )
+            completion = session.get(StrategyBacktestTrialCompletionORM, trial_id)
+        expected_partitions = {
+            "full",
+            "final_holdout",
+            *(f"walk_forward_{index}" for index in range(1, 6)),
+        }
+        expected_scenarios = {scenario.code for scenario in PROMOTION_SCENARIOS}
+        observed = {(row.scenario_code, row.partition) for row in rows}
+        expected = {
+            (scenario, partition)
+            for scenario in expected_scenarios
+            for partition in expected_partitions
+        }
+        if (
+            trial is None
+            or completion is None
+            or completion.status != "completed"
+            or completion.reason_code is not None
+            or observed != expected
+        ):
+            raise ValueError("immutable strategy backtest trial authority is incomplete")
+        return trial_id
+
+    def completed_lifecycle_outcome(
+        self,
+        strategy_version_id: str,
+        context_snapshot_id: str,
+    ) -> tuple[str, str, tuple[str, ...]] | None:
+        """Read a checksum-valid completed result for crash-safe lifecycle recovery."""
+        if not strategy_version_id or not context_snapshot_id:
+            raise ValueError("strategy lifecycle authority is invalid")
+        with self.database.session_factory() as session:
+            candidates = tuple(
+                session.scalars(
+                    select(BacktestORM)
+                    .where(
+                        BacktestORM.mode == "live",
+                        BacktestORM.strategy_version_id == strategy_version_id,
+                    )
+                    .order_by(BacktestORM.created_at.desc(), BacktestORM.id.desc())
+                )
+            )
+        matches = tuple(
+            row
+            for row in candidates
+            if row.parameters_json.get("protocol") == "promotion"
+            and row.parameters_json.get("context_snapshot_id") == context_snapshot_id
+        )
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("immutable strategy lifecycle result is ambiguous")
+        parent = matches[0]
+        expected_checksum = canonical_checksum(
+            {
+                "id": parent.id,
+                "snapshot_id": parent.snapshot_id,
+                "mode": parent.mode,
+                "strategy": parent.strategy,
+                "strategy_version_id": parent.strategy_version_id,
+                "parameters": parent.parameters_json,
+                "metrics": parent.metrics_json,
+            }
+        )
+        if parent.checksum != expected_checksum:
+            raise ValueError("immutable strategy lifecycle result checksum changed")
+        raw_gates = parent.metrics_json.get("gates")
+        if type(raw_gates) is not list or not raw_gates:
+            raise ValueError("immutable strategy lifecycle gates are incomplete")
+        try:
+            gates = tuple(
+                StrategyGate(
+                    code=item["code"],
+                    state=item["state"],
+                    actual=item["actual"],
+                    threshold=item["threshold"],
+                    reason=item["reason"],
+                )
+                for item in raw_gates
+                if type(item) is dict
+            )
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("immutable strategy lifecycle gates are invalid") from None
+        if len(gates) != len(raw_gates) or any(
+            gate.state not in {"passed", "failed"} for gate in gates
+        ):
+            raise ValueError("immutable strategy lifecycle gates are invalid")
+        trial_id = self.trial_id_for_run(parent.id)
+        with self.database.session_factory() as session:
+            trial = session.scalar(
+                select(StrategyBacktestTrialORM).where(StrategyBacktestTrialORM.id == trial_id)
+            )
+            completion = session.get(StrategyBacktestTrialCompletionORM, trial_id)
+        if (
+            trial is None
+            or trial.strategy_version_id != strategy_version_id
+            or trial.context_snapshot_id != context_snapshot_id
+            or completion is None
+            or completion.gates_checksum != _gates_checksum(gates)
+        ):
+            raise ValueError("immutable strategy lifecycle completion authority changed")
+        return parent.id, trial_id, tuple(gate.state for gate in gates)
+
     def _write_partition_artifact(
         self,
         *,

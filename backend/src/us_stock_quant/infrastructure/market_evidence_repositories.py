@@ -114,6 +114,10 @@ class MarketEvidenceRepository:
         self.store = store
         self.provider = provider
         self._after_publish = after_publish
+        self._recent_rows: dict[
+            str,
+            tuple[EvidenceReceipt, EvidenceRequest, tuple[MarketEvidenceRow, ...]],
+        ] = {}
 
     def capture(
         self,
@@ -137,6 +141,7 @@ class MarketEvidenceRepository:
                 raise ValueError("provider page checksum is invalid")
         equivalent = self._equivalent_receipt(request, captured)
         if equivalent is not None:
+            self._remember(equivalent, request, captured.rows)
             return equivalent
         receipt = EvidenceReceipt.create(
             request=request,
@@ -205,6 +210,7 @@ class MarketEvidenceRepository:
             self._discard_if_unreferenced(receipt)
             raise
         self.store.verify(receipt, request)
+        self._remember(receipt, request, captured.rows)
         return receipt
 
     def _equivalent_receipt(
@@ -213,7 +219,6 @@ class MarketEvidenceRepository:
         captured: CapturedEvidence,
     ) -> EvidenceReceipt | None:
         pages = [page.sha256 for page in captured.pages]
-        row_checksums = tuple(row.checksum for row in captured.rows)
         with self.database.session_factory() as session:
             candidates = tuple(
                 session.scalars(
@@ -231,20 +236,111 @@ class MarketEvidenceRepository:
                     or candidate.page_checksums_json != pages
                 ):
                     continue
-                stored_rows = tuple(
-                    session.scalars(
-                        select(MarketEvidenceRowORM)
-                        .where(MarketEvidenceRowORM.receipt_id == candidate.id)
-                        .order_by(MarketEvidenceRowORM.ticker, MarketEvidenceRowORM.session)
-                    )
+                equivalent = EvidenceReceipt.create(
+                    request=request,
+                    page_checksums=tuple(pages),
+                    rows=captured.rows,
+                    received_at=_aware(candidate.received_at),
+                    parser_version=captured.parser_version,
                 )
-                stored_checksums = tuple(self._domain_row(row).checksum for row in stored_rows)
-                if stored_checksums == row_checksums:
-                    identity = candidate.id
-                    break
+                expected_relative = self.store.path_for(equivalent.id)
+                if (
+                    candidate.id == equivalent.id
+                    and candidate.content_checksum == equivalent.content_checksum
+                ):
+                    self._validate_receipt_row(
+                        candidate,
+                        equivalent,
+                        request,
+                        expected_relative,
+                    )
+                    self.store.verify(equivalent, request)
+                    return equivalent
             else:
                 return None
-        return self._load_receipt(identity)
+        return None
+
+    def _equivalent_raw_receipt(
+        self,
+        request: EvidenceRequest,
+        *,
+        page_checksums: tuple[str, ...],
+        parser_version: str,
+    ) -> EvidenceReceipt | None:
+        with self.database.session_factory() as session:
+            candidates = tuple(
+                session.scalars(
+                    select(MarketEvidenceReceiptORM)
+                    .where(
+                        MarketEvidenceReceiptORM.request_checksum == request.checksum,
+                        MarketEvidenceReceiptORM.parser_version == parser_version,
+                    )
+                    .order_by(MarketEvidenceReceiptORM.received_at)
+                )
+            )
+            for candidate in candidates:
+                if candidate.request_json != _request_json(
+                    request
+                ) or candidate.page_checksums_json != list(page_checksums):
+                    continue
+                equivalent = EvidenceReceipt.create_pages(
+                    request=request,
+                    page_checksums=page_checksums,
+                    received_at=_aware(candidate.received_at),
+                    parser_version=parser_version,
+                )
+                expected_relative = self.store.path_for(equivalent.id)
+                if (
+                    candidate.id == equivalent.id
+                    and candidate.content_checksum == equivalent.content_checksum
+                ):
+                    self._validate_receipt_row(
+                        candidate,
+                        equivalent,
+                        request,
+                        expected_relative,
+                    )
+                    self.store.verify(equivalent, request)
+                    return equivalent
+        return None
+
+    def _remember(
+        self,
+        receipt: EvidenceReceipt,
+        request: EvidenceRequest,
+        rows: tuple[MarketEvidenceRow, ...],
+    ) -> None:
+        self._recent_rows.clear()
+        self._recent_rows[receipt.id] = (receipt, request, rows)
+
+    def _cached(
+        self,
+        receipt_id: str,
+        *,
+        consume: bool = False,
+    ) -> tuple[EvidenceReceipt, EvidenceRequest, tuple[MarketEvidenceRow, ...]] | None:
+        cached = (
+            self._recent_rows.pop(receipt_id, None)
+            if consume
+            else self._recent_rows.get(receipt_id)
+        )
+        if cached is None:
+            return None
+        receipt, request, rows = cached
+        with self.database.session_factory() as session:
+            stored = session.get(MarketEvidenceReceiptORM, receipt.id)
+            if stored is None:
+                raise LookupError("market evidence receipt was not found")
+            self._validate_receipt_row(
+                stored,
+                receipt,
+                request,
+                self.store.path_for(receipt.id),
+            )
+        self.store.verify(receipt, request)
+        if tuple(row.checksum for row in rows) != receipt.row_checksums:
+            raise ValueError("stored market evidence rows are invalid")
+        return cached
 
     def capture_raw(self, captured: object) -> EvidenceReceipt:
         request = getattr(captured, "request", None)
@@ -264,9 +360,17 @@ class MarketEvidenceRepository:
         for page in pages:
             if hashlib.sha256(page.content).hexdigest() != page.sha256:
                 raise ValueError("provider page checksum is invalid")
+        page_checksums = tuple(page.sha256 for page in pages)
+        equivalent = self._equivalent_raw_receipt(
+            request,
+            page_checksums=page_checksums,
+            parser_version=parser_version,
+        )
+        if equivalent is not None:
+            return equivalent
         receipt = EvidenceReceipt.create_pages(
             request=request,
-            page_checksums=tuple(page.sha256 for page in pages),
+            page_checksums=page_checksums,
             received_at=received_at,
             parser_version=parser_version,
         )
@@ -392,6 +496,12 @@ class MarketEvidenceRepository:
         return restored
 
     def daily_bars(self, receipt_id: str) -> tuple[MarketEvidenceRow, ...]:
+        cached = self._cached(receipt_id, consume=True)
+        if cached is not None:
+            _receipt, request, rows = cached
+            if request.kind != "daily_bars":
+                raise ValueError("market evidence receipt is not daily bars")
+            return rows
         receipt = self._load_receipt(receipt_id)
         with self.database.session_factory() as session:
             receipt_row = session.get(MarketEvidenceReceiptORM, receipt.id)
@@ -408,9 +518,15 @@ class MarketEvidenceRepository:
         return result
 
     def receipt(self, receipt_id: str) -> EvidenceReceipt:
+        cached = self._cached(receipt_id)
+        if cached is not None:
+            return cached[0]
         return self._load_receipt(receipt_id)
 
     def request(self, receipt_id: str) -> EvidenceRequest:
+        cached = self._cached(receipt_id)
+        if cached is not None:
+            return cached[1]
         receipt = self._load_receipt(receipt_id)
         with self.database.session_factory() as session:
             row = session.get(MarketEvidenceReceiptORM, receipt.id)
@@ -422,6 +538,9 @@ class MarketEvidenceRepository:
         return request
 
     def receipt_path(self, receipt_id: str) -> Path:
+        cached = self._cached(receipt_id)
+        if cached is not None:
+            return self.store.runtime_root / self.store.path_for(cached[0].id) / "manifest.json"
         receipt = self._load_receipt(receipt_id)
         return self.store.runtime_root / self.store.path_for(receipt.id) / "manifest.json"
 

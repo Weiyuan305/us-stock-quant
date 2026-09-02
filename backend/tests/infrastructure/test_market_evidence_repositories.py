@@ -102,6 +102,64 @@ def test_equivalent_recapture_with_later_received_at_reuses_first_receipt(tmp_pa
         assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
 
 
+def test_equivalent_recapture_does_not_reload_every_stored_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    assert repository.daily_bars(first.id) == (ROW,)
+    repeated = CapturedEvidence(
+        request=REQUEST,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    def fail_if_reloaded(_row: object) -> MarketEvidenceRow:
+        raise AssertionError("equivalent receipt reloaded stored rows")
+
+    monkeypatch.setattr(repository, "_domain_row", fail_if_reloaded)
+
+    second = repository.capture(REQUEST, FixedProvider(repeated))
+
+    assert second == first
+    assert repository.daily_bars(second.id) == (ROW,)
+
+
+def test_equivalent_raw_corporate_action_recapture_reuses_first_receipt(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    request = EvidenceRequest.corporate_actions(
+        "alpaca_corporate_actions",
+        ("AAPL",),
+        date(2026, 8, 1),
+        date(2026, 8, 20),
+    )
+    first_capture = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=(),
+        received_at=NOW,
+        parser_version="alpaca-corporate-actions-v1",
+    )
+    repeated_capture = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=(),
+        received_at=NOW + timedelta(minutes=5),
+        parser_version="alpaca-corporate-actions-v1",
+    )
+
+    first = repository.capture_raw(first_capture)
+    second = repository.capture_raw(repeated_capture)
+
+    assert second == first
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
+
+
 def test_overlapping_request_can_reference_the_same_economic_row(tmp_path: Path) -> None:
     repository = _repository(tmp_path)
     first = repository.capture(REQUEST, FixedProvider())

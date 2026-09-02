@@ -28,6 +28,9 @@ class TradingCalendar:
     def next_session(self, session: date) -> date:
         return self._calendar.next_session(self._timestamp(session)).date()
 
+    def session_on_or_after(self, value: date) -> date:
+        return self._calendar.date_to_session(self._timestamp(value), direction="next").date()
+
     def future_sessions(self, session: date, count: int) -> tuple[date, ...]:
         if count <= 0:
             raise ValueError("session count must be positive")
@@ -45,6 +48,11 @@ class TradingCalendar:
         if not self.is_session(session):
             raise ValueError("session must be an XNYS session")
         return self._calendar.session_close(self._timestamp(session)).to_pydatetime()
+
+    def session_open(self, session: date) -> datetime:
+        if not self.is_session(session):
+            raise ValueError("session must be an XNYS session")
+        return self._calendar.session_open(self._timestamp(session)).to_pydatetime()
 
     def session_distance(self, older: date, newer: date) -> int:
         if older > newer:

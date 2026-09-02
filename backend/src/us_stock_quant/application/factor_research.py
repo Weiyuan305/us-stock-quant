@@ -39,6 +39,7 @@ from us_stock_quant.infrastructure.orm import (
     FactorJudgeAttemptCompletionORM,
     FactorJudgeAttemptFailureORM,
     FactorJudgeAttemptORM,
+    FactorTrialFamilyORM,
     FactorVersionORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
@@ -116,6 +117,17 @@ class AgentTrialState:
     reservation: AgentTrialReservation
     proposal: AgentTrialProposal | None
     completion: AgentTrialCompletion | None
+
+
+@dataclass(frozen=True, slots=True)
+class FactorFamilyTrial:
+    id: str
+    attempt_id: str
+    sequence: int
+    family: str
+    parent_factor_version_id: str | None
+    semantic_checksum: str
+    recorded_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +211,27 @@ class AgentTrialLedger:
             owner_id=self.execution_owner_id,
             fence=self.execution_fence,
         )
+
+    @staticmethod
+    def _semantic_family(value: str) -> str:
+        normalized = " ".join(value.split()).casefold()
+        if not normalized or len(normalized) > 80:
+            raise ValueError("factor trial family authority is invalid")
+        return normalized
+
+    @staticmethod
+    def _family_payload(
+        *,
+        attempt_id: str,
+        family: str,
+        parent_factor_version_id: str | None,
+    ) -> dict[str, object]:
+        return {
+            "authority": "northstar-factor-trial-family-v1",
+            "attempt_id": attempt_id,
+            "family": family,
+            "parent_factor_version_id": parent_factor_version_id,
+        }
 
     @staticmethod
     def _attempt_id(run_id: str, context_id: str, sequence: int) -> str:
@@ -346,6 +379,38 @@ class AgentTrialLedger:
                     )
                 elif existing.proposal_json != payload or existing.proposal_checksum != checksum:
                     raise ValueError("immutable Agent trial proposal conflict")
+                families: dict[str, set[str | None]] = {}
+                for recipe in decoded.factor_recipes:
+                    family = self._semantic_family(recipe.family)
+                    families.setdefault(family, set()).add(recipe.parent_factor_version_id)
+                for family, parents in sorted(families.items()):
+                    parent_factor_version_id = next(iter(parents)) if len(parents) == 1 else None
+                    family_payload = self._family_payload(
+                        attempt_id=attempt_id,
+                        family=family,
+                        parent_factor_version_id=parent_factor_version_id,
+                    )
+                    semantic_checksum = canonical_checksum(family_payload)
+                    family_id = canonical_checksum({"factor_trial_family": semantic_checksum})
+                    existing_family = session.get(FactorTrialFamilyORM, family_id)
+                    if existing_family is None:
+                        session.add(
+                            FactorTrialFamilyORM(
+                                id=family_id,
+                                attempt_id=attempt_id,
+                                family=family,
+                                parent_factor_version_id=parent_factor_version_id,
+                                semantic_checksum=semantic_checksum,
+                                recorded_at=now,
+                            )
+                        )
+                    elif (
+                        existing_family.attempt_id != attempt_id
+                        or existing_family.family != family
+                        or existing_family.parent_factor_version_id != parent_factor_version_id
+                        or existing_family.semantic_checksum != semantic_checksum
+                    ):
+                        raise ValueError("factor trial family authority is invalid")
                 session.flush()
                 connection.exec_driver_sql("COMMIT")
             except BaseException:
@@ -355,6 +420,68 @@ class AgentTrialLedger:
             finally:
                 session.close()
         return self.proposal(attempt_id)
+
+    def family_trials(self, family: str) -> tuple[FactorFamilyTrial, ...]:
+        normalized = self._semantic_family(family)
+        with self.database.session_factory() as session:
+            rows = session.execute(
+                select(FactorTrialFamilyORM, AgentTrialAttemptORM)
+                .join(
+                    AgentTrialAttemptORM,
+                    AgentTrialAttemptORM.id == FactorTrialFamilyORM.attempt_id,
+                )
+                .where(FactorTrialFamilyORM.family == normalized)
+                .order_by(AgentTrialAttemptORM.issued_at, AgentTrialAttemptORM.sequence)
+            ).all()
+            result: list[FactorFamilyTrial] = []
+            for row, attempt in rows:
+                proposal = session.get(AgentTrialProposalORM, attempt.id)
+                payload = self._family_payload(
+                    attempt_id=attempt.id,
+                    family=normalized,
+                    parent_factor_version_id=row.parent_factor_version_id,
+                )
+                expected_checksum = canonical_checksum(payload)
+                expected_id = canonical_checksum({"factor_trial_family": expected_checksum})
+                try:
+                    decoded = (
+                        None if proposal is None else decode_agent_proposal(proposal.proposal_json)
+                    )
+                    proposal_families = (
+                        set()
+                        if decoded is None
+                        else {
+                            self._semantic_family(recipe.family)
+                            for recipe in decoded.factor_recipes
+                        }
+                    )
+                except ValueError:
+                    proposal_families = set()
+                if (
+                    row.id != expected_id
+                    or row.attempt_id != attempt.id
+                    or row.family != normalized
+                    or row.semantic_checksum != expected_checksum
+                    or proposal is None
+                    or canonical_checksum(proposal.proposal_json) != proposal.proposal_checksum
+                    or normalized not in proposal_families
+                ):
+                    raise ValueError("factor trial family authority is invalid")
+                result.append(
+                    FactorFamilyTrial(
+                        row.id,
+                        attempt.id,
+                        attempt.sequence,
+                        normalized,
+                        row.parent_factor_version_id,
+                        row.semantic_checksum,
+                        _from_db_time(row.recorded_at),
+                    )
+                )
+            return tuple(result)
+
+    def family_trial_count(self, family: str) -> int:
+        return len(self.family_trials(family))
 
     def proposal(self, attempt_id: str) -> AgentTrialProposal:
         with self.database.session_factory() as session:
@@ -1844,5 +1971,6 @@ __all__ = [
     "AutoQuantContinuationSession",
     "CandidateLockResult",
     "DevelopmentFactorEvaluation",
+    "FactorFamilyTrial",
     "FactorResearchService",
 ]

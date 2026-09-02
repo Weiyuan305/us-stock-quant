@@ -15,6 +15,7 @@ from us_stock_quant.api.routes.dependencies import get_container
 from us_stock_quant.api.schemas import (
     FactorEvaluationListResponse,
     FactorEvaluationRead,
+    FactorEvidenceRead,
     FactorMetricsRead,
     FactorVersionDetailRead,
     FactorVersionListResponse,
@@ -346,6 +347,19 @@ def factor_evaluations(
         items=[_evaluation_read(item) for item in evaluations],
         next_cursor=next_cursor,
     )
+
+
+@router.get("/factors/{factor_version_id}/evidence", response_model=FactorEvidenceRead)
+def factor_evidence(
+    factor_version_id: ResearchId,
+    mode: LiveMode = "live",
+    container: Container = Depends(get_container),
+) -> FactorEvidenceRead:
+    del mode
+    value = container.factor_evidence.read(factor_version_id)
+    if value is None:
+        raise ApiError(404, "not_found", "The factor version was not found.")
+    return FactorEvidenceRead.model_validate(value)
 
 
 @router.get("/strategy-versions", response_model=StrategyVersionListResponse)

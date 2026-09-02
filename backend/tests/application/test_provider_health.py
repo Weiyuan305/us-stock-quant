@@ -1,13 +1,49 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import pytest
 from pydantic import SecretStr
 
-from us_stock_quant.application.provider_health import ProviderHealthService
+from us_stock_quant.application.provider_health import (
+    LiveProviderCapabilityTester,
+    ProviderHealthService,
+)
 from us_stock_quant.domain.market_data import MonitoringPlan
+from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
 NOW = datetime(2026, 8, 7, 15, 30, tzinfo=UTC)
+
+
+def test_sec_capability_probe_unwraps_the_configured_user_agent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed: list[str] = []
+
+    class Fundamentals:
+        def __init__(self, user_agent: str, **_kwargs: object) -> None:
+            assert type(user_agent) is str
+            observed.append(user_agent)
+
+        def fundamentals_with_evidence(self, *_args: object, **_kwargs: object) -> object:
+            return object()
+
+    monkeypatch.setattr(
+        "us_stock_quant.application.provider_health.SecFundamentalProvider",
+        Fundamentals,
+    )
+    tester = LiveProviderCapabilityTester(
+        ProviderSettings(sec_user_agent=SecretStr("Northstar contact@example.com")),
+        NewsProviderRegistry(),
+        clock=lambda: NOW,
+    )
+    monkeypatch.setattr(tester, "_news_state", lambda _name: ("available", None))
+
+    result = tester.test("sec", {})
+
+    assert observed == ["Northstar contact@example.com"]
+    assert result.state == "healthy"
+    assert result.capabilities == {"filings": "available", "fundamentals": "available"}
 
 
 class ExistingSnapshotWithoutOptionalData:

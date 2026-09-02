@@ -11,6 +11,7 @@ import { ApiClient, ApiError } from "../../api/client";
 import { saveProviderSecret } from "../../desktop/keychain";
 import { setAutostart } from "../../desktop/lifecycle";
 import { useApi } from "../../app/ApiProvider";
+import { providerErrorCopy } from "../settings/providers/providerCopy";
 import {
   initialOnboardingView,
   mayVisitStep,
@@ -68,6 +69,15 @@ export function OnboardingPage({
     setState(next);
     setActiveStep((current) => mayVisitStep(next, current) ? current : initialOnboardingView(next));
     return next;
+  };
+
+  const openOfficial = async (url: string) => {
+    setError(null);
+    try {
+      await openOfficialLink(url);
+    } catch {
+      setError("未能打开官方页面，请检查系统默认浏览器后重试。");
+    }
   };
 
   useEffect(() => {
@@ -194,7 +204,7 @@ export function OnboardingPage({
 
   const providerCard = (provider: ProviderConfiguration) => (
     <article key={provider.provider_id}>
-      <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficialLink(provider.registration_url)}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</button></div>
+      <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficial(provider.registration_url)}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</button></div>
       {provider.credential_fields.length === 0 && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
       <form onSubmit={(event) => void saveAndTest(provider, event)}>
         {provider.credential_fields.map((field) => (
@@ -212,9 +222,17 @@ export function OnboardingPage({
         <button disabled={busy !== null}>{provider.credential_fields.length ? "保存并测试" : "测试连接"}</button>
       </form>
       {tests[provider.provider_id] && (
-        <p className={`provider-test-${tests[provider.provider_id].state}`}>
-          {tests[provider.provider_id].state === "healthy" ? "全部能力已验证" : "仍有能力未通过，请按明细修复"}
-        </p>
+        <div className={`provider-test-${tests[provider.provider_id].state}`}>
+          <strong>{tests[provider.provider_id].state === "healthy" ? "全部能力已验证" : "部分能力未通过"}</strong>
+          <ul className="capability-list">
+            {provider.capabilities.map((capability) => {
+              const capabilityState = tests[provider.provider_id].capabilities[capability] ?? "unknown";
+              const copy = capabilityState === "available" ? "已通过" : capabilityState === "unavailable" ? "未通过" : "未确认";
+              return <li key={capability} data-state={capabilityState}><span aria-hidden="true" />{capability} · {copy}</li>;
+            })}
+          </ul>
+          {providerErrorCopy(tests[provider.provider_id]) && <p role="alert">{providerErrorCopy(tests[provider.provider_id])}</p>}
+        </div>
       )}
     </article>
   );
@@ -285,7 +303,7 @@ export function OnboardingPage({
       {activeStep === "terms" && (
         <section className="onboarding-card">
           <h2>官方条款</h2><p>确认仅用于本人私有研究。系统保存条款校验值，不代替你的判断。</p>
-          <ul>{requirements.map((item) => <li key={item.requirement_id}><button className="link-button" type="button" onClick={() => void openOfficialLink(item.terms_url)}>{item.provider} · 查看官方条款</button></li>)}</ul>
+          <ul>{requirements.map((item) => <li key={item.requirement_id}><button className="link-button" type="button" onClick={() => void openOfficial(item.terms_url)}>{item.provider} · 查看官方条款</button></li>)}</ul>
           <button disabled={busy !== null || requirements.length !== 7} onClick={() => void confirmTerms()}>我已逐项阅读并确认</button>
         </section>
       )}

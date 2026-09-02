@@ -159,6 +159,8 @@ def validate_factor_component_metadata(
 def compute_factor_components(
     module: Any,
     panel: pd.DataFrame,
+    *,
+    allow_empty: bool = False,
 ) -> FactorComponents | None:
     """Execute and validate one optional component declaration."""
 
@@ -248,7 +250,7 @@ def compute_factor_components(
                 "factor.components-non-finite",
                 f"{name} cannot contain infinity",
             )
-        if not np.isfinite(array).any():
+        if not allow_empty and not np.isfinite(array).any():
             raise FactorComponentError(
                 "factor.component-empty",
                 f"{name} has no finite observation",

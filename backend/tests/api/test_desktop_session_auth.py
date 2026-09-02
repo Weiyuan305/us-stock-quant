@@ -44,3 +44,21 @@ def test_desktop_websocket_requires_token_subprotocol(tmp_path: Path) -> None:
 def test_normal_web_app_preserves_existing_unauthenticated_behavior(tmp_path: Path) -> None:
     with TestClient(create_app(runtime_path=tmp_path)) as client:
         assert client.get("/api/v1/health").status_code == 200
+
+
+def test_desktop_session_rejects_demo_mode_in_query_and_json_body(tmp_path: Path) -> None:
+    token = "D" * 48
+    headers = {"X-Northstar-Session": token}
+    app = create_app(runtime_path=tmp_path, desktop_session_token=token)
+
+    with TestClient(app) as client:
+        query = client.get("/api/v1/data/status?mode=%64emo", headers=headers)
+        body = client.post(
+            "/api/v1/data/refresh",
+            headers=headers,
+            json={"mode": "demo"},
+        )
+
+    for response in (query, body):
+        assert response.status_code == 403
+        assert response.json() == {"error": {"code": "desktop_live_only", "retryable": False}}

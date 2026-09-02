@@ -227,6 +227,30 @@ def test_database_initialization_enables_sqlite_safety_and_required_tables(tmp_p
         } <= trigger_names
 
 
+def test_repeated_initialization_never_runs_a_global_foreign_key_scan(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    statements: list[str] = []
+
+    def record_statement(
+        _connection: object,
+        _cursor: object,
+        statement: str,
+        _parameters: object,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        statements.append(" ".join(statement.lower().split()))
+
+    event.listen(database.engine, "before_cursor_execute", record_statement)
+    try:
+        database.initialize()
+    finally:
+        event.remove(database.engine, "before_cursor_execute", record_statement)
+
+    assert "pragma foreign_key_check" not in statements
+
+
 def test_initialize_rejects_preexisting_unseeded_0011_schema_without_mutation(
     tmp_path: Path,
 ) -> None:

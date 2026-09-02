@@ -56,6 +56,7 @@ const companyDecision = {
     factor_availability: { momentum: true, quality: true, value: true, risk: true },
     executable_shares: 2, executable_notional: 440, executable_side: "sell",
     execution_reason_codes: [],
+    risk_exit: 205, planned_max_loss: 30, risk_budget: 444, kelly_cap: 0.25,
   },
   portfolio_impact: {
     portfolio_summary: {

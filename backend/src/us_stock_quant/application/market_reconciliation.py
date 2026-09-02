@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 from typing import Literal
@@ -21,6 +22,8 @@ class MarketReconciliation:
     status_by_symbol: dict[str, Literal["passed", "missing", "evidence_mismatch"]]
     maximum_difference_by_symbol: dict[str, float | None]
     field_maxima_by_symbol: dict[str, dict[str, float | None]]
+    price_mismatch_ratio_by_symbol: dict[str, float | None]
+    volume_mismatch_ratio_by_symbol: dict[str, float | None]
     tolerances: dict[str, float]
     exclusions: tuple[tuple[str, str], ...]
     primary_receipt_id: str
@@ -36,6 +39,7 @@ class MarketEvidenceReconciler:
         minimum_price_difference: float = 0.01,
         max_volume_difference: float = 0.05,
         minimum_coverage: float = 0.95,
+        max_price_mismatch_ratio: float = 0.05,
     ) -> None:
         if (
             type(max_close_difference) is not float
@@ -50,12 +54,16 @@ class MarketEvidenceReconciler:
             or type(minimum_coverage) is not float
             or not math.isfinite(minimum_coverage)
             or not 0 < minimum_coverage <= 1
+            or type(max_price_mismatch_ratio) is not float
+            or not math.isfinite(max_price_mismatch_ratio)
+            or not 0 <= max_price_mismatch_ratio < 1
         ):
             raise ValueError("market reconciliation policy is invalid")
         self.max_close_difference = max_close_difference
         self.minimum_price_difference = minimum_price_difference
         self.max_volume_difference = max_volume_difference
         self.minimum_coverage = minimum_coverage
+        self.max_price_mismatch_ratio = max_price_mismatch_ratio
 
     def reconcile(
         self,
@@ -68,26 +76,33 @@ class MarketEvidenceReconciler:
         secondary_keys = set(secondary_rows)
         overlap = primary_keys.intersection(secondary_keys)
         symbols = sorted({ticker for ticker, _session in primary_keys})
+        primary_keys_by_symbol: dict[str, set[tuple[str, date]]] = defaultdict(set)
+        for key in primary_keys:
+            primary_keys_by_symbol[key[0]].add(key)
         status: dict[str, Literal["passed", "missing", "evidence_mismatch"]] = {}
         maxima: dict[str, float | None] = {}
         field_maxima: dict[str, dict[str, float | None]] = {}
+        price_mismatch_ratios: dict[str, float | None] = {}
+        volume_mismatch_ratios: dict[str, float | None] = {}
         exclusions: list[tuple[str, str]] = []
         for ticker in symbols:
-            expected = {key for key in primary_keys if key[0] == ticker}
+            expected = primary_keys_by_symbol[ticker]
             observed = expected.intersection(secondary_keys)
             measurements: dict[str, list[float]] = {
                 **{f"{field}_bps": [] for field in _PRICE_FIELDS},
                 "volume_ratio": [],
             }
-            mismatch = False
+            price_mismatches = 0
+            volume_mismatches = 0
             for key in sorted(observed):
                 primary_row = primary_rows[key]
                 secondary_row = secondary_rows[key]
+                price_mismatch = False
                 if (
                     primary_row["currency"] != secondary_row["currency"]
                     or primary_row["adjustment"] != secondary_row["adjustment"]
                 ):
-                    mismatch = True
+                    price_mismatch = True
                 for field in _PRICE_FIELDS:
                     first = float(primary_row[field])
                     second = float(secondary_row[field])
@@ -98,7 +113,7 @@ class MarketEvidenceReconciler:
                         self.minimum_price_difference,
                         max(first, second) * self.max_close_difference,
                     ):
-                        mismatch = True
+                        price_mismatch = True
                 first_volume = float(primary_row["volume"])
                 second_volume = float(secondary_row["volume"])
                 volume_denominator = max(first_volume, second_volume)
@@ -109,17 +124,25 @@ class MarketEvidenceReconciler:
                 )
                 measurements["volume_ratio"].append(volume_ratio)
                 if volume_ratio > self.max_volume_difference:
-                    mismatch = True
+                    volume_mismatches += 1
+                if price_mismatch:
+                    price_mismatches += 1
             field_maxima[ticker] = {
                 field: (max(values) if values else None) for field, values in measurements.items()
             }
             close_bps = field_maxima[ticker]["close_bps"]
             maxima[ticker] = None if close_bps is None else close_bps / 10_000
             coverage = len(observed) / len(expected)
+            price_mismatch_ratio = None if not observed else price_mismatches / len(observed)
+            volume_mismatch_ratio = None if not observed else volume_mismatches / len(observed)
+            price_mismatch_ratios[ticker] = price_mismatch_ratio
+            volume_mismatch_ratios[ticker] = volume_mismatch_ratio
             if coverage < self.minimum_coverage:
                 status[ticker] = "missing"
-                exclusions.append((ticker, "secondary_market_data_missing"))
-            elif mismatch:
+            elif (
+                price_mismatch_ratio is not None
+                and price_mismatch_ratio > self.max_price_mismatch_ratio
+            ):
                 status[ticker] = "evidence_mismatch"
                 exclusions.append((ticker, "evidence_mismatch"))
             else:
@@ -130,6 +153,7 @@ class MarketEvidenceReconciler:
             "price_absolute": self.minimum_price_difference,
             "price_bps": self.max_close_difference * 10_000,
             "volume_ratio": self.max_volume_difference,
+            "price_mismatch_ratio": self.max_price_mismatch_ratio,
         }
         checksum = canonical_checksum(
             {
@@ -137,6 +161,8 @@ class MarketEvidenceReconciler:
                 "status_by_symbol": status,
                 "maximum_difference_by_symbol": maxima,
                 "field_maxima_by_symbol": field_maxima,
+                "price_mismatch_ratio_by_symbol": price_mismatch_ratios,
+                "volume_mismatch_ratio_by_symbol": volume_mismatch_ratios,
                 "tolerances": tolerances,
                 "exclusions": [list(item) for item in ordered_exclusions],
                 "primary_receipt_id": primary_receipt,
@@ -146,6 +172,7 @@ class MarketEvidenceReconciler:
                     "minimum_price_difference": self.minimum_price_difference,
                     "max_volume_difference": self.max_volume_difference,
                     "minimum_coverage": self.minimum_coverage,
+                    "max_price_mismatch_ratio": self.max_price_mismatch_ratio,
                 },
             }
         )
@@ -154,6 +181,8 @@ class MarketEvidenceReconciler:
             status_by_symbol=status,
             maximum_difference_by_symbol=maxima,
             field_maxima_by_symbol=field_maxima,
+            price_mismatch_ratio_by_symbol=price_mismatch_ratios,
+            volume_mismatch_ratio_by_symbol=volume_mismatch_ratios,
             tolerances=tolerances,
             exclusions=ordered_exclusions,
             primary_receipt_id=primary_receipt,

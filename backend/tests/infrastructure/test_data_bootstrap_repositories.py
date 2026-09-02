@@ -114,6 +114,17 @@ def test_claim_next_prefers_lower_priority_then_creation_order(database: Databas
     assert repository.claim_next(NOW) == expected
 
 
+def test_stale_inflight_task_is_reclaimed_after_process_restart(database: Database) -> None:
+    first = DataBootstrapRepository(database)
+    task = first.enqueue(make_task("INTC"))
+    assert first.claim_next(NOW) == task
+
+    reopened = DataBootstrapRepository(database)
+
+    assert reopened.claim_next(NOW + timedelta(minutes=4)) is None
+    assert reopened.claim_next(NOW + timedelta(minutes=5)) == task
+
+
 def test_receipt_for_requires_exact_symbol_range_and_adjustment(database: Database) -> None:
     repository = DataBootstrapRepository(database)
     task = make_task("INTC")

@@ -9,6 +9,7 @@ from pydantic import SecretStr
 from us_stock_quant.application.authoritative_market_data import AuthoritativeMarketDataService
 from us_stock_quant.application.container import Container
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
+from us_stock_quant.application.factor_lifecycle import FactorLifecycleService
 from us_stock_quant.application.portfolio_backtests import PortfolioBacktestApplication
 from us_stock_quant.application.quant_research import HarnessResult, ResearchContextArtifact
 from us_stock_quant.application.strategy_backtests import (
@@ -140,6 +141,7 @@ def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
             ResearchContextBacktestEvidenceRepository,
         )
         assert isinstance(container.strategy_backtests, StrategyBacktestService)
+        assert isinstance(container.factor_lifecycle, FactorLifecycleService)
         assert isinstance(
             container.strategy_backtests.input_authority,
             DatabaseStrategyBacktestInputAuthority,

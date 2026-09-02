@@ -96,6 +96,13 @@ function ActionCard({ action, decisionId, executionPlanId, actionable }: {
         <span className={action.evidence.news_state === "available" ? "" : "is-limited"}>新闻 {action.evidence.news_state === "available" ? "可用" : "需复核"}</span>
         <span>AI 仅解释</span>
       </div>
+      {action.executable_side === "buy" ? <div className="today-action-risk" aria-label={`${action.ticker} 风险仓位证据`}>
+        <span>参考价 {action.current_price === null ? "不可用" : currency.format(action.current_price)}</span>
+        <span>风险退出 {action.risk_exit === null ? "不可用" : currency.format(action.risk_exit)}</span>
+        <span>计划最大亏损 {action.planned_max_loss === null ? "不可用" : currency.format(action.planned_max_loss)}</span>
+        <span>风险预算 {action.risk_budget === null ? "不可用" : currency.format(action.risk_budget)}</span>
+        <span>Kelly 上限 {action.kelly_cap === null ? "未成熟" : precisePercentage(action.kelly_cap)}</span>
+      </div> : null}
     </AppLink>
   );
 }
@@ -178,6 +185,7 @@ export function TodayPage() {
           <div>
             <strong>{capitalMaturity(capitalEvidence.state)}</strong>
             <p>{capitalMaturityDetail(capitalEvidence)}</p>
+            <small>四分之一 Kelly 仓位上限：{capitalEvidence.kelly_cap === null ? "证据未成熟，不生成精确买入股数" : precisePercentage(capitalEvidence.kelly_cap)}</small>
           </div>
           <AppLink className="text-link" to="/research">查看固定 Judge 与资本证据 →</AppLink>
         </section>

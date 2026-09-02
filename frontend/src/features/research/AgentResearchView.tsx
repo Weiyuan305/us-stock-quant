@@ -160,6 +160,10 @@ export function AgentResearchView({
 }: AgentResearchViewProps) {
   const evidenceAvailable = model.gates.filter((gate) => gate.state !== "unavailable").length;
   const evidencePassed = model.gates.filter((gate) => gate.state === "passed").length;
+  const latestTimeline = timeline.at(-1) ?? null;
+  const lifecycleState = [...timeline].reverse().map((entry) => entry.evidence.lifecycle_state).find((value) => typeof value === "string") as string | undefined;
+  const heartbeatAge = activeRun ? Date.now() - new Date(activeRun.updated_at).valueOf() : 0;
+  const stalled = Boolean(activeRun && ACTIVE_RUN_STATES.has(activeRun.state) && Number.isFinite(heartbeatAge) && heartbeatAge > 5 * 60 * 1000);
 
   return (
     <section className="agent-observatory" aria-labelledby="agent-research-title">
@@ -244,6 +248,11 @@ export function AgentResearchView({
                 <div><dt>LIVE 快照</dt><dd>{activeRun.context?.snapshot_id ?? "正在冻结"}</dd></div>
                 <div><dt>正式策略</dt><dd>{activeRun.context?.strategy_id ?? "正在绑定"}</dd></div>
                 <div><dt>Campaign</dt><dd>{activeRun.campaign_id ?? "尚未创建"}</dd></div>
+                <div><dt>生命周期阶段</dt><dd>{lifecycleState ?? activeRun.current_node}</dd></div>
+                <div><dt>最近心跳</dt><dd>{formatDateTime(activeRun.updated_at)}{stalled ? " · 已停滞" : ""}</dd></div>
+                <div><dt>模型调用 / 费用</dt><dd>未单独计量 · 以模型账单为准</dd></div>
+                <div><dt>等待原因</dt><dd>{activeRun.stop_reason ?? (activeRun.state === "awaiting_approval" ? "人工审批门槛" : latestTimeline?.detail ?? "无")}</dd></div>
+                <div><dt>可恢复性</dt><dd>{activeRun.error?.retryable ? "可重试" : stalled ? "可从持久化节点恢复" : "当前无需恢复"}</dd></div>
               </dl>
               {activeRun.stop_reason ? <p className="agent-run-reason">{activeRun.stop_reason}</p> : null}
               {activeRun.error ? <p className="agent-preflight-error" role="alert">{activeRun.error.message}</p> : null}

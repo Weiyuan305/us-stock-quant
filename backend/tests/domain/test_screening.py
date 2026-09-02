@@ -3,6 +3,7 @@ import json
 import pandas as pd
 import pytest
 
+from tests.application.test_active_strategy import _resolved
 from us_stock_quant.domain.models import ScreeningStatus
 from us_stock_quant.domain.screening import factor_driver_labels, run_screening
 
@@ -118,3 +119,21 @@ def test_factor_driver_labels_are_shared_and_deterministic_for_holding_evidence(
         factor_driver_labels(
             {"momentum": float("nan"), "quality": 50.0, "value": 40.0, "risk": 30.0}
         )
+
+
+def test_versioned_screening_exposes_only_active_factor_contributions() -> None:
+    frame = pd.DataFrame([make_row(index) for index in range(12)])
+    frame["alpha"] = [float(index) for index in range(len(frame))]
+    frame["beta"] = [float(index) / 2.0 for index in range(len(frame))]
+    resolved = _resolved((0.6, 0.4))
+
+    result = run_screening(frame, resolved)
+    row = next(item for item in result.rows if item.eligible)
+
+    assert [item.factor_version_id for item in row.factor_contributions] == [
+        link.factor_version_id for link in resolved.recipe.factors
+    ]
+    assert all(item.state == "available" for item in row.factor_contributions)
+    assert sum(item.contribution or 0.0 for item in row.factor_contributions) == pytest.approx(
+        row.total_score
+    )

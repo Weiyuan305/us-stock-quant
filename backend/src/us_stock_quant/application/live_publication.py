@@ -9,6 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
+from us_stock_quant.domain.factor_lifecycle import FactorLifecycleState
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.data_authority_repositories import DataAuthorityRepository
@@ -30,6 +31,7 @@ from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 
 from .active_strategy import ActiveStrategyResolver, ResolvedStrategy
 from .data_coordinator import DailySnapshotCoordinator, SnapshotCandidate
+from .factor_lifecycle import FactorLifecycleService
 from .services import (
     MarketService,
     PortfolioService,
@@ -599,6 +601,13 @@ class LivePublicationService:
                 )
             )
             session.flush()
+        FactorLifecycleService.transition_strategy_in_session(
+            session,
+            strategy_version_id=strategy_version_id,
+            target=FactorLifecycleState.ACTIVE,
+            payload={"activation_id": activation_id, "snapshot_id": snapshot_id},
+            now=now,
+        )
         return event
 
     def _fail(self, point: str) -> None:

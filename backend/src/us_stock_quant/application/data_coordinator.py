@@ -206,33 +206,24 @@ class DailySnapshotCoordinator:
         by_provider = {item.provider: item for item in receipts}
         primary = by_provider["alpaca_sip"]
         secondary = by_provider["twelve_data_bars"]
-        field_maxima = getattr(reconciliation, "field_maxima_by_symbol", {})
-        included = [field_maxima.get(symbol, {}) for symbol in eligible_symbols]
+        mismatch_ratios = getattr(reconciliation, "price_mismatch_ratio_by_symbol", {})
         maxima = {
-            "price_absolute": 0.0,
-            "price_bps": max(
+            "price_mismatch_ratio": max(
                 (
-                    float(value)
-                    for values in included
-                    for field, value in values.items()
-                    if field.endswith("_bps") and value is not None
+                    float(mismatch_ratios[symbol])
+                    for symbol in eligible_symbols
+                    if mismatch_ratios.get(symbol) is not None
                 ),
                 default=0.0,
-            ),
-            "volume_ratio": max(
-                (
-                    float(values["volume_ratio"])
-                    for values in included
-                    if values.get("volume_ratio") is not None
-                ),
-                default=0.0,
-            ),
+            )
         }
         reconciliation_evidence = ReconciliationEvidence.create(
             primary_receipt_id=primary.id,
             secondary_receipt_id=secondary.id,
-            fields=("price_absolute", "price_bps", "volume_ratio"),
-            tolerance={"price_absolute": 0.01, "price_bps": 10.0, "volume_ratio": 0.05},
+            fields=("price_mismatch_ratio",),
+            tolerance={
+                "price_mismatch_ratio": float(reconciliation.tolerances["price_mismatch_ratio"])
+            },
             maxima=maxima,
             outcome="passed",
         )
@@ -757,6 +748,7 @@ class DailySnapshotCoordinator:
             "research_universe_identity": research_identity,
             "historical_universe_version": history_version,
             "historical_universe_checksum": history_checksum,
+            "historical_universe_state": "available",
             "historical_coverage": {
                 "expected_pairs": history_coverage.expected_pairs,
                 "available_pairs": history_coverage.available_pairs,
@@ -765,6 +757,26 @@ class DailySnapshotCoordinator:
             },
             "reconciliation": {
                 "coverage_ratio": market_result.reconciliation.coverage_ratio,
+                "maximum_price_mismatch_ratio": max(
+                    (
+                        value
+                        for value in (
+                            market_result.reconciliation.price_mismatch_ratio_by_symbol.values()
+                        )
+                        if value is not None
+                    ),
+                    default=0.0,
+                ),
+                "maximum_volume_mismatch_ratio": max(
+                    (
+                        value
+                        for value in (
+                            market_result.reconciliation.volume_mismatch_ratio_by_symbol.values()
+                        )
+                        if value is not None
+                    ),
+                    default=0.0,
+                ),
                 "maximum_difference": max(
                     (
                         value

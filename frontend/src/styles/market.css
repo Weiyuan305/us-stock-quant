@@ -254,6 +254,7 @@
 .today-action-evidence { grid-column: 2 / -1; display: flex; gap: 18px; padding: 10px 22px; border-top: 1px solid var(--color-line); color: var(--color-secondary); font-size: 10px; }
 .today-action-evidence i { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--color-positive); }
 .today-action-evidence .is-limited { color: var(--color-warning); }
+.today-action-risk { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 8px 18px; padding: 10px 22px; border-top: 1px solid var(--color-line); background: color-mix(in srgb, var(--color-warning) 5%, transparent); color: var(--color-secondary); font-size: 10px; }
 .today-holds-section { margin-top: 44px; }
 .today-holds-toggle { display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 20px 22px; border: 1px solid var(--color-line); border-radius: var(--radius-large); color: var(--color-primary); background: var(--color-surface); text-align: left; }
 .today-holds-toggle span { color: var(--color-accent); font-size: 12px; }
@@ -400,7 +401,7 @@
   .today-action-command { grid-column: 2; }
   .today-action-weights { grid-column: 1 / -1; grid-template-columns: 1fr auto; border-top: 1px solid var(--color-line); }
   .today-action-weights small { grid-column: 1 / -1; }
-  .today-action-evidence { grid-column: 1 / -1; flex-wrap: wrap; padding: 10px 16px; }
+  .today-action-evidence, .today-action-risk { grid-column: 1 / -1; flex-wrap: wrap; padding: 10px 16px; }
   .today-hold-row { grid-template-columns: 70px 1fr auto; }
   .today-hold-row p { grid-column: 2 / -1; }
   .today-hold-row em { display: none; }

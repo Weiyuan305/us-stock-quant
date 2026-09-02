@@ -304,6 +304,7 @@ def _safe_error(error: Exception, now: datetime) -> SafeProviderError:
         return SafeProviderError(code, error.retryable, retry_at)  # type: ignore[arg-type]
     if isinstance(error, EvidenceProviderError):
         codes = {
+            "evidence_authentication_failed": "authentication_failed",
             "evidence_entitlement_unavailable": "entitlement_missing",
             "evidence_rate_limited": "rate_limited",
             "evidence_provider_unavailable": "network_unavailable",
@@ -537,7 +538,7 @@ class LiveProviderCapabilityTester:
             attempt(
                 "fundamentals",
                 lambda: SecFundamentalProvider(
-                    self.settings.sec_user_agent,
+                    self.settings.sec_user_agent.get_secret_value(),
                     transport=self.transport,
                     clock=self.clock,
                 ).fundamentals_with_evidence(["AAPL"], now, {"AAPL": 1.0}),

@@ -23,6 +23,7 @@ NOW = datetime(2026, 8, 24, 9, tzinfo=UTC)
         ("live_refresh_failed", True),
         ("holding_sync_partial", True),
         ("news_refresh_partial", True),
+        ("evidence_authentication_failed", False),
         ("evidence_entitlement_unavailable", False),
         ("evidence_rate_limited", True),
         ("evidence_provider_unavailable", True),

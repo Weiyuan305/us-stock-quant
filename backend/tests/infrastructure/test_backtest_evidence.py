@@ -20,7 +20,11 @@ from us_stock_quant.domain.market_evidence import (
     MarketEvidenceRow,
 )
 from us_stock_quant.domain.models import DataMode
-from us_stock_quant.domain.research_protocol import StrategyFactor, StrategyRecipe
+from us_stock_quant.domain.research_protocol import (
+    FACTOR_PROMOTION_V1,
+    StrategyFactor,
+    StrategyRecipe,
+)
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.strategy_backtest import (
     ExecutionScenario,
@@ -32,6 +36,8 @@ from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import Corp
 from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence, CapturedPage
 from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
+    _csv,
+    _csv_bytes,
 )
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
@@ -65,6 +71,14 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_csv_loader_round_trips_authoritative_float_values_exactly() -> None:
+    original = pd.DataFrame({"level": [188.85538548769046, 193.10287477328478]})
+
+    loaded = _csv(_csv_bytes(original), field="benchmark")
+
+    assert loaded["level"].tolist() == original["level"].tolist()
+
+
 @dataclass(frozen=True)
 class _PersistedContext:
     database: Database
@@ -80,14 +94,17 @@ def _persist_task4_context(
     *,
     evidence_start: date = date(2026, 5, 18),
     evidence_end: date = date(2026, 7, 2),
+    context_evidence_end: date | None = None,
     context_mode: str = "live",
     dataset_provider: str = "northstar-live-cascade",
     fake_vwap_columns: bool = False,
     artifact_after_cutoff: bool = False,
     source_checksum: str | None = None,
+    persisted_snapshot_checksum: str | None = None,
     vwap_artifact_provider: str | None = None,
     repository_owned_vwap: bool = False,
     repository_owned_corporate_actions: bool = False,
+    repository_owned_corporate_actions_v2: bool = False,
     vwap_unavailable_reason: str | None = None,
     corporate_unavailable_reason: str | None = None,
     complete_backtest_evidence: bool = False,
@@ -98,6 +115,7 @@ def _persist_task4_context(
     persisted_source_latest_session: date | None = None,
     persisted_run_state: str = "succeeded",
     persisted_source_state: str = "fresh",
+    membership_selection: dict[str, object] | None = None,
 ) -> _PersistedContext:
     runtime = tmp_path / "runtime"
     database = Database.from_path(runtime / "quant.sqlite3")
@@ -107,9 +125,13 @@ def _persist_task4_context(
     run_id = "quant-run-backtest-evidence"
     snapshot_id = "snapshot-live-task4"
     calendar = xcals.get_calendar("XNYS")
-    sessions = tuple(
+    source_sessions = tuple(
         item.date() for item in calendar.sessions_in_range(evidence_start, evidence_end)
     )
+    context_end = context_evidence_end or evidence_end
+    sessions = tuple(session for session in source_sessions if session <= context_end)
+    if not sessions or sessions[-1] != context_end:
+        raise ValueError("context evidence end must be an XNYS session in the source snapshot")
     symbols = tuple("ABCDE")
     bars = pd.DataFrame(
         [
@@ -123,7 +145,7 @@ def _persist_task4_context(
                 "adjusted_close": 100.25 + offset,
                 "volume": 1_000_000.0,
             }
-            for session in sessions
+            for session in source_sessions
             for offset, ticker in enumerate(symbols)
         ]
     )
@@ -136,11 +158,11 @@ def _persist_task4_context(
                 "value": (500.0 if series == "SPY" else 400.0) + index,
             }
             for series in market_series
-            for index, session in enumerate(sessions)
+            for index, session in enumerate(source_sessions)
         ]
     )
     universe = membership_frame(
-        {sessions[0]: {*symbols, "SPY"}},
+        {source_sessions[0]: {*symbols, "SPY"}},
         source="fixture-index-history",
         version="2026-07-02",
         checksum="1" * 64,
@@ -149,7 +171,7 @@ def _persist_task4_context(
         snapshot_id,
         DataMode.LIVE,
         {"bars": bars, "market": market, "universe_history": universe},
-        {"provider": "northstar-live-cascade"},
+        {"provider": "northstar-live-cascade", "dataset_checksum": "d" * 64},
     )
     source_manifest = snapshot_store.promote(staged)
 
@@ -160,13 +182,15 @@ def _persist_task4_context(
         {"session": session.isoformat(), "symbols": list(symbols)} for session in sessions
     ]
     membership_manifest = {
-        "schema_version": 1,
+        "schema_version": 2 if membership_selection is not None else 1,
         "calendar": "XNYS",
         "first_session": sessions[0].isoformat(),
         "last_session": sessions[-1].isoformat(),
         "asset_union": list(symbols),
         "membership": membership_rows,
     }
+    if membership_selection is not None:
+        membership_manifest["selection"] = membership_selection
     membership_path = authority / "development-membership.json"
     _write_json(membership_path, membership_manifest)
 
@@ -181,7 +205,9 @@ def _persist_task4_context(
     assets = []
     first_asset_path = authority / "ohlcv" / "A.csv"
     for symbol in symbols:
-        source = bars.loc[bars["ticker"].eq(symbol)].sort_values("session", kind="stable")
+        source = bars.loc[bars["ticker"].eq(symbol) & bars["session"].isin(sessions)].sort_values(
+            "session", kind="stable"
+        )
         output = pd.DataFrame(
             {
                 "date": source["session"].astype(str),
@@ -227,7 +253,10 @@ def _persist_task4_context(
             }
         )
 
-    benchmark = pd.DataFrame({"date": market["session"].astype(str), "close": market["value"]})
+    context_market = market.loc[market["session"].isin(sessions)]
+    benchmark = pd.DataFrame(
+        {"date": context_market["session"].astype(str), "close": context_market["value"]}
+    )
     benchmark_path = authority / "benchmarks" / "SPY.csv"
     benchmark.to_csv(benchmark_path, index=False, lineterminator="\n")
     files.append(
@@ -286,7 +315,9 @@ def _persist_task4_context(
     if vwap_artifact_provider is not None or repository_owned_vwap:
         vwap_root = authority / "vwap"
         vwap_root.mkdir()
-        vwap = bars[["session", "ticker", "close"]].rename(columns={"close": "vwap"})
+        vwap = bars.loc[bars["session"].isin(sessions), ["session", "ticker", "close"]].rename(
+            columns={"close": "vwap"}
+        )
         vwap["vwap_provider"] = (
             "alpaca-sip-vwap" if repository_owned_vwap else vwap_artifact_provider
         )
@@ -415,30 +446,31 @@ def _persist_task4_context(
     )
 
     corporate_coverage = None
-    if repository_owned_corporate_actions:
+    if repository_owned_corporate_actions or repository_owned_corporate_actions_v2:
         evidence_repository = MarketEvidenceRepository(database, MarketEvidenceStore(runtime))
         action_service = CorporateActionEvidenceService(
             database, receipt_repository=evidence_repository
         )
 
         class ActionProvider:
-            def __init__(self, provider: str) -> None:
+            def __init__(self, provider: str, *, dividend: bool = False) -> None:
                 request = EvidenceRequest.corporate_actions(
                     provider, symbols, sessions[0], sessions[-1]
                 )
-                raw = _json_bytes({"provider": provider, "event": "split-fixture"})
+                event = "dividend-fixture" if dividend else "split-fixture"
+                raw = _json_bytes({"provider": provider, "event": event})
                 item = CorporateActionCandidate.create(
                     provider=provider,
-                    provider_event_id=f"{provider}-split-fixture",
+                    provider_event_id=f"{provider}-{event}",
                     ticker="A",
-                    action_type="split",
+                    action_type="dividend" if dividend else "split",
                     declaration_date=date(2026, 6, 1),
                     effective_date=date(2026, 6, 15),
-                    record_date=date(2026, 6, 12),
-                    payable_date=date(2026, 6, 19),
-                    ratio=Decimal("2"),
-                    cash=None,
-                    currency=None,
+                    record_date=None if dividend else date(2026, 6, 12),
+                    payable_date=None if dividend else date(2026, 6, 19),
+                    ratio=None if dividend else Decimal("2"),
+                    cash=Decimal("0.25") if dividend else None,
+                    currency="USD" if dividend else None,
                     received_at=datetime.now(UTC),
                 )
                 self.capture = CorporateActionCapture(
@@ -452,13 +484,21 @@ def _persist_task4_context(
             def fetch(self, **_scope: object) -> CorporateActionCapture:
                 return self.capture
 
-        corporate_coverage = action_service.refresh(
-            symbols=symbols,
-            start=sessions[0],
-            end=sessions[-1],
-            alpaca=ActionProvider("alpaca_corporate_actions"),
-            massive=ActionProvider("massive_corporate_actions"),
-        )
+        if repository_owned_corporate_actions_v2:
+            corporate_coverage = action_service.refresh(
+                symbols=symbols,
+                start=sessions[0],
+                end=sessions[-1],
+                alpaca=ActionProvider("alpaca_corporate_actions", dividend=True),
+            )
+        else:
+            corporate_coverage = action_service.refresh(
+                symbols=symbols,
+                start=sessions[0],
+                end=sessions[-1],
+                alpaca=ActionProvider("alpaca_corporate_actions"),
+                massive=ActionProvider("massive_corporate_actions"),
+            )
 
     corporate_action_evidence: dict[str, object] = {
         "status": "unavailable",
@@ -470,7 +510,7 @@ def _persist_task4_context(
             "reason": corporate_unavailable_reason,
             "retryable": True,
         }
-    if repository_owned_corporate_actions:
+    if repository_owned_corporate_actions or repository_owned_corporate_actions_v2:
         assert corporate_coverage is not None
         corporate_action_path = authority / "market-evidence" / "corporate-actions.json"
         corporate_action_path.parent.mkdir(exist_ok=True)
@@ -491,7 +531,7 @@ def _persist_task4_context(
         )
         corporate_action_evidence = {
             "status": "complete",
-            "source": "alpaca-massive-corporate-actions-v1",
+            "source": payload["source"],
             "artifact": "market-evidence/corporate-actions.json",
             "match_checksums": [item.checksum for item in corporate_coverage.matches],
             "receipt_ids": list(corporate_coverage.receipt_ids),
@@ -556,7 +596,7 @@ def _persist_task4_context(
             "reason": vwap_unavailable_reason,
             "retryable": False,
         }
-    if repository_owned_corporate_actions:
+    if repository_owned_corporate_actions or repository_owned_corporate_actions_v2:
         assert corporate_coverage is not None
         market_data["corporate_action_match_checksums"] = [
             item.checksum for item in corporate_coverage.matches
@@ -601,9 +641,9 @@ def _persist_task4_context(
                 id=snapshot_id,
                 mode="live",
                 state=persisted_source_state,
-                latest_session=persisted_source_latest_session or sessions[-1],
+                latest_session=persisted_source_latest_session or source_sessions[-1],
                 manifest_json=source_manifest,
-                checksum=source_manifest["checksum"],
+                checksum=persisted_snapshot_checksum or source_manifest["checksum"],
                 active=True,
                 created_at=source_created_at + persisted_source_created_offset,
             )
@@ -711,6 +751,24 @@ def test_real_task4_context_roundtrips_as_structured_unavailable(tmp_path: Path)
         context.database.engine.dispose()
 
 
+def test_membership_selection_policy_is_strictly_allowlisted(tmp_path: Path) -> None:
+    exact = _persist_task4_context(
+        tmp_path / "exact",
+        membership_selection={"method": "exact_historical_membership"},
+    )
+    unsafe = _persist_task4_context(
+        tmp_path / "unsafe",
+        membership_selection={"method": "current_top_60"},
+    )
+    try:
+        assert _repository(exact).load(exact.context_id).mode == "live"
+        with pytest.raises(ValueError, match="selection policy"):
+            _repository(unsafe).load(unsafe.context_id)
+    finally:
+        exact.database.engine.dispose()
+        unsafe.database.engine.dispose()
+
+
 def test_context_artifact_checksum_tamper_is_rejected(tmp_path: Path) -> None:
     context = _persist_task4_context(tmp_path)
     try:
@@ -806,6 +864,94 @@ def test_repository_owned_dual_source_corporate_actions_unlock_formal_action(
         assert action.ticker == "A"
         assert action.kind == "split"
         assert action.ratio == 2.0
+    finally:
+        context.database.engine.dispose()
+
+
+def test_repository_owned_primary_dividend_round_trips_without_fabricated_dates(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_backtest_evidence=True,
+        repository_owned_corporate_actions_v2=True,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.status == "completed"
+        assert bundle.bars.corporate_actions.source == "alpaca-twelve-corporate-actions-v2"
+        assert len(bundle.bars.corporate_actions.actions) == 1
+        action = bundle.bars.corporate_actions.actions[0]
+        assert action.ticker == "A"
+        assert action.kind == "cash_dividend"
+        assert action.cash_per_share == 0.25
+        assert action.record_session is None
+    finally:
+        context.database.engine.dispose()
+
+
+def test_snapshot_database_dataset_checksum_and_manifest_identity_are_both_verified(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_backtest_evidence=True,
+        persisted_snapshot_checksum="d" * 64,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.status == "completed"
+        assert (
+            bundle.bars.snapshot_checksum
+            == json.loads(
+                (
+                    context.context_root.parent / "snapshots/live/snapshot-live-task4/manifest.json"
+                ).read_text()
+            )["checksum"]
+        )
+    finally:
+        context.database.engine.dispose()
+
+
+def test_context_cutoff_preserves_exact_hidden_source_holdout(tmp_path: Path) -> None:
+    calendar = TradingCalendar()
+    source_sessions = [date(2019, 1, 2)]
+    while len(source_sessions) < 1600:
+        source_sessions.append(calendar.next_session(source_sessions[-1]))
+    context_end = source_sessions[-(FACTOR_PROMOTION_V1.holdout_sessions + 1)]
+    context = _persist_task4_context(
+        tmp_path,
+        evidence_start=source_sessions[0],
+        evidence_end=source_sessions[-1],
+        context_evidence_end=context_end,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.mode == "live"
+        assert bundle.bars.records[-1].session == context_end
+    finally:
+        context.database.engine.dispose()
+
+
+def test_exploration_redaction_uses_corporate_action_ex_session(tmp_path: Path) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        evidence_start=date(2023, 1, 3),
+        evidence_end=date(2027, 7, 2),
+        repository_owned_corporate_actions_v2=True,
+    )
+    try:
+        bundle = _repository(context).load_exploration(context.context_id)
+
+        assert bundle.bars.corporate_actions.status == "complete"
+        assert bundle.bars.corporate_actions.actions
+        assert all(
+            action.ex_session <= bundle.bars.records[-1].session
+            for action in bundle.bars.corporate_actions.actions
+        )
     finally:
         context.database.engine.dispose()
 

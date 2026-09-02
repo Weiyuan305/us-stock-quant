@@ -4,6 +4,8 @@ import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from us_stock_quant.domain.provider_configuration import provider_registry
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -134,3 +136,43 @@ def test_release_build_accepts_ci_base_commit_without_local_remote_name() -> Non
     assert "NORTHSTAR_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}" in workflow
     assert 'desktop_base_ref="${NORTHSTAR_BASE_REF:-us-stock/main}"' in script
     assert 'merge-base --is-ancestor "$desktop_base_ref" HEAD' in script
+
+
+def test_packaged_acceptance_checks_live_only_factor_evidence_and_no_order_surface() -> None:
+    acceptance = (PROJECT_ROOT / "scripts/desktop-acceptance.sh").read_text()
+
+    assert 'accept_stage="packaged API contract"' in acceptance
+    assert '"/api/v1/research/factors/{factor_version_id}/evidence"' in acceptance
+    assert "mode=%64emo" in acceptance
+    assert "desktop_live_only" in acceptance
+    assert "accept_demo_body_status" in acceptance
+    assert "orders?|brokers?" in acceptance
+
+
+def test_desktop_specs_exclude_ci_only_numerical_oracles() -> None:
+    core_spec = (PROJECT_ROOT / "packaging/northstar-core.spec").read_text()
+    agent_spec = (PROJECT_ROOT / "packaging/northstar-agent.spec").read_text()
+
+    for spec in (core_spec, agent_spec):
+        assert '"us_stock_quant.infrastructure.analytics_oracle"' in spec
+        assert '"quantstats"' in spec
+        assert '"skfolio"' in spec
+
+
+def test_every_provider_link_is_permitted_by_packaged_opener() -> None:
+    capability = json.loads(
+        (PROJECT_ROOT / "frontend/src-tauri/capabilities/default.json").read_text()
+    )
+    opener = next(
+        item
+        for item in capability["permissions"]
+        if isinstance(item, dict) and item.get("identifier") == "opener:allow-open-url"
+    )
+    allowed = {item["url"] for item in opener["allow"]}
+    required = {
+        url
+        for provider in provider_registry().values()
+        for url in (provider.registration_url, provider.help_url)
+    }
+
+    assert required <= allowed

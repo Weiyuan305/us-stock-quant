@@ -164,7 +164,9 @@ class MassiveBarsEvidenceProvider:
 
     @staticmethod
     def _raise_http(status: int) -> None:
-        if status in {401, 402, 403}:
+        if status == 401:
+            raise EvidenceProviderError("evidence_authentication_failed", False)
+        if status in {402, 403}:
             raise EvidenceProviderError("evidence_entitlement_unavailable", False)
         if status == 429:
             raise EvidenceProviderError("evidence_rate_limited", True)

@@ -42,6 +42,7 @@ _APPROVED_FAILURE_CODES = frozenset(
         "backtest_execution_failed",
         "stale_evidence",
         "activation_conflict",
+        "shadow_evidence_incomplete",
         "live_refresh_failed",
         "agent_failed",
     }
@@ -63,6 +64,7 @@ _FAILURE_SAFE_MESSAGES = MappingProxyType(
         "backtest_execution_failed": "Backtest execution failed.",
         "stale_evidence": "Research evidence is stale.",
         "activation_conflict": "Activation conflicts with the current state.",
+        "shadow_evidence_incomplete": "Hard shadow evidence is incomplete.",
         "live_refresh_failed": "Live refresh failed.",
         "agent_failed": "Agent operation failed.",
     }

@@ -15,10 +15,22 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
+class FactorContribution:
+    factor_version_id: str
+    family: str
+    standardized_value: float | None
+    weight: float
+    direction: int
+    contribution: float | None
+    state: str
+
+
+@dataclass(frozen=True, slots=True)
 class ScreeningRow:
     ticker: str
     sector: str
     reference_price: float
+    risk_exit: float | None
     eligible: bool
     rank: int | None
     status: ScreeningStatus
@@ -28,6 +40,7 @@ class ScreeningRow:
     value_score: float | None
     risk_score: float | None
     factor_coverage: float
+    factor_contributions: tuple[FactorContribution, ...]
     positive_drivers: tuple[str, ...]
     risk_driver: str
     exclusion_reasons: tuple[ExclusionReason, ...]
@@ -130,6 +143,11 @@ def _score_resolved_strategy(
         scored["total_score"] = scored["score"]
         scored["quality_score"] = None
         scored["value_score"] = None
+        recipes = {item.version_id: item.recipe for item in resolved_strategy.factors}
+        for link in resolved_strategy.recipe.factors:
+            scored[link.factor_version_id] = scored[
+                f"{recipes[link.factor_version_id].family}_score"
+            ]
         return scored
 
     links = {item.factor_version_id: item for item in resolved_strategy.recipe.factors}
@@ -153,6 +171,31 @@ def _score_resolved_strategy(
         )
     scored["total_score"] = scored["score"]
     return scored
+
+
+def _factor_contributions(
+    row: pd.Series,
+    resolved_strategy: ResolvedStrategy | None,
+) -> tuple[FactorContribution, ...]:
+    if resolved_strategy is None:
+        return ()
+    recipes = {item.version_id: item.recipe for item in resolved_strategy.factors}
+    result: list[FactorContribution] = []
+    for link in resolved_strategy.recipe.factors:
+        value = _optional_score(row.get(link.factor_version_id))
+        contribution = None if value is None else value * link.weight * link.direction
+        result.append(
+            FactorContribution(
+                factor_version_id=link.factor_version_id,
+                family=recipes[link.factor_version_id].family,
+                standardized_value=_rounded_optional_score(value),
+                weight=round(link.weight, 8),
+                direction=link.direction,
+                contribution=_rounded_optional_score(contribution),
+                state="missing" if value is None else "available",
+            )
+        )
+    return tuple(result)
 
 
 def run_screening(
@@ -207,6 +250,7 @@ def run_screening(
                 ticker=str(row["ticker"]),
                 sector=str(row["sector"]),
                 reference_price=round(float(row["price"]), 8),
+                risk_exit=_rounded_optional_score(_optional_score(row.get("risk_exit"))),
                 eligible=True,
                 rank=rank,
                 status=status,
@@ -216,6 +260,7 @@ def run_screening(
                 value_score=_rounded_optional_score(group_scores["value"]),
                 risk_score=_rounded_optional_score(group_scores["risk"]),
                 factor_coverage=round(float(row["factor_coverage"]), 8),
+                factor_contributions=_factor_contributions(row, resolved_strategy),
                 positive_drivers=positive,
                 risk_driver=risk_driver,
                 exclusion_reasons=(),
@@ -229,6 +274,7 @@ def run_screening(
                 ticker=str(row["ticker"]),
                 sector=str(row["sector"]),
                 reference_price=round(float(row["price"]), 8),
+                risk_exit=_rounded_optional_score(_optional_score(row.get("risk_exit"))),
                 eligible=False,
                 rank=None,
                 status=ScreeningStatus.EXCLUDED,
@@ -238,6 +284,7 @@ def run_screening(
                 value_score=0.0,
                 risk_score=0.0,
                 factor_coverage=0.0 if pd.isna(coverage_value) else float(coverage_value),
+                factor_contributions=_factor_contributions(row, resolved_strategy),
                 positive_drivers=(),
                 risk_driver="",
                 exclusion_reasons=tuple(row["_reasons"]),

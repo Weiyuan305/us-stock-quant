@@ -298,12 +298,41 @@ class LocalResearchOperationHandlers:
                 OperationFailure("point_in_time_incomplete", False),
                 canonical_checksum({"state": "point_in_time_incomplete", "session": target}),
             )
+        start = target - timedelta(days=round(365.25 * 10))
+        split_candidates: tuple[str, ...] = ()
+        corporate_failure: OperationFailure | None = None
+        if self.corporate_actions is not None:
+            try:
+                coverage = self.corporate_actions.refresh(
+                    symbols=scope,
+                    start=start,
+                    end=target,
+                )
+                failures = tuple(getattr(coverage, "provider_failures", ()))
+                if failures:
+                    corporate_failure = OperationFailure(
+                        failures[0].code,
+                        any(item.retryable for item in failures),
+                    )
+                split_candidates = tuple(
+                    sorted(
+                        {
+                            str(item.ticker)
+                            for item in getattr(coverage, "records", ())
+                            if getattr(item, "action_type", None) == "split"
+                            and str(getattr(item, "ticker", "")) in scope
+                        }
+                    )
+                )
+            except EvidenceProviderError as error:
+                corporate_failure = self._evidence_failure(error)
         self.data_bootstrap.enqueue_scope(
             scope,
-            target - timedelta(days=round(365.25 * 10)),
+            start,
             target,
             holding_symbols=holdings,
             decision_symbols=research_symbols,
+            split_candidates=split_candidates,
         )
         progress = self.data_bootstrap.run_once(limit=100)
         checksum = getattr(progress, "checksum", None) or canonical_checksum(
@@ -315,6 +344,15 @@ class LocalResearchOperationHandlers:
             }
         )
         if progress.completed == progress.total and not progress.blocking_reasons:
+            if corporate_failure is not None:
+                return OperationPhaseOutcome.partial(corporate_failure, checksum)
+            return OperationPhaseOutcome.succeeded(checksum)
+        if (
+            progress.completed > 0
+            and progress.completed < progress.total
+            and progress.next_retry_at is None
+            and set(progress.blocking_reasons) == {"schema_changed"}
+        ):
             return OperationPhaseOutcome.succeeded(checksum)
         priority = {
             "license_missing": 0,
@@ -459,6 +497,7 @@ class LocalResearchOperationHandlers:
     def _evidence_failure(error: EvidenceProviderError) -> OperationFailure:
         code = error.code
         if code not in {
+            "evidence_authentication_failed",
             "evidence_entitlement_unavailable",
             "evidence_rate_limited",
             "evidence_provider_unavailable",

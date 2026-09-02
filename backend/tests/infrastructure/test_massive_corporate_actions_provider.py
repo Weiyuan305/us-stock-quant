@@ -17,6 +17,34 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "evidence"
 NOW = datetime(2024, 6, 12, 12, tzinfo=UTC)
 
 
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (401, "evidence_authentication_failed"),
+        (403, "evidence_entitlement_unavailable"),
+    ],
+)
+def test_massive_actions_distinguish_authentication_from_entitlement(
+    status: int,
+    code: str,
+) -> None:
+    provider = MassiveCorporateActionsProvider(
+        SecretStr("test-key"),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(status)),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(
+            symbols=("AAPL",),
+            start=date(2024, 5, 1),
+            end=date(2024, 6, 30),
+        )
+
+    assert captured.value.code == code
+    assert captured.value.provider == "massive_corporate_actions"
+
+
 def test_massive_current_endpoints_normalize_complete_dividend_economics() -> None:
     requests: list[httpx.Request] = []
 

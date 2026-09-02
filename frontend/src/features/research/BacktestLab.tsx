@@ -3,6 +3,7 @@ import { useApi } from "../../app/ApiProvider";
 import { ApiError } from "../../api/client";
 import type {
   BacktestScenario,
+  CapitalReadiness,
   StrategyVersionDetail,
   StrategyVersionDiff,
 } from "../../api/contracts";
@@ -27,6 +28,7 @@ export function BacktestLab() {
   const api = useApi();
   const [detail, setDetail] = useState<StrategyVersionDetail | null>(null);
   const [diff, setDiff] = useState<StrategyVersionDiff | null>(null);
+  const [capital, setCapital] = useState<CapitalReadiness | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<"stale" | "failed" | null>(null);
   const [empty, setEmpty] = useState(false);
@@ -43,13 +45,15 @@ export function BacktestLab() {
         if (!controller.signal.aborted) setEmpty(true);
         return;
       }
-      const [nextDetail, nextDiff] = await Promise.all([
+      const [nextDetail, nextDiff, nextCapital] = await Promise.all([
         api.strategyVersion(candidate.id, controller.signal),
         api.strategyVersionDiff(candidate.id, controller.signal),
+        api.capitalReadiness(candidate.id, controller.signal),
       ]);
       if (controller.signal.aborted) return;
       setDetail(nextDetail);
       setDiff(nextDiff);
+      setCapital(nextCapital);
     }).catch((reason: unknown) => {
       if (controller.signal.aborted) return;
       setError(reason instanceof ApiError && reason.code === "stale_evidence" ? "stale" : "failed");
@@ -82,6 +86,12 @@ export function BacktestLab() {
       ) : null}
       {detail && diff ? (
         <div className="backtest-workspace">
+          <section className={`backtest-shadow-gate ${capital?.ready ? "is-ready" : "is-waiting"}`} aria-label="影子观察硬门槛">
+            <div><span>自动回测已绑定</span><strong>{detail.version.backtest_id ?? "回测权威缺失"}</strong></div>
+            <div><span>影子观察</span><strong>{capital ? `${capital.metrics.shadow_observations} 次 / ${capital.metrics.shadow_sessions} 个交易日` : "尚未生成资本评估"}</strong></div>
+            <div><span>激活门槛</span><strong>{capital?.ready ? "paper_ready，可申请人工激活" : "未达到硬门槛，不能激活"}</strong></div>
+            {capital ? <small>{capital.gates.filter((gate) => ["shadow_observations", "shadow_duration", "shadow_tracking_error"].includes(gate.code) && !gate.passed).map((gate) => `${gate.code}: ${String(gate.actual)} / ${String(gate.required)}`).join("；") || "影子门槛全部通过"}</small> : null}
+          </section>
           <section className="backtest-comparison" aria-labelledby="backtest-comparison-title">
             <div className="research-section-title"><span>A</span><h3 id="backtest-comparison-title">正式 / 候选参数</h3></div>
             <dl>

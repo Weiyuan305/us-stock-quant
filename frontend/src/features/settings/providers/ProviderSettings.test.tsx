@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { ApiClient } from "../../../api/client";
 import type { ProviderConfiguration } from "../../../api/contracts";
 import { saveProviderSecret } from "../../../desktop/keychain";
@@ -9,6 +10,10 @@ import { ProviderSettings } from "./ProviderSettings";
 vi.mock("../../../desktop/keychain", () => ({
   saveProviderSecret: vi.fn().mockResolvedValue({ present: true, suffix: "1234", core_restarted: true }),
   deleteProviderSecret: vi.fn().mockResolvedValue({ present: false, suffix: null, core_restarted: true }),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(),
 }));
 
 const provider: ProviderConfiguration = {
@@ -102,6 +107,20 @@ describe("provider settings", () => {
     expect(screen.getByRole("button", { name: "查看官方来源 ↗" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "配置" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
+  });
+
+  it("reports an official-link opener failure in settings", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    vi.mocked(openUrl).mockRejectedValueOnce(new Error("opener unavailable"));
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([provider]),
+    } as unknown as ApiClient;
+    render(<ProviderSettings api={api} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "注册 / 获取凭据 ↗" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("未能打开官方页面");
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
   });
 
   it("presents model credentials in a dedicated expanded section instead of burying them in data sources", async () => {

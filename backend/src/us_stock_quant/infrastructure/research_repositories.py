@@ -920,9 +920,14 @@ def _validate_v2_action(
         }
     )
     has_factor_details = "factor_details" in action
+    has_factor_contributions = "factor_contributions" in action
+    has_risk_exit = "risk_exit" in action
     _validate_exact_keys(
         action,
-        keys | ({"factor_details"} if has_factor_details else set()),
+        keys
+        | ({"factor_details"} if has_factor_details else set())
+        | ({"factor_contributions"} if has_factor_contributions else set())
+        | ({"risk_exit"} if has_risk_exit else set()),
         "today decision v2 action",
     )
     action_type = action["action"]
@@ -1029,6 +1034,22 @@ def _validate_v2_action(
             action["risk_driver"], "today decision risk driver", 240
         ),
         **(
+            {
+                "risk_exit": _nullable_finite(
+                    action["risk_exit"],
+                    "today decision risk exit",
+                    minimum=0,
+                )
+            }
+            if has_risk_exit
+            else {}
+        ),
+        **(
+            {"factor_contributions": _validate_factor_contributions(action["factor_contributions"])}
+            if has_factor_contributions
+            else {}
+        ),
+        **(
             {"factor_details": _validate_factor_details(action["factor_details"])}
             if has_factor_details
             else {}
@@ -1096,6 +1117,85 @@ def _validate_v2_action(
         ):
             raise ValueError("official action direction is inconsistent")
     return MappingProxyType(normalized)
+
+
+def _validate_factor_contributions(value: object) -> tuple[Mapping[str, object], ...]:
+    if not isinstance(value, tuple) or len(value) > 64:
+        raise ValueError("today decision factor contributions are invalid")
+    result: list[Mapping[str, object]] = []
+    identities: set[str] = set()
+    for item in value:
+        contribution = _freeze_mapping(item, "today decision factor contribution")
+        _validate_exact_keys(
+            contribution,
+            frozenset(
+                {
+                    "factor_version_id",
+                    "family",
+                    "standardized_value",
+                    "weight",
+                    "direction",
+                    "contribution",
+                    "state",
+                }
+            ),
+            "today decision factor contribution",
+        )
+        factor_id = _safe_text(
+            contribution["factor_version_id"],  # type: ignore[arg-type]
+            "factor contribution identity",
+            64,
+        )
+        if factor_id in identities:
+            raise ValueError("today decision factor contributions are duplicated")
+        identities.add(factor_id)
+        family = _safe_text(
+            contribution["family"],  # type: ignore[arg-type]
+            "factor contribution family",
+            80,
+        )
+        weight = _bounded_ratio(
+            contribution["weight"],
+            "factor contribution weight",
+        )
+        direction = contribution["direction"]
+        state = contribution["state"]
+        if direction not in {-1, 1} or state not in {"available", "missing"}:
+            raise ValueError("today decision factor contribution state is invalid")
+        standardized = _nullable_finite(
+            contribution["standardized_value"],
+            "factor standardized value",
+            minimum=-1_000_000,
+            maximum=1_000_000,
+        )
+        amount = _nullable_finite(
+            contribution["contribution"],
+            "factor contribution",
+            minimum=-1_000_000,
+            maximum=1_000_000,
+        )
+        if (state == "missing") != (standardized is None and amount is None):
+            raise ValueError("today decision factor contribution availability is invalid")
+        if standardized is not None and not math.isclose(
+            amount or 0.0,
+            standardized * weight * direction,
+            abs_tol=1e-7,
+        ):
+            raise ValueError("today decision factor contribution calculation is invalid")
+        result.append(
+            MappingProxyType(
+                {
+                    "factor_version_id": factor_id,
+                    "family": family,
+                    "standardized_value": standardized,
+                    "weight": weight,
+                    "direction": direction,
+                    "contribution": amount,
+                    "state": state,
+                }
+            )
+        )
+    return tuple(result)
 
 
 def _factor_recipe_from_record(record: FactorVersionRecord) -> FactorRecipe:

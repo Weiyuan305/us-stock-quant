@@ -486,6 +486,15 @@ def test_complete_scenario_set_is_atomic_persisted_and_idempotent(promotion_serv
     assert first.persisted is True
     assert first.status == "completed"
     assert len(first.scenarios) == 5
+    with database.session_factory() as session:
+        trial = session.scalar(select(StrategyBacktestTrialORM))
+        assert trial is not None
+    assert service.trial_id_for_run(first.id) == trial.id
+    assert service.completed_lifecycle_outcome(BASELINE_ID, context_id) == (
+        first.id,
+        trial.id,
+        tuple(gate.state for gate in first.gates),
+    )
     assert authority.verify_calls == 4
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(BacktestORM)) == 1

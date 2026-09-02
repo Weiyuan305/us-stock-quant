@@ -71,6 +71,25 @@ it("shows fixed scenarios, comparison fields, and missing metrics without invent
       turnover: { formal: 0, candidate: 0.2 },
       evidence_checksum: checksum,
     })),
+    capitalReadiness: vi.fn(async () => ({
+      id: "capital-1", strategy_version_id: version.id, context_snapshot_id: "context-1",
+      qlib_run_id: "qlib-1", policy_version: "capital-reference-v1",
+      state: "shadow_observing", ready: false,
+      metrics: {
+        qlib_status: "completed", qlib_reason: null, qlib_incremental_rank_ic: 0.02,
+        qlib_seed_runs: 20, dsr_probability: 0.97, pbo_probability: 0.1,
+        execution_status: "completed", execution_observations: 30, execution_rmse: 0.01,
+        regime_status: "completed", shadow_observations: 12, shadow_sessions: 80,
+        shadow_tracking_error: 0.02, warnings: [], required_license_providers: [],
+        missing_license_providers: [],
+      },
+      gates: [
+        { code: "shadow_observations", passed: false, actual: 12, required: 52 },
+        { code: "shadow_duration", passed: false, actual: 80, required: 252 },
+        { code: "shadow_tracking_error", passed: true, actual: 0.02, required: 0.08 },
+      ],
+      checksum, created_at: "2026-08-19T12:00:00Z",
+    })),
   } as unknown as ApiClient;
   render(<ApiProvider client={client}><BacktestLab /></ApiProvider>);
 
@@ -86,6 +105,8 @@ it("shows fixed scenarios, comparison fields, and missing metrics without invent
   expect(screen.getByText("正式 20 · 候选 15")).toBeInTheDocument();
   expect(screen.getByText("正式 monthly · 候选 weekly")).toBeInTheDocument();
   expect(screen.getByTestId("drawdown-degradation")).toHaveTextContent("—");
+  expect(screen.getByLabelText("影子观察硬门槛")).toHaveTextContent("12 次 / 80 个交易日");
+  expect(screen.getByLabelText("影子观察硬门槛")).toHaveTextContent("不能激活");
 });
 
 it("distinguishes stale evidence from an unspecified failure", async () => {

@@ -43,6 +43,26 @@ function factor(id: string, name: string) {
   };
 }
 
+function factorEvidence(id: string, state: "active" | "rejected" = "active") {
+  return {
+    factor_version_id: id,
+    lifecycle_state: state,
+    semantic_trial_count: 3,
+    first_hard_failure: state === "rejected" ? "cost_rejected" : null,
+    analytics: {},
+    equity: [
+      { session: "2026-01-02", candidate: 1, SPY: 1, investable_equal_weight: 1 },
+      { session: "2026-01-05", candidate: 1.02, SPY: 1.01, investable_equal_weight: 0.99 },
+    ],
+    partitions: [{
+      partition: "final_holdout", start_session: "2025-01-02", end_session: "2026-01-05",
+      metrics: {}, checksum,
+    }],
+    benchmarks: ["SPY", "investable_equal_weight"],
+    strategy_version_id: "strategy-1", backtest_id: "backtest-1", backtest_trial_id: "trial-1",
+  } as const;
+}
+
 it("shows a registry and places selected detail immediately after its row", async () => {
   const user = userEvent.setup();
   const factors = [factor("factor-1", "价格动量"), factor("factor-2", "质量稳定性")];
@@ -67,6 +87,7 @@ it("shows a registry and places selected detail immediately after its row", asyn
   };
   const client = {
     factorVersions: vi.fn(async () => ({ items: factors, next_cursor: null })),
+    factorEvidence: vi.fn(async (id: string) => factorEvidence(id)),
     factorVersion: vi.fn(async (id: string) => ({
       version: { ...factors.find((item) => item.id === id)!, latest_evaluation: evaluation },
       expression: { operator: "column", name: "momentum_20d" },
@@ -84,7 +105,26 @@ it("shows a registry and places selected detail immediately after its row", asyn
   expect(detail).toHaveTextContent("—");
   expect(detail).toHaveTextContent("该因子不依赖 SEC，指标不适用。");
   expect(detail).toHaveTextContent("0.000");
+  expect(detail).toHaveTextContent("同期可投资股票池等权");
   expect(client.factorVersion).toHaveBeenLastCalledWith("factor-2", expect.any(AbortSignal));
+});
+
+it("shows the first hard failure and keeps rejected factors inspectable", async () => {
+  const rejected = factor("factor-rejected", "高换手动量");
+  const client = {
+    factorVersions: vi.fn(async () => ({ items: [rejected], next_cursor: null })),
+    factorEvidence: vi.fn(async () => factorEvidence(rejected.id, "rejected")),
+    factorVersion: vi.fn(async () => ({
+      version: rejected,
+      expression: { operator: "column", name: "momentum_20d" },
+      observation_policy: { as_of: "session_close", lag_sessions: 1, missing: null },
+      evaluations: [],
+    })),
+  } as unknown as ApiClient;
+  render(<ApiProvider client={client}><FactorLibrary /></ApiProvider>);
+  expect(await screen.findByText("成本后失效")).toBeInTheDocument();
+  expect(screen.getByText("候选净值")).toBeInTheDocument();
+  expect(screen.getByText("SPY")).toBeInTheDocument();
 });
 
 it("renders loading, empty, and bounded error states", async () => {

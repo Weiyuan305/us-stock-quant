@@ -95,16 +95,16 @@ def _metadata() -> sa.MetaData:
         sa.Column("action_type", sa.String(16), nullable=False),
         sa.Column("declaration_date", sa.Date(), nullable=False),
         sa.Column("effective_date", sa.Date(), nullable=False),
-        sa.Column("record_date", sa.Date(), nullable=False),
-        sa.Column("payable_date", sa.Date(), nullable=False),
+        sa.Column("record_date", sa.Date(), nullable=True),
+        sa.Column("payable_date", sa.Date(), nullable=True),
         sa.Column("ratio", sa.String(64), nullable=True),
         sa.Column("cash", sa.String(64), nullable=True),
         sa.Column("currency", sa.String(3), nullable=True),
         sa.Column("received_at", sa.DateTime(timezone=True), nullable=False),
+        sa.CheckConstraint("action_type IN ('split', 'dividend')", name="ck_corporate_action_type"),
         sa.UniqueConstraint(
             "provider", "provider_event_id", name="uq_corporate_action_provider_event"
         ),
-        sa.CheckConstraint("action_type IN ('split', 'dividend')", name="ck_corporate_action_type"),
     )
     for column in ("receipt_id", "provider", "ticker", "effective_date"):
         sa.Index(f"ix_corporate_action_events_{column}", events.c[column])
@@ -217,7 +217,15 @@ V0017_METADATA = _metadata()
 
 
 def _normalized(value: str) -> str:
-    return "".join(value.lower().replace('"', "").split())
+    normalized = "".join(value.lower().replace('"', "").split())
+    action_check = "constraintck_corporate_action_typecheck(action_typein('split','dividend'))"
+    action_unique = "constraintuq_corporate_action_provider_eventunique(provider,provider_event_id)"
+    for observed in (
+        f"{action_check},{action_unique}",
+        f"{action_unique},{action_check}",
+    ):
+        normalized = normalized.replace(observed, f"{action_check},{action_unique}")
+    return normalized
 
 
 def _immutable_trigger(table: str, operation: str) -> str:
@@ -272,7 +280,12 @@ def _expected_indexes() -> Mapping[str, str]:
     }
 
 
-def assert_personal_runtime_schema_v0017(connection: Connection, *, require_triggers: bool) -> None:
+def assert_personal_runtime_schema_v0017(
+    connection: Connection,
+    *,
+    require_triggers: bool,
+    check_data: bool = True,
+) -> None:
     actual_tables = set(inspect(connection).get_table_names())
     present = actual_tables.intersection(PERSONAL_RUNTIME_TABLES)
     if not present:
@@ -320,5 +333,8 @@ def assert_personal_runtime_schema_v0017(connection: Connection, *, require_trig
         require_triggers and actual_triggers != expected_triggers
     ):
         raise RuntimeError("personal runtime schema mismatch: triggers")
-    if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+    if check_data and any(
+        connection.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+        for table in PERSONAL_RUNTIME_TABLES
+    ):
         raise RuntimeError("personal runtime schema mismatch: foreign keys")

@@ -21,6 +21,10 @@ from us_stock_quant.application.sec_factor_research import (
     materialize_sec_four_factors,
     sec_factor_required_tags,
 )
+from us_stock_quant.domain.market_evidence import (
+    FORMAL_CORPORATE_ACTION_SOURCE,
+    LEGACY_CORPORATE_ACTION_SOURCE,
+)
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
@@ -303,6 +307,17 @@ class ResearchPanel:
         return _frozen_mapping(dict(self._manifest))
 
 
+@dataclass(frozen=True, slots=True)
+class _PanelBase:
+    context_snapshot_id: str
+    context_checksum: str
+    expected_sessions: tuple[date, ...]
+    context_inputs: Mapping[str, dict[str, Any]]
+    price_features: pd.DataFrame
+    forward_returns: pd.DataFrame
+    universe: pd.DataFrame
+
+
 def _require_aware(value: object, field: str) -> datetime:
     if isinstance(value, pd.Timestamp):
         value = value.to_pydatetime()
@@ -496,6 +511,8 @@ class PointInTimePanelBuilder:
         self.database = database
         self.store = store
         self.context_root = context_root.resolve()
+        self._cached_base: _PanelBase | None = None
+        self._cached_panels: dict[tuple[str, str, bool, str], ResearchPanel] = {}
 
     def build(
         self,
@@ -529,24 +546,90 @@ class PointInTimePanelBuilder:
         source_manifest, validated_frames = self._source_manifest(
             mode, str(context["snapshot_id"]), context, required_names
         )
+        cache_key = self._panel_cache_key(context_row, recipe, agent_visible=agent_visible)
+        cached_panel = self._cached_panels.get(cache_key)
+        if cached_panel is not None:
+            self._verify_context_files(context_row, context)
+            if (
+                cached_panel.factor_version_id == factor_version_id
+                and cached_panel.manifest.get("factor_code_checksum") == factor.code_checksum
+            ):
+                return cached_panel
+            coverage = cached_panel.coverage
+            if self._is_price_market_recipe(recipe):
+                source_frames, _ = self._source_frames(
+                    source_manifest,
+                    recipe,
+                    validated_frames,
+                )
+                coverage = self._coverage(
+                    recipe,
+                    cached_panel._features,
+                    None,
+                    news_sessions=None,
+                    news_clusters=None,
+                    development_sessions=cached_panel.development_sessions,
+                    universe=cached_panel._universe,
+                    price_source_sessions=self._complete_price_sessions(
+                        cached_panel._features,
+                        cached_panel._universe,
+                        allowed_sessions=cached_panel.development_sessions,
+                    ),
+                    market_source_sessions=self._complete_market_sessions(
+                        source_frames.get("market"),
+                        recipe,
+                        allowed_sessions=cached_panel.development_sessions,
+                    ),
+                )
+            return self._rebind_cached_panel(
+                cached_panel,
+                factor_version_id=factor_version_id,
+                factor_code_checksum=factor.code_checksum,
+                coverage=coverage,
+            )
 
-        prices, benchmark, expected_sessions, context_inputs = self._context_prices(
-            context_row, context
-        )
         source_frames, source_inputs = self._source_frames(
             source_manifest, recipe, validated_frames
         )
-        universe = self._universe(
-            prices,
-            source_frames.get("universe_history"),
-            sessions=expected_sessions,
-        )
-        features = self._price_features(prices, universe, benchmark)
+        cached_base = self._cached_base
+        if cached_base is not None and (
+            cached_base.context_snapshot_id,
+            cached_base.context_checksum,
+        ) == (context_row.id, context_row.checksum):
+            self._verify_context_files(context_row, context)
+            expected_sessions = cached_base.expected_sessions
+            context_inputs = copy.deepcopy(dict(cached_base.context_inputs))
+            universe = cached_base.universe
+            features = cached_base.price_features
+            forward_returns = cached_base.forward_returns
+        else:
+            prices, benchmark, expected_sessions, context_inputs, frozen_universe = (
+                self._context_prices(context_row, context)
+            )
+            universe = (
+                frozen_universe
+                if frozen_universe is not None
+                else self._universe(
+                    prices,
+                    source_frames.get("universe_history"),
+                    sessions=expected_sessions,
+                )
+            )
+            features = self._price_features(prices, universe, benchmark)
+            forward_returns = self._forward_returns(prices, universe)
+            self._cached_base = _PanelBase(
+                context_snapshot_id=context_row.id,
+                context_checksum=context_row.checksum,
+                expected_sessions=expected_sessions,
+                context_inputs=copy.deepcopy(context_inputs),
+                price_features=features,
+                forward_returns=forward_returns,
+                universe=universe,
+            )
         features = self._market_features(features, source_frames.get("market"))
         features = self._sec_features(features, source_frames.get("sec_facts"), recipe)
         frozen_news = self._context_news_evidence(context_row, context)
         features, news_evidence = self._news_features(features, frozen_news)
-        forward_returns = self._forward_returns(prices, universe)
         eligible_sessions = self._eligible_sessions(expected_sessions, universe, forward_returns)
         if len(eligible_sessions) <= FACTOR_PROMOTION_V1.holdout_sessions:
             raise ValueError("insufficient sessions for the final holdout")
@@ -630,7 +713,7 @@ class PointInTimePanelBuilder:
                 session.isoformat() for session in holdout
             ]
         manifest_checksum = canonical_checksum(manifest)
-        return ResearchPanel(
+        panel = ResearchPanel(
             factor_version_id=factor_version_id,
             context_snapshot_id=context_snapshot_id,
             features=features,
@@ -640,6 +723,64 @@ class PointInTimePanelBuilder:
             manifest_checksum=manifest_checksum,
             development_sessions=development,
             holdout_sessions=visible_holdout,
+            manifest=manifest,
+        )
+        self._remember_panel(cache_key, panel)
+        return panel
+
+    @staticmethod
+    def _panel_cache_key(
+        context: ResearchContextSnapshotORM,
+        recipe: FactorRecipe,
+        *,
+        agent_visible: bool,
+    ) -> tuple[str, str, bool, str]:
+        identity = (
+            "price-market-base:" + ",".join(source.value for source in recipe.source_dependencies)
+            if PointInTimePanelBuilder._is_price_market_recipe(recipe)
+            else canonical_checksum(recipe.to_json())
+        )
+        return (context.id, context.checksum, agent_visible, identity)
+
+    @staticmethod
+    def _is_price_market_recipe(recipe: FactorRecipe) -> bool:
+        dependencies = set(recipe.source_dependencies)
+        return FactorSource.PRICE_VOLUME in dependencies and dependencies <= {
+            FactorSource.PRICE_VOLUME,
+            FactorSource.MARKET,
+        }
+
+    def _remember_panel(
+        self,
+        key: tuple[str, str, bool, str],
+        panel: ResearchPanel,
+    ) -> None:
+        if key not in self._cached_panels and len(self._cached_panels) >= 4:
+            self._cached_panels.pop(next(iter(self._cached_panels)))
+        self._cached_panels[key] = panel
+
+    @staticmethod
+    def _rebind_cached_panel(
+        panel: ResearchPanel,
+        *,
+        factor_version_id: str,
+        factor_code_checksum: str,
+        coverage: CoverageReport,
+    ) -> ResearchPanel:
+        manifest = copy.deepcopy(dict(panel._manifest))
+        manifest["factor_version_id"] = factor_version_id
+        manifest["factor_code_checksum"] = factor_code_checksum
+        manifest["coverage"] = _coverage_identity(coverage)
+        return ResearchPanel(
+            factor_version_id=factor_version_id,
+            context_snapshot_id=panel.context_snapshot_id,
+            features=panel._features,
+            forward_returns=panel._forward_returns,
+            universe=panel._universe,
+            coverage=coverage,
+            manifest_checksum=canonical_checksum(manifest),
+            development_sessions=panel.development_sessions,
+            holdout_sessions=panel.holdout_sessions,
             manifest=manifest,
         )
 
@@ -727,39 +868,21 @@ class PointInTimePanelBuilder:
 
     def _context_prices(
         self, row: ResearchContextSnapshotORM, context: Mapping[str, Any]
-    ) -> tuple[pd.DataFrame, pd.Series, tuple[date, ...], dict[str, dict[str, Any]]]:
-        manifest_path = _safe_path(self.context_root, row.relative_path)
-        root = manifest_path.parent
-        records = context.get("files")
-        if not isinstance(records, list) or not records:
-            raise ValueError("context file manifest is invalid")
+    ) -> tuple[
+        pd.DataFrame,
+        pd.Series,
+        tuple[date, ...],
+        dict[str, dict[str, Any]],
+        pd.DataFrame | None,
+    ]:
+        verified_records = self._verify_context_files(row, context)
         frames: list[pd.DataFrame] = []
         benchmark: pd.DataFrame | None = None
         inputs: dict[str, dict[str, Any]] = {}
-        seen_paths: set[str] = set()
-        for record in records:
-            if not isinstance(record, dict) or set(record) != {"path", "rows", "bytes", "sha256"}:
-                raise ValueError("context file identity is invalid")
+        corporate_action_payload: dict[str, Any] | None = None
+        membership_payload: dict[str, Any] | None = None
+        for record, path in verified_records:
             relative = record["path"]
-            if relative in seen_paths:
-                raise ValueError("duplicate context file identity")
-            seen_paths.add(relative)
-            path = _safe_path(root, relative)
-            if (
-                not path.is_file()
-                or _SHA256.fullmatch(str(record["sha256"])) is None
-                or isinstance(record["rows"], bool)
-                or not isinstance(record["rows"], int)
-                or record["rows"] < 0
-                or isinstance(record["bytes"], bool)
-                or not isinstance(record["bytes"], int)
-                or record["bytes"] <= 0
-            ):
-                raise ValueError("context input identity is invalid")
-            if self._file_checksum(path) != record["sha256"]:
-                raise ValueError("context input checksum mismatch")
-            if path.stat().st_size != record["bytes"]:
-                raise ValueError("context input byte-size checksum mismatch")
             if str(relative).startswith("ohlcv/") and str(relative).endswith(".csv"):
                 frame = pd.read_csv(path)
                 required = {
@@ -812,6 +935,39 @@ class PointInTimePanelBuilder:
                         "provider_runs": "exact-provider-run-evidence[]",
                     },
                 }
+            elif relative == "development-membership.json":
+                membership_payload = _json_with_unique_keys(path)
+                membership_rows = membership_payload.get("membership")
+                if not isinstance(membership_rows, list) or len(membership_rows) != record["rows"]:
+                    raise ValueError("context membership row count mismatch")
+                inputs["context:development-membership.json"] = {
+                    "path": relative,
+                    "rows": record["rows"],
+                    "bytes": record["bytes"],
+                    "sha256": record["sha256"],
+                    "schema": {
+                        "schema_version": "integer",
+                        "calendar": "XNYS",
+                        "asset_union": "sorted-ticker[]",
+                        "membership": "exact-session-membership[]",
+                    },
+                }
+            elif relative == "market-evidence/corporate-actions.json":
+                corporate_action_payload = _json_with_unique_keys(path)
+                actions = corporate_action_payload.get("actions")
+                if not isinstance(actions, list) or len(actions) != record["rows"]:
+                    raise ValueError("context corporate-action artifact is invalid")
+                inputs["context:market-evidence/corporate-actions.json"] = {
+                    "path": relative,
+                    "rows": record["rows"],
+                    "bytes": record["bytes"],
+                    "sha256": record["sha256"],
+                    "schema": {
+                        "schema_version": "integer",
+                        "source": "fixed-corporate-action-authority",
+                        "actions": "exact-event-evidence[]",
+                    },
+                }
         if not frames:
             raise ValueError("context contains no immutable OHLCV frames")
         if benchmark is None:
@@ -844,16 +1000,16 @@ class PointInTimePanelBuilder:
             or market_data.get("price_basis") != "raw_tradeable"
             or market_data.get("volume_basis") != "raw_shares"
             or market_data.get("adjusted_close_basis") != "split_and_dividend_adjusted"
-            or market_data.get("corporate_action_evidence")
-            != {
-                "status": "unavailable",
-                "reason": "source_does_not_publish_point_in_time_actions",
-            }
             or not isinstance(expected_values, list)
             or not expected_values
             or not all(type(value) is str for value in expected_values)
         ):
             raise ValueError("context expected-session evidence is invalid")
+        self._validate_corporate_action_evidence(
+            market_data.get("corporate_action_evidence"),
+            corporate_action_payload,
+            market_data=market_data,
+        )
         try:
             expected_sessions = tuple(date.fromisoformat(value) for value in expected_values)
         except ValueError as error:
@@ -886,12 +1042,191 @@ class PointInTimePanelBuilder:
             "sha256": row.checksum,
             "schema": context_schema,
         }
+        frozen_universe = self._frozen_context_universe(
+            context,
+            membership_payload,
+            expected_sessions,
+            prices,
+        )
         return (
             prices.sort_values(["session", "ticker"], kind="stable"),
             benchmark_close,
             expected_sessions,
             inputs,
+            frozen_universe,
         )
+
+    @staticmethod
+    def _frozen_context_universe(
+        context: Mapping[str, Any],
+        membership: Mapping[str, Any] | None,
+        sessions: tuple[date, ...],
+        prices: pd.DataFrame,
+    ) -> pd.DataFrame | None:
+        market_data = context.get("market_data")
+        manifest_name = (
+            market_data.get("membership_manifest") if isinstance(market_data, dict) else None
+        )
+        if manifest_name is None and membership is None:
+            return None
+        if manifest_name != "development-membership.json" or membership is None:
+            raise ValueError("context membership authority is incomplete")
+        common_keys = {
+            "schema_version",
+            "calendar",
+            "first_session",
+            "last_session",
+            "asset_union",
+            "membership",
+        }
+        schema_version = membership.get("schema_version")
+        if schema_version == 1:
+            expected_keys = common_keys
+        elif schema_version == 2:
+            expected_keys = common_keys | {"selection"}
+            if not isinstance(membership.get("selection"), dict):
+                raise ValueError("context membership selection is invalid")
+        else:
+            raise ValueError("context membership schema is invalid")
+        symbols = market_data.get("symbols")
+        prediction_assets = market_data.get("prediction_assets")
+        if (
+            set(membership) != expected_keys
+            or membership.get("calendar") != "XNYS"
+            or membership.get("first_session") != sessions[0].isoformat()
+            or membership.get("last_session") != sessions[-1].isoformat()
+            or not isinstance(symbols, list)
+            or not symbols
+            or symbols != sorted(set(symbols))
+            or prediction_assets != symbols
+            or membership.get("asset_union") != symbols
+        ):
+            raise ValueError("context membership manifest is invalid")
+        raw_rows = membership.get("membership")
+        if not isinstance(raw_rows, list) or len(raw_rows) != len(sessions):
+            raise ValueError("context membership axis is invalid")
+        rows: list[dict[str, Any]] = []
+        observed_union: set[str] = set()
+        for session, item in zip(sessions, raw_rows, strict=True):
+            if not isinstance(item, dict) or set(item) != {"session", "symbols"}:
+                raise ValueError("context membership row is invalid")
+            members = item.get("symbols")
+            if (
+                item.get("session") != session.isoformat()
+                or not isinstance(members, list)
+                or not members
+                or members != sorted(set(members))
+                or not set(members) <= set(symbols)
+            ):
+                raise ValueError("context membership row is invalid")
+            observed_union.update(members)
+            rows.extend({"session": session, "ticker": ticker} for ticker in members)
+        if sorted(observed_union) != symbols:
+            raise ValueError("context membership asset union is invalid")
+        universe = pd.DataFrame(rows, columns=["session", "ticker"])
+        price_keys = set(prices[["session", "ticker"]].itertuples(index=False, name=None))
+        universe_keys = set(universe.itertuples(index=False, name=None))
+        if not universe_keys <= price_keys:
+            raise ValueError("context membership and immutable prices disagree")
+        return universe.sort_values(["session", "ticker"], kind="stable").reset_index(drop=True)
+
+    def _verify_context_files(
+        self,
+        row: ResearchContextSnapshotORM,
+        context: Mapping[str, Any],
+    ) -> tuple[tuple[dict[str, Any], Path], ...]:
+        manifest_path = _safe_path(self.context_root, row.relative_path)
+        root = manifest_path.parent
+        records = context.get("files")
+        if not isinstance(records, list) or not records:
+            raise ValueError("context file manifest is invalid")
+        verified: list[tuple[dict[str, Any], Path]] = []
+        seen_paths: set[str] = set()
+        for record in records:
+            if not isinstance(record, dict) or set(record) != {"path", "rows", "bytes", "sha256"}:
+                raise ValueError("context file identity is invalid")
+            relative = record["path"]
+            if type(relative) is not str or relative in seen_paths:
+                raise ValueError("duplicate context file identity")
+            seen_paths.add(relative)
+            path = _safe_path(root, relative)
+            if (
+                not path.is_file()
+                or _SHA256.fullmatch(str(record["sha256"])) is None
+                or isinstance(record["rows"], bool)
+                or not isinstance(record["rows"], int)
+                or record["rows"] < 0
+                or isinstance(record["bytes"], bool)
+                or not isinstance(record["bytes"], int)
+                or record["bytes"] <= 0
+            ):
+                raise ValueError("context input identity is invalid")
+            if self._file_checksum(path) != record["sha256"]:
+                raise ValueError("context input checksum mismatch")
+            if path.stat().st_size != record["bytes"]:
+                raise ValueError("context input byte-size checksum mismatch")
+            verified.append((record, path))
+        return tuple(verified)
+
+    @staticmethod
+    def _validate_corporate_action_evidence(
+        evidence: object,
+        payload: Mapping[str, Any] | None,
+        *,
+        market_data: Mapping[str, Any],
+    ) -> None:
+        if not isinstance(evidence, dict):
+            raise ValueError("context corporate-action evidence is invalid")
+        if evidence.get("status") == "unavailable":
+            allowed = {"status", "reason", "retryable"}
+            reason = evidence.get("reason")
+            retryable = evidence.get("retryable")
+            if (
+                not set(evidence) <= allowed
+                or type(reason) is not str
+                or not reason
+                or ("retryable" in evidence and type(retryable) is not bool)
+                or payload is not None
+            ):
+                raise ValueError("context corporate-action evidence is invalid")
+            return
+        exact_keys = {"status", "source", "artifact", "match_checksums", "receipt_ids"}
+        if set(evidence) != exact_keys or evidence.get("status") != "complete":
+            raise ValueError("context corporate-action evidence is invalid")
+        source = evidence.get("source")
+        matches = evidence.get("match_checksums")
+        receipts = evidence.get("receipt_ids")
+        expected_receipts = 2 if source == LEGACY_CORPORATE_ACTION_SOURCE else 1
+        if (
+            source not in {LEGACY_CORPORATE_ACTION_SOURCE, FORMAL_CORPORATE_ACTION_SOURCE}
+            or evidence.get("artifact") != "market-evidence/corporate-actions.json"
+            or payload is None
+            or not isinstance(matches, list)
+            or not isinstance(receipts, list)
+            or matches != sorted(matches)
+            or receipts != sorted(receipts)
+            or len(matches) != len(set(matches))
+            or len(receipts) != expected_receipts
+            or len(receipts) != len(set(receipts))
+            or any(type(value) is not str or _SHA256.fullmatch(value) is None for value in matches)
+            or any(type(value) is not str or _SHA256.fullmatch(value) is None for value in receipts)
+            or payload.get("schema_version") != 1
+            or payload.get("source") != source
+            or payload.get("match_checksums") != matches
+            or payload.get("receipt_ids") != receipts
+            or not isinstance(payload.get("actions"), list)
+            or len(payload["actions"]) != len(matches)
+        ):
+            raise ValueError("context corporate-action evidence is invalid")
+        symbols = market_data.get("symbols")
+        if symbols is not None and payload.get("symbols") != symbols:
+            raise ValueError("context corporate-action evidence is invalid")
+        first = market_data.get("first_session")
+        last = market_data.get("last_session")
+        if first is not None and payload.get("start") != first:
+            raise ValueError("context corporate-action evidence is invalid")
+        if last is not None and payload.get("end") != last:
+            raise ValueError("context corporate-action evidence is invalid")
 
     @staticmethod
     def _file_checksum(path: Path) -> str:
@@ -1303,29 +1638,97 @@ class PointInTimePanelBuilder:
             observed_name = f"{feature}_observed_at"
             unit_name = f"{feature}_unit"
             accession_name = f"{feature}_accession"
-            selected_rows: list[dict[str, Any]] = []
-            for decision in session_keys.itertuples(index=False):
-                decision_at = _require_aware(decision.decision_at, "decision_at")
-                visible = observations.loc[
-                    observations["ticker"].eq(decision.ticker)
-                    & observations["available_at"].le(decision_at)
-                ]
-                if visible.empty:
-                    selected_rows.append({"session": decision.session, "ticker": decision.ticker})
-                    continue
-                latest_period = visible["period_end"].max()
-                period_rows = visible.loc[visible["period_end"].eq(latest_period)]
-                latest_available_at = period_rows["available_at"].max()
-                terminal_identity = period_rows.loc[
-                    period_rows["available_at"].eq(latest_available_at)
-                ].drop_duplicates(list(_SEC_COLUMNS))
-                if len(terminal_identity) != 1:
-                    raise ValueError("SEC period selection is ambiguous")
-                terminal = terminal_identity.iloc[0]
-                selected_rows.append(
+            selected_rows = self._select_sec_observations(
+                session_keys,
+                observations,
+                feature=feature,
+                available_name=available_name,
+                filed_name=filed_name,
+                period_name=period_name,
+                observed_name=observed_name,
+                unit_name=unit_name,
+                accession_name=accession_name,
+            )
+            result = result.merge(
+                selected_rows,
+                on=["session", "ticker"],
+                how="left",
+                validate="one_to_one",
+            )
+        return result
+
+    @staticmethod
+    def _select_sec_observations(
+        session_keys: pd.DataFrame,
+        observations: pd.DataFrame,
+        *,
+        feature: str,
+        available_name: str,
+        filed_name: str,
+        period_name: str,
+        observed_name: str,
+        unit_name: str,
+        accession_name: str,
+    ) -> pd.DataFrame:
+        candidates: list[pd.Series] = []
+        for _, same_event in observations.groupby(
+            ["ticker", "period_end", "available_at"],
+            sort=False,
+            dropna=False,
+        ):
+            terminal_identity = same_event.drop_duplicates(list(_SEC_COLUMNS))
+            if len(terminal_identity) > 1:
+                # SEC duration facts commonly publish both year-to-date and
+                # single-quarter values in the same filing. The latest
+                # period_start is the shortest, non-overlapping observation.
+                latest_period_start = terminal_identity["period_start"].dropna().max()
+                if pd.notna(latest_period_start):
+                    terminal_identity = terminal_identity.loc[
+                        terminal_identity["period_start"].eq(latest_period_start)
+                    ]
+            if len(terminal_identity) > 1 and terminal_identity["value"].nunique() == 1:
+                # Repeated filing contexts with the same economic value do not
+                # create signal ambiguity. Keep one deterministic lineage row.
+                terminal_identity = terminal_identity.sort_values(
+                    ["fiscal_year", "fiscal_period", "form", "filing_date", "accession"],
+                    kind="stable",
+                ).tail(1)
+            if len(terminal_identity) != 1:
+                raise ValueError("SEC period selection is ambiguous")
+            candidates.append(terminal_identity.iloc[0])
+        candidate_frame = pd.DataFrame(candidates, columns=observations.columns)
+        selected_frames: list[pd.DataFrame] = []
+        candidates_by_ticker = {
+            str(ticker): frame.sort_values(["available_at", "period_end"], kind="stable")
+            for ticker, frame in candidate_frame.groupby("ticker", sort=False)
+        }
+        output_columns = [
+            feature,
+            available_name,
+            filed_name,
+            period_name,
+            observed_name,
+            unit_name,
+            accession_name,
+        ]
+        for ticker, decisions in session_keys.groupby("ticker", sort=False):
+            left = decisions.sort_values("decision_at", kind="stable")
+            ticker_candidates = candidates_by_ticker.get(str(ticker))
+            if ticker_candidates is None:
+                selected_frames.append(left[["session", "ticker"]].copy())
+                continue
+            latest_by_period: dict[date, pd.Series] = {}
+            state_rows: list[dict[str, Any]] = []
+            for available_at, event_rows in ticker_candidates.groupby("available_at", sort=True):
+                for _, event in event_rows.iterrows():
+                    period_end = event["period_end"]
+                    if not isinstance(period_end, date):
+                        raise ValueError("SEC period end is invalid")
+                    latest_by_period[period_end] = event
+                terminal = latest_by_period[max(latest_by_period)]
+                state_rows.append(
                     {
-                        "session": decision.session,
-                        "ticker": decision.ticker,
+                        "_state_available_at": available_at,
                         feature: terminal["value"],
                         available_name: terminal["available_at"],
                         filed_name: terminal["available_at"],
@@ -1335,13 +1738,17 @@ class PointInTimePanelBuilder:
                         accession_name: terminal["accession"],
                     }
                 )
-            result = result.merge(
-                pd.DataFrame(selected_rows),
-                on=["session", "ticker"],
-                how="left",
-                validate="one_to_one",
+            states = pd.DataFrame(state_rows).sort_values("_state_available_at", kind="stable")
+            selected = pd.merge_asof(
+                left,
+                states,
+                left_on="decision_at",
+                right_on="_state_available_at",
+                direction="backward",
+                allow_exact_matches=True,
             )
-        return result
+            selected_frames.append(selected[["session", "ticker", *output_columns]])
+        return pd.concat(selected_frames, ignore_index=True, sort=False)
 
     @staticmethod
     def _database_time(value: datetime | pd.Timestamp | None, field: str) -> datetime | None:

@@ -885,10 +885,22 @@ export interface ScreeningRow {
   quality_score: number | null;
   value_score: number | null;
   risk_score: number | null;
+  risk_exit?: number | null;
   factor_coverage: number;
+  factor_contributions?: FactorContribution[];
   positive_drivers: string[];
   risk_driver: string;
   exclusion_reasons: ExclusionReason[];
+}
+
+export interface FactorContribution {
+  factor_version_id: string;
+  family: string;
+  standardized_value: number | null;
+  weight: number;
+  direction: -1 | 1;
+  contribution: number | null;
+  state: "available" | "missing";
 }
 
 export interface Screening {
@@ -1098,6 +1110,8 @@ export interface ExecutionProfile {
   fee_fixed: string;
   fee_rate: string;
   allow_unsettled_sale_proceeds: boolean;
+  single_trade_risk_ratio: string;
+  daily_loss_halt_ratio: string;
   checksum: string;
   created_at: string;
 }
@@ -1134,6 +1148,10 @@ export interface AccountExecutionPlanSummary {
     side: "buy" | "sell" | "hold" | null;
     quantity: string | null;
     notional: string | null;
+    risk_exit: string | null;
+    planned_max_loss: string | null;
+    risk_budget: string | null;
+    kelly_cap: string | null;
   }>;
 }
 
@@ -1233,6 +1251,7 @@ export interface TodayAction {
   price_source: "latest_adjusted_close";
   positive_drivers: string[];
   risk_driver: string | null;
+  factor_contributions?: FactorContribution[];
   factor_details?: TodayFactorDetails | null;
   overlay_state: "base" | "holding_overlay" | "syncing" | "unavailable";
   evidence: TodayActionEvidence;
@@ -1248,6 +1267,10 @@ export interface TodayAction {
   executable_notional: number | null;
   executable_side: "buy" | "sell" | "hold" | null;
   execution_reason_codes: string[];
+  risk_exit: number | null;
+  planned_max_loss: number | null;
+  risk_budget: number | null;
+  kelly_cap: number | null;
 }
 
 export interface DecisionReadiness {
@@ -1307,6 +1330,7 @@ export interface TodayDecision {
     state: string;
     checksum: string;
     limitations: string[];
+    kelly_cap: number | null;
   } | null;
   execution_plan_id: string | null;
   decision_readiness: DecisionReadiness;
@@ -1398,6 +1422,7 @@ export interface CompanyDecision {
     coverage: number | null;
     positive_drivers: string[];
     risk_driver: string | null;
+    factor_contributions?: FactorContribution[];
     factor_details?: TodayFactorDetails | null;
   };
   strategy_evidence: {
@@ -1566,6 +1591,44 @@ export interface FactorVersionDetail {
     missing: null;
   };
   evaluations: FactorEvaluation[];
+}
+
+export type FactorLifecycleState =
+  | "pending_backtest"
+  | "backtest_running"
+  | "qualified_not_active"
+  | "strategy_candidate"
+  | "shadow"
+  | "active"
+  | "rejected"
+  | "inconclusive"
+  | "degraded"
+  | "suspended"
+  | "retired";
+
+export interface FactorEvidence {
+  factor_version_id: string;
+  lifecycle_state: FactorLifecycleState;
+  semantic_trial_count: number;
+  first_hard_failure: string | null;
+  analytics: Record<string, unknown>;
+  equity: Array<{
+    session: string;
+    candidate: number;
+    SPY: number | null;
+    investable_equal_weight: number | null;
+  }>;
+  partitions: Array<{
+    partition: "full" | "walk_forward_1" | "walk_forward_2" | "walk_forward_3" | "walk_forward_4" | "walk_forward_5" | "final_holdout";
+    start_session: string;
+    end_session: string;
+    metrics: Record<string, unknown>;
+    checksum: string;
+  }>;
+  benchmarks: ["SPY", "investable_equal_weight"];
+  strategy_version_id: string | null;
+  backtest_id: string | null;
+  backtest_trial_id: string | null;
 }
 
 export interface FactorVersionPage {

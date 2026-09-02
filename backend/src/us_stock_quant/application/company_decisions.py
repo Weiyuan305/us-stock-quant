@@ -150,6 +150,18 @@ class CompanyDecisionService:
                     if recommendation is None
                     else list(recommendation.get("execution_reason_codes") or [])
                 ),
+                "risk_exit": (
+                    official.get("risk_exit")
+                    if recommendation is None
+                    else recommendation.get("risk_exit")
+                ),
+                "planned_max_loss": (
+                    None if recommendation is None else recommendation.get("planned_max_loss")
+                ),
+                "risk_budget": (
+                    None if recommendation is None else recommendation.get("risk_budget")
+                ),
+                "kelly_cap": (None if recommendation is None else recommendation.get("kelly_cap")),
             }
         )
         portfolio_summary = _plain(decision["portfolio_summary"])
@@ -205,6 +217,7 @@ class CompanyDecisionService:
                 "coverage": action["coverage"],
                 "positive_drivers": _plain(action["positive_drivers"]),
                 "risk_driver": action["risk_driver"],
+                "factor_contributions": _plain(action.get("factor_contributions", ())),
                 "factor_details": _plain(action.get("factor_details")),
             },
             "strategy_evidence": {
@@ -358,6 +371,11 @@ class CompanyDecisionService:
                 ),
                 "risk_driver": (
                     screening.get("risk_driver") if isinstance(screening, Mapping) else None
+                ),
+                "factor_contributions": (
+                    _plain(screening.get("factor_contributions", ()))
+                    if isinstance(screening, Mapping)
+                    else []
                 ),
                 "factor_details": (
                     {

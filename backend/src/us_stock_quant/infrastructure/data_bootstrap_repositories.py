@@ -32,6 +32,8 @@ _REASON_CODES = frozenset(
     }
 )
 _CLAIMABLE_STATES = frozenset({"queued", "rate_limited", "retryable_failed"})
+_INFLIGHT_STATES = frozenset({"fetching_primary", "fetching_secondary", "reconciling"})
+_CLAIM_LEASE = timedelta(minutes=5)
 
 
 def _aware(value: datetime, field: str) -> datetime:
@@ -199,6 +201,19 @@ class DataBootstrapRepository:
     def claim_next(self, observed_at: datetime) -> BootstrapTask | None:
         observed = _aware(observed_at, "bootstrap claim time")
         with self.database.session_factory.begin() as session:
+            stale = tuple(
+                session.scalars(
+                    select(DataBootstrapTaskORM).where(
+                        DataBootstrapTaskORM.state.in_(_INFLIGHT_STATES),
+                        DataBootstrapTaskORM.updated_at <= observed - _CLAIM_LEASE,
+                    )
+                )
+            )
+            for item in stale:
+                item.state = "retryable_failed"
+                item.next_retry_at = observed
+                item.last_reason_code = "provider_unavailable"
+                item.updated_at = observed
             row = session.scalar(
                 select(DataBootstrapTaskORM)
                 .where(

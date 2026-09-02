@@ -75,6 +75,183 @@ def test_fetch_uses_exact_sip_raw_daily_contract_and_preserves_pages() -> None:
     assert captured.received_at == NOW
 
 
+def test_fetch_translates_class_share_symbol_at_provider_boundary() -> None:
+    request = EvidenceRequest.sip_daily_bars(
+        ("BF-B",),
+        date(2024, 1, 2),
+        date(2024, 1, 2),
+    )
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        assert http_request.url.params["symbols"] == "BF.B"
+        return httpx.Response(
+            200,
+            json={
+                "bars": {
+                    "BF.B": [
+                        {
+                            "o": 57,
+                            "h": 58,
+                            "l": 56,
+                            "c": 57.5,
+                            "v": 1000,
+                            "n": 100,
+                            "vw": 57.25,
+                            "t": "2024-01-02T05:00:00Z",
+                        }
+                    ]
+                },
+                "next_page_token": None,
+            },
+        )
+
+    captured = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).fetch(request)
+
+    assert tuple(row.ticker for row in captured.rows) == ("BF-B",)
+
+
+def test_fetch_batches_large_symbol_universe_without_silent_truncation() -> None:
+    symbols = tuple(f"X{index:03d}" for index in range(101))
+    request = EvidenceRequest.sip_daily_bars(
+        symbols,
+        date(2024, 1, 2),
+        date(2024, 1, 2),
+    )
+    batches: list[tuple[str, ...]] = []
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        batch = tuple(http_request.url.params["symbols"].split(","))
+        batches.append(batch)
+        symbol = batch[0]
+        return httpx.Response(
+            200,
+            json={
+                "bars": {
+                    symbol: [
+                        {
+                            "o": 1,
+                            "h": 2,
+                            "l": 1,
+                            "c": 1.5,
+                            "v": 100,
+                            "n": 10,
+                            "vw": 1.5,
+                            "t": "2024-01-02T05:00:00Z",
+                        }
+                    ]
+                },
+                "next_page_token": None,
+            },
+        )
+
+    captured = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).fetch(request)
+
+    assert tuple(len(batch) for batch in batches) == (100, 1)
+    assert tuple(page.sequence for page in captured.pages) == (1, 2)
+    assert {row.ticker for row in captured.rows} == {"X000", "X100"}
+
+
+def test_fetch_keeps_valid_rows_when_one_requested_symbol_has_no_history() -> None:
+    request = EvidenceRequest.sip_daily_bars(
+        ("AAPL", "MISSING"),
+        date(2024, 1, 2),
+        date(2024, 1, 2),
+    )
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "bars": {
+                        "AAPL": [
+                            {
+                                "o": 185,
+                                "h": 188,
+                                "l": 184,
+                                "c": 187,
+                                "v": 1000,
+                                "n": 100,
+                                "vw": 186.5,
+                                "t": "2024-01-02T05:00:00Z",
+                            }
+                        ]
+                    },
+                    "next_page_token": None,
+                },
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(request)
+
+    assert tuple(row.ticker for row in captured.rows) == ("AAPL",)
+
+
+def test_fetch_skips_exact_zero_liquidity_terminal_sentinel() -> None:
+    request = EvidenceRequest.sip_daily_bars(
+        ("AAPL", "ATVI"),
+        date(2023, 10, 13),
+        date(2023, 10, 13),
+    )
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "bars": {
+                        "AAPL": [
+                            {
+                                "o": 178,
+                                "h": 180,
+                                "l": 177,
+                                "c": 179,
+                                "v": 1000,
+                                "n": 100,
+                                "vw": 178.5,
+                                "t": "2023-10-13T04:00:00Z",
+                            }
+                        ],
+                        "ATVI": [
+                            {
+                                "o": 94.42,
+                                "h": 94.42,
+                                "l": 94.42,
+                                "c": 94.42,
+                                "v": 0,
+                                "n": 0,
+                                "vw": 0,
+                                "t": "2023-10-13T04:00:00Z",
+                            }
+                        ],
+                    },
+                    "next_page_token": None,
+                },
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(request)
+
+    assert tuple(row.ticker for row in captured.rows) == ("AAPL",)
+    assert len(captured.pages) == 1
+
+
 def test_probe_uses_a_completed_session_outside_the_free_sip_delay() -> None:
     requests: list[httpx.Request] = []
 
@@ -115,6 +292,7 @@ def test_probe_uses_a_completed_session_outside_the_free_sip_delay() -> None:
 @pytest.mark.parametrize(
     ("status", "code", "retryable"),
     [
+        (401, "evidence_authentication_failed", False),
         (403, "evidence_entitlement_unavailable", False),
         (429, "evidence_rate_limited", True),
         (503, "evidence_provider_unavailable", True),

@@ -21,6 +21,8 @@ from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 from us_stock_quant.application.desktop_onboarding import DesktopOnboardingService
+from us_stock_quant.application.factor_evidence import FactorEvidenceService
+from us_stock_quant.application.factor_lifecycle import FactorLifecycleService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
 from us_stock_quant.application.holding_sync import HoldingSyncService
 from us_stock_quant.application.live_publication import LivePublicationService
@@ -138,7 +140,10 @@ from us_stock_quant.infrastructure.snapshot_store import SnapshotStore
 from us_stock_quant.infrastructure.terms_document_store import TermsDocumentStore
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
-from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
+from us_stock_quant.infrastructure.wikimedia_sp500_provider import (
+    HttpWikimediaRevisionClient,
+    WikimediaSp500Provider,
+)
 from us_stock_quant.infrastructure.yahoo_news_provider import YahooNewsProvider
 from us_stock_quant.testing.e2e_holding_provider import (
     E2EHoldingDataProvider,
@@ -188,6 +193,8 @@ class Container:
         research: ResearchService,
         quant_research: QuantResearchService,
         factor_research: FactorResearchService,
+        factor_lifecycle: FactorLifecycleService,
+        factor_evidence: FactorEvidenceService,
         capital_reference: CapitalReferenceService,
         ai_research: TradingAgentsService,
         runs: RunManager,
@@ -234,6 +241,8 @@ class Container:
         self.research = research
         self.quant_research = quant_research
         self.factor_research = factor_research
+        self.factor_lifecycle = factor_lifecycle
+        self.factor_evidence = factor_evidence
         self.sec_factor_candidates = sec_factor_candidates
         self.risk_budget_research = risk_budget_research
         self.operations = operations
@@ -392,6 +401,7 @@ class Container:
                 reconciler=MarketEvidenceReconciler(),
                 bootstrap_repository=bootstrap_repository,
                 bootstrap_evidence_store=bootstrap_evidence_store,
+                data_bootstrap=data_bootstrap,
             )
         else:
             formal_market_data = _UnavailableFormalMarketData()
@@ -404,7 +414,11 @@ class Container:
             listing_provider=NasdaqUniverseProvider(),
             sec_provider=formal_sec_provider,
             treasury_provider=TreasuryRateProvider(),
-            historical_universe_provider=WikimediaSp500Provider(),
+            historical_universe_provider=WikimediaSp500Provider(
+                revision_client=HttpWikimediaRevisionClient(
+                    cache_directory=runtime_path / "cache" / "wikimedia",
+                )
+            ),
             usage_authority=usage_authority,
             sec_evidence_store=SecEvidenceStore(runtime_path),
             receipt_repository=bootstrap_repository,
@@ -633,6 +647,27 @@ class Container:
             trial_ledger=trial_ledger,
         )
         sec_factor_candidates = SecFourFactorCandidateService(database, factor_research)
+        strategy_compiler = StrategyCompiler(
+            database,
+            artifact_store=factor_artifacts,
+        )
+        backtest_evidence = ResearchContextBacktestEvidenceRepository(
+            database,
+            store,
+            quant_research_root,
+            market_evidence=market_evidence,
+        )
+        strategy_backtests = StrategyBacktestService(
+            database,
+            DatabaseStrategyBacktestInputAuthority(
+                database,
+                panel_builder,
+                factor_artifacts,
+            ),
+            backtest_evidence,
+        )
+        factor_lifecycle = FactorLifecycleService(database, strategy_backtests)
+        factor_evidence = FactorEvidenceService(database, factor_artifacts, trial_ledger)
         quant_research = QuantResearchService(
             database,
             quant_research_root,
@@ -657,11 +692,9 @@ class Container:
                 desktop_agent_launcher=desktop_agent_launcher,
             ),
             factor_research=factor_research,
-            strategy_compiler=StrategyCompiler(
-                database,
-                artifact_store=factor_artifacts,
-            ),
+            strategy_compiler=strategy_compiler,
             trial_ledger=trial_ledger,
+            lifecycle=factor_lifecycle,
             inline=inline_runs,
         )
         risk_budget_research = RiskBudgetResearchService(
@@ -669,26 +702,12 @@ class Container:
             data=data,
             screenings=screenings,
         )
-        backtest_evidence = ResearchContextBacktestEvidenceRepository(
-            database,
-            store,
-            quant_research_root,
-            market_evidence=market_evidence,
-        )
-        strategy_backtests = StrategyBacktestService(
-            database,
-            DatabaseStrategyBacktestInputAuthority(
-                database,
-                panel_builder,
-                factor_artifacts,
-            ),
-            backtest_evidence,
-        )
         capital_reference = CapitalReferenceService(
             database,
             backtest_evidence,
             runtime_path / "capital-reference",
             qlib=QlibAdapter(),
+            factor_lifecycle=factor_lifecycle,
         )
         today.bind_capital_reference(capital_reference)
         company_decisions = CompanyDecisionService(database, portfolios, stocks)
@@ -715,6 +734,8 @@ class Container:
             research=research,
             quant_research=quant_research,
             factor_research=factor_research,
+            factor_lifecycle=factor_lifecycle,
+            factor_evidence=factor_evidence,
             capital_reference=capital_reference,
             ai_research=ai_research,
             runs=runs,
@@ -768,7 +789,9 @@ class Container:
 
     def recover_startup(self) -> int:
         recovered = (
-            self.holding_sync.recover_interrupted() + self.quant_research.recover_interrupted()
+            self.holding_sync.recover_interrupted()
+            + self.quant_research.recover_interrupted()
+            + self.factor_lifecycle.recover_interrupted()
         )
         self.live_consistency_error = not self.check_live_consistency()
         return recovered

@@ -146,7 +146,9 @@ def test_v2_coordinator_uses_exactly_the_allowed_formal_sources(tmp_path: Path) 
     )
 
 
-def test_secondary_evidence_gap_excludes_only_the_affected_symbol(tmp_path: Path) -> None:
+def test_secondary_evidence_gap_is_reported_without_discarding_primary_bars(
+    tmp_path: Path,
+) -> None:
     coordinator = _coordinator(
         tmp_path,
         market_data=FakeAuthoritativeMarketData(excluded_tickers=("AAPL",)),
@@ -156,16 +158,10 @@ def test_secondary_evidence_gap_excludes_only_the_affected_symbol(tmp_path: Path
     manifest = coordinator.store.materialize(candidate.staged)
     bars = coordinator.store.read_frame(manifest, "bars")
 
-    assert candidate.snapshot.state is DataState.PARTIAL
-    assert "AAPL" not in set(bars["ticker"])
-    assert {(item["ticker"], item["code"]) for item in manifest["metadata"]["exclusions"]} >= {
-        ("AAPL", "secondary_market_data_missing")
-    }
-    assert any(
-        item == ("AAPL", "secondary_market_data_missing")
-        for authority in candidate.authorities
-        for item in authority.exclusions
-    )
+    assert candidate.snapshot.state is DataState.FRESH
+    assert "AAPL" in set(bars["ticker"])
+    assert not manifest["metadata"]["exclusions"]
+    assert manifest["metadata"]["reconciliation"]["coverage_ratio"] < 1.0
 
 
 def test_missing_formal_market_provider_fails_before_staging(tmp_path: Path) -> None:
@@ -214,6 +210,7 @@ def test_coordinator_snapshots_pinned_historical_membership(tmp_path: Path) -> N
     assert history["source"].eq("wikimedia_sp500").all()
     assert manifest["metadata"]["historical_universe_version"] == "123456"
     assert manifest["metadata"]["historical_universe_checksum"] == "c" * 64
+    assert manifest["metadata"]["historical_universe_state"] == "available"
     assert manifest["metadata"]["historical_coverage"]["ratio"] == 1.0
     assert manifest["metadata"]["reconciliation"]["maximum_difference"] == 0.0
 

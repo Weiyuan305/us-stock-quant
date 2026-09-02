@@ -1090,6 +1090,20 @@ def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_i
                 ),
             )
 
+    class Lifecycle:
+        def __init__(self) -> None:
+            self.scheduled: list[dict[str, str]] = []
+            self.ran: list[str] = []
+
+        def schedule(self, **kwargs: str):  # type: ignore[no-untyped-def]
+            self.scheduled.append(kwargs)
+            return SimpleNamespace(id="factor-lifecycle-1")
+
+        def run(self, job_id: str) -> None:
+            self.ran.append(job_id)
+
+    lifecycle = Lifecycle()
+
     code_checksum = canonical_checksum(
         {"compiler": "bounded-factor-expression-v1", "recipe": candidate.to_json()}
     )
@@ -1129,6 +1143,7 @@ def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_i
             clock=lambda: datetime(2026, 8, 18, 1, tzinfo=UTC),
         ),
         trial_ledger=ledger,
+        lifecycle=lifecycle,
         inline=True,
     )
     try:
@@ -1163,6 +1178,8 @@ def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_i
                     session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count()
                     == 0
                 )
+            assert lifecycle.scheduled == []
+            assert lifecycle.ran == []
             return
         assert len(run["formal_factor_version_ids"]) == 1
         assert len(run["formal_evaluation_ids"]) == 1
@@ -1185,6 +1202,30 @@ def test_formal_completion_persists_factors_final_evaluation_strategy_and_real_i
             assert (
                 session.query(StrategyVersionORM).filter_by(created_by_run_id=run_id).count() == 1
             )
+        assert lifecycle.scheduled == [
+            {
+                "run_id": run_id,
+                "context_snapshot_id": "golden-context",
+                "strategy_version_id": run["formal_strategy_version_id"],
+                "input_checksum": canonical_checksum(
+                    {
+                        "authority": "northstar-factor-lifecycle-input-v1",
+                        "run_id": run_id,
+                        "context_snapshot_id": "golden-context",
+                        "context_checksum": "b" * 64,
+                        "strategy_version_id": run["formal_strategy_version_id"],
+                        "factor_version_ids": run["formal_factor_version_ids"],
+                        "evaluation_ids": run["formal_evaluation_ids"],
+                    }
+                ),
+            }
+        ]
+        assert lifecycle.ran == ["factor-lifecycle-1"]
+        assert [item["node"] for item in research.timeline(run_id)][-3:] == [
+            "complete",
+            "backtest_queued",
+            "backtest_completed",
+        ]
     finally:
         research.close()
         database.engine.dispose()

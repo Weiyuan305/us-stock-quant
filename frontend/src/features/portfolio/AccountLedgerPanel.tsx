@@ -56,6 +56,8 @@ export function AccountLedgerPanel({ portfolioId, portfolioName }: { portfolioId
   const [rebalanceBand, setRebalanceBand] = useState("0.01");
   const [feeFixed, setFeeFixed] = useState("0");
   const [feeRate, setFeeRate] = useState("0");
+  const [singleTradeRisk, setSingleTradeRisk] = useState("0.02");
+  const [dailyLossHalt, setDailyLossHalt] = useState("0.05");
   const [executionBinding, setExecutionBinding] = useState("");
 
   const loadAuthority = useCallback(async (nextAccount: InvestmentAccount, signal?: AbortSignal) => {
@@ -85,6 +87,8 @@ export function AccountLedgerPanel({ portfolioId, portfolioName }: { portfolioId
       setRebalanceBand(profile.rebalance_band_ratio);
       setFeeFixed(profile.fee_fixed);
       setFeeRate(profile.fee_rate);
+      setSingleTradeRisk(profile.single_trade_risk_ratio);
+      setDailyLossHalt(profile.daily_loss_halt_ratio);
     }
     setAuthority({ ledger, transactions: transactions.items, performance, profile, profileVersions: profileVersions.items, executionPlans: executionPlans.items, reconciliation });
   }, [api]);
@@ -198,6 +202,8 @@ export function AccountLedgerPanel({ portfolioId, portfolioName }: { portfolioId
         fee_fixed: feeFixed,
         fee_rate: feeRate,
         allow_unsettled_sale_proceeds: false,
+        single_trade_risk_ratio: singleTradeRisk,
+        daily_loss_halt_ratio: dailyLossHalt,
       });
       setAuthority((current) => current ? {
         ...current,
@@ -280,6 +286,8 @@ export function AccountLedgerPanel({ portfolioId, portfolioName }: { portfolioId
           <label>不交易带宽<input value={rebalanceBand} onChange={(event) => setRebalanceBand(event.target.value)} /></label>
           <label>每笔固定费用<input value={feeFixed} onChange={(event) => setFeeFixed(event.target.value)} /></label>
           <label>按金额费用率<input value={feeRate} onChange={(event) => setFeeRate(event.target.value)} /></label>
+          <label>单笔最大风险比例<input value={singleTradeRisk} onChange={(event) => setSingleTradeRisk(event.target.value)} /><small>默认 0.02（账户权益的 2%），只允许更保守的值。</small></label>
+          <label>当日亏损停手机制<input value={dailyLossHalt} onChange={(event) => setDailyLossHalt(event.target.value)} /><small>默认 0.05（5%）；达到后只保留减仓建议。</small></label>
           <button type="button" disabled={busy} onClick={saveProfile}>保存执行配置</button>
           {authority.profile ? <p>执行配置 v{authority.profile.version} 已启用 · 共 {authority.profileVersions.length || 1} 个不可变版本</p> : <p>尚未配置；今日决策只显示研究目标。</p>}
         </section>
@@ -301,6 +309,15 @@ export function AccountLedgerPanel({ portfolioId, portfolioName }: { portfolioId
           <small>数量偏差 {item.quantity_variance} 股 · 金额偏差 {usd.format(Number(item.notional_variance))}</small>
         </article>)}
       </div>
+      {authority.executionPlans[0] ? <div className="account-reconciliation" aria-label="最近执行建议风险证据">
+        <h3>最近执行建议风险证据</h3>
+        {authority.executionPlans[0].recommendations.filter((item) => item.side === "buy").map((item) => <article key={item.ticker}>
+          <strong>{item.ticker} · 买入 {item.quantity ?? "不可用"} 股</strong>
+          <span>金额 {item.notional === null ? "不可用" : usd.format(Number(item.notional))}</span>
+          <span>风险退出 {item.risk_exit === null ? "不可用" : usd.format(Number(item.risk_exit))}</span>
+          <small>计划最大亏损 {item.planned_max_loss === null ? "不可用" : usd.format(Number(item.planned_max_loss))} · 2% 风险预算 {item.risk_budget === null ? "不可用" : usd.format(Number(item.risk_budget))} · Kelly {item.kelly_cap === null ? "未成熟" : `${(Number(item.kelly_cap) * 100).toFixed(1)}%`}</small>
+        </article>)}
+      </div> : null}
       {error ? <p role="alert">{error}</p> : null}
     </section>
   );

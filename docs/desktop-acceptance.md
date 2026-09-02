@@ -12,7 +12,9 @@ make desktop-verify
 make desktop-acceptance
 ```
 
-`desktop-verify` 检查架构、临时签名、动态链接、DMG 只读挂载、Core/Agent 自检和构建产物密钥扫描。`desktop-acceptance` 不依赖源码运行时：它从 DMG 启动打包后的 Core，在空 HOME 与空数据库中执行全部迁移，验证 readiness 中的 PID 与实际子进程一致、随机回环端口、无令牌 401、有令牌 200、Agent 自检和退出后无固定 8000 监听；随后启动 DMG 中的原生壳，只有打包前端 JavaScript 真正执行并返回固定 `frontend_ready` 事件才算通过。
+`desktop-verify` 检查架构、临时签名、动态链接、DMG 只读挂载、Core/Agent 自检和构建产物密钥扫描。`desktop-acceptance` 不依赖源码运行时：它从 DMG 启动打包后的 Core，在空 HOME 与空数据库中执行全部迁移，验证 readiness 中的 PID 与实际子进程一致、随机回环端口、无令牌 401、有令牌 200、因子证据 API 确实存在、OpenAPI 不含 broker/order 路径、Agent 自检和退出后无固定 8000 监听；随后启动 DMG 中的原生壳，只有打包前端 JavaScript 真正执行并返回固定 `frontend_ready` 事件才算通过。
+
+空数据库安装包只能证明“能力被正确打包”，不能凭空证明某条个人因子记录存在。构建机还必须先运行离线自动生命周期测试与只读验收器；真实用户数据则在安装后以 `scripts/verify-factor-lifecycle.py` 对本机持久化记录另行出具机器报告。三层证据不能互相替代。
 
 验收记录只保存提交、版本、DMG SHA-256、测试时间、测试名称、来源收据 ID 和安全错误代码。不得保存 key、secret、会话令牌、持仓正文、模型输入或完整模型输出。
 

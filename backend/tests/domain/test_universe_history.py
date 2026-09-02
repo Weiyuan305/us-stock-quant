@@ -7,11 +7,111 @@ from us_stock_quant.domain.universe_history import (
     UniverseMembershipChange,
     assess_membership_coverage,
     assess_point_in_time_price_coverage,
+    build_point_in_time_liquid_membership,
     expand_membership_by_session,
     membership_by_session,
     membership_frame,
+    point_in_time_liquid_membership_policy,
     reconstruct_membership_history,
 )
+
+
+def _liquidity_bars(
+    sessions: tuple[date, ...],
+    symbols: tuple[str, ...],
+) -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "session": session,
+                "ticker": symbol,
+                "close": 10.0,
+                "volume": float(len(symbols) - index) * 1_000.0,
+            }
+            for session in sessions
+            for index, symbol in enumerate(symbols)
+        ]
+    )
+
+
+def test_liquid_membership_uses_only_prior_point_in_time_members_and_prices() -> None:
+    sessions = tuple(pd.bdate_range("2025-01-02", periods=25).date)
+    symbols = tuple(f"S{index:03d}" for index in range(100))
+    history = {
+        sessions[0]: frozenset(symbols),
+        sessions[22]: frozenset({*symbols[1:], "NEW"}),
+    }
+    bars = _liquidity_bars(sessions, symbols)
+    bars.loc[
+        bars["session"].eq(sessions[20]) & bars["ticker"].eq("S099"),
+        "volume",
+    ] = 1_000_000_000.0
+
+    membership = build_point_in_time_liquid_membership(
+        history,
+        sessions,
+        bars,
+        target_size=5,
+        lookback_sessions=20,
+    )
+
+    assert tuple(membership) == sessions[20:]
+    assert membership[sessions[20]] == frozenset({"S000", "S001", "S002", "S003", "S004"})
+    assert "S099" not in membership[sessions[20]]
+    assert membership[sessions[22]] == frozenset({"S001", "S002", "S003", "S004", "S005"})
+    assert "NEW" not in membership[sessions[22]]
+
+
+def test_liquid_membership_rejects_survivor_only_price_coverage() -> None:
+    sessions = tuple(pd.bdate_range("2025-01-02", periods=25).date)
+    symbols = tuple(f"S{index:03d}" for index in range(100))
+    survivor_only = _liquidity_bars(sessions, symbols[:10])
+
+    with pytest.raises(ValueError, match="coverage"):
+        build_point_in_time_liquid_membership(
+            {sessions[0]: frozenset(symbols)},
+            sessions,
+            survivor_only,
+            target_size=5,
+            lookback_sessions=20,
+        )
+
+
+def test_formal_liquid_membership_requires_broad_point_in_time_observability() -> None:
+    sessions = tuple(pd.bdate_range("2025-01-02", periods=25).date)
+    symbols = tuple(f"S{index:03d}" for index in range(100))
+    observed = _liquidity_bars(sessions, symbols[:75])
+    policy = point_in_time_liquid_membership_policy()
+
+    membership = build_point_in_time_liquid_membership(
+        {sessions[0]: frozenset(symbols)},
+        sessions,
+        observed,
+        target_size=5,
+        lookback_sessions=20,
+        minimum_member_coverage=float(policy["minimum_member_coverage"]),
+    )
+
+    assert policy["minimum_member_coverage"] == 0.75
+    assert membership[sessions[20]] == frozenset({"S000", "S001", "S002", "S003", "S004"})
+
+
+def test_liquid_membership_skips_a_prior_ranked_stock_without_a_signal_day_bar() -> None:
+    sessions = tuple(pd.bdate_range("2025-01-02", periods=25).date)
+    symbols = tuple(f"S{index:03d}" for index in range(100))
+    bars = _liquidity_bars(sessions, symbols)
+    bars = bars.loc[~(bars["session"].eq(sessions[20]) & bars["ticker"].eq("S000"))].copy()
+
+    membership = build_point_in_time_liquid_membership(
+        {sessions[0]: frozenset(symbols)},
+        sessions,
+        bars,
+        target_size=5,
+        lookback_sessions=20,
+    )
+
+    assert membership[sessions[20]] == frozenset({"S001", "S002", "S003", "S004", "S005"})
+    assert "S000" in membership[sessions[21]]
 
 
 def test_membership_frame_is_canonical_and_effective_dated() -> None:

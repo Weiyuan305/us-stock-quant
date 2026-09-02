@@ -100,7 +100,11 @@ class TwelveDataHistoryProvider:
             "symbol": normalized_symbol,
             "interval": "1day",
             "start_date": start.isoformat(),
-            "end_date": end.isoformat(),
+            # Twelve Data interprets a date-only end_date as the midnight at
+            # the start of that day. Move the provider boundary forward one
+            # calendar day, while _frame still rejects any session beyond the
+            # caller's inclusive end date.
+            "end_date": (end + timedelta(days=1)).isoformat(),
             "adjust": adjust,
             "order": "ASC",
             "outputsize": 5000,
@@ -140,7 +144,7 @@ class TwelveDataHistoryProvider:
             ) from error
 
         received_at = self._clock().astimezone(UTC)
-        available_at = max(frame["available_at"])
+        available_at = pd.Timestamp(max(frame["available_at"])).to_pydatetime()
         if available_at > received_at:
             raise ProviderError(
                 "Twelve Data history contains an incomplete session",

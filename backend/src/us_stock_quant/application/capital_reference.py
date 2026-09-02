@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import select
 
+from us_stock_quant.application.factor_lifecycle import FactorLifecycleService
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.capital_readiness import (
     CapitalReferenceInputs,
@@ -26,6 +27,8 @@ from us_stock_quant.domain.capital_readiness import (
     deflated_sharpe_ratio,
     probability_of_backtest_overfitting,
 )
+from us_stock_quant.domain.decision_risk import quarter_kelly_cap
+from us_stock_quant.domain.factor_lifecycle import FactorLifecycleState
 from us_stock_quant.domain.market_validation import (
     calibrate_execution_model,
     evaluate_regime_stress,
@@ -48,6 +51,7 @@ from us_stock_quant.infrastructure.orm import (
     SignalOutcomeORM,
     StrategyBacktestTrialCompletionORM,
     StrategyBacktestTrialORM,
+    StrategyVersionEventORM,
     StrategyVersionORM,
 )
 from us_stock_quant.infrastructure.qlib_adapter import (
@@ -174,6 +178,7 @@ class CapitalReferenceService:
         artifact_root: Path,
         *,
         qlib: QlibAdapter | None = None,
+        factor_lifecycle: FactorLifecycleService | None = None,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
     ) -> None:
         self.database = database
@@ -187,6 +192,7 @@ class CapitalReferenceService:
             raise ValueError("capital artifact root must be a directory")
         self.artifact_root = root
         self.qlib = qlib or QlibAdapter()
+        self.factor_lifecycle = factor_lifecycle
         self.clock = clock
 
     def latest(self, strategy_version_id: str | None = None) -> dict[str, object] | None:
@@ -756,6 +762,10 @@ class CapitalReferenceService:
             unresolved_warnings=tuple(sorted(set(warnings))),
         )
         assessment = assess_capital_readiness(inputs)
+        kelly_cap = quarter_kelly_cap(
+            (*candidate_returns, *shadow["returns"]),  # type: ignore[misc]
+            mature=assessment.ready,
+        )
         evidence_json = {
             "policy_inputs": inputs.to_json(),
             "qlib": None if qlib_result is None else qlib_result.to_json(),
@@ -765,6 +775,11 @@ class CapitalReferenceService:
             "regime_stress": stress.to_json(),
             "shadow": shadow,
             "data_licenses": license_evidence,
+            "risk_sizing": {
+                "formula": "quarter-kelly-shrink-only-v1",
+                "kelly_cap": None if kelly_cap is None else str(kelly_cap),
+                "return_observations": len(candidate_returns) + len(shadow["returns"]),  # type: ignore[arg-type]
+            },
         }
         checksum = canonical_checksum(
             {
@@ -783,6 +798,7 @@ class CapitalReferenceService:
                 )
             )
             if existing is not None:
+                self._record_assessment_event(session, existing)
                 return self._assessment_json(existing)
             row = CapitalReadinessAssessmentORM(
                 id=f"capital-{checksum[:24]}",
@@ -799,7 +815,63 @@ class CapitalReferenceService:
             )
             session.add(row)
             session.flush()
+            self._record_assessment_event(session, row)
             return self._assessment_json(row)
+
+    def _record_assessment_event(
+        self,
+        session,  # type: ignore[no-untyped-def]
+        assessment: CapitalReadinessAssessmentORM,
+    ) -> None:
+        if self.factor_lifecycle is not None:
+            FactorLifecycleService.record_monitoring_in_session(
+                session,
+                strategy_version_id=assessment.strategy_version_id,
+                assessment_checksum=assessment.checksum,
+                assessment_state=assessment.state,
+                now=_aware(self.clock(), "capital reference clock"),
+            )
+            FactorLifecycleService.transition_strategy_in_session(
+                session,
+                strategy_version_id=assessment.strategy_version_id,
+                target=FactorLifecycleState.SHADOW,
+                payload={"assessment_checksum": assessment.checksum},
+                now=_aware(self.clock(), "capital reference clock"),
+            )
+        event_type = "paper_ready" if assessment.ready else "shadow_started"
+        existing = session.scalar(
+            select(StrategyVersionEventORM).where(
+                StrategyVersionEventORM.strategy_version_id == assessment.strategy_version_id,
+                StrategyVersionEventORM.event_type == event_type,
+            )
+        )
+        if existing is not None:
+            return
+        payload = (
+            {"evidence_checksum": assessment.checksum}
+            if event_type == "paper_ready"
+            else {"snapshot_id": assessment.context_snapshot_id}
+        )
+        idempotency_key = canonical_checksum(
+            {
+                "authority": "northstar-capital-assessment-event-v1",
+                "strategy_version_id": assessment.strategy_version_id,
+                "event_type": event_type,
+            }
+        )
+        session.add(
+            StrategyVersionEventORM(
+                id=idempotency_key,
+                strategy_version_id=assessment.strategy_version_id,
+                mode="live",
+                event_type=event_type,
+                actor_type="system",
+                actor_id=None,
+                payload_json=payload,
+                idempotency_key=f"capital-assessment-{idempotency_key}",
+                created_at=_aware(self.clock(), "capital reference clock"),
+            )
+        )
 
     def _validate_context_binding(
         self, strategy_version_id: str, context_snapshot_id: str
@@ -1216,6 +1288,9 @@ class CapitalReferenceService:
             - float(np.mean([benchmark for _, benchmark in values]))
             for values in groups.values()
         ]
+        strategy_returns = [
+            float(np.mean([value for value, _ in values])) for values in groups.values()
+        ]
         tracking_error = (
             None
             if not comparable
@@ -1236,6 +1311,7 @@ class CapitalReferenceService:
             "sessions": sessions,
             "tracking_error": tracking_error,
             "complete": bool(groups and tracking_error is not None),
+            "returns": strategy_returns,
         }
 
     @staticmethod

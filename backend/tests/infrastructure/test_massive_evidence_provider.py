@@ -16,6 +16,30 @@ NOW = datetime(2026, 8, 22, 12, tzinfo=UTC)
 TEST_TOKEN = "TEST_PLACEHOLDER_MASSIVE"
 
 
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [
+        (401, "evidence_authentication_failed"),
+        (403, "evidence_entitlement_unavailable"),
+    ],
+)
+def test_massive_bars_distinguish_authentication_from_entitlement(
+    status: int,
+    code: str,
+) -> None:
+    provider = MassiveBarsEvidenceProvider(
+        SecretStr(TEST_TOKEN),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(status)),
+        clock=lambda: NOW,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(EvidenceRequest.massive_daily_bars(("AAPL",), START, END))
+
+    assert captured.value.code == code
+    assert captured.value.provider == "massive_bars"
+
+
 def test_massive_request_is_raw_and_content_addressed() -> None:
     request = EvidenceRequest.massive_daily_bars(
         symbols=("MSFT", "AAPL", "AAPL"),

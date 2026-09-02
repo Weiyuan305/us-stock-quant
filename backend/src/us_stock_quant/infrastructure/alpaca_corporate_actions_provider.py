@@ -17,6 +17,8 @@ from us_stock_quant.infrastructure.alpaca_sip_provider import (
 _URL = "https://data.alpaca.markets/v1/corporate-actions"
 _MAX_BYTES = 16 * 1024 * 1024
 _MAX_PAGES = 100
+_MAX_SYMBOLS_PER_REQUEST = 100
+_MAX_SYMBOLS = 2_000
 _ACTION_TYPES = "forward_split,reverse_split,cash_dividend"
 _ROOT_KEYS = frozenset({"corporate_actions", "next_page_token"})
 _ACTION_GROUPS = frozenset({"cash_dividends", "forward_splits", "reverse_splits"})
@@ -44,6 +46,10 @@ def _date(value: object) -> date:
     if type(value) is not str:
         raise ValueError("corporate action date is invalid")
     return date.fromisoformat(value)
+
+
+def _optional_date(value: object) -> date | None:
+    return None if value is None else _date(value)
 
 
 def _decimal(value: object) -> Decimal:
@@ -88,8 +94,10 @@ class AlpacaCorporateActionsProvider:
             "APCA-API-KEY-ID": self._api_key.get_secret_value(),
             "APCA-API-SECRET-KEY": self._secret_key.get_secret_value(),
         }
+        provider_symbols = {symbol.replace("-", "."): symbol for symbol in request.symbols}
+        if len(provider_symbols) != len(request.symbols) or len(provider_symbols) > _MAX_SYMBOLS:
+            raise ValueError("Alpaca corporate-action symbol mapping is ambiguous")
         base_params = {
-            "symbols": ",".join(request.symbols),
             "types": _ACTION_TYPES,
             "region": "us",
             "start": start.isoformat(),
@@ -99,10 +107,31 @@ class AlpacaCorporateActionsProvider:
             "sort": "asc",
         }
         try:
-            pages, values = self._pages(headers, base_params)
+            pages: list[CapturedPage] = []
+            scoped_values: list[tuple[str, object, dict[str, str]]] = []
+            provider_items = tuple(provider_symbols.items())
+            for batch_start in range(0, len(provider_items), _MAX_SYMBOLS_PER_REQUEST):
+                batch_symbols = dict(
+                    provider_items[batch_start : batch_start + _MAX_SYMBOLS_PER_REQUEST]
+                )
+                batch_pages, values = self._pages(
+                    headers,
+                    {**base_params, "symbols": ",".join(batch_symbols)},
+                )
+                pages.extend(
+                    CapturedPage.from_bytes(len(pages) + 1, page.content) for page in batch_pages
+                )
+                scoped_values.extend((group, value, batch_symbols) for group, value in values)
             received_at = self._clock().astimezone(UTC)
             candidates = tuple(
-                self._item(request, group, value, received_at) for group, value in values
+                self._item(
+                    request,
+                    group,
+                    value,
+                    received_at,
+                    provider_symbols=batch_symbols,
+                )
+                for group, value, batch_symbols in scoped_values
             )
             items = tuple(
                 sorted(
@@ -119,10 +148,10 @@ class AlpacaCorporateActionsProvider:
                 raise ValueError("duplicate corporate action")
             return CorporateActionCapture(
                 request,
-                pages,
+                tuple(pages),
                 items,
                 received_at,
-                "alpaca-corporate-actions-v2",
+                "alpaca-corporate-actions-v4",
             )
         except EvidenceProviderError as error:
             raise error.for_source(
@@ -202,7 +231,9 @@ class AlpacaCorporateActionsProvider:
 
     @staticmethod
     def _raise_http(status: int) -> None:
-        if status in {401, 402, 403}:
+        if status == 401:
+            raise EvidenceProviderError("evidence_authentication_failed", False)
+        if status in {402, 403}:
             raise EvidenceProviderError("evidence_entitlement_unavailable", False)
         if status == 429:
             raise EvidenceProviderError("evidence_rate_limited", True)
@@ -216,23 +247,35 @@ class AlpacaCorporateActionsProvider:
         group: str,
         raw: object,
         received_at: datetime,
+        *,
+        provider_symbols: dict[str, str],
     ) -> CorporateActionCandidate | None:
         common = {
             "id",
             "symbol",
-            "cusip",
             "process_date",
             "ex_date",
-            "record_date",
-            "payable_date",
         }
+        settlement_dates = {"record_date", "payable_date"}
         optional = {"isin", "currency"}
         if group == "cash_dividends":
-            expected = common | {"rate", "foreign", "special"}
-            optional |= {"sub_type"}
+            expected = common | {"cusip", "rate", "foreign", "special"}
+            optional |= {
+                "sub_type",
+                "due_bill_on_date",
+                "due_bill_off_date",
+                *settlement_dates,
+            }
         elif group in {"forward_splits", "reverse_splits"}:
-            expected = common | {"old_rate", "new_rate", "due_bill_redemption_date"}
-            optional |= {"new_symbol"}
+            expected = common | {"old_rate", "new_rate"}
+            optional |= {
+                "cusip",
+                "old_cusip",
+                "new_cusip",
+                "new_symbol",
+                "due_bill_redemption_date",
+                *settlement_dates,
+            }
         else:
             raise ValueError("corporate action schema is invalid")
         if (
@@ -241,8 +284,11 @@ class AlpacaCorporateActionsProvider:
             or not set(raw) <= expected | optional
         ):
             raise ValueError("corporate action schema is invalid")
-        ticker = raw["symbol"]
-        if type(ticker) is not str or ticker not in request.symbols:
+        provider_ticker = raw["symbol"]
+        if type(provider_ticker) is not str or provider_ticker not in provider_symbols:
+            raise ValueError("corporate action symbol is invalid")
+        ticker = provider_symbols[provider_ticker]
+        if ticker not in request.symbols:
             raise ValueError("corporate action symbol is invalid")
         if group in {"forward_splits", "reverse_splits"}:
             ratio = (_decimal(raw["new_rate"]) / _decimal(raw["old_rate"])).normalize()
@@ -256,8 +302,11 @@ class AlpacaCorporateActionsProvider:
         else:
             ratio = None
             cash = _decimal(raw["rate"]).normalize()
-            currency = raw.get("currency", "USD")
-            if currency != "USD" or raw["foreign"] is not False:
+            foreign = raw["foreign"]
+            if type(foreign) is not bool:
+                raise ValueError("corporate action currency is invalid")
+            currency = raw.get("currency") if foreign else raw.get("currency", "USD")
+            if not foreign and currency != "USD":
                 raise ValueError("corporate action currency is invalid")
             action_type = "dividend"
         effective = _date(raw["ex_date"])
@@ -270,8 +319,8 @@ class AlpacaCorporateActionsProvider:
             action_type=action_type,
             declaration_date=_date(raw["process_date"]),
             effective_date=effective,
-            record_date=_date(raw["record_date"]),
-            payable_date=_date(raw["payable_date"]),
+            record_date=_optional_date(raw.get("record_date")),
+            payable_date=_optional_date(raw.get("payable_date")),
             ratio=ratio,
             cash=cash,
             currency=currency,

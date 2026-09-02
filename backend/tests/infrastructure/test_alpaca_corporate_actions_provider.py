@@ -58,9 +58,212 @@ def test_alpaca_actions_use_header_credentials_and_preserve_public_fields() -> N
     assert "test-key" not in str(request.url)
 
 
+def test_alpaca_actions_translate_class_share_symbol_at_provider_boundary() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"corporate_actions": {}, "next_page_token": None},
+        )
+
+    captured = AlpacaCorporateActionsProvider(
+        SecretStr("test-key"),
+        SecretStr("test-secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).fetch(symbols=("BF-B",), start=date(2024, 1, 1), end=date(2024, 2, 1))
+
+    assert requests[0].url.params["symbols"] == "BF.B"
+    assert captured.request.symbols == ("BF-B",)
+
+
+def test_alpaca_actions_batch_large_symbol_universe() -> None:
+    symbols = tuple(f"X{index:03d}" for index in range(101))
+    batches: list[tuple[str, ...]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        batches.append(tuple(request.url.params["symbols"].split(",")))
+        return httpx.Response(
+            200,
+            json={"corporate_actions": {}, "next_page_token": None},
+        )
+
+    captured = AlpacaCorporateActionsProvider(
+        SecretStr("test-key"),
+        SecretStr("test-secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).fetch(symbols=symbols, start=date(2024, 1, 1), end=date(2024, 2, 1))
+
+    assert tuple(len(batch) for batch in batches) == (100, 1)
+    assert tuple(page.sequence for page in captured.pages) == (1, 2)
+
+
+def test_alpaca_actions_preserve_missing_optional_dividend_dates() -> None:
+    provider = AlpacaCorporateActionsProvider(
+        SecretStr("test-key"),
+        SecretStr("test-secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "corporate_actions": {
+                        "cash_dividends": [
+                            {
+                                "id": "dividend-without-settlement-dates",
+                                "symbol": "AAPL",
+                                "cusip": "037833100",
+                                "process_date": "2024-05-01",
+                                "ex_date": "2024-05-10",
+                                "rate": "0.25",
+                                "foreign": False,
+                                "special": False,
+                            }
+                        ]
+                    },
+                    "next_page_token": None,
+                },
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(symbols=("AAPL",), start=date(2024, 5, 1), end=date(2024, 5, 31))
+
+    assert len(captured.items) == 1
+    assert captured.items[0].record_date is None
+    assert captured.items[0].payable_date is None
+
+
+def test_alpaca_actions_preserve_unknown_foreign_dividend_currency() -> None:
+    provider = AlpacaCorporateActionsProvider(
+        SecretStr("test-key"),
+        SecretStr("test-secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "corporate_actions": {
+                        "cash_dividends": [
+                            {
+                                "id": "foreign-dividend-without-currency",
+                                "symbol": "ACN",
+                                "cusip": "G1151C101",
+                                "process_date": "2024-05-01",
+                                "ex_date": "2024-05-10",
+                                "record_date": "2024-05-13",
+                                "payable_date": "2024-05-16",
+                                "rate": "0.25",
+                                "foreign": True,
+                                "special": False,
+                            }
+                        ]
+                    },
+                    "next_page_token": None,
+                },
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(symbols=("ACN",), start=date(2024, 5, 1), end=date(2024, 5, 31))
+
+    assert captured.items[0].currency is None
+
+
+def test_alpaca_actions_preserve_split_with_unknown_settlement_dates() -> None:
+    provider = AlpacaCorporateActionsProvider(
+        SecretStr("test-key"),
+        SecretStr("test-secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "corporate_actions": {
+                        "forward_splits": [
+                            {
+                                "id": "split-without-settlement-dates",
+                                "symbol": "HON",
+                                "cusip": "438516106",
+                                "process_date": "2024-05-01",
+                                "ex_date": "2024-05-10",
+                                "old_rate": "1",
+                                "new_rate": "3",
+                            }
+                        ]
+                    },
+                    "next_page_token": None,
+                },
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(symbols=("HON",), start=date(2024, 5, 1), end=date(2024, 5, 31))
+
+    assert captured.items[0].record_date is None
+    assert captured.items[0].payable_date is None
+    assert str(captured.items[0].ratio) == "3"
+
+
+def test_alpaca_actions_accept_historical_official_field_variants() -> None:
+    provider = AlpacaCorporateActionsProvider(
+        SecretStr("test-key"),
+        SecretStr("test-secret"),
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "corporate_actions": {
+                        "cash_dividends": [
+                            {
+                                "id": "dividend-with-due-bill-window",
+                                "symbol": "AIV",
+                                "cusip": "03748R747",
+                                "process_date": "2024-05-01",
+                                "ex_date": "2024-05-10",
+                                "record_date": "2024-05-13",
+                                "payable_date": "2024-05-16",
+                                "due_bill_on_date": "2024-05-09",
+                                "due_bill_off_date": "2024-05-10",
+                                "rate": "0.25",
+                                "foreign": False,
+                                "special": False,
+                            }
+                        ],
+                        "reverse_splits": [
+                            {
+                                "id": "split-with-old-and-new-cusips",
+                                "symbol": "AIV",
+                                "old_cusip": "03748R101",
+                                "new_cusip": "03748R747",
+                                "process_date": "2024-05-01",
+                                "ex_date": "2024-05-10",
+                                "old_rate": "10",
+                                "new_rate": "1",
+                            }
+                        ],
+                    },
+                    "next_page_token": None,
+                },
+            )
+        ),
+        clock=lambda: NOW,
+    )
+
+    captured = provider.fetch(symbols=("AIV",), start=date(2024, 5, 1), end=date(2024, 5, 31))
+
+    assert len(captured.items) == 2
+    split = next(item for item in captured.items if item.action_type == "split")
+    assert str(split.ratio) == "0.1"
+
+
 @pytest.mark.parametrize(
     "status,code",
     [
+        (401, "evidence_authentication_failed"),
         (403, "evidence_entitlement_unavailable"),
         (429, "evidence_rate_limited"),
         (503, "evidence_provider_unavailable"),

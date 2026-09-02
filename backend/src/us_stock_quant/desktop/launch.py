@@ -194,10 +194,15 @@ def serve_desktop_from_stdin() -> int:
     try:
         from us_stock_quant.desktop.backup import BackupService, migrate_desktop_database
         from us_stock_quant.desktop.diagnostics import configure_desktop_logging
-
-        logger = configure_desktop_logging(Path.home() / "Library" / "Logs" / "Northstar")
     except Exception as error:
         raise DesktopLaunchFailure("desktop_diagnostics_unavailable") from error
+    try:
+        logger = configure_desktop_logging(Path.home() / "Library" / "Logs" / "Northstar")
+    except Exception:
+        try:
+            logger = configure_desktop_logging(envelope.runtime / "logs")
+        except Exception as error:
+            raise DesktopLaunchFailure("desktop_diagnostics_unavailable") from error
 
     project_root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[4]))
     try:

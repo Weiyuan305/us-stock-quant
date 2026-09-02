@@ -829,6 +829,7 @@ def assert_current_factor_research_runtime_schema_v0013(
     bind: sa.engine.Connection,
     *,
     require_active_triggers: bool = True,
+    check_data: bool = True,
 ) -> None:
     inspector = sa.inspect(bind)
     if not set(_AUDITED_TABLES) <= set(inspector.get_table_names()):
@@ -875,5 +876,8 @@ def assert_current_factor_research_runtime_schema_v0013(
     allowed = (with_active,) if require_active_triggers else (expected_triggers, with_active)
     if actual_triggers not in allowed:
         raise RuntimeError("factor research runtime current ORM parity failed for triggers")
-    if bind.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+    if check_data and any(
+        bind.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+        for table in _AUDITED_TABLES
+    ):
         raise RuntimeError("factor research runtime current ORM parity failed for foreign keys")

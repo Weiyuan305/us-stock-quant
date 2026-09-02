@@ -20,6 +20,8 @@ _PROVIDERS = frozenset(
         "massive_corporate_actions",
     }
 )
+LEGACY_CORPORATE_ACTION_SOURCE = "alpaca-massive-corporate-actions-v1"
+FORMAL_CORPORATE_ACTION_SOURCE = "alpaca-twelve-corporate-actions-v2"
 
 
 def _checksum(value: object) -> str:
@@ -466,8 +468,8 @@ class CorporateActionCandidate:
     action_type: Literal["split", "dividend"]
     declaration_date: date
     effective_date: date
-    record_date: date
-    payable_date: date
+    record_date: date | None
+    payable_date: date | None
     ratio: Decimal | None
     cash: Decimal | None
     currency: str | None
@@ -484,8 +486,8 @@ class CorporateActionCandidate:
         action_type: str,
         declaration_date: date,
         effective_date: date,
-        record_date: date,
-        payable_date: date,
+        record_date: date | None,
+        payable_date: date | None,
         ratio: Decimal | None,
         cash: Decimal | None,
         currency: str | None,
@@ -501,8 +503,12 @@ class CorporateActionCandidate:
             or action_type not in {"split", "dividend"}
         ):
             raise ValueError("corporate action candidate is invalid")
-        dates = (declaration_date, effective_date, record_date, payable_date)
-        if any(type(item) is not date for item in dates):
+        if (
+            type(declaration_date) is not date
+            or type(effective_date) is not date
+            or (record_date is not None and type(record_date) is not date)
+            or (payable_date is not None and type(payable_date) is not date)
+        ):
             raise ValueError("corporate action candidate is invalid")
         normalized = _symbol(ticker)
         if action_type == "split":
@@ -513,10 +519,9 @@ class CorporateActionCandidate:
             normalized_currency = None
         else:
             normalized_cash = _decimal(cash, field="dividend cash")
-            if (
-                ratio is not None
-                or type(currency) is not str
-                or not re.fullmatch(r"[A-Z]{3}", currency)
+            if ratio is not None or (
+                currency is not None
+                and (type(currency) is not str or not re.fullmatch(r"[A-Z]{3}", currency))
             ):
                 raise ValueError("corporate action candidate is invalid")
             normalized_ratio = None
@@ -531,8 +536,8 @@ class CorporateActionCandidate:
             "action_type": action_type,
             "declaration_date": declaration_date.isoformat(),
             "effective_date": effective_date.isoformat(),
-            "record_date": record_date.isoformat(),
-            "payable_date": payable_date.isoformat(),
+            "record_date": None if record_date is None else record_date.isoformat(),
+            "payable_date": None if payable_date is None else payable_date.isoformat(),
             "ratio": None if normalized_ratio is None else str(normalized_ratio),
             "cash": None if normalized_cash is None else str(normalized_cash),
             "currency": normalized_currency,
@@ -662,8 +667,8 @@ class CorporateActionRecord:
     action_type: Literal["split", "dividend"]
     declaration_date: date
     effective_date: date
-    record_date: date
-    payable_date: date
+    record_date: date | None
+    payable_date: date | None
     ratio: Decimal | None
     cash: Decimal | None
     currency: str | None
@@ -680,8 +685,8 @@ class CorporateActionRecord:
         ticker: str,
         declaration_date: date,
         effective_date: date,
-        record_date: date,
-        payable_date: date,
+        record_date: date | None,
+        payable_date: date | None,
         ratio: Decimal,
         received_at: datetime,
         receipt_id: str,
@@ -711,14 +716,16 @@ class CorporateActionRecord:
         ticker: str,
         declaration_date: date,
         effective_date: date,
-        record_date: date,
-        payable_date: date,
+        record_date: date | None,
+        payable_date: date | None,
         cash: Decimal,
-        currency: str,
+        currency: str | None,
         received_at: datetime,
         receipt_id: str,
     ) -> CorporateActionRecord:
-        if type(currency) is not str or not re.fullmatch(r"[A-Z]{3}", currency):
+        if currency is not None and (
+            type(currency) is not str or not re.fullmatch(r"[A-Z]{3}", currency)
+        ):
             raise ValueError("dividend currency is invalid")
         return cls._create(
             provider=provider,
@@ -746,11 +753,12 @@ class CorporateActionRecord:
         payable = value["payable_date"]
         if provider not in _PROVIDERS or type(event_id) is not str or not event_id.strip():
             raise ValueError("corporate action is invalid")
+        action_type = value["action_type"]
         if (
             type(declaration) is not date
             or type(effective) is not date
-            or type(record) is not date
-            or type(payable) is not date
+            or (record is not None and type(record) is not date)
+            or (payable is not None and type(payable) is not date)
         ):
             raise ValueError("corporate action is invalid")
         normalized = _symbol(value["ticker"])
@@ -762,11 +770,11 @@ class CorporateActionRecord:
             "provider": provider,
             "provider_event_id": event_id.strip(),
             "ticker": normalized,
-            "action_type": value["action_type"],
+            "action_type": action_type,
             "declaration_date": declaration.isoformat(),
             "effective_date": effective.isoformat(),
-            "record_date": record.isoformat(),
-            "payable_date": payable.isoformat(),
+            "record_date": None if record is None else record.isoformat(),
+            "payable_date": None if payable is None else payable.isoformat(),
             "ratio": None if value["ratio"] is None else str(value["ratio"]),
             "cash": None if value["cash"] is None else str(value["cash"]),
             "currency": value["currency"],
@@ -777,7 +785,7 @@ class CorporateActionRecord:
             provider=provider,
             provider_event_id=event_id.strip(),
             ticker=normalized,
-            action_type=value["action_type"],
+            action_type=action_type,
             declaration_date=declaration,
             effective_date=effective,
             record_date=record,
@@ -810,7 +818,7 @@ class CorporateActionRecord:
         if candidate.action_type == "split":
             assert candidate.ratio is not None
             return cls.split(ratio=candidate.ratio, **common)
-        assert candidate.cash is not None and candidate.currency is not None
+        assert candidate.cash is not None
         return cls.dividend(cash=candidate.cash, currency=candidate.currency, **common)
 
 

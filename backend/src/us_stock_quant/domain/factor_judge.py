@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from us_stock_quant.application.point_in_time import ResearchPanel
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_GATE_REGISTRY_V1,
     FACTOR_PROMOTION_V1,
@@ -821,7 +822,12 @@ def _validate_panel(
     if panel.factor_version_id != canonical_factor_id(recipe):
         raise ValueError("panel factor version does not match recipe")
     manifest = dict(panel.manifest)
-    if manifest.get("mode") != "LIVE" or canonical_checksum(manifest) != panel.manifest_checksum:
+    raw_mode = manifest.get("mode")
+    if (
+        not isinstance(raw_mode, str)
+        or raw_mode.lower() != DataMode.LIVE.value
+        or canonical_checksum(manifest) != panel.manifest_checksum
+    ):
         raise ValueError("panel manifest authority is invalid")
     coverage_identity = {
         "applicable_sources": list(panel.coverage.applicable_sources),

@@ -16,6 +16,10 @@ from us_stock_quant.infrastructure.data_authority_schema_v0022 import (
 from us_stock_quant.infrastructure.data_bootstrap_schema_v0023 import (
     assert_data_bootstrap_schema_v0023,
 )
+from us_stock_quant.infrastructure.factor_lifecycle_schema_v0028 import (
+    assert_factor_lifecycle_schema_v0028,
+    install_factor_lifecycle_triggers_v0028,
+)
 from us_stock_quant.infrastructure.factor_research_runtime_schema_v0013 import (
     RUNTIME_AUTHORITY_TABLES,
     assert_current_factor_research_runtime_schema_v0013,
@@ -555,7 +559,12 @@ def _news_universe_schema_state(connection: Connection) -> str:
         )
         if not states <= set(_NEWS_UNIVERSE_LEGACY_STATE_MAP):
             raise _unsupported_news_universe_schema("legacy rows contain unknown states")
-        if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+        existing_tables = set(inspect(connection).get_table_names())
+        if any(
+            connection.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+            for table in (_NEWS_UNIVERSE_TABLE, "news_universe_symbols")
+            if table in existing_tables
+        ):
             raise _unsupported_news_universe_schema("existing foreign key violations")
         return "legacy"
     raise _unsupported_news_universe_schema("source state constraint does not match")
@@ -604,7 +613,12 @@ def migrate_legacy_news_universe_state(connection: Connection) -> bool:
                 "ON news_universe_snapshots (created_at)"
             )
             _create_table_immutable_triggers(connection, _NEWS_UNIVERSE_TABLE)
-        if connection.exec_driver_sql("PRAGMA foreign_key_check").first() is not None:
+        existing_tables = set(inspect(connection).get_table_names())
+        if any(
+            connection.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+            for table in (_NEWS_UNIVERSE_TABLE, "news_universe_symbols")
+            if table in existing_tables
+        ):
             raise _unsupported_news_universe_schema("migration produced foreign key violations")
         connection.exec_driver_sql("COMMIT")
         transaction_started = False
@@ -804,12 +818,29 @@ class Database:
             # Audit the older factor/runtime authorities first so tampering is
             # attributed to the schema that owns it.  The v0015 audit includes
             # a global foreign-key check and would otherwise mask that cause.
-            assert_capital_readiness_schema_v0015(connection, require_triggers=False)
+            assert_capital_readiness_schema_v0015(
+                connection,
+                require_triggers=False,
+                check_data=False,
+            )
             upgrade_legacy_data_authority_source_identity(connection)
-            assert_data_authority_schema_v0022(connection, require_triggers=False)
-            assert_data_bootstrap_schema_v0023(connection, require_triggers=False)
-            assert_personal_runtime_schema_v0017(connection, require_triggers=False)
+            assert_data_authority_schema_v0022(
+                connection,
+                require_triggers=False,
+                check_data=False,
+            )
+            assert_data_bootstrap_schema_v0023(
+                connection,
+                require_triggers=False,
+                check_data=False,
+            )
+            assert_personal_runtime_schema_v0017(
+                connection,
+                require_triggers=False,
+                check_data=False,
+            )
             assert_personal_account_schema(connection, require_triggers=False)
+            assert_factor_lifecycle_schema_v0028(connection, require_triggers=False)
             connection.execute(text("PRAGMA journal_mode=WAL"))
         with self.engine.begin() as connection:
             Base.metadata.create_all(connection)
@@ -827,12 +858,30 @@ class Database:
         with self.engine.begin() as connection:
             install_personal_runtime_triggers_v0017(connection)
             install_personal_account_triggers(connection)
+            install_factor_lifecycle_triggers_v0028(connection)
         with self.engine.connect() as connection:
             assert_current_factor_research_runtime_schema_v0013(connection)
             assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
-            assert_capital_readiness_schema_v0015(connection, require_triggers=True)
-            assert_data_authority_schema_v0022(connection, require_triggers=True)
-            assert_data_bootstrap_schema_v0023(connection, require_triggers=True)
+            assert_capital_readiness_schema_v0015(
+                connection,
+                require_triggers=True,
+                check_data=False,
+            )
+            assert_data_authority_schema_v0022(
+                connection,
+                require_triggers=True,
+                check_data=False,
+            )
+            assert_data_bootstrap_schema_v0023(
+                connection,
+                require_triggers=True,
+                check_data=False,
+            )
             assert_today_decision_schema_v0016(connection, require_triggers=True)
-            assert_personal_runtime_schema_v0017(connection, require_triggers=True)
+            assert_personal_runtime_schema_v0017(
+                connection,
+                require_triggers=True,
+                check_data=False,
+            )
             assert_personal_account_schema(connection, require_triggers=True)
+            assert_factor_lifecycle_schema_v0028(connection, require_triggers=True)
