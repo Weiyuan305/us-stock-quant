@@ -129,6 +129,12 @@ def test_macos_ci_builds_real_resources_before_rust_contracts() -> None:
     assert workflow.count("make desktop-build-ci") == 1
 
 
+def test_macos_ci_installs_validation_oracles_for_source_contracts() -> None:
+    workflow = (PROJECT_ROOT / ".github/workflows/macos-desktop.yml").read_text()
+
+    assert 'pip install -e "backend[dev,desktop,validation]"' in workflow
+
+
 def test_release_build_accepts_ci_base_commit_without_local_remote_name() -> None:
     workflow = (PROJECT_ROOT / ".github/workflows/macos-desktop.yml").read_text()
     script = (PROJECT_ROOT / "scripts/build-macos-desktop.sh").read_text()
