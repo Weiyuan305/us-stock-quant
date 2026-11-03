@@ -67,6 +67,17 @@ $desktop_pyinstaller --noconfirm --clean \
   --workpath "$desktop_build/work-agent" \
   packaging/northstar-agent.spec
 
+# QuantStats and skfolio are CI-only numerical oracles. Keep them out of the
+# shipped Core until an explicit package-size and startup review approves them.
+desktop_validation_payload="$(/usr/bin/find \
+  "$desktop_build/core" "$desktop_build/agent" \
+  \( -iname '*quantstats*' -o -iname '*skfolio*' \) -print)"
+if [[ -n "$desktop_validation_payload" ]]; then
+  print -u2 "CI-only validation packages were unexpectedly bundled in the desktop Core."
+  print -u2 "$desktop_validation_payload"
+  exit 1
+fi
+
 "$desktop_build/core/northstar-core/northstar-core" --self-test
 "$desktop_build/agent/northstar-agent/northstar-agent" --self-test
 

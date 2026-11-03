@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from types import MappingProxyType
 from typing import Literal
 
 from us_stock_quant.domain.decision_readiness import DecisionReadinessState
+from us_stock_quant.domain.decision_risk import daily_loss_halted
 from us_stock_quant.domain.execution_profile import ExecutionProfile
 
 
@@ -25,6 +26,10 @@ class SizingRequest:
     target_weights: Mapping[str, Decimal]
     sectors: Mapping[str, str]
     profile: ExecutionProfile
+    risk_exits: Mapping[str, Decimal] = field(default_factory=dict)
+    kelly_caps: Mapping[str, Decimal] = field(default_factory=dict)
+    opening_equity: Decimal | None = None
+    current_equity: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +47,10 @@ class ManualOrder:
     reference_price: Decimal
     notional: Decimal
     estimated_fee: Decimal
+    risk_exit: Decimal | None = None
+    planned_max_loss: Decimal | None = None
+    risk_budget: Decimal | None = None
+    kelly_cap: Decimal | None = None
     reason_codes: tuple[str, ...] = ()
 
 
@@ -105,6 +114,11 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
         )
 
     band_notional = equity * request.profile.rebalance_band_ratio
+    halt = daily_loss_halted(
+        request.opening_equity,
+        request.current_equity,
+        request.profile.daily_loss_halt_ratio,
+    )
     sells: list[ManualOrder] = []
     buy_needs: list[tuple[str, Decimal]] = []
     for ticker in sorted(tickers | set(current_quantities)):
@@ -148,26 +162,75 @@ def size_manual_actions(request: SizingRequest) -> SizingResult:
     if request.profile.allow_unsettled_sale_proceeds:
         available += sell_notional
     buys: list[ManualOrder] = []
+    risk_evidence_missing = False
     for ticker, desired in sorted(buy_needs, key=lambda item: (-item[1], item[0])):
+        if halt is not False:
+            continue
         price = request.prices[ticker]
+        risk_exit = request.risk_exits.get(ticker)
+        kelly_cap = request.kelly_caps.get(ticker)
+        if (
+            risk_exit is None
+            or not risk_exit.is_finite()
+            or risk_exit < 0
+            or risk_exit >= price
+            or kelly_cap is None
+            or not kelly_cap.is_finite()
+            or not Decimal("0") <= kelly_cap <= Decimal("1")
+        ):
+            risk_evidence_missing = True
+            continue
+        risk_budget = equity * request.profile.single_trade_risk_ratio
+        risk_quantity = _round_quantity(
+            risk_budget / (price - risk_exit),
+            request.profile.quantity_increment,
+        )
+        target_weight = request.target_weights[ticker]
+        kelly_quantity = _round_quantity(
+            equity * min(target_weight, kelly_cap) / price,
+            request.profile.quantity_increment,
+        )
         maximum_before_fee = max(Decimal("0"), available - request.profile.fee_fixed)
         if request.profile.fee_rate > 0:
             maximum_before_fee /= Decimal("1") + request.profile.fee_rate
         notional_budget = min(desired, maximum_before_fee)
-        quantity = _round_quantity(notional_budget / price, request.profile.quantity_increment)
+        quantity = min(
+            _round_quantity(notional_budget / price, request.profile.quantity_increment),
+            risk_quantity,
+            kelly_quantity,
+        )
         notional = quantity * price
         fee = _fee(request.profile, notional) if quantity > 0 else Decimal("0")
         if quantity <= 0 or notional < request.profile.minimum_order_notional:
             continue
         if notional + fee > available:
             continue
-        buys.append(ManualOrder(ticker, "buy", quantity, price, notional, fee))
+        buys.append(
+            ManualOrder(
+                ticker,
+                "buy",
+                quantity,
+                price,
+                notional,
+                fee,
+                risk_exit=risk_exit,
+                planned_max_loss=quantity * (price - risk_exit),
+                risk_budget=risk_budget,
+                kelly_cap=kelly_cap,
+            )
+        )
         available -= notional + fee
     buy_notional = sum((order.notional for order in buys), Decimal("0"))
     buy_fees = sum((order.estimated_fee for order in buys), Decimal("0"))
     total_fees = sell_fees + buy_fees
     cash_after = request.settled_cash + sell_notional - buy_notional - total_fees
     reasons: list[str] = []
+    if halt is True:
+        reasons.append("daily_risk_halt")
+    elif halt is None and buy_needs:
+        reasons.append("daily_halt_evidence_unavailable")
+    if risk_evidence_missing:
+        reasons.append("risk_sizing_evidence_unavailable")
     if buy_needs and len(buys) < len(buy_needs):
         reasons.append("cash_or_minimum_notional_constrained")
     return SizingResult(

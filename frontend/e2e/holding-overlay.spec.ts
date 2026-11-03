@@ -79,7 +79,7 @@ test("@desktop INTC holding reaches news and fail-closed Today without formal ba
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
   await expect(page.getByText("唯一研究结论 · 降低仓位")).toBeVisible();
   await expect(page.getByRole("heading", { level: 2, name: /研究目标持仓 [\d,.]+ 股 · 当前不可执行/ })).toBeVisible();
-  await expect(page.getByText("当前快照还没有绑定正式回测；正式验证门槛尚未全部通过")).toBeVisible();
+  await expect(page.getByText("当前仅绑定参考基线，尚未产生通过固定 Judge 的正式策略")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();
@@ -91,11 +91,14 @@ test("@desktop INTC holding reaches news and fail-closed Today without formal ba
   );
   expect(authorityResponse.ok()).toBe(true);
   const authority = await authorityResponse.json() as {
+    decision_readiness: { state: string; reason_codes: string[] };
     official_decision: {
       positive_drivers: string[];
       risk_driver: string | null;
     } | null;
   };
+  expect(authority.decision_readiness.state).toBe("research_only");
+  expect(authority.decision_readiness.reason_codes).toContain("reference_strategy_only");
   expect(authority.official_decision).not.toBeNull();
   const factorEvidence = authority.official_decision;
   expect(factorEvidence?.positive_drivers).toHaveLength(2);
@@ -158,7 +161,7 @@ test("@iphone holding overlay stays usable without horizontal overflow", async (
   await expect(decision).not.toContainText("专项复核");
   await decision.click();
   await expect(page.getByRole("heading", { level: 1, name: /Intel Corporation/ })).toBeVisible();
-  await expect(page.getByText("当前快照还没有绑定正式回测；正式验证门槛尚未全部通过")).toBeVisible();
+  await expect(page.getByText("当前仅绑定参考基线，尚未产生通过固定 Judge 的正式策略")).toBeVisible();
   await expect(page.getByText("持仓扩展通过")).toBeVisible();
   await expect(page.getByRole("heading", { name: "K 线与成交量" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "持仓扩展因子画像" })).toBeVisible();

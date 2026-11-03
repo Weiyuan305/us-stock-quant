@@ -860,8 +860,10 @@ def _raise_unsupported(reason: str) -> RuntimeError:
 
 
 def _assert_no_foreign_key_violations(bind: sa.Connection, *, phase: str) -> None:
-    violations = bind.exec_driver_sql("PRAGMA foreign_key_check").all()
-    if violations:
+    if any(
+        bind.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+        for table in sorted(FACTOR_RESEARCH_TABLES | set(VERSION_LINK_TABLES))
+    ):
         raise _raise_unsupported(f"foreign key violations {phase}")
 
 

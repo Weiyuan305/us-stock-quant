@@ -19,6 +19,7 @@ const SECRET_SPECS: &[(&str, &str, &str)] = &[
     ("marketaux", "api_token", "marketaux_api_token"),
     ("alpha_vantage", "api_key", "alpha_vantage_api_key"),
     ("openai_compatible", "api_key", "news_ai_api_key"),
+    ("ffiec_pws", "token", "ffiec_pws_token"),
 ];
 
 pub fn all_secret_accounts() -> Vec<String> {

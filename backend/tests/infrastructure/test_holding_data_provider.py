@@ -1,14 +1,81 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 
-from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
+from us_stock_quant.infrastructure.holding_data_provider import (
+    HoldingDataProvider,
+    PublishedHoldingHistoryProvider,
+    PublishedListingProvider,
+)
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 NOW = datetime(2026, 8, 14, 12, tzinfo=UTC)
+
+
+def test_published_listing_provider_reuses_the_active_formal_snapshot() -> None:
+    frame = pd.DataFrame(
+        [
+            {
+                "ticker": "INTC",
+                "name": "Intel Corporation",
+                "exchange": "Nasdaq Global Select",
+                "active": True,
+            }
+        ]
+    )
+
+    class Data:
+        def read_frame(self, name, mode):  # type: ignore[no-untyped-def]
+            assert name == "listings"
+            assert mode.value == "live"
+            return frame
+
+    observed = PublishedListingProvider(Data()).current()
+
+    assert observed.equals(frame)
+    assert observed is not frame
+
+
+def test_published_holding_history_reuses_formal_bars_without_network_capture() -> None:
+    frame = _bars()
+
+    class Data:
+        def active_snapshot(self, mode):  # type: ignore[no-untyped-def]
+            assert mode.value == "live"
+            return SimpleNamespace(id="live-1", latest_session=date(2026, 8, 12))
+
+        def read_frame(self, name, mode):  # type: ignore[no-untyped-def]
+            assert name == "bars"
+            assert mode.value == "live"
+            return frame
+
+    status = {
+        "snapshot_id": "live-1",
+        "formal_data_available": {"historical_backtest": True, "live_decision": True},
+        "sources": [
+            "alpaca_sip/us_equity_daily_bars",
+            "massive_bars/us_equity_daily_bars",
+        ],
+    }
+    result = PublishedHoldingHistoryProvider(
+        Data(), SimpleNamespace(active_status=lambda: status)
+    ).build(
+        symbols=("INTC",),
+        start=date(2026, 8, 1),
+        end=date(2026, 8, 14),
+        as_of=NOW,
+        purpose="live_decision",
+    )
+
+    assert result.primary_provider == "alpaca_sip"
+    assert result.secondary_provider == "massive_bars"
+    assert result.exclusions == ()
+    assert result.bars.equals(frame)
+    assert result.bars is not frame
 
 
 def _bars(ticker: str = "INTC") -> pd.DataFrame:
@@ -110,8 +177,7 @@ class FormalHistory:
             {
                 "bars": _bars(),
                 "primary_provider": "alpaca_sip",
-                "secondary_provider": "twelve_data_bars",
-                "secondary_receipt_ids": ("a" * 64,),
+                "secondary_provider": "massive_bars",
                 "exclusions": (),
             },
         )()
@@ -164,7 +230,7 @@ def test_fetch_uses_yahoo_then_sec_without_position_egress() -> None:
     assert "cash_balance" not in serialized
 
 
-def test_fetch_uses_shared_alpaca_twelve_authority_without_legacy_fallback() -> None:
+def test_fetch_uses_shared_alpaca_massive_authority_without_legacy_fallback() -> None:
     formal = FormalHistory()
     secondary = SecondaryHistory()
     sec = Fundamentals()
@@ -178,7 +244,7 @@ def test_fetch_uses_shared_alpaca_twelve_authority_without_legacy_fallback() -> 
     bundle = provider.fetch("INTC", date(2025, 8, 1), date(2026, 8, 14), NOW)
 
     assert bundle.sources == {
-        "history": "alpaca_sip+twelve_data_bars",
+        "history": "alpaca_sip+massive_bars",
         "fundamentals": "sec-edgar",
     }
     assert formal.calls == [
@@ -190,16 +256,7 @@ def test_fetch_uses_shared_alpaca_twelve_authority_without_legacy_fallback() -> 
             "purpose": "live_decision",
         }
     ]
-    assert secondary.calls == [
-        {
-            "provider": "twelve_data_bars",
-            "dataset": "us_equity_daily_bars",
-            "symbol": "INTC",
-            "start": date(2025, 8, 1),
-            "end": date(2026, 8, 14),
-            "parameters": {"adjust": "none", "interval": "1day"},
-        }
-    ]
+    assert secondary.calls == []
 
 
 def test_retryable_yahoo_failure_uses_massive_history() -> None:

@@ -135,7 +135,7 @@ jobs:
             tests: backend/tests/domain
             timeout: 60
           - name: infrastructure-and-qlib
-            package: backend[dev,qlib]
+            package: backend[dev,qlib,validation]
             tests: backend/tests/infrastructure
             timeout: 120
           - name: integration-and-scripts

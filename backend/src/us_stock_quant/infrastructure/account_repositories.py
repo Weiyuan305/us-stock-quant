@@ -317,6 +317,20 @@ class AccountRepository:
                             if item.get("executable_notional") is None
                             else str(item["executable_notional"])
                         ),
+                        "risk_exit": (
+                            None if item.get("risk_exit") is None else str(item["risk_exit"])
+                        ),
+                        "planned_max_loss": (
+                            None
+                            if item.get("planned_max_loss") is None
+                            else str(item["planned_max_loss"])
+                        ),
+                        "risk_budget": (
+                            None if item.get("risk_budget") is None else str(item["risk_budget"])
+                        ),
+                        "kelly_cap": (
+                            None if item.get("kelly_cap") is None else str(item["kelly_cap"])
+                        ),
                     }
                     for item in row.recommendations_json
                 ],
@@ -365,6 +379,8 @@ class AccountRepository:
                     fee_fixed=str(profile.fee_fixed),
                     fee_rate=str(profile.fee_rate),
                     allow_unsettled_sale_proceeds=profile.allow_unsettled_sale_proceeds,
+                    single_trade_risk_ratio=str(profile.single_trade_risk_ratio),
+                    daily_loss_halt_ratio=str(profile.daily_loss_halt_ratio),
                     checksum=profile.checksum,
                     created_at=now,
                 )
@@ -416,6 +432,8 @@ class AccountRepository:
             fee_fixed=Decimal(row.fee_fixed),
             fee_rate=Decimal(row.fee_rate),
             allow_unsettled_sale_proceeds=row.allow_unsettled_sale_proceeds,
+            single_trade_risk_ratio=Decimal(row.single_trade_risk_ratio),
+            daily_loss_halt_ratio=Decimal(row.daily_loss_halt_ratio),
             checksum=row.checksum,
         )
 
@@ -433,6 +451,8 @@ class AccountRepository:
             "fee_fixed": row.fee_fixed,
             "fee_rate": row.fee_rate,
             "allow_unsettled_sale_proceeds": row.allow_unsettled_sale_proceeds,
+            "single_trade_risk_ratio": row.single_trade_risk_ratio,
+            "daily_loss_halt_ratio": row.daily_loss_halt_ratio,
             "checksum": row.checksum,
             "created_at": _aware(row.created_at),
         }

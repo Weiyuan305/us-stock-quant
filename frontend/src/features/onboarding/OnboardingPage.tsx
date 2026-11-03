@@ -1,5 +1,4 @@
 import { type FormEvent, useEffect, useState } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   DataAuthorityRequirement,
   DesktopOnboardingState,
@@ -11,6 +10,8 @@ import { ApiClient, ApiError } from "../../api/client";
 import { saveProviderSecret } from "../../desktop/keychain";
 import { setAutostart } from "../../desktop/lifecycle";
 import { useApi } from "../../app/ApiProvider";
+import { OfficialExternalLink } from "../../components/OfficialExternalLink";
+import { providerErrorCopy } from "../settings/providers/providerCopy";
 import {
   initialOnboardingView,
   mayVisitStep,
@@ -28,13 +29,6 @@ const stepCopy = {
   terms: "官方条款",
   bootstrap: "真实数据初始化",
 } as const;
-
-async function openOfficialLink(url: string) {
-  const parsed = new URL(url);
-  if (parsed.protocol !== "https:") throw new Error("invalid_official_link");
-  if ("__TAURI_INTERNALS__" in window) await openUrl(url);
-  else window.open(url, "_blank", "noopener,noreferrer");
-}
 
 function safeMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
@@ -171,10 +165,10 @@ export function OnboardingPage({
     setError(null);
     try {
       const refreshed = await api.refreshDataAuthorityRequirements(
-        requirements.map((item) => item.requirement_id),
+        requirements.filter((item) => item.required).map((item) => item.requirement_id),
       );
       const expiresAt = new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString();
-      for (const item of refreshed.items) {
+      for (const item of refreshed.items.filter((requirement) => requirement.required)) {
         if (item.document_checksum === null) throw new Error("terms_capture_missing");
         await api.confirmDataAuthority({
           requirement_id: item.requirement_id,
@@ -194,7 +188,7 @@ export function OnboardingPage({
 
   const providerCard = (provider: ProviderConfiguration) => (
     <article key={provider.provider_id}>
-      <div><h3>{provider.display_name}</h3><button className="link-button" type="button" onClick={() => void openOfficialLink(provider.registration_url)}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</button></div>
+      <div><h3>{provider.display_name}</h3><OfficialExternalLink className="link-button" href={provider.registration_url} onAttempt={() => setError(null)} onFailure={() => setError("未能打开官方页面，请检查系统默认浏览器后重试。")}>{provider.credential_fields.length ? "注册 / 获取凭据" : "查看官方来源"}</OfficialExternalLink></div>
       {provider.credential_fields.length === 0 && <p className="provider-no-credentials">无需凭据 · 公开官方来源</p>}
       <form onSubmit={(event) => void saveAndTest(provider, event)}>
         {provider.credential_fields.map((field) => (
@@ -212,9 +206,17 @@ export function OnboardingPage({
         <button disabled={busy !== null}>{provider.credential_fields.length ? "保存并测试" : "测试连接"}</button>
       </form>
       {tests[provider.provider_id] && (
-        <p className={`provider-test-${tests[provider.provider_id].state}`}>
-          {tests[provider.provider_id].state === "healthy" ? "全部能力已验证" : "仍有能力未通过，请按明细修复"}
-        </p>
+        <div className={`provider-test-${tests[provider.provider_id].state}`}>
+          <strong>{tests[provider.provider_id].state === "healthy" ? "全部能力已验证" : "部分能力未通过"}</strong>
+          <ul className="capability-list">
+            {provider.capabilities.map((capability) => {
+              const capabilityState = tests[provider.provider_id].capabilities[capability] ?? "unknown";
+              const copy = capabilityState === "available" ? "已通过" : capabilityState === "unavailable" ? "未通过" : "未确认";
+              return <li key={capability} data-state={capabilityState}><span aria-hidden="true" />{capability} · {copy}</li>;
+            })}
+          </ul>
+          {providerErrorCopy(tests[provider.provider_id]) && <p role="alert">{providerErrorCopy(tests[provider.provider_id])}</p>}
+        </div>
       )}
     </article>
   );
@@ -285,8 +287,8 @@ export function OnboardingPage({
       {activeStep === "terms" && (
         <section className="onboarding-card">
           <h2>官方条款</h2><p>确认仅用于本人私有研究。系统保存条款校验值，不代替你的判断。</p>
-          <ul>{requirements.map((item) => <li key={item.requirement_id}><button className="link-button" type="button" onClick={() => void openOfficialLink(item.terms_url)}>{item.provider} · 查看官方条款</button></li>)}</ul>
-          <button disabled={busy !== null || requirements.length !== 7} onClick={() => void confirmTerms()}>我已逐项阅读并确认</button>
+          <ul>{requirements.filter((item) => item.required).map((item) => <li key={item.requirement_id}><OfficialExternalLink className="link-button" href={item.terms_url} onAttempt={() => setError(null)} onFailure={() => setError("未能打开官方页面，请检查系统默认浏览器后重试。")}>{item.provider} · 查看官方条款</OfficialExternalLink></li>)}</ul>
+          <button disabled={busy !== null || requirements.filter((item) => item.required).length !== 8} onClick={() => void confirmTerms()}>我已逐项阅读并确认</button>
         </section>
       )}
 

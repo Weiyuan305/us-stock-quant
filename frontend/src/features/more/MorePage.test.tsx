@@ -21,11 +21,13 @@ it("renders settings and research navigation rows with truthful operations statu
   expect(main).toHaveAttribute("id", "main-content");
   expect(within(main).getByRole("heading", { name: "更多" })).toBeInTheDocument();
   const links = within(main).getAllByRole("link");
-  expect(links).toHaveLength(3);
+  expect(links).toHaveLength(4);
   expect(links[0]).toHaveAttribute("href", "/settings/providers");
   expect(links[0]).toHaveTextContent("本机设置");
   expect(links[1]).toHaveAttribute("href", "/news");
   expect(links[2]).toHaveAttribute("href", "/ai-research");
+  expect(links[3]).toHaveAttribute("href", "#fdic-bankfind");
+  expect(links[3]).toHaveTextContent("FDIC 历史季报授权");
   expect(within(main).queryByText(/Automation|自动化/)).not.toBeInTheDocument();
   expect(await within(main).findByText("正式 VWAP 尚不可用")).toBeInTheDocument();
 });

@@ -5,10 +5,11 @@ import os
 import runpy
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -59,6 +60,15 @@ def test_configuration_is_strict_and_never_prints_the_key() -> None:
     with pytest.raises(ValueError, match="researcher_configuration_error") as error:
         ResearcherConfiguration.from_environment(invalid)
     assert "top-secret-key" not in str(error.value)
+
+
+def test_configuration_accepts_desktop_openai_compatible_provider_id() -> None:
+    configured = environment()
+    configured["TRADINGAGENTS_LLM_PROVIDER"] = "openai_compatible"
+
+    config = ResearcherConfiguration.from_environment(configured)
+
+    assert config.provider == "openai-compatible"
 
 
 def model_proposal() -> dict[str, object]:
@@ -123,6 +133,22 @@ def market_model_proposal() -> dict[str, object]:
     }
 
 
+def model_wire_proposal() -> dict[str, object]:
+    proposal = model_proposal()
+    return {
+        **proposal,
+        "factor_weights": list(proposal["factor_weights"].values()),  # type: ignore[union-attr]
+    }
+
+
+def market_model_wire_proposal() -> dict[str, object]:
+    proposal = market_model_proposal()
+    return {
+        **proposal,
+        "factor_weights": list(proposal["factor_weights"].values()),  # type: ignore[union-attr]
+    }
+
+
 def test_proposal_returns_only_exact_bounded_structured_json(tmp_path: Path) -> None:
     worktree = tmp_path / "session-worktree"
     candidate = worktree / "factors" / "candidate.py"
@@ -133,7 +159,7 @@ def test_proposal_returns_only_exact_bounded_structured_json(tmp_path: Path) -> 
     def request(config, payload):  # type: ignore[no-untyped-def]
         captured["config"] = config
         captured["payload"] = payload
-        return json.dumps(model_proposal())
+        return json.dumps(model_wire_proposal())
 
     response = run_researcher(
         brief(),
@@ -145,6 +171,142 @@ def test_proposal_returns_only_exact_bounded_structured_json(tmp_path: Path) -> 
     assert response == model_proposal()
     assert candidate.read_text() == "# original\n"
     assert captured["payload"]["response_format"] == {"type": "json_object"}  # type: ignore[index]
+    system_prompt = captured["payload"]["messages"][0]["content"]  # type: ignore[index]
+    assert "factor_weights must be a JSON array" in system_prompt
+    assert "rolling_mean" in system_prompt
+    assert "lag_sessions" in system_prompt
+
+
+def test_model_wire_contract_normalizes_unambiguous_op_alias(tmp_path: Path) -> None:
+    wire = model_wire_proposal()
+    recipe = wire["factor_recipes"][0]  # type: ignore[index]
+    expression = recipe["expression"]  # type: ignore[index]
+    expression["op"] = expression.pop("operator")
+    expression["left"]["op"] = expression["left"].pop("operator")
+
+    result = run_researcher(
+        brief(),
+        worktree=tmp_path,
+        configuration=ResearcherConfiguration.from_environment(environment()),
+        request_model=lambda *_: json.dumps(wire),
+    )
+
+    normalized = result["factor_recipes"][0]["expression"]  # type: ignore[index]
+    assert normalized["operator"] == "ratio"
+    assert normalized["left"]["operator"] == "return"
+
+
+def test_model_wire_contract_rejects_conflicting_operator_aliases(tmp_path: Path) -> None:
+    wire = model_wire_proposal()
+    expression = wire["factor_recipes"][0]["expression"]  # type: ignore[index]
+    expression["op"] = "difference"
+
+    with pytest.raises(ValueError, match="^researcher_response_error$"):
+        run_researcher(
+            brief(),
+            worktree=tmp_path,
+            configuration=ResearcherConfiguration.from_environment(environment()),
+            request_model=lambda *_: json.dumps(wire),
+        )
+
+
+def test_model_gets_one_bounded_contract_correction_before_failure(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+
+    def request(_configuration, payload):  # type: ignore[no-untyped-def]
+        calls.append(payload)
+        if len(calls) == 1:
+            return json.dumps({"invalid": True})
+        return json.dumps(model_wire_proposal())
+
+    result = run_researcher(
+        brief(),
+        worktree=tmp_path,
+        configuration=ResearcherConfiguration.from_environment(environment()),
+        request_model=request,
+    )
+
+    assert result == model_proposal()
+    assert len(calls) == 2
+    assert "failed the deterministic schema" in calls[1]["messages"][-1]["content"]  # type: ignore[index]
+
+
+def test_model_correction_identifies_invalid_expression_operator(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+    invalid = model_wire_proposal()
+    invalid["factor_recipes"][0]["expression"]["operator"] = "future_alpha"  # type: ignore[index]
+
+    def request(_configuration, payload):  # type: ignore[no-untyped-def]
+        calls.append(payload)
+        return json.dumps(invalid if len(calls) == 1 else model_wire_proposal())
+
+    result = run_researcher(
+        brief(),
+        worktree=tmp_path,
+        configuration=ResearcherConfiguration.from_environment(environment()),
+        request_model=request,
+    )
+
+    assert result == model_proposal()
+    correction = calls[1]["messages"][-1]["content"]  # type: ignore[index]
+    assert "factor_recipes[0] is invalid: expression operator is invalid" in correction
+    assert "future_alpha" not in correction
+
+
+def test_model_correction_identifies_invalid_factor_weight_sum(tmp_path: Path) -> None:
+    calls: list[dict[str, object]] = []
+    invalid = model_wire_proposal()
+    invalid["factor_weights"] = [0.75]
+
+    def request(_configuration, payload):  # type: ignore[no-untyped-def]
+        calls.append(payload)
+        return json.dumps(invalid if len(calls) == 1 else model_wire_proposal())
+
+    result = run_researcher(
+        brief(),
+        worktree=tmp_path,
+        configuration=ResearcherConfiguration.from_environment(environment()),
+        request_model=request,
+    )
+
+    assert result == model_proposal()
+    correction = calls[1]["messages"][-1]["content"]  # type: ignore[index]
+    assert "factor_weights must sum to exactly one" in correction
+
+
+def test_model_correction_identifies_unavailable_feature_without_leaking_raw_output(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, object]] = []
+    invalid = model_wire_proposal()
+    invalid["factor_recipes"][0]["expression"]["left"]["input"]["name"] = (  # type: ignore[index]
+        "invented_future_feature"
+    )
+    contextual_brief = {
+        **brief(),
+        "northstar_context": {
+            "development": {
+                "sources": ["price_volume"],
+                "features": {"price_volume": ["adjusted_close"]},
+            }
+        },
+    }
+
+    def request(_configuration, payload):  # type: ignore[no-untyped-def]
+        calls.append(payload)
+        return json.dumps(invalid if len(calls) == 1 else model_wire_proposal())
+
+    result = run_researcher(
+        contextual_brief,
+        worktree=tmp_path,
+        configuration=ResearcherConfiguration.from_environment(environment()),
+        request_model=request,
+    )
+
+    assert result == model_proposal()
+    correction = calls[1]["messages"][-1]["content"]  # type: ignore[index]
+    assert "unavailable feature columns: invented_future_feature" in correction
+    assert json.dumps(invalid, sort_keys=True) not in correction
 
 
 def test_legacy_stop_payload_is_rejected_without_modifying_candidate_source(tmp_path: Path) -> None:
@@ -242,7 +404,7 @@ def test_model_response_cannot_use_an_unavailable_source_or_feature(tmp_path: Pa
             bounded,
             worktree=tmp_path,
             configuration=ResearcherConfiguration.from_environment(environment()),
-            request_model=lambda *_: json.dumps(market_model_proposal()),
+            request_model=lambda *_: json.dumps(market_model_wire_proposal()),
         )
 
     wrong_price = model_proposal()
@@ -254,7 +416,7 @@ def test_model_response_cannot_use_an_unavailable_source_or_feature(tmp_path: Pa
             bounded,
             worktree=tmp_path,
             configuration=ResearcherConfiguration.from_environment(environment()),
-            request_model=lambda *_: json.dumps(wrong_price),
+            request_model=lambda *_: json.dumps({**wrong_price, "factor_weights": [1.0]}),
         )
 
 
@@ -497,10 +659,139 @@ def test_multi_source_proposal_uses_only_checksum_bound_development_values(
     expected = -pd.Series(features["market_spy"].to_numpy(), index=panel.index)
     pd.testing.assert_series_equal(compute_factor(panel), expected, check_names=False)
 
+    naive_panel = panel.copy()
+    naive_panel["timestamp"] = pd.to_datetime(values["timestamp"])
+    pd.testing.assert_series_equal(
+        compute_factor(naive_panel),
+        expected,
+        check_names=False,
+    )
+
     sidecar = worktree / "factors" / "candidate-values.csv"
     sidecar.write_bytes(sidecar.read_bytes() + b"\n")
     with pytest.raises(ValueError, match="checksum mismatch"):
         runpy.run_path(str(worktree / "factors" / "candidate.py"))
+
+
+def test_price_proposal_can_use_checksum_bound_derived_development_values(
+    tmp_path: Path,
+) -> None:
+    worktree = tmp_path / "worktree"
+    (worktree / "factors").mkdir(parents=True)
+    sessions = pd.date_range("2024-01-02", periods=100, freq="B")
+    features = pd.DataFrame(
+        {
+            "session": [item.date() for item in sessions],
+            "ticker": ["AAPL"] * len(sessions),
+            "adjusted_close": [100.0 + index for index in range(len(sessions))],
+        }
+    )
+
+    class Builder:
+        def build(self, factor_id, context_id, *, agent_visible):  # type: ignore[no-untyped-def]
+            assert factor_id
+            assert context_id == "context-live"
+            assert agent_visible is True
+            return SimpleNamespace(
+                features=features.copy(deep=True),
+                holdout_sessions=(),
+                manifest={"agent_visible": True},
+            )
+
+    values = materialize_development_factor_values(
+        model_proposal(),
+        panel_builder=Builder(),
+        context_snapshot_id="context-live",
+    )
+    adapt_proposal_to_autoquant(
+        model_proposal(),
+        worktree,
+        development_values=values,
+    )
+
+    source = (worktree / "factors" / "candidate.py").read_text()
+    assert "candidate-values.csv" in source
+
+
+def test_materialized_development_values_are_sparse_and_omit_missing_observations() -> None:
+    features = pd.DataFrame(
+        {
+            "session": [date(2025, 1, 2), date(2025, 1, 2)],
+            "ticker": ["AAPL", "MISSING"],
+            "market_spy": [123.0, np.nan],
+        }
+    )
+
+    class Builder:
+        def build(self, factor_id, context_id, *, agent_visible):  # type: ignore[no-untyped-def]
+            assert factor_id
+            assert context_id == "context-live"
+            assert agent_visible is True
+            return SimpleNamespace(
+                features=features.copy(deep=True),
+                holdout_sessions=(),
+                manifest={"agent_visible": True},
+            )
+
+    values = materialize_development_factor_values(
+        market_model_proposal(),
+        panel_builder=Builder(),
+        context_snapshot_id="context-live",
+    )
+
+    assert values.to_dict("records") == [
+        {"timestamp": "2025-01-02", "asset": "AAPL", "value": -123.0}
+    ]
+
+
+def test_materializer_reuses_one_panel_for_compatible_price_recipes() -> None:
+    from us_stock_quant.domain.research_protocol import FactorRecipe, canonical_factor_id
+
+    proposal = model_proposal()
+    first = proposal["factor_recipes"][0]  # type: ignore[index]
+    second = {
+        **first,
+        "name": "Short momentum",
+        "expression": {
+            **first["expression"],
+            "left": {**first["expression"]["left"], "period": 21},
+        },
+    }
+    first_id = canonical_factor_id(FactorRecipe.from_json(first))
+    second_id = canonical_factor_id(FactorRecipe.from_json(second))
+    proposal["factor_recipes"] = [first, second]
+    proposal["factor_weights"] = {first_id: 0.5, second_id: 0.5}
+    sessions = pd.date_range("2024-01-02", periods=100, freq="B")
+    features = pd.DataFrame(
+        {
+            "session": [item.date() for item in sessions],
+            "ticker": ["AAPL"] * len(sessions),
+            "adjusted_close": [100.0 + index for index in range(len(sessions))],
+        }
+    )
+    calls = 0
+
+    class Builder:
+        def build(self, factor_id, context_id, *, agent_visible):  # type: ignore[no-untyped-def]
+            nonlocal calls
+            calls += 1
+            assert factor_id
+            assert context_id == "context-live"
+            assert agent_visible is True
+            return SimpleNamespace(
+                features=features.copy(deep=True),
+                holdout_sessions=(),
+                manifest={"agent_visible": True},
+            )
+
+    values = materialize_development_factor_values(
+        proposal,
+        panel_builder=Builder(),
+        context_snapshot_id="context-live",
+    )
+
+    assert calls == 1
+    assert values.empty is False
 
 
 def test_restarted_researcher_replays_persisted_open_proposal_without_model_call(

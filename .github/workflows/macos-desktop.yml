@@ -49,7 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m venv backend/.venv
-          backend/.venv/bin/pip install -e "backend[dev,desktop]" -e third_party/tradingagents -e third_party/autoquant-v2
+          backend/.venv/bin/pip install -e "backend[dev,desktop,validation]" -e third_party/tradingagents -e third_party/autoquant-v2
           npm ci --prefix frontend
           npx --prefix frontend playwright install chromium
       - name: Verify source and web contracts

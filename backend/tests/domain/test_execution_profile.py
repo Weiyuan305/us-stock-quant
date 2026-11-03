@@ -22,6 +22,8 @@ def test_whole_share_profile_requires_integer_increment() -> None:
 
     assert profile.id.startswith("execution-profile-")
     assert len(profile.checksum) == 64
+    assert profile.single_trade_risk_ratio == Decimal("0.02")
+    assert profile.daily_loss_halt_ratio == Decimal("0.05")
 
     with pytest.raises(ValueError, match="whole-share"):
         ExecutionProfile.create(

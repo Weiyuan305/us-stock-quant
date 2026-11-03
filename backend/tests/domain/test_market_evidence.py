@@ -37,6 +37,29 @@ def test_sip_request_requires_exact_formal_policy_and_canonical_symbols() -> Non
     assert request == EvidenceRequest.sip_daily_bars(symbols=("AAPL", "SPY"), start=START, end=END)
 
 
+def test_sip_request_can_bind_an_independent_all_adjusted_view() -> None:
+    raw = EvidenceRequest.sip_daily_bars(("AAPL",), START, END)
+    adjusted = EvidenceRequest.sip_daily_bars(
+        ("AAPL",),
+        START,
+        END,
+        adjustment="all",
+    )
+
+    assert adjusted.adjustment == "all"
+    assert adjusted.checksum != raw.checksum
+
+
+def test_sip_request_rejects_a_non_formal_adjustment_mode() -> None:
+    with pytest.raises(ValueError, match="market evidence request is invalid"):
+        EvidenceRequest.sip_daily_bars(
+            ("AAPL",),
+            START,
+            END,
+            adjustment="dividend",  # type: ignore[arg-type]
+        )
+
+
 def test_massive_index_request_preserves_the_official_index_identity() -> None:
     request = EvidenceRequest.massive_daily_bars(("I:VIX",), START, END)
 
@@ -219,6 +242,91 @@ def test_confirmed_match_rejects_different_economics() -> None:
 
     with pytest.raises(ValueError, match="corporate action match is invalid"):
         CorporateActionMatch.confirmed(first, second)
+
+
+def test_cross_provider_dividend_confirmation_uses_secondary_usd_economics() -> None:
+    alpaca = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-acn-dividend",
+        ticker="ACN",
+        declaration_date=date(2024, 1, 2),
+        effective_date=date(2024, 2, 1),
+        record_date=date(2024, 2, 2),
+        payable_date=date(2024, 2, 8),
+        cash=Decimal("1.29"),
+        currency=None,
+        received_at=RECEIVED_AT,
+        receipt_id="a" * 64,
+    )
+    massive = CorporateActionRecord.dividend(
+        provider="massive_corporate_actions",
+        provider_event_id="massive-acn-dividend",
+        ticker="ACN",
+        declaration_date=None,
+        effective_date=date(2024, 2, 1),
+        record_date=date(2024, 2, 2),
+        payable_date=date(2024, 2, 9),
+        cash=Decimal("1.29"),
+        currency="USD",
+        received_at=RECEIVED_AT,
+        receipt_id="b" * 64,
+    )
+
+    match = CorporateActionMatch.confirmed_dividend(alpaca, massive)
+
+    assert match.status == "confirmed"
+    assert match.cash == Decimal("1.29")
+    assert match.currency == "USD"
+    assert match.source_event_checksums == tuple(sorted((alpaca.checksum, massive.checksum)))
+
+
+def test_cross_provider_dividend_confirmation_rejects_cash_mismatch() -> None:
+    common = {
+        "ticker": "ACN",
+        "declaration_date": date(2024, 1, 2),
+        "effective_date": date(2024, 2, 1),
+        "record_date": date(2024, 2, 2),
+        "payable_date": date(2024, 2, 8),
+        "received_at": RECEIVED_AT,
+    }
+    alpaca = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-acn-dividend",
+        cash=Decimal("1.29"),
+        currency=None,
+        receipt_id="a" * 64,
+        **common,
+    )
+    massive = CorporateActionRecord.dividend(
+        provider="massive_corporate_actions",
+        provider_event_id="massive-acn-dividend",
+        cash=Decimal("1.30"),
+        currency="USD",
+        receipt_id="b" * 64,
+        **common,
+    )
+
+    with pytest.raises(ValueError, match="corporate action match is invalid"):
+        CorporateActionMatch.confirmed_dividend(alpaca, massive)
+
+
+def test_dividend_record_preserves_unknown_record_and_payable_dates() -> None:
+    record = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="dividend-without-settlement-dates",
+        ticker="AAPL",
+        declaration_date=date(2024, 1, 1),
+        effective_date=date(2024, 2, 1),
+        record_date=None,
+        payable_date=None,
+        cash=Decimal("0.25"),
+        currency="USD",
+        received_at=RECEIVED_AT,
+        receipt_id="a" * 64,
+    )
+
+    assert record.record_date is None
+    assert record.payable_date is None
 
 
 def test_split_adjustment_check_binds_both_twelve_receipts() -> None:

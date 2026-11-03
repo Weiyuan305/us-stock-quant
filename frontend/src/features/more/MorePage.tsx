@@ -18,6 +18,11 @@ const moreDestinations = [
     title: "AI 投研",
     description: "使用多智能体框架分析单只股票的多维证据。",
   },
+  {
+    to: "#fdic-bankfind",
+    title: "FDIC 历史季报授权",
+    description: "直达下方的可选授权卡片，查看条款、校验和与确认状态。",
+  },
 ] as const;
 
 export function MorePage({ client }: { client?: ApiClient } = {}) {

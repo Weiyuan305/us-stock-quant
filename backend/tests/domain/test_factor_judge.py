@@ -35,6 +35,7 @@ from us_stock_quant.domain.factor_judge import (
     _gate,
     _global_nonoverlap,
     _long_only_portfolio,
+    _neutralized_rank_ic,
     _quintile_returns,
     _session_statistic,
     _trial_penalty,
@@ -43,6 +44,7 @@ from us_stock_quant.domain.factor_judge import (
     purged_walk_forward,
     rank_ic_gate,
 )
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
     FactorRecipe,
@@ -1448,6 +1450,45 @@ def test_constant_and_one_sector_factors_fail_closed(golden_frame: pd.DataFrame)
     assert sector_metrics.neutralized_rank_ic is None
 
 
+def test_neutralization_fails_closed_below_minimum_exposure_coverage() -> None:
+    tickers = [f"T{index:02d}" for index in range(10)]
+    frame = pd.DataFrame(
+        {
+            "session": [date(2026, 8, 17)] * 10,
+            "ticker": tickers,
+            "factor_value": [0.3, 1.2, -0.4, 2.1, 0.8, -1.0, 1.7, -0.2, 0.5, 2.8],
+            "forward_return_20d": [
+                0.01,
+                0.03,
+                -0.02,
+                0.05,
+                0.02,
+                -0.03,
+                0.04,
+                -0.01,
+                0.015,
+                0.06,
+            ],
+            "sector": ["Technology"] * 5 + ["Industrials"] * 5,
+            "market_cap": [
+                math.nan,
+                math.nan,
+                math.nan,
+                1.4e9,
+                2.0e9,
+                2.8e9,
+                3.9e9,
+                5.1e9,
+                7.4e9,
+                9.0e9,
+            ],
+            "beta_252d": [0.8, 1.1, 0.7, 1.3, 0.9, 1.5, 0.6, 1.0, 1.4, 1.2],
+        }
+    )
+
+    assert _neutralized_rank_ic(frame, 20) is None
+
+
 def test_insufficient_folds_and_reversed_horizons_fail_closed(golden_frame: pd.DataFrame) -> None:
     sessions = tuple(sorted(golden_frame["session"].unique()))[:260]
     short = golden_frame.loc[golden_frame["session"].isin(sessions)]
@@ -1549,6 +1590,29 @@ def test_judge_returns_canonical_evaluation_without_secret_or_order_side_effects
         .to_pydatetime()
         .astimezone(UTC)
     )
+    assert evaluation.verdict == "qualified"
+
+
+def test_judge_accepts_the_canonical_live_mode_emitted_by_point_in_time_builder(
+    golden_panel: ResearchPanel,
+) -> None:
+    manifest = dict(golden_panel.manifest)
+    manifest["mode"] = DataMode.LIVE.value
+    production_panel = ResearchPanel(
+        factor_version_id=golden_panel.factor_version_id,
+        context_snapshot_id=golden_panel.context_snapshot_id,
+        features=golden_panel.features,
+        forward_returns=golden_panel.forward_returns,
+        universe=golden_panel.universe,
+        coverage=golden_panel.coverage,
+        manifest_checksum=canonical_checksum(manifest),
+        development_sessions=golden_panel.development_sessions,
+        holdout_sessions=golden_panel.holdout_sessions,
+        manifest=manifest,
+    )
+
+    evaluation = _judge(production_panel).evaluate(_recipe(), production_panel)
+
     assert evaluation.verdict == "qualified"
 
 

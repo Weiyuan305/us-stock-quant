@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
@@ -17,7 +18,7 @@ import pandas as pd
 
 from us_stock_quant.application.strategy_compiler import decode_agent_proposal
 from us_stock_quant.domain.factor_judge import evaluate_expression
-from us_stock_quant.domain.research_protocol import FactorSource, canonical_factor_id
+from us_stock_quant.domain.research_protocol import FactorRecipe, FactorSource, canonical_factor_id
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.research_artifacts import _reject_symlink_ancestors
 
@@ -115,6 +116,8 @@ class ResearcherConfiguration:
     @classmethod
     def from_environment(cls, environment: Mapping[str, str]) -> ResearcherConfiguration:
         provider = environment.get("TRADINGAGENTS_LLM_PROVIDER", "").strip().lower()
+        if provider == "openai_compatible":
+            provider = "openai-compatible"
         model = environment.get("TRADINGAGENTS_QUICK_THINK_LLM", "").strip()
         base_url = environment.get("TRADINGAGENTS_LLM_BACKEND_URL", "").strip().rstrip("/")
         key_names = {
@@ -270,8 +273,24 @@ def _model_payload(
                     "risk, change the fixed Judge, inspect the final holdout, use network tools, "
                     "or write Python. Return exactly one JSON object with only factor_recipes, "
                     "factor_weights, target_size, rebalance_rule, and conclusion. Factor recipes "
-                    "must use the documented bounded expression AST and fixed null observation "
-                    "policy. Use only source dependencies and feature columns explicitly listed "
+                    "must use the exact bounded contract below. factor_weights must be a JSON "
+                    "array aligned one-to-one with factor_recipes; every weight must be greater "
+                    "than zero and at most one, and the weights must sum to exactly one. Each "
+                    "recipe must have "
+                    "exactly name, family, source_dependencies, expression, observation_policy, "
+                    "expected_direction, primary_horizon, and parent_factor_version_id. Use "
+                    'observation_policy exactly {"as_of":"session_close","lag_sessions":1,'
+                    '"missing":null}; expected_direction is -1 or 1; primary_horizon is one of '
+                    "1, 5, 20, 60; parent_factor_version_id must be null. target_size is an "
+                    "integer from 5 through 40 and rebalance_rule is weekly, biweekly, or "
+                    "monthly. The only "
+                    "expression operators and exact shapes are column(name), return(input,period), "
+                    "rolling_mean(input,window), rolling_std(input,window), ratio(left,right), "
+                    "difference(left,right), negate(input), winsorize(input,lower,upper), "
+                    "zscore(input), and weighted_sum(terms), where each weighted_sum term has only "
+                    "weight and input. Periods and windows are integers from 1 through 2520; "
+                    "winsorize uses 0 <= lower < upper <= 1. Use only source dependencies and "
+                    "feature columns explicitly listed "
                     "in northstar_context.development.features; unavailable sources are not "
                     "imputable. Do not return actions, orders, broker fields, model fields, or "
                     "code."
@@ -309,6 +328,105 @@ def _request_openai(configuration: ResearcherConfiguration, payload: dict[str, A
     return content
 
 
+def _internalize_model_proposal(value: object) -> dict[str, object]:
+    if not isinstance(value, Mapping) or set(value) != {
+        "factor_recipes",
+        "factor_weights",
+        "target_size",
+        "rebalance_rule",
+        "conclusion",
+    }:
+        raise ValueError("proposal top-level keys do not match the exact contract")
+    raw_recipes = value["factor_recipes"]
+    raw_weights = value["factor_weights"]
+    if not isinstance(raw_recipes, list) or not 1 <= len(raw_recipes) <= 32:
+        raise ValueError("factor_recipes must contain between 1 and 32 recipes")
+    if not isinstance(raw_weights, list) or len(raw_weights) != len(raw_recipes):
+        raise ValueError("factor_weights must align one-to-one with factor_recipes")
+    expected_recipe_keys = {
+        "name",
+        "family",
+        "source_dependencies",
+        "expression",
+        "observation_policy",
+        "expected_direction",
+        "primary_horizon",
+        "parent_factor_version_id",
+    }
+    allowed_sources = {item.value for item in FactorSource}
+    normalized_recipes: list[dict[str, object]] = []
+    for index, item in enumerate(raw_recipes):
+        if not isinstance(item, Mapping) or set(item) != expected_recipe_keys:
+            raise ValueError(f"factor_recipes[{index}] keys do not match the exact contract")
+        sources = item.get("source_dependencies")
+        if (
+            not isinstance(sources, list)
+            or not sources
+            or len(sources) != len(set(sources))
+            or any(type(source) is not str or source not in allowed_sources for source in sources)
+        ):
+            raise ValueError(
+                f"factor_recipes[{index}] source_dependencies contain unavailable sources"
+            )
+        try:
+            normalized = dict(item)
+            normalized["expression"] = _normalize_expression_wire(normalized.get("expression"))
+            normalized_recipes.append(normalized)
+            FactorRecipe.from_json(normalized)
+        except (TypeError, ValueError) as error:
+            reason = str(error).strip()
+            if not reason or len(reason) > 200:
+                reason = "recipe fields are invalid"
+            raise ValueError(f"factor_recipes[{index}] is invalid: {reason}") from None
+    recipes = [FactorRecipe.from_json(item) for item in normalized_recipes]
+    if any(
+        type(weight) not in {int, float}
+        or isinstance(weight, bool)
+        or not math.isfinite(float(weight))
+        or not 0 < float(weight) <= 1
+        for weight in raw_weights
+    ):
+        raise ValueError("factor_weights must be finite numbers greater than zero and at most one")
+    if not math.isclose(
+        sum(float(weight) for weight in raw_weights),
+        1.0,
+        rel_tol=0.0,
+        abs_tol=1e-9,
+    ):
+        raise ValueError("factor_weights must sum to exactly one")
+    if type(value["target_size"]) is not int or not 5 <= value["target_size"] <= 40:
+        raise ValueError("target_size must be an integer from 5 through 40")
+    if value["rebalance_rule"] not in {"weekly", "biweekly", "monthly"}:
+        raise ValueError("rebalance_rule must be weekly, biweekly, or monthly")
+    conclusion = value["conclusion"]
+    if type(conclusion) is not str or not conclusion.strip() or len(conclusion.strip()) > 4000:
+        raise ValueError("conclusion must be non-blank and at most 4000 characters")
+    return {
+        "factor_recipes": normalized_recipes,
+        "factor_weights": {
+            canonical_factor_id(recipe): weight
+            for recipe, weight in zip(recipes, raw_weights, strict=True)
+        },
+        "target_size": value["target_size"],
+        "rebalance_rule": value["rebalance_rule"],
+        "conclusion": value["conclusion"],
+    }
+
+
+def _normalize_expression_wire(value: object) -> object:
+    if isinstance(value, Mapping):
+        if "op" in value and "operator" in value:
+            raise ValueError("expression cannot contain both op and operator")
+        normalized = {
+            ("operator" if key == "op" else key): _normalize_expression_wire(item)
+            for key, item in value.items()
+        }
+        return normalized
+    if isinstance(value, list):
+        return [_normalize_expression_wire(item) for item in value]
+    return value
+
+
 def _expression_columns(value: object) -> set[str]:
     if not isinstance(value, Mapping):
         return set()
@@ -338,7 +456,8 @@ def _validate_proposal_context(proposal: object, brief: Mapping[str, Any]) -> No
     for recipe in proposal.factor_recipes:  # type: ignore[attr-defined]
         declared_sources = {item.value for item in recipe.source_dependencies}
         if not declared_sources <= available_sources:
-            raise ValueError("researcher_response_error")
+            unavailable_sources = ", ".join(sorted(declared_sources - available_sources))
+            raise ValueError(f"unavailable source dependencies: {unavailable_sources}")
         if feature_catalog is None:
             continue
         allowed_columns = {
@@ -347,8 +466,11 @@ def _validate_proposal_context(proposal: object, brief: Mapping[str, Any]) -> No
             for item in feature_catalog.get(source, ())
             if type(item) is str
         }
-        if not _expression_columns(recipe.expression) <= allowed_columns:
-            raise ValueError("researcher_response_error")
+        unavailable_columns = _expression_columns(recipe.expression) - allowed_columns
+        if unavailable_columns:
+            raise ValueError(
+                f"unavailable feature columns: {', '.join(sorted(unavailable_columns))}"
+            )
 
 
 def run_researcher(
@@ -361,16 +483,36 @@ def run_researcher(
     if not isinstance(brief, dict) or brief.get("schemaVersion") != 1:
         raise ValueError("researcher_input_error")
     payload = _model_payload(configuration, brief)
-    content = request_model(configuration, payload)
-    try:
-        response = json.loads(content)
-    except json.JSONDecodeError:
-        raise ValueError("researcher_response_error") from None
-    try:
-        proposal = decode_agent_proposal(response)
-        _validate_proposal_context(proposal, brief)
-    except ValueError:
-        raise ValueError("researcher_response_error") from None
+    proposal = None
+    for attempt in range(2):
+        content = request_model(configuration, payload)
+        try:
+            response = json.loads(content)
+            proposal = decode_agent_proposal(_internalize_model_proposal(response))
+            _validate_proposal_context(proposal, brief)
+        except (json.JSONDecodeError, ValueError) as error:
+            if attempt == 1:
+                raise ValueError("researcher_response_error") from None
+            reason = str(error).strip()[:500] or "the response is not valid JSON"
+            payload = {
+                **payload,
+                "messages": [
+                    *payload["messages"],
+                    {
+                        "role": "user",
+                        "content": (
+                            "Your previous response failed the deterministic schema. "
+                            f"The validator reported: {reason}. "
+                            "Re-read the exact contract and available feature names, then return "
+                            "one corrected JSON object only. Do not explain the correction."
+                        ),
+                    },
+                ],
+            }
+            continue
+        break
+    if proposal is None:
+        raise ValueError("researcher_response_error")
     # Keep the workspace argument for the pinned AutoQuant command contract. The
     # bounded Agent no longer writes source code into it.
     if not isinstance(worktree, Path):
@@ -393,9 +535,25 @@ def materialize_development_factor_values(
     proposal = decode_agent_proposal(value)
     frames: list[pd.DataFrame] = []
     expected_keys: pd.DataFrame | None = None
+    panel_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], Any] = {}
     for recipe in proposal.factor_recipes:
         factor_id = canonical_factor_id(recipe)
-        panel = panel_builder.build(factor_id, context_snapshot_id, agent_visible=True)  # type: ignore[attr-defined]
+        cache_key = (
+            tuple(source.value for source in recipe.source_dependencies),
+            tuple(
+                sorted(
+                    column
+                    for column in _expression_columns(recipe.expression)
+                    if column.startswith("sec_")
+                )
+            ),
+        )
+        panel = panel_cache.get(cache_key)
+        if panel is None:
+            panel = panel_builder.build(  # type: ignore[attr-defined]
+                factor_id, context_snapshot_id, agent_visible=True
+            )
+            panel_cache[cache_key] = panel
         if panel.holdout_sessions or panel.manifest.get("agent_visible") is not True:
             raise ValueError("researcher_workspace_error")
         features = panel.features
@@ -423,11 +581,12 @@ def materialize_development_factor_values(
     if expected_keys is None or not frames:
         raise ValueError("researcher_workspace_error")
     combined = pd.concat(frames, axis=1).sum(axis=1, min_count=len(frames))
+    observed = combined.notna()
     result = pd.DataFrame(
         {
-            "timestamp": expected_keys["session"],
-            "asset": expected_keys["ticker"],
-            "value": combined,
+            "timestamp": expected_keys.loc[observed, "session"],
+            "asset": expected_keys.loc[observed, "ticker"],
+            "value": combined.loc[observed],
         }
     ).sort_values(["timestamp", "asset"], kind="stable", ignore_index=True)
     if result.empty or len(result) > 500_000 or result.duplicated(["timestamp", "asset"]).any():
@@ -489,11 +648,11 @@ def adapt_proposal_to_autoquant(
         recipe.source_dependencies != (FactorSource.PRICE_VOLUME,)
         for recipe in proposal.factor_recipes
     )
-    if multi_source != (development_values is not None):
+    if multi_source and development_values is None:
         raise ValueError("researcher_response_error")
     factor_ids = [canonical_factor_id(recipe) for recipe in proposal.factor_recipes]
-    if multi_source:
-        if development_values is None or tuple(development_values.columns) != (
+    if development_values is not None:
+        if tuple(development_values.columns) != (
             "timestamp",
             "asset",
             "value",
@@ -545,7 +704,7 @@ def adapt_proposal_to_autoquant(
             "_SERIES = _VALUES.set_index(['timestamp', 'asset'])['value'].astype(float)\n\n\n"
             "def compute_factor(panel: pd.DataFrame) -> pd.Series:\n"
             "    keys = pd.MultiIndex.from_arrays([\n"
-            "        pd.to_datetime(panel['timestamp'], errors='raise'),\n"
+            "        pd.to_datetime(panel['timestamp'], utc=True, errors='raise'),\n"
             "        panel['asset'].astype(str),\n"
             "    ], names=['timestamp', 'asset'])\n"
             "    result = _SERIES.reindex(keys)\n"

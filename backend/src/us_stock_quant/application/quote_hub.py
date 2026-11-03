@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,12 +15,17 @@ from us_stock_quant.domain.market_data import (
     MonitoringPlan,
     NormalizedQuote,
     QuoteLatency,
+    classify_quote_latency,
 )
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.repositories import LatestQuoteRepository
 
 RECONNECT_DELAYS = (1, 2, 4, 8, 16, 30)
 FALLBACK_POLL_SECONDS = 15
+ALPACA_STREAM_LIMIT = 30
+FINNHUB_STREAM_LIMIT = 50
+
+logger = logging.getLogger(__name__)
 
 
 def quote_payload(quote: NormalizedQuote) -> dict[str, Any]:
@@ -63,18 +70,26 @@ class QuoteHub:
         self._started = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._calendar = TradingCalendar()
+        self._quote_write_lock = asyncio.Lock()
 
     def provider_assignments(self) -> dict[str, tuple[str, ...]]:
         ordered = tuple(dict.fromkeys((*self.plan.streaming, *self.plan.polling)))
-        primary_count = min(30, len(ordered)) if self.primary is not None else 0
+        primary_count = min(ALPACA_STREAM_LIMIT, len(ordered)) if self.primary is not None else 0
         primary = ordered[:primary_count]
-        remaining = ordered[primary_count:]
-        secondary_count = min(50, len(remaining)) if self.secondary is not None else 0
-        secondary = remaining[:secondary_count]
+        if self.secondary is not None:
+            secondary_count = min(FINNHUB_STREAM_LIMIT, len(ordered))
+            secondary = ordered[:secondary_count]
+            secondary_rest = ordered[secondary_count:]
+            fallback = ()
+        else:
+            secondary = ()
+            secondary_rest = ()
+            fallback = ordered[primary_count:] if self.fallback is not None else ()
         return {
             "alpaca": primary,
             "finnhub": secondary,
-            "twelve-data": remaining[secondary_count:] if self.fallback is not None else (),
+            "finnhub-rest": secondary_rest,
+            "twelve-data": fallback,
         }
 
     def set_monitoring_plan(self, plan: MonitoringPlan) -> None:
@@ -102,7 +117,11 @@ class QuoteHub:
         }
 
     def latest(self, tickers: list[str] | None = None) -> list[NormalizedQuote]:
-        return self.quote_repository.list(tickers)
+        now = self.clock()
+        return [
+            replace(item, latency_state=classify_quote_latency(item, now))
+            for item in self.quote_repository.list(tickers)
+        ]
 
     async def start(self) -> None:
         if self._started:
@@ -115,8 +134,15 @@ class QuoteHub:
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
-            with suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                pass
+            except Exception as error:
+                logger.error(
+                    "quote hub background task failed during shutdown: exception_type=%s",
+                    type(error).__name__,
+                )
 
     async def _broadcast(self, event: dict[str, Any]) -> None:
         for queue in tuple(self._subscribers):
@@ -164,7 +190,8 @@ class QuoteHub:
         future.result(timeout=5)
 
     async def _accept(self, quote: NormalizedQuote) -> None:
-        self.quote_repository.upsert(quote)
+        async with self._quote_write_lock:
+            await asyncio.to_thread(self.quote_repository.upsert, quote)
         await self._broadcast({"type": "quote", "quote": quote_payload(quote)})
         context = self._risk_context.get(quote.ticker)
         if context is None:
@@ -203,6 +230,17 @@ class QuoteHub:
         for quote in quotes:
             await self._accept(quote)
 
+    async def _secondary_rest_once(self, symbols: list[str]) -> None:
+        latest_quotes = getattr(self.secondary, "latest_quotes", None)
+        if not callable(latest_quotes) or not symbols:
+            return
+        unique = list(dict.fromkeys(symbols))
+        for offset in range(0, len(unique), FINNHUB_STREAM_LIMIT):
+            batch = unique[offset : offset + FINNHUB_STREAM_LIMIT]
+            quotes = await asyncio.to_thread(latest_quotes, batch)
+            for quote in quotes:
+                await self._accept(quote)
+
     def _needs_fallback(self, quote: NormalizedQuote | None, now: datetime) -> bool:
         if quote is None:
             return True
@@ -219,6 +257,19 @@ class QuoteHub:
         now = self.clock()
         await self._fallback_once(
             [ticker for ticker in monitored if self._needs_fallback(latest.get(ticker), now)]
+        )
+
+    async def poll_secondary_rest_once(self) -> None:
+        # The websocket assignments describe the preferred realtime path, not
+        # guaranteed coverage.  A quiet, disconnected, or provider-rejected
+        # stream can otherwise leave the first 50 symbols permanently empty.
+        # Re-check the complete monitoring universe and let the provider's
+        # shared minute budget bound REST usage.
+        symbols = list(dict.fromkeys((*self.plan.streaming, *self.plan.polling)))
+        latest = {item.ticker: item for item in self.latest(symbols)}
+        now = self.clock()
+        await self._secondary_rest_once(
+            [ticker for ticker in symbols if self._needs_fallback(latest.get(ticker), now)]
         )
 
     async def _poll_fallback(self) -> None:
@@ -240,6 +291,25 @@ class QuoteHub:
                     return
             await asyncio.sleep(FALLBACK_POLL_SECONDS)
 
+    async def _poll_secondary_rest(self) -> None:
+        while True:
+            try:
+                await self.poll_secondary_rest_once()
+            except asyncio.CancelledError:
+                raise
+            except ProviderError as error:
+                await self._broadcast(
+                    {
+                        "type": "provider_status",
+                        "provider": "finnhub",
+                        "state": error.category,
+                        "message": str(error),
+                    }
+                )
+                if not error.retryable:
+                    return
+            await asyncio.sleep(FALLBACK_POLL_SECONDS)
+
     async def _run_stream_once(self, provider: Any, symbols: tuple[str, ...]) -> None:
         if provider is None or not symbols:
             return
@@ -252,6 +322,7 @@ class QuoteHub:
             self._run_stream_once(self.primary, assignments["alpaca"]),
             self._run_stream_once(self.secondary, assignments["finnhub"]),
         )
+        await self.poll_secondary_rest_once()
         monitored = list(dict.fromkeys((*self.plan.streaming, *self.plan.polling)))
         latest = {item.ticker: item for item in self.latest(monitored)}
         now = self.clock()
@@ -310,6 +381,8 @@ class QuoteHub:
                     self._supervise_stream("finnhub", self.secondary, assignments["finnhub"])
                 )
             )
+        if assignments["finnhub-rest"] and callable(getattr(self.secondary, "latest_quotes", None)):
+            tasks.append(asyncio.create_task(self._poll_secondary_rest()))
         if self.fallback is not None:
             tasks.append(asyncio.create_task(self._poll_fallback()))
         if not tasks:

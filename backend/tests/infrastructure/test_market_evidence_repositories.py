@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from us_stock_quant.domain.market_evidence import EvidenceRequest, MarketEvidenceRow
 from us_stock_quant.infrastructure.alpaca_sip_provider import CapturedEvidence, CapturedPage
@@ -70,6 +71,115 @@ def test_capture_publishes_bytes_and_commits_receipt_rows_atomically(tmp_path: P
         assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
 
 
+def test_capture_forwards_incremental_provider_progress(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    completed: list[tuple[int, int]] = []
+
+    class ProgressiveProvider:
+        def fetch(self, request: EvidenceRequest, *, progress=None) -> CapturedEvidence:  # type: ignore[no-untyped-def]
+            assert request == REQUEST
+            assert callable(progress)
+            progress(1, 2)
+            progress(2, 2)
+            return CAPTURED
+
+    receipt = repository.capture(
+        REQUEST,
+        ProgressiveProvider(),
+        progress=lambda done, total: completed.append((done, total)),
+    )
+
+    assert receipt.request_checksum == REQUEST.checksum
+    assert completed == [(1, 2), (2, 2)]
+
+
+def test_capture_bulk_inserts_market_rows_without_retaining_one_orm_object_per_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    request = EvidenceRequest.sip_daily_bars(
+        ("AAPL", "MSFT"),
+        date(2026, 8, 20),
+        date(2026, 8, 20),
+    )
+    msft = MarketEvidenceRow.daily_bar(
+        session=date(2026, 8, 20),
+        ticker="MSFT",
+        open=500.0,
+        high=502.0,
+        low=499.0,
+        close=501.0,
+        volume=20_000_000,
+        trade_count=300_000,
+        vwap=500.5,
+        available_at=NOW,
+    )
+    captured = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=(ROW, msft),
+        received_at=NOW,
+    )
+    original_add = Session.add
+
+    def reject_row_orm_retention(self: Session, instance: object, *args: object, **kwargs: object):
+        if isinstance(instance, MarketEvidenceRowORM):
+            raise AssertionError("market evidence rows must use a bounded bulk insert")
+        return original_add(self, instance, *args, **kwargs)
+
+    monkeypatch.setattr(Session, "add", reject_row_orm_retention)
+
+    receipt = repository.capture(request, FixedProvider(captured))
+
+    assert repository.daily_bars(receipt.id) == (ROW, msft)
+
+
+def test_daily_bar_coverage_uses_bounded_metadata_without_loading_the_receipt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    request = EvidenceRequest.sip_daily_bars(
+        ("AAPL", "MSFT"),
+        date(2026, 8, 19),
+        date(2026, 8, 20),
+    )
+    prior = MarketEvidenceRow.daily_bar(
+        session=date(2026, 8, 19),
+        ticker="MSFT",
+        open=500.0,
+        high=502.0,
+        low=499.0,
+        close=501.0,
+        volume=20_000_000,
+        trade_count=300_000,
+        vwap=500.5,
+        available_at=NOW,
+    )
+    captured = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=(ROW, prior),
+        received_at=NOW,
+    )
+    receipt = repository.capture(request, FixedProvider(captured))
+
+    def fail_if_full_receipt_is_loaded(_receipt_id: str):  # type: ignore[no-untyped-def]
+        raise AssertionError("coverage query loaded the complete receipt")
+
+    monkeypatch.setattr(repository, "_load_receipt", fail_if_full_receipt_is_loaded)
+
+    stored_request, covered = repository.daily_bar_coverage(
+        receipt.id,
+        date(2026, 8, 20),
+        ("AAPL", "MSFT", "QQQ"),
+    )
+
+    assert stored_request == request
+    assert covered == frozenset({"AAPL"})
+
+
 def test_idempotent_recapture_returns_stored_identity_without_duplicate_rows(
     tmp_path: Path,
 ) -> None:
@@ -100,6 +210,134 @@ def test_equivalent_recapture_with_later_received_at_reuses_first_receipt(tmp_pa
     with repository.database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
         assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_equivalent_recapture_with_different_raw_page_reuses_canonical_receipt(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    first_page = b'{"bars":{"AAPL":[]},"next_page_token":"page-2-token-a"}'
+    initial = CapturedEvidence(
+        request=REQUEST,
+        pages=(
+            CapturedPage(1, first_page, hashlib.sha256(first_page).hexdigest()),
+            CapturedPage(2, PAGE, hashlib.sha256(PAGE).hexdigest()),
+        ),
+        rows=CAPTURED.rows,
+        received_at=NOW,
+    )
+    first = repository.capture(REQUEST, FixedProvider(initial))
+    changed_page = b'{"bars":{"AAPL":[]},"next_page_token":"page-2-token-b"}'
+    repeated = CapturedEvidence(
+        request=REQUEST,
+        pages=(
+            CapturedPage(1, changed_page, hashlib.sha256(changed_page).hexdigest()),
+            CapturedPage(2, PAGE, hashlib.sha256(PAGE).hexdigest()),
+        ),
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    second = repository.capture(REQUEST, FixedProvider(repeated))
+
+    assert second == first
+    assert repository.store.read_pages(second, REQUEST) == (first_page, PAGE)
+    assert len(list((tmp_path / "runtime" / "market-evidence").glob("*/manifest.json"))) == 1
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 1
+
+
+def test_recapture_with_one_changed_row_does_not_reuse_canonical_receipt(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    changed_row = MarketEvidenceRow.daily_bar(
+        session=ROW.session,
+        ticker=ROW.ticker,
+        open=ROW.open,
+        high=ROW.high,
+        low=ROW.low,
+        close=227.5,
+        volume=ROW.volume,
+        trade_count=ROW.trade_count,
+        vwap=ROW.vwap,
+        available_at=ROW.available_at,
+    )
+    repeated = CapturedEvidence(
+        request=REQUEST,
+        pages=CAPTURED.pages,
+        rows=(changed_row,),
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    second = repository.capture(REQUEST, FixedProvider(repeated))
+
+    assert second.id != first.id
+    assert repository.daily_bars(second.id) == (changed_row,)
+    assert len(list((tmp_path / "runtime" / "market-evidence").glob("*/manifest.json"))) == 2
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 2
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceRowORM)) == 2
+
+
+def test_equivalent_recapture_does_not_reload_every_stored_row(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository = _repository(tmp_path)
+    first = repository.capture(REQUEST, FixedProvider())
+    assert repository.daily_bars(first.id) == (ROW,)
+    repeated = CapturedEvidence(
+        request=REQUEST,
+        pages=CAPTURED.pages,
+        rows=CAPTURED.rows,
+        received_at=NOW + timedelta(minutes=5),
+    )
+
+    def fail_if_reloaded(_row: object) -> MarketEvidenceRow:
+        raise AssertionError("equivalent receipt reloaded stored rows")
+
+    monkeypatch.setattr(repository, "_domain_row", fail_if_reloaded)
+
+    second = repository.capture(REQUEST, FixedProvider(repeated))
+
+    assert second == first
+    assert repository.daily_bars(second.id) == (ROW,)
+
+
+def test_equivalent_raw_corporate_action_recapture_reuses_first_receipt(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    request = EvidenceRequest.corporate_actions(
+        "alpaca_corporate_actions",
+        ("AAPL",),
+        date(2026, 8, 1),
+        date(2026, 8, 20),
+    )
+    first_capture = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=(),
+        received_at=NOW,
+        parser_version="alpaca-corporate-actions-v1",
+    )
+    repeated_capture = CapturedEvidence(
+        request=request,
+        pages=CAPTURED.pages,
+        rows=(),
+        received_at=NOW + timedelta(minutes=5),
+        parser_version="alpaca-corporate-actions-v1",
+    )
+
+    first = repository.capture_raw(first_capture)
+    second = repository.capture_raw(repeated_capture)
+
+    assert second == first
+    with repository.database.session_factory() as session:
+        assert session.scalar(select(func.count()).select_from(MarketEvidenceReceiptORM)) == 1
 
 
 def test_overlapping_request_can_reference_the_same_economic_row(tmp_path: Path) -> None:

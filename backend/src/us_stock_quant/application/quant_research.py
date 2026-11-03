@@ -104,6 +104,12 @@ class ResearchHarness(Protocol):
     ) -> HarnessResult: ...
 
 
+class FactorLifecycleOrchestrator(Protocol):
+    def schedule(self, **kwargs: object) -> object: ...
+
+    def run(self, job_id: str) -> object: ...
+
+
 class QuantResearchState(TypedDict, total=False):
     run_id: str
     question: str
@@ -148,6 +154,7 @@ class QuantResearchService:
         factor_research: FactorResearchService | None = None,
         strategy_compiler: StrategyCompiler | None = None,
         trial_ledger: AgentTrialLedger | None = None,
+        lifecycle: FactorLifecycleOrchestrator | None = None,
         inline: bool = False,
     ) -> None:
         self.database = database
@@ -165,6 +172,7 @@ class QuantResearchService:
         self.factor_research = factor_research
         self.strategy_compiler = strategy_compiler
         self.trial_ledger = trial_ledger
+        self.lifecycle = lifecycle
         checkpoint_path = self.runtime_root / "agent-checkpoints.sqlite3"
         self._checkpoint_connection = sqlite3.connect(
             checkpoint_path,
@@ -254,6 +262,52 @@ class QuantResearchService:
         }
         self._dispatch(self._invoke, state, run_id)
         return run_id
+
+    def create_factor_discovery_context(self) -> tuple[str, str]:
+        """Synchronously freeze one LIVE context without invoking a generative Agent."""
+
+        question = "Evaluate the fixed public-evidence ten-factor discovery batch."
+        run_id = f"factor-discovery-run-{uuid4().hex}"
+        now = datetime.now(UTC)
+        with self.database.session_factory.begin() as session:
+            session.add(
+                QuantResearchRunORM(
+                    id=run_id,
+                    mode="live",
+                    question=question,
+                    max_rounds=15,
+                    include_trading_reports=False,
+                    state="running",
+                    current_node="factor_discovery",
+                    completed_rounds=0,
+                    runtime_round_offset=0,
+                    formal_state="pending",
+                    context_id=None,
+                    campaign_id=None,
+                    stop_reason=None,
+                    error_json=None,
+                    report_json=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        try:
+            state = self._freeze_context(
+                {
+                    "run_id": run_id,
+                    "question": question,
+                    "max_rounds": 15,
+                    "include_trading_reports": False,
+                }
+            )
+        except BaseException:
+            self._fail(run_id)
+            raise
+        context_id = state.get("context_id")
+        if type(context_id) is not str:
+            self._fail(run_id)
+            raise RuntimeError("factor discovery context was not frozen")
+        return run_id, context_id
 
     @staticmethod
     def _validate_question(value: str) -> str:
@@ -814,7 +868,92 @@ class QuantResearchService:
                 "verdicts": self._safe_verdicts(result.verdicts),
             },
         )
+        if terminal_state == "succeeded" and formal_strategy_id is not None:
+            assert formal_factor_ids is not None
+            assert formal_evaluation_ids is not None
+            self._run_factor_lifecycle(
+                run_id=run_id,
+                context=context,
+                strategy_version_id=formal_strategy_id,
+                factor_version_ids=formal_factor_ids,
+                evaluation_ids=formal_evaluation_ids,
+            )
         return {}
+
+    def _run_factor_lifecycle(
+        self,
+        *,
+        run_id: str,
+        context: ResearchContextArtifact,
+        strategy_version_id: str,
+        factor_version_ids: list[str],
+        evaluation_ids: list[str],
+    ) -> None:
+        if self.lifecycle is None:
+            return
+        sequence = self._next_sequence(run_id)
+        input_checksum = canonical_checksum(
+            {
+                "authority": "northstar-factor-lifecycle-input-v1",
+                "run_id": run_id,
+                "context_snapshot_id": context.id,
+                "context_checksum": context.checksum,
+                "strategy_version_id": strategy_version_id,
+                "factor_version_ids": factor_version_ids,
+                "evaluation_ids": evaluation_ids,
+            }
+        )
+        try:
+            job = self.lifecycle.schedule(
+                run_id=run_id,
+                context_snapshot_id=context.id,
+                strategy_version_id=strategy_version_id,
+                input_checksum=input_checksum,
+            )
+            job_id = getattr(job, "id", None)
+            if type(job_id) is not str or not job_id:
+                raise ValueError("factor lifecycle schedule returned invalid authority")
+            self._append_timeline(
+                run_id,
+                sequence,
+                "backtest_queued",
+                "queued",
+                "Fixed challenger backtest queued",
+                "The qualified factor is waiting for the immutable five-scenario backtest.",
+                {"job_id": job_id, "input_checksum": input_checksum},
+            )
+            result = self.lifecycle.run(job_id)
+            lifecycle_state = getattr(getattr(result, "state", None), "value", None)
+            safe_failure = getattr(result, "safe_failure_code", None)
+            if lifecycle_state in {"pending_backtest", "backtest_running"}:
+                node, state = "backtest_failed", "retryable"
+            elif lifecycle_state == "inconclusive":
+                node, state = "backtest_inconclusive", "inconclusive"
+            else:
+                node, state = "backtest_completed", "completed"
+            self._append_timeline(
+                run_id,
+                sequence + 1,
+                node,
+                state,
+                "Fixed challenger backtest updated",
+                "The lifecycle state is recorded without changing the active strategy.",
+                {
+                    "job_id": job_id,
+                    "lifecycle_state": lifecycle_state,
+                    "safe_failure_code": safe_failure,
+                },
+            )
+        except Exception:
+            self._append_timeline(
+                run_id,
+                sequence,
+                "backtest_failed",
+                "retryable",
+                "Fixed challenger backtest could not start",
+                "The research result remains saved and startup recovery will retry safely.",
+                {"safe_failure_code": "execution_failed"},
+            )
 
     def _complete_formal_research(
         self,

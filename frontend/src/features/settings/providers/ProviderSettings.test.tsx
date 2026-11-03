@@ -1,6 +1,7 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { ApiClient } from "../../../api/client";
 import type { ProviderConfiguration } from "../../../api/contracts";
 import { saveProviderSecret } from "../../../desktop/keychain";
@@ -9,6 +10,10 @@ import { ProviderSettings } from "./ProviderSettings";
 vi.mock("../../../desktop/keychain", () => ({
   saveProviderSecret: vi.fn().mockResolvedValue({ present: true, suffix: "1234", core_restarted: true }),
   deleteProviderSecret: vi.fn().mockResolvedValue({ present: false, suffix: null, core_restarted: true }),
+}));
+
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  openUrl: vi.fn(),
 }));
 
 const provider: ProviderConfiguration = {
@@ -47,6 +52,61 @@ const modelProvider: ProviderConfiguration = {
 
 describe("provider settings", () => {
   beforeEach(() => vi.clearAllMocks());
+
+  it("saves a FFIEC PWS token through local Keychain API on the web without exposing it", async () => {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    const ffiec: ProviderConfiguration = {
+      provider_id: "ffiec_pws",
+      display_name: "FFIEC PWS",
+      registration_url: "https://cdr.ffiec.gov/public/PWS/PWSPage.aspx",
+      help_url: "https://cdr.ffiec.gov/public/Files/SIS611_-_Retrieve_Public_Data_via_Web_Service.pdf",
+      capabilities: ["reporting_periods", "submission_times"],
+      credential_fields: [
+        { field: "username", label: "PWS 用户名", secret: false, required: true },
+        { field: "token", label: "REST 安全令牌", secret: true, required: true },
+      ],
+      required: false,
+      enabled: true,
+      non_secret: {},
+      secret_present: { token: false },
+      secret_suffix: { token: null },
+      updated_at: null,
+    };
+    const updated = {
+      ...ffiec,
+      non_secret: { username: "my-pws-user" },
+      secret_present: { token: true },
+      secret_suffix: { token: "1234" },
+    };
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([ffiec]),
+      saveFfiecPwsToken: vi.fn().mockResolvedValue({ present: true, suffix: "1234", core_restarted: false }),
+      updateProviderConfiguration: vi.fn().mockResolvedValue(updated),
+      testProviderConfiguration: vi.fn().mockResolvedValue({
+        provider_id: "ffiec_pws", state: "healthy",
+        capabilities: { reporting_periods: "available", submission_times: "available" },
+        quota: { credits_used: 2, credits_left: null, resets_at: null },
+        checked_at: "2026-10-09T00:00:00Z", error: null,
+      }),
+    } as unknown as ApiClient;
+    render(<ProviderSettings api={api} />);
+
+    expect((await screen.findByText("FFIEC PWS")).closest("article")).toHaveAttribute("id", "ffiec-pws");
+    await userEvent.click(await screen.findByRole("button", { name: "配置" }));
+    await userEvent.type(screen.getByLabelText("PWS 用户名"), "my-pws-user");
+    await userEvent.type(screen.getByLabelText("REST 安全令牌"), "private-token-1234");
+    await userEvent.click(screen.getByRole("button", { name: "保存并测试" }));
+
+    await waitFor(() => expect(api.saveFfiecPwsToken).toHaveBeenCalledWith("private-token-1234"));
+    expect(saveProviderSecret).not.toHaveBeenCalled();
+    expect(api.updateProviderConfiguration).toHaveBeenCalledWith("ffiec_pws", expect.objectContaining({
+      non_secret: { username: "my-pws-user" }, secret_suffix: { token: "1234" },
+    }));
+    expect(await screen.findByText("已保存 · ••••1234")).toBeVisible();
+    expect(screen.queryByDisplayValue("private-token-1234")).not.toBeInTheDocument();
+    expect(screen.getByText("FFIEC 接口已连通")).toBeVisible();
+    expect(screen.getByText(/尚不能直接用于严格点时回测/)).toBeVisible();
+  });
 
   it("saves through Keychain, clears the input, masks the receipt, and runs a real capability test", async () => {
     const updated = { ...provider, secret_present: { api_key: true }, secret_suffix: { api_key: "1234" } };
@@ -99,9 +159,39 @@ describe("provider settings", () => {
     render(<ProviderSettings api={api} />);
 
     expect(await screen.findByText("无需凭据 · 公开官方来源")).toBeVisible();
-    expect(screen.getByRole("button", { name: "查看官方来源 ↗" })).toBeVisible();
+    const official = screen.getByRole("link", { name: "查看官方来源 ↗" });
+    expect(official).toHaveAttribute("href", "https://fiscaldata.treasury.gov/");
+    expect(official).not.toHaveAttribute("target");
+    expect(official.getAttribute("rel")).toContain("noopener");
+    expect(official.getAttribute("rel")).toContain("noreferrer");
     expect(screen.queryByRole("button", { name: "配置" })).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
+  });
+
+  it("uses a browser-native HTTPS link for credential registration on the web", async () => {
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([provider]),
+    } as unknown as ApiClient;
+    render(<ProviderSettings api={api} />);
+
+    const official = await screen.findByRole("link", { name: "注册 / 获取凭据 ↗" });
+    expect(official).toHaveAttribute("href", "https://twelvedata.com/register");
+    expect(official).not.toHaveAttribute("target");
+  });
+
+  it("reports an official-link opener failure in settings", async () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", { value: {}, configurable: true });
+    vi.mocked(openUrl).mockRejectedValueOnce(new Error("opener unavailable"));
+    const api = {
+      providerConfigurations: vi.fn().mockResolvedValue([provider]),
+    } as unknown as ApiClient;
+    render(<ProviderSettings api={api} />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "注册 / 获取凭据 ↗" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("未能打开官方页面");
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
   });
 
   it("presents model credentials in a dedicated expanded section instead of burying them in data sources", async () => {

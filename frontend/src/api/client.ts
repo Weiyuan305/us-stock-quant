@@ -44,6 +44,10 @@ import type {
   ExecutionProfile,
   ExecutionObservation,
   ExecutionObservationInput,
+  FactorDiscoveryBatch,
+  FactorDiscoveryBatchPage,
+  FactorDiscoveryCandidate,
+  FactorEvidence,
   FactorEvaluation,
   FactorEvaluationPage,
   FactorGate,
@@ -246,7 +250,7 @@ const AUTHORITY_PERMISSIONS = new Set<DataAuthorityPermission>([
 const PROVIDER_IDS = new Set<ProviderId>([
   "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
   "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
-  "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+  "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda", "ffiec_pws",
 ]);
 const PROVIDER_CONNECTION_STATES = new Set([
   "healthy", "degraded", "unavailable", "unconfigured",
@@ -506,7 +510,7 @@ function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
         : requiredTimestamp(item.latest_available_at, `data authority source ${index}.latest_available_at`),
     };
   });
-  if (sources.length > 7) {
+  if (sources.length > 8) {
     throw new ApiError(500, "invalid_response", "data authority sources exceed the formal manifest.");
   }
   const snapshotAge = nullableNumber(value.snapshot_age_seconds, "data authority snapshot age");
@@ -534,7 +538,7 @@ function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
 function decodeDataAuthorityRequirement(value: unknown, index: number): DataAuthorityRequirement {
   requiredExactObject(value, `data authority requirement ${index}`, new Set([
     "requirement_id", "provider", "dataset", "terms_url", "permissions",
-    "document_checksum", "captured_at",
+    "required", "document_checksum", "captured_at", "confirmed_until",
   ]));
   const checksum = nullableString(value.document_checksum, `data authority requirement ${index}.checksum`);
   if (checksum !== null && !/^[0-9a-f]{64}$/.test(checksum)) {
@@ -552,10 +556,16 @@ function decodeDataAuthorityRequirement(value: unknown, index: number): DataAuth
     permissions: requiredArray(value.permissions, `data authority requirement ${index}.permissions`).map(
       (item) => requiredEnum(item, `data authority requirement ${index}.permission`, AUTHORITY_PERMISSIONS),
     ),
+    required: value.required === undefined
+      ? true // Older eight-source cores did not publish this flag.
+      : requiredBoolean(value.required, `data authority requirement ${index}.required`),
     document_checksum: checksum,
     captured_at: value.captured_at === null
       ? null
       : requiredTimestamp(value.captured_at, `data authority requirement ${index}.captured_at`),
+    confirmed_until: value.confirmed_until == null
+      ? null
+      : requiredTimestamp(value.confirmed_until, `data authority requirement ${index}.confirmed_until`),
   };
 }
 
@@ -564,7 +574,7 @@ function decodeDataAuthorityRequirements(value: unknown): { items: DataAuthority
   const items = requiredArray(value.items, "data authority requirements.items").map(
     decodeDataAuthorityRequirement,
   );
-  if (items.length > 7) {
+  if (items.length > 10) {
     throw new ApiError(500, "invalid_response", "data authority requirements exceed the manifest.");
   }
   return { items };
@@ -640,7 +650,7 @@ function decodeOperationsStatus(value: unknown): OperationsStatus {
   if (value.current_run !== null) {
     requiredExactObject(value.current_run, "operations current run", new Set(["id", "target_session", "status", "phases"]));
     const phases = requiredArray(value.current_run.phases, "operations phases").map((item) => requiredEnum(item, "operations phase", OPERATIONS_PHASES));
-    if (phases.length > 9 || new Set(phases).size !== phases.length) throw new ApiError(500, "invalid_response", "operations phases are invalid.");
+    if (phases.length > OPERATIONS_PHASES.size || new Set(phases).size !== phases.length) throw new ApiError(500, "invalid_response", "operations phases are invalid.");
     currentRun = {
       id: requiredBoundedString(value.current_run.id, "operations run id", 64),
       target_session: requiredDateString(value.current_run.target_session, "operations target session"),
@@ -853,6 +863,20 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, requiredString(item, `${label}.${key}`)]));
 }
 
+function dataProviderRecord(value: unknown, label: string): Record<string, string | string[]> {
+  requiredObject(value, label);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    if (key === "corporate_actions" && Array.isArray(item)) {
+      const sources = item.map((source, index) => requiredString(source, `${label}.${key}[${index}]`));
+      if (sources.length === 0 || new Set(sources).size !== sources.length) {
+        throw new ApiError(500, "invalid_response", `${label}.${key} sources are invalid.`);
+      }
+      return [key, sources];
+    }
+    return [key, requiredString(item, `${label}.${key}`)];
+  }));
+}
+
 const READINESS_STATES = new Set(["manual_actionable", "research_only", "unavailable"] as const);
 const CAPITAL_STATES = new Set(["immature", "historically_qualified", "capital_reference_ready"] as const);
 function decodeDecisionReadiness(value: unknown, label: string) {
@@ -905,15 +929,49 @@ function decodeAccountAuthority(value: unknown, label: string) {
   };
 }
 
+function decodeFactorContributions(value: unknown, label: string) {
+  return requiredArray(value, label).map((item, index) => {
+    const itemLabel = `${label}[${index}]`;
+    requiredExactObject(item, itemLabel, new Set([
+      "factor_version_id", "family", "standardized_value", "weight", "direction",
+      "contribution", "state",
+    ]));
+    const direction = requiredInteger(item.direction, `${itemLabel}.direction`);
+    if (direction !== -1 && direction !== 1) {
+      throw new ApiError(500, "invalid_response", `${itemLabel}.direction is invalid.`);
+    }
+    return {
+      factor_version_id: requiredString(
+        item.factor_version_id,
+        `${itemLabel}.factor_version_id`,
+      ),
+      family: requiredString(item.family, `${itemLabel}.family`),
+      standardized_value: nullableNumber(
+        item.standardized_value,
+        `${itemLabel}.standardized_value`,
+      ),
+      weight: requiredNumber(item.weight, `${itemLabel}.weight`),
+      direction: direction as -1 | 1,
+      contribution: nullableNumber(item.contribution, `${itemLabel}.contribution`),
+      state: requiredEnum(
+        item.state,
+        `${itemLabel}.state`,
+        new Set(["available", "missing"] as const),
+      ),
+    };
+  });
+}
+
 function decodeTodayAction(value: unknown, label: string): TodayDecision["actions"][number] {
   requiredExactObject(value, label, new Set([
     "ticker", "company_name", "action", "side", "reason_code", "reason", "rank", "score",
     "coverage", "current_holding", "sector", "current_shares", "target_shares", "share_delta",
     "current_price", "current_value", "target_value", "dollar_delta", "current_weight",
     "target_weight", "weight_delta", "cost_basis", "unrealized_return", "risk_share",
-    "price_session", "price_source", "positive_drivers", "risk_driver", "factor_details", "overlay_state", "evidence",
+    "price_session", "price_source", "positive_drivers", "risk_driver", "factor_contributions", "factor_details", "overlay_state", "evidence",
     "research_target_shares", "research_target_notional", "factor_availability",
     "executable_shares", "executable_notional", "executable_side", "execution_reason_codes",
+    "risk_exit", "planned_max_loss", "risk_budget", "kelly_cap",
   ]));
   const action = requiredEnum(value.action, `${label}.action`, TODAY_ACTIONS);
   const side = requiredEnum(value.side, `${label}.side`, TODAY_SIDES);
@@ -960,6 +1018,9 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
     price_source: requiredEnum(value.price_source, `${label}.price_source`, new Set(["latest_adjusted_close"] as const)),
     positive_drivers: stringArray(value.positive_drivers, `${label}.positive_drivers`),
     risk_driver: nullableString(value.risk_driver, `${label}.risk_driver`),
+    factor_contributions: value.factor_contributions === undefined
+      ? []
+      : decodeFactorContributions(value.factor_contributions, `${label}.factor_contributions`),
     factor_details: decodeFactorDetails(value.factor_details, `${label}.factor_details`),
     overlay_state: requiredEnum(value.overlay_state, `${label}.overlay_state`, overlayStates),
     evidence: {
@@ -983,6 +1044,10 @@ function decodeTodayAction(value: unknown, label: string): TodayDecision["action
       ? null
       : requiredEnum(value.executable_side, `${label}.executable_side`, TODAY_SIDES),
     execution_reason_codes: stringArray(value.execution_reason_codes, `${label}.execution_reason_codes`),
+    risk_exit: value.risk_exit === undefined ? null : nullableNumber(value.risk_exit, `${label}.risk_exit`),
+    planned_max_loss: value.planned_max_loss === undefined ? null : nullableNumber(value.planned_max_loss, `${label}.planned_max_loss`),
+    risk_budget: value.risk_budget === undefined ? null : nullableNumber(value.risk_budget, `${label}.risk_budget`),
+    kelly_cap: value.kelly_cap === undefined ? null : nullableNumber(value.kelly_cap, `${label}.kelly_cap`),
   };
 }
 
@@ -1058,7 +1123,7 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
   })();
   requiredExactObject(value.company, "company decision.company", new Set(["ticker", "name", "sector", "current_holding"]));
   requiredExactObject(value.price_and_factors, "company decision.price_and_factors", new Set([
-    "session", "source", "price", "rank", "score", "coverage", "positive_drivers", "risk_driver", "factor_details",
+    "session", "source", "price", "rank", "score", "coverage", "positive_drivers", "risk_driver", "factor_contributions", "factor_details",
   ]));
   requiredExactObject(value.strategy_evidence, "company decision.strategy_evidence", new Set([
     "strategy_version_id", "capital_evidence_checksum", "capital_evidence_state", "state",
@@ -1131,6 +1196,12 @@ function decodeCompanyDecision(value: unknown): CompanyDecision {
       coverage: nullableNumber(value.price_and_factors.coverage, "company decision.price_and_factors.coverage"),
       positive_drivers: stringArray(value.price_and_factors.positive_drivers, "company decision.price_and_factors.positive_drivers"),
       risk_driver: nullableString(value.price_and_factors.risk_driver, "company decision.price_and_factors.risk_driver"),
+      factor_contributions: value.price_and_factors.factor_contributions === undefined
+        ? []
+        : decodeFactorContributions(
+          value.price_and_factors.factor_contributions,
+          "company decision.price_and_factors.factor_contributions",
+        ),
       factor_details: decodeFactorDetails(value.price_and_factors.factor_details, "company decision.price_and_factors.factor_details"),
     },
     strategy_evidence: {
@@ -1177,7 +1248,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
     requiredExactObject(row, label, new Set([
       "ticker", "sector", "reference_price", "eligible", "rank", "status", "total_score",
       "momentum_score", "quality_score", "value_score", "risk_score", "factor_coverage",
-      "positive_drivers", "risk_driver", "exclusion_reasons",
+      "positive_drivers", "risk_driver", "factor_contributions", "exclusion_reasons", "risk_exit",
     ]));
     const exclusionReasons = requiredArray(row.exclusion_reasons, `${label}.exclusion_reasons`).map((reason, reasonIndex) => {
       const reasonLabel = `${label}.exclusion_reasons[${reasonIndex}]`;
@@ -1206,9 +1277,13 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       quality_score: nullableNumber(row.quality_score, `${label}.quality_score`),
       value_score: nullableNumber(row.value_score, `${label}.value_score`),
       risk_score: nullableNumber(row.risk_score, `${label}.risk_score`),
+      risk_exit: row.risk_exit === undefined ? null : nullableNumber(row.risk_exit, `${label}.risk_exit`),
       factor_coverage: requiredNumber(row.factor_coverage, `${label}.factor_coverage`),
       positive_drivers: stringArray(row.positive_drivers, `${label}.positive_drivers`),
       risk_driver: requiredString(row.risk_driver, `${label}.risk_driver`),
+      factor_contributions: row.factor_contributions === undefined
+        ? []
+        : decodeFactorContributions(row.factor_contributions, `${label}.factor_contributions`),
       exclusion_reasons: exclusionReasons,
     };
   });
@@ -1261,11 +1336,12 @@ function decodeTodayDecision(value: unknown): TodayDecision {
     };
   })();
   const capitalEvidence = value.capital_evidence === null ? null : (() => {
-    requiredExactObject(value.capital_evidence, "today decision.capital_evidence", new Set(["state", "checksum", "limitations"]));
+    requiredExactObject(value.capital_evidence, "today decision.capital_evidence", new Set(["state", "checksum", "limitations", "kelly_cap"]));
     return {
       state: requiredEnum(value.capital_evidence.state, "today decision.capital_evidence.state", CAPITAL_EVIDENCE_STATES),
       checksum: checksum(value.capital_evidence.checksum, "today decision.capital_evidence.checksum"),
       limitations: stringArray(value.capital_evidence.limitations, "today decision.capital_evidence.limitations"),
+      kelly_cap: value.capital_evidence.kelly_cap === undefined ? null : nullableNumber(value.capital_evidence.kelly_cap, "today decision.capital_evidence.kelly_cap"),
     };
   })();
   const unavailable = requiredArray(value.unavailable_positions, "today decision.unavailable_positions").map((item, index) => {
@@ -1307,7 +1383,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       latest_session: requiredString(value.status.latest_session, "today decision.status.latest_session"),
       created_at: requiredString(value.status.created_at, "today decision.status.created_at"),
       provider: requiredString(value.status.provider, "today decision.status.provider"),
-      providers: stringRecord(value.status.providers, "today decision.status.providers"),
+      providers: dataProviderRecord(value.status.providers, "today decision.status.providers"),
       crosscheck_status: nullableString(value.status.crosscheck_status, "today decision.status.crosscheck_status"),
       fundamental_coverage: nullableNumber(value.status.fundamental_coverage, "today decision.status.fundamental_coverage"),
       macro_latest_date: nullableString(value.status.macro_latest_date, "today decision.status.macro_latest_date"),
@@ -2932,6 +3008,60 @@ function decodeFactorVersionDetail(value: unknown): FactorVersionDetail {
   };
 }
 
+function decodeFactorEvidence(value: unknown): FactorEvidence {
+  requiredExactObject(value, "factor evidence", new Set([
+    "factor_version_id", "lifecycle_state", "semantic_trial_count", "first_hard_failure",
+    "analytics", "equity", "partitions", "benchmarks", "strategy_version_id", "backtest_id",
+    "backtest_trial_id",
+  ]));
+  const lifecycleStates = new Set([
+    "pending_backtest", "backtest_running", "qualified_not_active", "strategy_candidate",
+    "shadow", "active", "blocked", "failed", "rejected", "inconclusive", "degraded",
+    "suspended", "retired",
+  ] as const);
+  requiredObject(value.analytics, "factor evidence.analytics");
+  const benchmarks = requiredArray(value.benchmarks, "factor evidence.benchmarks");
+  if (benchmarks.length !== 2 || benchmarks[0] !== "SPY" || benchmarks[1] !== "investable_equal_weight") {
+    throw new ApiError(500, "invalid_response", "factor evidence benchmarks are invalid.");
+  }
+  return {
+    factor_version_id: requiredResearchId(value.factor_version_id, "factor evidence.factor_version_id"),
+    lifecycle_state: requiredEnum(value.lifecycle_state, "factor evidence.lifecycle_state", lifecycleStates),
+    semantic_trial_count: requiredInteger(value.semantic_trial_count, "factor evidence.semantic_trial_count"),
+    first_hard_failure: nullableString(value.first_hard_failure, "factor evidence.first_hard_failure"),
+    analytics: { ...value.analytics },
+    equity: requiredArray(value.equity, "factor evidence.equity").map((point, index) => {
+      const label = `factor evidence.equity[${index}]`;
+      requiredExactObject(point, label, new Set(["session", "candidate", "SPY", "investable_equal_weight"]));
+      return {
+        session: requiredString(point.session, `${label}.session`),
+        candidate: requiredNumber(point.candidate, `${label}.candidate`),
+        SPY: nullableNumber(point.SPY, `${label}.SPY`),
+        investable_equal_weight: nullableNumber(point.investable_equal_weight, `${label}.investable_equal_weight`),
+      };
+    }),
+    partitions: requiredArray(value.partitions, "factor evidence.partitions").map((partition, index) => {
+      const label = `factor evidence.partitions[${index}]`;
+      requiredExactObject(partition, label, new Set(["partition", "start_session", "end_session", "metrics", "checksum"]));
+      requiredObject(partition.metrics, `${label}.metrics`);
+      return {
+        partition: requiredEnum(partition.partition, `${label}.partition`, new Set([
+          "full", "walk_forward_1", "walk_forward_2", "walk_forward_3", "walk_forward_4",
+          "walk_forward_5", "final_holdout",
+        ] as const)),
+        start_session: requiredString(partition.start_session, `${label}.start_session`),
+        end_session: requiredString(partition.end_session, `${label}.end_session`),
+        metrics: { ...partition.metrics },
+        checksum: checksum(partition.checksum, `${label}.checksum`),
+      };
+    }),
+    benchmarks: ["SPY", "investable_equal_weight"],
+    strategy_version_id: nullableString(value.strategy_version_id, "factor evidence.strategy_version_id"),
+    backtest_id: nullableString(value.backtest_id, "factor evidence.backtest_id"),
+    backtest_trial_id: nullableString(value.backtest_trial_id, "factor evidence.backtest_trial_id"),
+  };
+}
+
 function decodeFactorVersionPage(value: unknown): FactorVersionPage {
   requiredExactObject(value, "factor versions", new Set(["items", "next_cursor"]));
   const items = requiredArray(value.items, "factor versions.items").map(decodeFactorVersionSummary);
@@ -2949,10 +3079,141 @@ function decodeFactorEvaluationPage(value: unknown): FactorEvaluationPage {
   };
 }
 
+const FACTOR_DISCOVERY_CANDIDATE_STATES = new Set<FactorDiscoveryCandidate["state"]>([
+  "registered", "development_running", "development_completed", "judge_locked",
+  "qualified", "rejected", "blocked", "failed",
+]);
+const FACTOR_DISCOVERY_BATCH_STATES = new Set<FactorDiscoveryBatch["state"]>([
+  "registered", "running", "completed", "partial", "failed",
+]);
+
+function decodeFactorDiscoveryCandidate(value: unknown): FactorDiscoveryCandidate {
+  requiredExactObject(value, "factor discovery candidate", new Set([
+    "id", "sequence", "name", "family", "factor_version_id", "trial_attempt_id",
+    "recipe_checksum", "state", "development_evaluation_id", "evaluation_id",
+    "safe_failure_code", "checksum",
+  ]));
+  const sequence = requiredInteger(value.sequence, "factor discovery candidate.sequence");
+  if (sequence < 1 || sequence > 10) {
+    throw new ApiError(500, "invalid_response", "factor discovery candidate.sequence is invalid.");
+  }
+  return {
+    id: requiredResearchId(value.id, "factor discovery candidate.id"),
+    sequence,
+    name: requiredBoundedString(value.name, "factor discovery candidate.name", 160),
+    family: requiredBoundedString(value.family, "factor discovery candidate.family", 80),
+    factor_version_id: requiredResearchId(value.factor_version_id, "factor discovery candidate.factor_version_id"),
+    trial_attempt_id: requiredResearchId(value.trial_attempt_id, "factor discovery candidate.trial_attempt_id"),
+    recipe_checksum: checksum(value.recipe_checksum, "factor discovery candidate.recipe_checksum"),
+    state: requiredEnum(value.state, "factor discovery candidate.state", FACTOR_DISCOVERY_CANDIDATE_STATES),
+    development_evaluation_id: nullableString(value.development_evaluation_id, "factor discovery candidate.development_evaluation_id"),
+    evaluation_id: nullableString(value.evaluation_id, "factor discovery candidate.evaluation_id"),
+    safe_failure_code: nullableString(value.safe_failure_code, "factor discovery candidate.safe_failure_code"),
+    checksum: checksum(value.checksum, "factor discovery candidate.checksum"),
+  };
+}
+
+function decodeFactorDiscoveryBatch(value: unknown): FactorDiscoveryBatch {
+  requiredExactObject(value, "factor discovery batch", new Set([
+    "id", "template_id", "template_checksum", "context_snapshot_id", "state",
+    "counts", "candidates", "blend", "challenger_strategy_version_id",
+    "strategy_lifecycle_state", "backtest_id", "strategy_failure_code", "checksum", "created_at",
+  ]));
+  const rawCounts = value.counts;
+  requiredExactObject(rawCounts, "factor discovery batch.counts", new Set([
+    "qualified", "rejected", "blocked", "failed",
+  ]));
+  const candidates = requiredArray(value.candidates, "factor discovery batch.candidates")
+    .map(decodeFactorDiscoveryCandidate);
+  if (candidates.length !== 10 || candidates.some((item, index) => item.sequence !== index + 1)) {
+    throw new ApiError(500, "invalid_response", "factor discovery batch candidates are incomplete.");
+  }
+  requireUnique(candidates.map((item) => item.id), "factor discovery candidates");
+  const count = (key: "qualified" | "rejected" | "blocked" | "failed") => {
+    const result = requiredInteger(rawCounts[key], `factor discovery batch.counts.${key}`);
+    if (result < 0 || result > 10) {
+      throw new ApiError(500, "invalid_response", "factor discovery batch counts are invalid.");
+    }
+    return result;
+  };
+  const counts = {
+    qualified: count("qualified"), rejected: count("rejected"),
+    blocked: count("blocked"), failed: count("failed"),
+  };
+  const terminalCount = candidates.filter((item) =>
+    ["qualified", "rejected", "blocked", "failed"].includes(item.state)).length;
+  if (Object.values(counts).reduce((sum, item) => sum + item, 0) !== terminalCount) {
+    throw new ApiError(500, "invalid_response", "factor discovery batch counts are inconsistent.");
+  }
+  const templateId = requiredString(value.template_id, "factor discovery batch.template_id");
+  if (templateId !== "northstar-public-evidence-ten-v1") {
+    throw new ApiError(500, "invalid_response", "factor discovery batch template is invalid.");
+  }
+  let blend: FactorDiscoveryBatch["blend"] = null;
+  if (value.blend !== null) {
+    requiredExactObject(value.blend, "factor discovery batch.blend", new Set([
+      "state", "included_factor_ids", "weights", "excluded", "correlation_evidence_checksum",
+      "source_evaluation_ids", "source_evaluations", "development_sessions_checksum",
+      "safe_failure_code", "checksum",
+    ]));
+    requiredObject(value.blend.weights, "factor discovery batch.blend.weights");
+    requiredObject(value.blend.excluded, "factor discovery batch.blend.excluded");
+    requiredObject(value.blend.source_evaluations, "factor discovery batch.blend.source_evaluations");
+    const blendStates = new Set([
+      "created", "blocked_insufficient_families", "blocked_evidence_incomplete",
+      "blocked_strategy_validation_failed",
+    ] as const);
+    blend = {
+      state: requiredEnum(value.blend.state, "factor discovery batch.blend.state", blendStates),
+      included_factor_ids: requiredArray(value.blend.included_factor_ids, "factor discovery batch.blend.included_factor_ids").map((item) => requiredResearchId(item, "factor discovery blend factor id")),
+      weights: Object.fromEntries(Object.entries(value.blend.weights).map(([key, item]) => [requiredResearchId(key, "factor discovery blend weight id"), requiredNumber(item, "factor discovery blend weight")])),
+      excluded: Object.fromEntries(Object.entries(value.blend.excluded).map(([key, item]) => [requiredResearchId(key, "factor discovery blend excluded id"), requiredString(item, "factor discovery blend excluded reason")])),
+      correlation_evidence_checksum: value.blend.correlation_evidence_checksum === null ? null : checksum(value.blend.correlation_evidence_checksum, "factor discovery blend correlation checksum"),
+      source_evaluation_ids: requiredArray(value.blend.source_evaluation_ids, "factor discovery blend evaluation ids").map((item) => requiredResearchId(item, "factor discovery blend evaluation id")),
+      source_evaluations: Object.fromEntries(Object.entries(value.blend.source_evaluations).map(([key, item]) => [requiredResearchId(key, "factor discovery blend source factor id"), requiredResearchId(item, "factor discovery blend source evaluation id")])),
+      development_sessions_checksum: value.blend.development_sessions_checksum === null ? null : checksum(value.blend.development_sessions_checksum, "factor discovery blend sessions checksum"),
+      safe_failure_code: nullableString(value.blend.safe_failure_code, "factor discovery blend failure code"),
+      checksum: checksum(value.blend.checksum, "factor discovery blend checksum"),
+    };
+  }
+  return {
+    id: requiredResearchId(value.id, "factor discovery batch.id"),
+    template_id: templateId,
+    template_checksum: checksum(value.template_checksum, "factor discovery batch.template_checksum"),
+    context_snapshot_id: requiredResearchId(value.context_snapshot_id, "factor discovery batch.context_snapshot_id"),
+    state: requiredEnum(value.state, "factor discovery batch.state", FACTOR_DISCOVERY_BATCH_STATES),
+    counts,
+    candidates,
+    blend,
+    challenger_strategy_version_id: nullableString(value.challenger_strategy_version_id, "factor discovery batch.challenger_strategy_version_id"),
+    strategy_lifecycle_state: nullableString(value.strategy_lifecycle_state, "factor discovery batch.strategy_lifecycle_state"),
+    backtest_id: nullableString(value.backtest_id, "factor discovery batch.backtest_id"),
+    strategy_failure_code: nullableString(value.strategy_failure_code, "factor discovery batch.strategy_failure_code"),
+    checksum: checksum(value.checksum, "factor discovery batch.checksum"),
+    created_at: requiredString(value.created_at, "factor discovery batch.created_at"),
+  };
+}
+
+function decodeFactorDiscoveryBatchPage(value: unknown): FactorDiscoveryBatchPage {
+  requiredExactObject(value, "factor discovery batches", new Set(["items", "next_cursor"]));
+  const items = requiredArray(value.items, "factor discovery batches.items")
+    .map(decodeFactorDiscoveryBatch);
+  requireUnique(items.map((item) => item.id), "factor discovery batches");
+  return {
+    items,
+    next_cursor: decodeResearchCursor(value.next_cursor, "factor discovery batches.next_cursor"),
+  };
+}
+
 const RESEARCH_UNSAFE_TEXT =
   /(?:\bbearer\s+|(?:api[_ -]?key|access[_ -]?token|password|passwd|secret)\s*[:=])/i;
 const ACTIVATION_WARNINGS = new Set<ActivationWarning>([
   "short_shadow_history",
+  "optional_provider_coverage",
+  "large_holding_change",
+  "small_regime_sample",
+]);
+const SUBMITTABLE_ACTIVATION_WARNINGS = new Set<ActivationWarning>([
   "optional_provider_coverage",
   "large_holding_change",
   "small_regime_sample",
@@ -2975,6 +3236,7 @@ const STRATEGY_GATE_CODE_SET = new Set<StrategyGateCode>(STRATEGY_GATE_CODES);
 const STRATEGY_GATE_STATES = new Set<StrategyGate["state"]>(["passed", "failed"]);
 const STRATEGY_VERSION_STATUSES = new Set<StrategyVersionStatus>([
   "formal",
+  "reference",
   "pending",
   "candidate",
   "validating",
@@ -4342,7 +4604,8 @@ function decodeExecutionProfile(value: unknown): ExecutionProfile {
   requiredExactObject(value, "execution profile", new Set([
     "id", "account_id", "version", "share_mode", "quantity_increment",
     "minimum_order_notional", "cash_buffer_ratio", "rebalance_band_ratio", "fee_fixed",
-    "fee_rate", "allow_unsettled_sale_proceeds", "checksum", "created_at",
+    "fee_rate", "allow_unsettled_sale_proceeds", "single_trade_risk_ratio",
+    "daily_loss_halt_ratio", "checksum", "created_at",
   ]));
   return {
     id: requiredString(value.id, "execution profile.id"),
@@ -4356,6 +4619,8 @@ function decodeExecutionProfile(value: unknown): ExecutionProfile {
     fee_fixed: requiredString(value.fee_fixed, "execution profile.fee_fixed"),
     fee_rate: requiredString(value.fee_rate, "execution profile.fee_rate"),
     allow_unsettled_sale_proceeds: requiredBoolean(value.allow_unsettled_sale_proceeds, "execution profile.allow_unsettled_sale_proceeds"),
+    single_trade_risk_ratio: requiredString(value.single_trade_risk_ratio, "execution profile.single_trade_risk_ratio"),
+    daily_loss_halt_ratio: requiredString(value.daily_loss_halt_ratio, "execution profile.daily_loss_halt_ratio"),
     checksum: checksum(value.checksum, "execution profile.checksum"),
     created_at: requiredString(value.created_at, "execution profile.created_at"),
   };
@@ -4392,12 +4657,19 @@ function decodeAccountExecutionPlan(value: unknown, label: string): AccountExecu
     created_at: requiredString(value.created_at, `${label}.created_at`),
     recommendations: requiredArray(value.recommendations, `${label}.recommendations`).map((item, index) => {
       const recommendationLabel = `${label}.recommendations[${index}]`;
-      requiredExactObject(item, recommendationLabel, new Set(["ticker", "side", "quantity", "notional"]));
+      requiredExactObject(item, recommendationLabel, new Set([
+        "ticker", "side", "quantity", "notional", "risk_exit", "planned_max_loss",
+        "risk_budget", "kelly_cap",
+      ]));
       return {
         ticker: requiredString(item.ticker, `${recommendationLabel}.ticker`),
         side: item.side === null ? null : requiredEnum(item.side, `${recommendationLabel}.side`, new Set(["buy", "sell", "hold"] as const)),
         quantity: nullableString(item.quantity, `${recommendationLabel}.quantity`),
         notional: nullableString(item.notional, `${recommendationLabel}.notional`),
+        risk_exit: item.risk_exit === undefined ? null : nullableString(item.risk_exit, `${recommendationLabel}.risk_exit`),
+        planned_max_loss: item.planned_max_loss === undefined ? null : nullableString(item.planned_max_loss, `${recommendationLabel}.planned_max_loss`),
+        risk_budget: item.risk_budget === undefined ? null : nullableString(item.risk_budget, `${recommendationLabel}.risk_budget`),
+        kelly_cap: item.kelly_cap === undefined ? null : nullableString(item.kelly_cap, `${recommendationLabel}.kelly_cap`),
       };
     }),
   };
@@ -5018,6 +5290,25 @@ export class ApiClient {
       { method: "POST", body: "{}", signal },
     ));
   }
+  async saveFfiecPwsToken(token: string): Promise<{ present: boolean; suffix: string | null; core_restarted: boolean }> {
+    const payload = await this.request<unknown>("/api/v1/ffiec-pws/token", {
+      method: "PUT", body: JSON.stringify({ token }),
+    });
+    requiredExactObject(payload, "FFIEC token receipt", new Set(["present", "suffix", "core_restarted"]));
+    const present = requiredBoolean(payload.present, "FFIEC token receipt.present");
+    const restarted = requiredBoolean(payload.core_restarted, "FFIEC token receipt.core_restarted");
+    const suffix = payload.suffix === null ? null : requiredString(payload.suffix, "FFIEC token receipt.suffix");
+    if (!present || suffix === null || suffix.length !== 4) throw new Error("FFIEC token receipt invalid");
+    return { present, suffix, core_restarted: restarted };
+  }
+  async deleteFfiecPwsToken(): Promise<{ present: boolean; suffix: string | null; core_restarted: boolean }> {
+    const payload = await this.request<unknown>("/api/v1/ffiec-pws/token", { method: "DELETE" });
+    requiredExactObject(payload, "FFIEC token receipt", new Set(["present", "suffix", "core_restarted"]));
+    const present = requiredBoolean(payload.present, "FFIEC token receipt.present");
+    const restarted = requiredBoolean(payload.core_restarted, "FFIEC token receipt.core_restarted");
+    if (present || payload.suffix !== null) throw new Error("FFIEC token receipt invalid");
+    return { present, suffix: null, core_restarted: restarted };
+  }
   async operationsStatus(signal?: AbortSignal): Promise<OperationsStatus> {
     return decodeOperationsStatus(
       await this.request<unknown>("/api/v1/operations/status", { signal }),
@@ -5286,6 +5577,8 @@ export class ApiClient {
     fee_fixed: string;
     fee_rate: string;
     allow_unsettled_sale_proceeds: boolean;
+    single_trade_risk_ratio: string;
+    daily_loss_halt_ratio: string;
   }): Promise<ExecutionProfile> {
     return decodeExecutionProfile(await this.request<unknown>(
       `/api/v1/accounts/${encodeURIComponent(accountId)}/execution-profile`,
@@ -5306,6 +5599,49 @@ export class ApiClient {
       await this.request<unknown>("/api/v1/research/overview", { signal }),
     );
   }
+  async factorDiscoveryBatches(
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<FactorDiscoveryBatchPage> {
+    const params = validateResearchListInput(limit, cursor);
+    return decodeFactorDiscoveryBatchPage(await this.request<unknown>(
+      `/api/v1/research/factor-discovery-batches?${params.toString()}`,
+      { signal },
+    ));
+  }
+  async factorDiscoveryBatch(id: string, signal?: AbortSignal): Promise<FactorDiscoveryBatch> {
+    const batchId = validateResearchRequestId(id, "Factor discovery batch identity");
+    return decodeFactorDiscoveryBatch(await this.request<unknown>(
+      `/api/v1/research/factor-discovery-batches/${encodeURIComponent(batchId)}`,
+      { signal },
+    ));
+  }
+  async createFactorDiscoveryBatch(
+    templateId: "northstar-public-evidence-ten-v1",
+    idempotencyKey: string,
+  ): Promise<FactorDiscoveryBatch> {
+    if (
+      templateId !== "northstar-public-evidence-ten-v1"
+      || !RESEARCH_IDEMPOTENCY_KEY.test(idempotencyKey)
+    ) {
+      return invalidRequest("Factor discovery request is invalid.");
+    }
+    return decodeFactorDiscoveryBatch(await this.request<unknown>(
+      "/api/v1/research/factor-discovery-batches",
+      {
+        method: "POST",
+        body: JSON.stringify({ template_id: templateId, idempotency_key: idempotencyKey }),
+      },
+    ));
+  }
+  async resumeFactorDiscoveryBatch(id: string): Promise<FactorDiscoveryBatch> {
+    const batchId = validateResearchRequestId(id, "Factor discovery batch identity");
+    return decodeFactorDiscoveryBatch(await this.request<unknown>(
+      `/api/v1/research/factor-discovery-batches/${encodeURIComponent(batchId)}/resume`,
+      { method: "POST" },
+    ));
+  }
   async factorVersions(
     limit = 20,
     cursor?: string,
@@ -5322,6 +5658,12 @@ export class ApiClient {
       await this.request<unknown>(`/api/v1/research/factors/${encodeURIComponent(factorId)}`, {
         signal,
       }),
+    );
+  }
+  async factorEvidence(id: string, signal?: AbortSignal): Promise<FactorEvidence> {
+    const factorId = validateResearchRequestId(id, "Factor version identity");
+    return decodeFactorEvidence(
+      await this.request<unknown>(`/api/v1/research/factors/${encodeURIComponent(factorId)}/evidence?mode=live`, { signal }),
     );
   }
   async factorEvaluations(
@@ -5385,7 +5727,10 @@ export class ApiClient {
       return invalidRequest("Strategy activation warnings are invalid.");
     }
     const warnings = row.warnings.map((item) => {
-      if (typeof item !== "string" || !ACTIVATION_WARNINGS.has(item as ActivationWarning)) {
+      if (
+        typeof item !== "string"
+        || !SUBMITTABLE_ACTIVATION_WARNINGS.has(item as ActivationWarning)
+      ) {
         return invalidRequest("Strategy activation warnings are invalid.");
       }
       return item as ActivationWarning;

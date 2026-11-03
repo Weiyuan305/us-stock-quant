@@ -1,3 +1,4 @@
+import warnings
 from datetime import UTC, datetime
 
 import httpx
@@ -51,3 +52,17 @@ def test_treasury_capture_binds_raw_hash_and_source_urls() -> None:
     assert len(capture.raw_sha256) == 64
     assert len(capture.source_urls) == 2
     assert capture.frame["fetched_at"].max() <= capture.received_at
+
+
+def test_treasury_capture_ignores_an_empty_official_dataset_without_concat_warning() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["data"] == "daily_treasury_bill_rates":
+            return httpx.Response(200, text="<feed />", request=request)
+        return httpx.Response(200, text=TREASURY_XML, request=request)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        capture = TreasuryRateProvider(transport=httpx.MockTransport(handler)).capture(2026)
+
+    assert set(capture.frame["term"]) == {"3M", "10Y"}
+    assert not [warning for warning in caught if issubclass(warning.category, FutureWarning)]

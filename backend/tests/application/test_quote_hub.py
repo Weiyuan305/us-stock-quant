@@ -1,4 +1,6 @@
 import asyncio
+import logging
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -86,6 +88,53 @@ class FakeFallback:
         return [item for item in self.quotes if item.ticker in tickers]
 
 
+class LimitedFakeFallback(FakeFallback):
+    SYMBOL_LIMIT = 50
+
+    def latest_quotes(self, tickers: list[str]) -> list[NormalizedQuote]:
+        assert len(tickers) <= self.SYMBOL_LIMIT
+        return super().latest_quotes(tickers)
+
+
+class BlockingQuoteRepository:
+    def __init__(self) -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def upsert(self, _quote: NormalizedQuote) -> None:
+        self.entered.set()
+        if not self.release.wait(timeout=2):
+            raise TimeoutError("test did not release blocking quote persistence")
+
+    def list(self, _tickers: list[str] | None = None) -> list[NormalizedQuote]:
+        return []
+
+
+class ConcurrentQuoteRepository:
+    def __init__(self) -> None:
+        self._counter_lock = threading.Lock()
+        self.release = threading.Event()
+        self.overlap = threading.Event()
+        self.active = 0
+        self.max_active = 0
+
+    def upsert(self, _quote: NormalizedQuote) -> None:
+        with self._counter_lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            if self.active > 1:
+                self.overlap.set()
+        try:
+            if not self.release.wait(timeout=2):
+                raise TimeoutError("test did not release concurrent quote persistence")
+        finally:
+            with self._counter_lock:
+                self.active -= 1
+
+    def list(self, _tickers: list[str] | None = None) -> list[NormalizedQuote]:
+        return []
+
+
 @pytest.mark.asyncio
 async def test_quote_hub_connects_once_and_falls_back_for_stale_symbol(tmp_path: Path) -> None:
     database = Database.from_path(tmp_path / "quant.sqlite3")
@@ -165,7 +214,7 @@ async def test_subscriber_receives_snapshot_before_later_quotes(tmp_path: Path) 
     assert update["quote"]["ticker"] == "AAPL"
 
 
-def test_quote_hub_assigns_sixty_symbols_without_overlap(tmp_path: Path) -> None:
+def test_quote_hub_assigns_finnhub_hot_backup_and_rest_overflow(tmp_path: Path) -> None:
     database = Database.from_path(tmp_path / "quant.sqlite3")
     database.initialize()
     hub = QuoteHub(
@@ -182,9 +231,10 @@ def test_quote_hub_assigns_sixty_symbols_without_overlap(tmp_path: Path) -> None
     assignments = hub.provider_assignments()
 
     assert assignments["alpaca"] == symbols[:30]
-    assert assignments["finnhub"] == symbols[30:]
+    assert assignments["finnhub"] == symbols[:50]
+    assert assignments["finnhub-rest"] == symbols[50:]
     assert assignments["twelve-data"] == ()
-    assert set(assignments["alpaca"]).isdisjoint(assignments["finnhub"])
+    assert assignments["finnhub"][:30] == assignments["alpaca"]
 
 
 def test_quote_hub_without_fallback_never_assigns_rest_polling(tmp_path: Path) -> None:
@@ -202,15 +252,27 @@ def test_quote_hub_without_fallback_never_assigns_rest_polling(tmp_path: Path) -
 
     assignments = hub.provider_assignments()
 
-    assert assignments == {"alpaca": (), "finnhub": (), "twelve-data": ()}
+    assert assignments == {
+        "alpaca": (),
+        "finnhub": (),
+        "finnhub-rest": (),
+        "twelve-data": (),
+    }
 
 
 @pytest.mark.parametrize(
-    ("primary", "secondary", "expected_primary", "expected_secondary", "expected_rest"),
+    (
+        "primary",
+        "secondary",
+        "expected_primary",
+        "expected_secondary",
+        "expected_secondary_rest",
+        "expected_fallback",
+    ),
     [
-        (None, DisconnectingPrimary([]), 0, 50, 10),
-        (DisconnectingPrimary([]), None, 30, 0, 30),
-        (None, None, 0, 0, 60),
+        (None, DisconnectingPrimary([]), 0, 50, 10, 0),
+        (DisconnectingPrimary([]), None, 30, 0, 0, 30),
+        (None, None, 0, 0, 0, 60),
     ],
 )
 def test_quote_hub_allocates_overflow_to_rest_fallback(
@@ -219,7 +281,8 @@ def test_quote_hub_allocates_overflow_to_rest_fallback(
     secondary,  # type: ignore[no-untyped-def]
     expected_primary: int,
     expected_secondary: int,
-    expected_rest: int,
+    expected_secondary_rest: int,
+    expected_fallback: int,
 ) -> None:
     database = Database.from_path(tmp_path / "quant.sqlite3")
     database.initialize()
@@ -238,7 +301,56 @@ def test_quote_hub_allocates_overflow_to_rest_fallback(
 
     assert len(assignments["alpaca"]) == expected_primary
     assert len(assignments["finnhub"]) == expected_secondary
-    assert len(assignments["twelve-data"]) == expected_rest
+    assert len(assignments["finnhub-rest"]) == expected_secondary_rest
+    assert len(assignments["twelve-data"]) == expected_fallback
+
+
+@pytest.mark.asyncio
+async def test_finnhub_rest_poll_backfills_every_missing_or_stale_symbol(tmp_path: Path) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    secondary = FakeFallback([])
+    hub = QuoteHub(
+        DisconnectingPrimary([]),
+        None,
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        secondary=secondary,
+        clock=lambda: NOW,
+    )
+    symbols = tuple(f"S{index:02d}" for index in range(60))
+    hub.set_monitoring_plan(MonitoringPlan(symbols[:30], symbols[30:]))
+
+    await hub.poll_secondary_rest_once()
+
+    assert secondary.requests == [list(symbols[:50]), list(symbols[50:])]
+
+
+@pytest.mark.asyncio
+async def test_finnhub_rest_poll_batches_full_missing_universe_within_provider_limit(
+    tmp_path: Path,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    secondary = LimitedFakeFallback([])
+    hub = QuoteHub(
+        DisconnectingPrimary([]),
+        None,
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        secondary=secondary,
+        clock=lambda: NOW,
+    )
+    symbols = tuple(f"S{index:03d}" for index in range(105))
+    hub.set_monitoring_plan(MonitoringPlan(symbols[:30], symbols[30:]))
+
+    await hub.poll_secondary_rest_once()
+
+    assert secondary.requests == [
+        list(symbols[:50]),
+        list(symbols[50:100]),
+        list(symbols[100:]),
+    ]
 
 
 @pytest.mark.asyncio
@@ -272,3 +384,78 @@ async def test_primary_failure_does_not_stop_secondary_stream(tmp_path: Path) ->
     assert event is not None
     assert event["quote"]["provider"] == "finnhub"
     assert secondary.cancelled is True
+
+
+@pytest.mark.asyncio
+async def test_stop_does_not_propagate_a_background_persistence_failure(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    hub = QuoteHub(
+        WaitingStream(quote(205, NOW)),
+        None,
+        LatestQuoteRepository(database),
+        RiskAlertService(clock=lambda: NOW),
+        clock=lambda: NOW,
+    )
+
+    async def fail() -> None:
+        raise RuntimeError("credential=do-not-log")
+
+    hub._started = True
+    hub._task = asyncio.create_task(fail())
+    await asyncio.sleep(0)
+
+    with caplog.at_level(logging.ERROR, logger="us_stock_quant.application.quote_hub"):
+        await hub.stop()
+
+    assert "quote hub background task failed during shutdown" in caplog.text
+    assert "exception_type=RuntimeError" in caplog.text
+    assert "do-not-log" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_accept_persistence_does_not_block_the_event_loop() -> None:
+    repository = BlockingQuoteRepository()
+    hub = QuoteHub(
+        None,
+        None,
+        repository,  # type: ignore[arg-type]
+        RiskAlertService(clock=lambda: NOW),
+        clock=lambda: NOW,
+    )
+    release_timer = threading.Timer(1, repository.release.set)
+    release_timer.daemon = True
+    release_timer.start()
+    accept_task = asyncio.create_task(hub._accept(quote(205, NOW)))
+
+    try:
+        assert await asyncio.to_thread(repository.entered.wait, 2)
+        assert repository.release.is_set() is False
+    finally:
+        repository.release.set()
+        await accept_task
+        release_timer.cancel()
+
+
+@pytest.mark.asyncio
+async def test_accept_serializes_concurrent_quote_persistence() -> None:
+    repository = ConcurrentQuoteRepository()
+    hub = QuoteHub(
+        None,
+        None,
+        repository,  # type: ignore[arg-type]
+        RiskAlertService(clock=lambda: NOW),
+        clock=lambda: NOW,
+    )
+    accept_tasks = [asyncio.create_task(hub._accept(quote(205 + index, NOW))) for index in range(2)]
+
+    try:
+        await asyncio.to_thread(repository.overlap.wait, 0.5)
+    finally:
+        repository.release.set()
+        await asyncio.gather(*accept_tasks)
+
+    assert repository.max_active == 1

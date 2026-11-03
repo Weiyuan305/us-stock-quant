@@ -112,6 +112,40 @@ accept_authorized="$(/usr/bin/curl -sS -H "X-Northstar-Session: $accept_token" -
 [[ "$accept_authorized" = "200" ]]
 /usr/bin/grep -q '"status":"ok"' "$accept_home/health.json"
 
+accept_stage="desktop live-only boundary"
+accept_demo_query_status="$(/usr/bin/curl -sS \
+  -H "X-Northstar-Session: $accept_token" \
+  -o "$accept_home/demo-query.json" \
+  -w '%{http_code}' \
+  "http://127.0.0.1:$accept_port/api/v1/data/status?mode=%64emo")"
+accept_demo_body_status="$(/usr/bin/curl -sS \
+  -X POST \
+  -H "X-Northstar-Session: $accept_token" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"demo"}' \
+  -o "$accept_home/demo-body.json" \
+  -w '%{http_code}' \
+  "http://127.0.0.1:$accept_port/api/v1/data/refresh")"
+[[ "$accept_demo_query_status" = "403" ]]
+[[ "$accept_demo_body_status" = "403" ]]
+/usr/bin/grep -q '"code":"desktop_live_only"' "$accept_home/demo-query.json"
+/usr/bin/grep -q '"code":"desktop_live_only"' "$accept_home/demo-body.json"
+
+accept_stage="packaged API contract"
+accept_openapi_status="$(/usr/bin/curl -sS \
+  -H "X-Northstar-Session: $accept_token" \
+  -o "$accept_home/openapi.json" \
+  -w '%{http_code}' \
+  "http://127.0.0.1:$accept_port/openapi.json")"
+[[ "$accept_openapi_status" = "200" ]]
+/usr/bin/grep -Fq '"/api/v1/research/factors/{factor_version_id}/evidence"' \
+  "$accept_home/openapi.json"
+if /usr/bin/grep -Eqi '"/api/v1/[^"]*(orders?|brokers?)[^"]*"[[:space:]]*:' \
+  "$accept_home/openapi.json"; then
+  /bin/echo "Packaged Core unexpectedly exposes a broker/order API path." >&2
+  exit 1
+fi
+
 /bin/kill "$accept_core_pid"
 wait "$accept_core_pid" 2>/dev/null || true
 accept_core_pid=""

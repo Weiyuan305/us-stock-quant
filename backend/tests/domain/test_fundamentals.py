@@ -1,5 +1,7 @@
 from datetime import UTC, date, datetime
 
+import pytest
+
 from us_stock_quant.domain.fundamentals import (
     FinancialFact,
     compute_company_fundamentals,
@@ -92,3 +94,39 @@ def test_company_fundamentals_leave_unsupported_debt_missing() -> None:
     assert result.earnings_yield == 0.25
     assert result.debt_to_equity is None
     assert result.available_at <= DECISION
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_current_debt_ratio_includes_both_maturity_buckets(legacy: bool) -> None:
+    current = "LongTermDebtAndCapitalLeaseObligationsCurrent" if legacy else "LongTermDebtCurrent"
+    noncurrent = "LongTermDebtAndCapitalLeaseObligations" if legacy else "LongTermDebtNoncurrent"
+    facts = [
+        fact(tag, value, "2025-12-31", "2026-02-01", "CY2025")
+        for tag, value in [("StockholdersEquity", 100), (current, 10), (noncurrent, 40)]
+    ]
+    result = compute_company_fundamentals(facts, decision_time=DECISION, price=20)
+    assert result.debt_to_equity == 0.5
+
+
+def test_current_debt_ratio_does_not_present_one_bucket_as_total_debt() -> None:
+    facts = [
+        fact(tag, value, "2025-12-31", "2026-02-01", "CY2025")
+        for tag, value in [("StockholdersEquity", 100), ("LongTermDebtCurrent", 10)]
+    ]
+    result = compute_company_fundamentals(facts, decision_time=DECISION, price=20)
+    assert result.debt_to_equity is None
+
+
+def test_current_fundamentals_use_legacy_total_revenue() -> None:
+    facts = [
+        fact(tag, value, end, filed, frame)
+        for tag, multiplier in [("NetIncomeLoss", 1), ("SalesRevenueNet", 10)]
+        for value, end, filed, frame in [
+            (10 * multiplier, "2025-03-31", "2025-05-01", "CY2025Q1"),
+            (11 * multiplier, "2025-06-30", "2025-08-01", "CY2025Q2"),
+            (12 * multiplier, "2025-09-30", "2025-11-01", "CY2025Q3"),
+            (50 * multiplier, "2025-12-31", "2026-02-01", "CY2025"),
+        ]
+    ]
+    result = compute_company_fundamentals(facts, decision_time=DECISION, price=20)
+    assert result.net_margin == 0.1

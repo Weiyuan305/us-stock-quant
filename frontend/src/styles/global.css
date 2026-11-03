@@ -261,6 +261,8 @@ h1 {
 .data-authority-panel .section-heading .secondary-button { margin-top: 0; }
 .data-authority-requirements { display: grid; gap: 12px; margin-top: 20px; }
 .data-authority-requirement { display: grid; grid-template-columns: minmax(170px, .8fr) minmax(220px, 1.2fr) minmax(260px, 1.2fr); gap: 18px; padding: 20px; border: 1px solid var(--color-line); border-radius: var(--radius-medium); background: var(--color-surface); }
+.data-authority-requirement#fdic-bankfind { scroll-margin-top: 88px; }
+.data-authority-requirement#fdic-bankfind:target { border-color: var(--color-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 20%, transparent); }
 .data-authority-requirement > div:first-child { display: grid; align-content: start; gap: 4px; }
 .data-authority-requirement strong { font-size: 14px; }
 .data-authority-requirement small, .data-authority-requirement p { margin: 0; color: var(--color-secondary); font-size: 11px; line-height: 1.6; }

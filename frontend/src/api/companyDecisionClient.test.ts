@@ -15,6 +15,7 @@ const current = {
   price_and_factors: {
     session: "2026-08-20", source: "latest_adjusted_close", price: 220,
     rank: 1, score: 92, coverage: 0.75, positive_drivers: ["盈利质量"], risk_driver: "估值",
+    factor_contributions: [],
   },
   strategy_evidence: {
     strategy_version_id: null, capital_evidence_checksum: null,
@@ -34,7 +35,7 @@ const official = {
   target_value: 1760, dollar_delta: -440, current_weight: 0.14, target_weight: 0.1,
   weight_delta: -0.04, cost_basis: 180, unrealized_return: 0.22, risk_share: 0.17,
   price_session: "2026-08-20", price_source: "latest_adjusted_close",
-  positive_drivers: ["盈利质量"], risk_driver: "集中度", overlay_state: "base",
+  positive_drivers: ["盈利质量"], risk_driver: "集中度", factor_contributions: [], overlay_state: "base",
   evidence: {
     snapshot_id: "snapshot-1", strategy_version_id: "strategy-1",
     capital_evidence_checksum: "c".repeat(64), news_state: "available", ai_state: "partial",

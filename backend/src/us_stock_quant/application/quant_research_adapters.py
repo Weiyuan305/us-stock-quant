@@ -32,12 +32,28 @@ from us_stock_quant.application.research_execution import (
     assert_execution_authority,
     current_execution_authority,
 )
+from us_stock_quant.application.sec_factor_research import materialize_sec_market_cap
 from us_stock_quant.domain.calendar import TradingCalendar
-from us_stock_quant.domain.market_evidence import EvidenceRequest
+from us_stock_quant.domain.market_evidence import (
+    DUAL_SOURCE_CORPORATE_ACTION_SOURCE,
+    FORMAL_CORPORATE_ACTION_SOURCE,
+    LEGACY_CORPORATE_ACTION_SOURCE,
+    CorporateActionMatch,
+    CorporateActionRecord,
+    EvidenceRequest,
+)
 from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.domain.signals import canonical_checksum
-from us_stock_quant.domain.universe_history import membership_by_session
+from us_stock_quant.domain.universe_history import (
+    POINT_IN_TIME_LOOKBACK_SESSIONS,
+    POINT_IN_TIME_MINIMUM_MEMBER_COVERAGE,
+    POINT_IN_TIME_MINIMUM_OBSERVATION_RATIO,
+    POINT_IN_TIME_TARGET_SIZE,
+    build_point_in_time_liquid_membership,
+    membership_by_session,
+    point_in_time_liquid_membership_policy,
+)
 from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
@@ -57,6 +73,7 @@ from us_stock_quant.infrastructure.orm import (
 
 MIN_COMMON_SESSIONS = 240
 MAX_ASSETS = 80
+MAX_ASSET_UNION = 256
 MAX_CLI_BYTES = 4 * 1024 * 1024
 
 
@@ -86,8 +103,11 @@ def _file_checksum(path: Path) -> str:
 def _feature_name(value: object) -> str:
     text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(value).strip())
     text = re.sub(r"[^a-zA-Z0-9]+", "_", text).strip("_").lower()
-    if not text or len(text) > 72:
+    if not text:
         raise ValueError("research feature identity is invalid")
+    if len(text) > 72:
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+        text = f"{text[:55].rstrip('_')}_{digest}"
     return text
 
 
@@ -773,6 +793,7 @@ class NorthstarResearchContextExporter:
             return recovered
         sec_facts: pd.DataFrame | None = None
         news_evidence: dict[str, object] | None = None
+        exact_identity_required = False
         lock_method = getattr(self.data, "live_refresh_lock", None)
         guard = lock_method() if callable(lock_method) else nullcontext()
         with guard:
@@ -798,27 +819,38 @@ class NorthstarResearchContextExporter:
             portfolio = self.portfolios.default(DataMode.LIVE)  # type: ignore[attr-defined]
             trading_reports: list[dict[str, object]] = []
             exact_frame = getattr(self.data, "read_frame_for_snapshot", None)
+            exact_identity_required = callable(exact_frame)
             manifest_files = manifest.get("files")
+            sec_frame_name = None
+            if isinstance(manifest_files, dict):
+                if "sec_factor_facts" in manifest_files:
+                    sec_frame_name = "sec_factor_facts"
+                elif "sec_facts" in manifest_files:
+                    sec_frame_name = "sec_facts"
             if callable(exact_frame):
                 frame = exact_frame("bars", snapshot.id, DataMode.LIVE).copy()
                 market = exact_frame("market", snapshot.id, DataMode.LIVE).copy()
                 universe_history = exact_frame(
                     "universe_history", snapshot.id, DataMode.LIVE
                 ).copy()
-                if isinstance(manifest_files, dict) and "sec_facts" in manifest_files:
-                    sec_facts = exact_frame("sec_facts", snapshot.id, DataMode.LIVE).copy()
+                if sec_frame_name is not None:
+                    sec_facts = exact_frame(sec_frame_name, snapshot.id, DataMode.LIVE).copy()
             else:
                 frame = self.data.read_frame("bars", DataMode.LIVE).copy()  # type: ignore[attr-defined]
                 market = self.data.read_frame("market", DataMode.LIVE).copy()  # type: ignore[attr-defined]
                 universe_history = self.data.read_frame(  # type: ignore[attr-defined]
                     "universe_history", DataMode.LIVE
                 ).copy()
-                if isinstance(manifest_files, dict) and "sec_facts" in manifest_files:
+                if sec_frame_name is not None:
                     sec_facts = self.data.read_frame(  # type: ignore[attr-defined]
-                        "sec_facts", DataMode.LIVE
+                        sec_frame_name, DataMode.LIVE
                     ).copy()
 
         frame["ticker"] = frame["ticker"].astype(str).str.upper()
+        if exact_identity_required and "cik" not in frame:
+            raise ValueError("LIVE snapshot bars require point-in-time CIK identity")
+        if "cik" in frame:
+            frame["cik"] = self._optional_cik_series(frame["cik"])
         required_market = {"session", "series", "value"}
         if not required_market <= set(market.columns):
             raise ValueError("LIVE research market data is missing required fields")
@@ -827,6 +859,7 @@ class NorthstarResearchContextExporter:
         if spy.empty:
             raise ValueError("LIVE research benchmark SPY is unavailable")
         frame["session"] = pd.to_datetime(frame["session"]).dt.date
+        benchmark_price_frame = frame.copy()
         spy["session"] = pd.to_datetime(spy["session"]).dt.date
         if spy.duplicated("session").any():
             raise ValueError("LIVE research benchmark SPY has duplicate sessions")
@@ -840,32 +873,89 @@ class NorthstarResearchContextExporter:
         )
         if tuple(spy["session"]) != complete_sessions:
             raise ValueError("LIVE research benchmark SPY is not a complete XNYS session axis")
-        minimum_total = (
-            FACTOR_PROMOTION_V1.minimum_price_market_sessions + FACTOR_PROMOTION_V1.holdout_sessions
+        feature_warmup_sessions = 252
+        research_session_count = (
+            FACTOR_PROMOTION_V1.minimum_price_market_sessions
+            + FACTOR_PROMOTION_V1.holdout_sessions
+            + FACTOR_PROMOTION_V1.purge_sessions
+            + FACTOR_PROMOTION_V1.strategy_holdout_sessions
         )
+        minimum_total = feature_warmup_sessions + research_session_count
         if len(complete_sessions) < minimum_total:
-            raise ValueError("LIVE research history cannot isolate the fixed final sample")
-        expected_sessions = complete_sessions[: -FACTOR_PROMOTION_V1.holdout_sessions]
+            raise ValueError(
+                f"LIVE research history requires {minimum_total} sessions for warm-up and "
+                "independent factor and strategy holdouts"
+            )
+        expected_sessions = complete_sessions
+        research_sessions = expected_sessions[-research_session_count:]
+        development_end = FACTOR_PROMOTION_V1.minimum_price_market_sessions
+        factor_holdout_end = development_end + FACTOR_PROMOTION_V1.holdout_sessions
+        factor_embargo_end = factor_holdout_end + FACTOR_PROMOTION_V1.purge_sessions
+        development_sessions = research_sessions[:development_end]
+        factor_holdout_sessions = research_sessions[development_end:factor_holdout_end]
+        factor_to_strategy_embargo_sessions = research_sessions[
+            factor_holdout_end:factor_embargo_end
+        ]
+        strategy_holdout_sessions = research_sessions[factor_embargo_end:]
+        warmup_sessions = expected_sessions[:-research_session_count]
         history = membership_by_session(universe_history)
-        membership_rows: list[dict[str, object]] = []
+        exact_membership: dict[date, frozenset[str]] = {}
         for session in expected_sessions:
             applicable = [effective for effective in history if effective <= session]
             if not applicable:
                 raise ValueError("historical universe has no applicable development membership")
-            members = sorted(history[max(applicable)] - {"SPY"})
-            if not 5 <= len(members) <= MAX_ASSETS:
-                raise ValueError("historical development universe is outside the supported bound")
-            membership_rows.append({"session": session.isoformat(), "symbols": members})
+            exact_membership[session] = frozenset(history[max(applicable)] - {"SPY"})
+        if any(len(members) > MAX_ASSETS for members in exact_membership.values()):
+            selected_membership = build_point_in_time_liquid_membership(
+                history,
+                expected_sessions,
+                frame,
+                target_size=POINT_IN_TIME_TARGET_SIZE,
+                lookback_sessions=POINT_IN_TIME_LOOKBACK_SESSIONS,
+                minimum_observation_ratio=POINT_IN_TIME_MINIMUM_OBSERVATION_RATIO,
+                minimum_member_coverage=POINT_IN_TIME_MINIMUM_MEMBER_COVERAGE,
+            )
+            expected_sessions = tuple(selected_membership)
+            selection_policy = point_in_time_liquid_membership_policy()
+        else:
+            selected_membership = exact_membership
+            selection_policy = {"method": "exact_historical_membership"}
+        # Liquidity selection intentionally drops the lookback-only prefix.  The
+        # frozen partition authority must therefore be derived from the final
+        # investable session axis, not from the pre-selection benchmark axis.
+        if len(expected_sessions) < minimum_total:
+            raise ValueError(
+                f"LIVE research history requires {minimum_total} sessions after point-in-time "
+                "universe selection"
+            )
+        research_sessions = expected_sessions[-research_session_count:]
+        development_sessions = research_sessions[:development_end]
+        factor_holdout_sessions = research_sessions[development_end:factor_holdout_end]
+        factor_to_strategy_embargo_sessions = research_sessions[
+            factor_holdout_end:factor_embargo_end
+        ]
+        strategy_holdout_sessions = research_sessions[factor_embargo_end:]
+        warmup_sessions = expected_sessions[:-research_session_count]
+        membership_rows = [
+            {"session": session.isoformat(), "symbols": sorted(selected_membership[session])}
+            for session in expected_sessions
+        ]
+        if any(not 5 <= len(item["symbols"]) <= MAX_ASSETS for item in membership_rows):  # type: ignore[arg-type]
+            raise ValueError("historical development universe is outside the supported bound")
         symbols = sorted(
             {symbol for item in membership_rows for symbol in item["symbols"]}  # type: ignore[misc]
         )
-        if not 5 <= len(symbols) <= MAX_ASSETS:
+        if not 5 <= len(symbols) <= MAX_ASSET_UNION:
             raise ValueError("historical development asset union is outside the supported bound")
         member_grid = {
             (date.fromisoformat(str(item["session"])), symbol)
             for item in membership_rows
             for symbol in item["symbols"]  # type: ignore[union-attr]
         }
+        package_frame = benchmark_price_frame.loc[
+            benchmark_price_frame["session"].isin(expected_sessions)
+            & benchmark_price_frame["ticker"].isin(symbols)
+        ].copy()
         frame = frame.loc[
             [
                 (session, ticker) in member_grid
@@ -882,16 +972,22 @@ class NorthstarResearchContextExporter:
         common_sessions = sorted(
             session for session, count in counts.items() if count == expected_counts.get(session)
         )
-        if len(common_sessions) < FACTOR_PROMOTION_V1.minimum_price_market_sessions:
+        scored_research_sessions = (
+            development_sessions + factor_holdout_sessions + strategy_holdout_sessions
+        )
+        complete_research_sessions = tuple(
+            session for session in scored_research_sessions if session in set(common_sessions)
+        )
+        if len(complete_research_sessions) < len(scored_research_sessions):
             raise ValueError("LIVE research development history is below the fixed minimum")
         frame = frame.loc[frame["session"].isin(expected_sessions)].copy()
         spy = spy.loc[spy["session"].isin(expected_sessions)].copy()
 
         if include_trading_reports and self.trading_reports is not None:
-            candidates = self.trading_reports(cutoff=expected_sessions[-1])
+            candidates = self.trading_reports(cutoff=development_sessions[-1])
             if not isinstance(candidates, list):
                 raise ValueError("TradingAgents development summary is invalid")
-            cutoff = expected_sessions[-1].isoformat()
+            cutoff = development_sessions[-1].isoformat()
             for item in candidates[:20]:
                 if not isinstance(item, dict):
                     continue
@@ -921,13 +1017,29 @@ class NorthstarResearchContextExporter:
         ohlcv_root.mkdir()
         assets: list[dict[str, str]] = []
         file_records: list[dict[str, object]] = []
+        risk_exposure_manifest: str | None = None
+        security_identity_manifest: str | None = None
         membership_manifest = {
-            "schema_version": 1,
+            "schema_version": 3,
             "calendar": "XNYS",
             "first_session": expected_sessions[0].isoformat(),
             "last_session": expected_sessions[-1].isoformat(),
             "asset_union": symbols,
+            "selection": selection_policy,
             "membership": membership_rows,
+            "partitions": {
+                "warmup_sessions": [session.isoformat() for session in warmup_sessions],
+                "development_sessions": [session.isoformat() for session in development_sessions],
+                "factor_holdout_sessions": [
+                    session.isoformat() for session in factor_holdout_sessions
+                ],
+                "factor_to_strategy_embargo_sessions": [
+                    session.isoformat() for session in factor_to_strategy_embargo_sessions
+                ],
+                "strategy_holdout_sessions": [
+                    session.isoformat() for session in strategy_holdout_sessions
+                ],
+            },
         }
         membership_path = context_root / "development-membership.json"
         _write_json(membership_path, membership_manifest)
@@ -939,6 +1051,64 @@ class NorthstarResearchContextExporter:
                 "sha256": _file_checksum(membership_path),
             }
         )
+        if "cik" in package_frame:
+            security_identities = self._security_identity_frame(package_frame)
+            identity_path = context_root / "security-identities.csv"
+            security_identities.to_csv(identity_path, index=False, lineterminator="\n")
+            security_identity_manifest = "security-identities.csv"
+            file_records.append(
+                {
+                    "path": security_identity_manifest,
+                    "rows": len(security_identities),
+                    "bytes": identity_path.stat().st_size,
+                    "sha256": _file_checksum(identity_path),
+                }
+            )
+        if sec_facts is not None and sec_frame_name == "sec_factor_facts":
+            if "sector" not in frame:
+                raise ValueError("LIVE research sector exposure is unavailable")
+            risk_columns = ["session", "ticker", "close", "sector"]
+            if "cik" in frame:
+                risk_columns.insert(2, "cik")
+            risk_features = frame[risk_columns].copy()
+            risk_features["decision_at"] = risk_features["session"].map(
+                lambda session: calendar.session_close(pd.Timestamp(session)).to_pydatetime()
+            )
+            risk_exposures = materialize_sec_market_cap(risk_features, sec_facts)
+            risk_output_columns = ["session", "ticker"]
+            if "cik" in risk_exposures:
+                risk_output_columns.append("cik")
+            risk_output_columns.extend(
+                [
+                    "sector",
+                    "market_cap",
+                    "market_cap_available_at",
+                    "market_cap_period_end",
+                    "market_cap_accession",
+                ]
+            )
+            risk_exposures = risk_exposures[risk_output_columns].rename(columns={"session": "date"})
+            if (
+                len(risk_exposures) != len(member_grid)
+                or risk_exposures.duplicated(["date", "ticker"]).any()
+                or risk_exposures["sector"].isna().any()
+                or risk_exposures["sector"].astype(str).str.strip().eq("").any()
+            ):
+                raise ValueError("LIVE research risk exposure grid is incomplete")
+            risk_exposures = risk_exposures.sort_values(
+                ["date", "ticker"], kind="stable", ignore_index=True
+            )
+            risk_path = context_root / "risk-exposures.csv"
+            risk_exposures.to_csv(risk_path, index=False, lineterminator="\n")
+            risk_exposure_manifest = "risk-exposures.csv"
+            file_records.append(
+                {
+                    "path": risk_exposure_manifest,
+                    "rows": len(risk_exposures),
+                    "bytes": risk_path.stat().st_size,
+                    "sha256": _file_checksum(risk_path),
+                }
+            )
         if self.database is not None:
             previous = calendar.previous_session(pd.Timestamp(expected_sessions[0]))
             news_evidence = build_frozen_news_evidence(
@@ -960,7 +1130,9 @@ class NorthstarResearchContextExporter:
                 }
             )
         for symbol in symbols:
-            output = self._tradeable_asset_frame(frame.loc[frame["ticker"] == symbol])
+            output = self._tradeable_asset_frame(
+                package_frame.loc[package_frame["ticker"] == symbol]
+            )
             path = ohlcv_root / f"{symbol}.csv"
             output.to_csv(path, index=False, lineterminator="\n")
             assets.append(
@@ -993,9 +1165,25 @@ class NorthstarResearchContextExporter:
                 "sha256": _file_checksum(benchmark_path),
             }
         )
+        equal_weight = self._investable_equal_weight_frame(
+            benchmark_price_frame,
+            sessions=expected_sessions,
+            memberships=membership_rows,
+            calendar=calendar,
+        )
+        equal_weight_path = benchmark_root / "investable_equal_weight.levels.csv"
+        equal_weight.to_csv(equal_weight_path, index=False, lineterminator="\n")
+        file_records.append(
+            {
+                "path": "benchmarks/investable_equal_weight.levels.csv",
+                "rows": len(equal_weight),
+                "bytes": equal_weight_path.stat().st_size,
+                "sha256": _file_checksum(equal_weight_path),
+            }
+        )
 
         dataset = {
-            "schemaVersion": 1,
+            "schemaVersion": 4,
             "kind": "autoquant-ohlcv-dataset-package",
             "id": f"northstar-{snapshot.id}",
             "version": expected_sessions[-1].isoformat(),
@@ -1007,6 +1195,10 @@ class NorthstarResearchContextExporter:
                 "timezone": "America/New_York",
             },
             "priceAdjustment": "raw",
+            "panelPolicy": {
+                "alignment": "observed-only",
+                "missingObservation": "absent-no-fill",
+            },
             "provider": {
                 "name": str(manifest.get("metadata", {}).get("provider", "northstar-live")),
                 "retrievedAt": None,
@@ -1104,11 +1296,33 @@ class NorthstarResearchContextExporter:
             if raw_strategy_id.startswith("strategy-")
             else f"strategy-{raw_strategy_id}"
         )
+        market_evidence_manifest.update(
+            self._export_benchmark_evidence(
+                context_root,
+                file_records,
+                market=market,
+                sessions=expected_sessions,
+                calendar=calendar,
+                snapshot_id=snapshot.id,
+                strategy_id=strategy_id,
+            )
+        )
+        development_member_rows = tuple(
+            item
+            for item in membership_rows
+            if date.fromisoformat(str(item["session"])) in development_sessions
+        )
         coverage_by_symbol = []
         for symbol in symbols:
-            expected = sum(symbol in item["symbols"] for item in membership_rows)  # type: ignore[operator]
-            observed = frame.loc[frame["ticker"] == symbol, "session"].nunique()
-            coverage_by_symbol.append(float(observed) / float(expected))
+            expected = sum(symbol in item["symbols"] for item in development_member_rows)  # type: ignore[operator]
+            observed = frame.loc[
+                frame["ticker"].eq(symbol) & frame["session"].isin(development_sessions),
+                "session",
+            ].nunique()
+            if expected:
+                coverage_by_symbol.append(float(observed) / float(expected))
+        if not coverage_by_symbol:
+            raise ValueError("LIVE research development membership is empty")
         feature_catalog: dict[str, list[str]] = {
             "price_volume": sorted(
                 {
@@ -1130,7 +1344,7 @@ class NorthstarResearchContextExporter:
             )
         }
         development_market = market.loc[
-            pd.to_datetime(market["session"], errors="raise").dt.date.le(expected_sessions[-1])
+            pd.to_datetime(market["session"], errors="raise").dt.date.le(development_sessions[-1])
         ].copy()
         market_identity = pd.DataFrame(
             {
@@ -1149,7 +1363,7 @@ class NorthstarResearchContextExporter:
         if sec_facts is not None:
             if not {"tag", "ticker", "available_at"} <= set(sec_facts):
                 raise ValueError("LIVE SEC facts are missing their causal identity")
-            development_close = calendar.session_close(pd.Timestamp(expected_sessions[-1]))
+            development_close = calendar.session_close(pd.Timestamp(development_sessions[-1]))
             causal_facts = sec_facts.loc[
                 pd.to_datetime(sec_facts["available_at"], utc=True, errors="raise").le(
                     development_close
@@ -1215,9 +1429,24 @@ class NorthstarResearchContextExporter:
                 "symbols": symbols,
                 "prediction_assets": prediction_assets,
                 "benchmark": "SPY",
-                "common_sessions": len(common_sessions),
+                "common_sessions": len(complete_research_sessions),
                 "calendar": "XNYS",
                 "expected_sessions": [session.isoformat() for session in expected_sessions],
+                "partitions": {
+                    "warmup_sessions": [session.isoformat() for session in warmup_sessions],
+                    "development_sessions": [
+                        session.isoformat() for session in development_sessions
+                    ],
+                    "factor_holdout_sessions": [
+                        session.isoformat() for session in factor_holdout_sessions
+                    ],
+                    "factor_to_strategy_embargo_sessions": [
+                        session.isoformat() for session in factor_to_strategy_embargo_sessions
+                    ],
+                    "strategy_holdout_sessions": [
+                        session.isoformat() for session in strategy_holdout_sessions
+                    ],
+                },
                 "first_session": str(expected_sessions[0]),
                 "last_session": str(expected_sessions[-1]),
                 "price_basis": "raw_tradeable",
@@ -1229,6 +1458,16 @@ class NorthstarResearchContextExporter:
                 },
                 "benchmark_source": "snapshot.market.SPY.adjusted_close",
                 "membership_manifest": "development-membership.json",
+                **(
+                    {"security_identity_manifest": security_identity_manifest}
+                    if security_identity_manifest is not None
+                    else {}
+                ),
+                **(
+                    {"risk_exposure_manifest": risk_exposure_manifest}
+                    if risk_exposure_manifest is not None
+                    else {}
+                ),
                 **market_evidence_manifest,
             },
             "files": file_records,
@@ -1365,7 +1604,6 @@ class NorthstarResearchContextExporter:
                     result["corporate_action_evidence"] = {
                         "status": "unavailable",
                         "reason": "corporate_action_sources_disagree",
-                        "match_checksums": [item.checksum for item in coverage.matches],
                     }
                 else:
                     evidence_root.mkdir(exist_ok=True)
@@ -1380,20 +1618,155 @@ class NorthstarResearchContextExporter:
                         action_path,
                         len(action_payload["actions"]),
                     )
-                    match_checksums = [item.checksum for item in coverage.matches]
+                    match_checksums = sorted(item.checksum for item in coverage.matches)
                     result.update(
                         {
                             "corporate_action_match_checksums": match_checksums,
                             "corporate_action_evidence": {
                                 "status": "complete",
-                                "source": "alpaca-massive-corporate-actions-v1",
+                                "source": action_payload["source"],
                                 "artifact": "market-evidence/corporate-actions.json",
                                 "match_checksums": match_checksums,
-                                "receipt_ids": list(coverage.receipt_ids),
+                                "receipt_ids": sorted(coverage.receipt_ids),
                             },
                         }
                     )
         return result
+
+    def _export_benchmark_evidence(
+        self,
+        context_root: Path,
+        file_records: list[dict[str, object]],
+        *,
+        market: pd.DataFrame,
+        sessions: tuple[date, ...],
+        calendar: object,
+        snapshot_id: str,
+        strategy_id: str,
+    ) -> dict[str, object]:
+        load_strategy = getattr(self.research, "strategy_benchmark", None)
+        if not callable(load_strategy):
+            return {}
+        formal = load_strategy(DataMode.LIVE)
+        if not isinstance(formal, dict):
+            return {}
+        if (
+            formal.get("snapshot_id") != snapshot_id
+            or formal.get("strategy_version_id") != strategy_id
+            or not isinstance(formal.get("points"), list)
+        ):
+            return {}
+
+        normalized = market[["session", "series", "value"]].copy()
+        normalized["session"] = pd.to_datetime(normalized["session"], errors="raise").dt.date
+        normalized["series"] = normalized["series"].astype(str).str.upper()
+        if normalized.duplicated(["session", "series"]).any():
+            raise ValueError("LIVE benchmark evidence has duplicate sessions")
+        market_levels: dict[str, list[float]] = {}
+        for name in ("SPY", "QQQ"):
+            selected = normalized.loc[
+                normalized["series"].eq(name) & normalized["session"].isin(sessions)
+            ].sort_values("session", kind="stable")
+            if tuple(selected["session"]) != sessions:
+                return {}
+            market_levels[name] = selected["value"].astype(float).tolist()
+
+        formal_frame = pd.DataFrame(formal["points"])
+        if not {"session", "nav"} <= set(formal_frame):
+            return {}
+        formal_frame["session"] = pd.to_datetime(formal_frame["session"], errors="raise").dt.date
+        if formal_frame.duplicated("session").any():
+            raise ValueError("formal strategy benchmark has duplicate sessions")
+        formal_frame = formal_frame.loc[formal_frame["session"].isin(sessions)].sort_values(
+            "session", kind="stable"
+        )
+        if tuple(formal_frame["session"]) != sessions:
+            return {}
+
+        available_at = [calendar.session_close(pd.Timestamp(item)).isoformat() for item in sessions]
+        level_sets = {
+            **market_levels,
+            "formal_strategy": formal_frame["nav"].astype(float).tolist(),
+        }
+        benchmark_root = context_root / "benchmarks"
+        items: list[dict[str, str]] = []
+        for name in ("SPY", "QQQ", "formal_strategy"):
+            path = benchmark_root / f"{name}.levels.csv"
+            pd.DataFrame(
+                {
+                    "date": [item.isoformat() for item in sessions],
+                    "level": level_sets[name],
+                    "available_at": available_at,
+                }
+            ).to_csv(path, index=False, lineterminator="\n")
+            self._append_file_record(context_root, file_records, path, len(sessions))
+            items.append(
+                {
+                    "name": name,
+                    "artifact": f"benchmarks/{name}.levels.csv",
+                    "source": (
+                        f"research-context.strategy.{strategy_id}.nav"
+                        if name == "formal_strategy"
+                        else f"snapshot.market.{name}.adjusted_close"
+                    ),
+                    "price_basis": (
+                        "strategy_nav" if name == "formal_strategy" else "adjusted_close"
+                    ),
+                }
+            )
+        return {"benchmark_evidence": {"status": "complete", "items": items}}
+
+    @staticmethod
+    def _investable_equal_weight_frame(
+        source: pd.DataFrame,
+        *,
+        sessions: tuple[date, ...],
+        memberships: list[dict[str, object]],
+        calendar: object,
+    ) -> pd.DataFrame:
+        required = {"session", "ticker", "adjusted_close"}
+        if not required <= set(source.columns) or len(memberships) != len(sessions):
+            raise ValueError("LIVE investable equal-weight evidence is incomplete")
+        prices = source.loc[
+            source["session"].isin(sessions),
+            ["session", "ticker", "adjusted_close"],
+        ].copy()
+        if prices.duplicated(["session", "ticker"]).any():
+            raise ValueError("LIVE investable equal-weight evidence has duplicate prices")
+        indexed = prices.set_index(["session", "ticker"])["adjusted_close"]
+        levels = [1.0]
+        for offset in range(1, len(sessions)):
+            raw_members = memberships[offset].get("symbols")
+            if not isinstance(raw_members, list) or not raw_members:
+                raise ValueError("LIVE investable equal-weight membership is invalid")
+            returns: list[float] = []
+            for symbol in raw_members:
+                if type(symbol) is not str:
+                    raise ValueError("LIVE investable equal-weight membership is invalid")
+                try:
+                    previous = float(indexed.loc[(sessions[offset - 1], symbol)])
+                    current = float(indexed.loc[(sessions[offset], symbol)])
+                except KeyError:
+                    raise ValueError(
+                        "LIVE investable equal-weight evidence is incomplete"
+                    ) from None
+                if not math.isfinite(previous) or not math.isfinite(current) or previous <= 0:
+                    raise ValueError("LIVE investable equal-weight price is invalid")
+                returns.append(current / previous - 1.0)
+            level = levels[-1] * (1.0 + math.fsum(returns) / len(returns))
+            if not math.isfinite(level) or level <= 0:
+                raise ValueError("LIVE investable equal-weight level is invalid")
+            levels.append(level)
+        return pd.DataFrame(
+            {
+                "date": [session.isoformat() for session in sessions],
+                "available_at": [
+                    calendar.session_close(pd.Timestamp(session)).isoformat()
+                    for session in sessions
+                ],
+                "level": levels,
+            }
+        )
 
     @staticmethod
     def _append_file_record(
@@ -1420,46 +1793,168 @@ class NorthstarResearchContextExporter:
         end: date,
     ) -> dict[str, object]:
         record_by_checksum = {record.checksum: record for record in coverage.records}
+        record_providers = {record.provider for record in coverage.records}
+        receipt_providers = {provider for provider, _receipt_id in coverage.receipt_by_provider}
+        legacy_providers = {"alpaca_corporate_actions", "massive_corporate_actions"}
+        dual_formal = (
+            record_providers == legacy_providers
+            and receipt_providers == legacy_providers
+            and any(match.action_type == "dividend" for match in coverage.matches)
+        )
+        legacy = (
+            not dual_formal
+            and record_providers == legacy_providers
+            and (not receipt_providers or receipt_providers == legacy_providers)
+        )
+        if dual_formal:
+            source = DUAL_SOURCE_CORPORATE_ACTION_SOURCE
+        elif legacy:
+            source = LEGACY_CORPORATE_ACTION_SOURCE
+        elif (
+            record_providers <= {"alpaca_corporate_actions"}
+            and receipt_providers <= {"alpaca_corporate_actions"}
+            and len(coverage.receipt_ids) == 1
+        ):
+            source = FORMAL_CORPORATE_ACTION_SOURCE
+        else:
+            raise ValueError("corporate action evidence source is invalid")
         calendar = TradingCalendar()
         actions: list[dict[str, object]] = []
-        for match in coverage.matches:
-            if match.status != "confirmed" or len(match.source_event_checksums) != 2:
-                raise ValueError("corporate action evidence is not formally confirmed")
-            try:
-                sources = tuple(record_by_checksum[item] for item in match.source_event_checksums)
-            except KeyError:
-                raise ValueError("corporate action evidence records are incomplete") from None
-            first, second = sources
-            if first.record_date != second.record_date or first.payable_date != second.payable_date:
-                raise ValueError("corporate action source dates disagree")
-            declaration_session = max(first.declaration_date, second.declaration_date)
-            if not calendar.is_session(declaration_session):
-                declaration_session = calendar.next_session(declaration_session)
-            if not calendar.is_session(first.record_date):
-                raise ValueError("corporate action record date is not an XNYS session")
+        ordered_matches = tuple(sorted(coverage.matches, key=lambda item: item.checksum))
+        for match in ordered_matches:
+            if legacy:
+                if match.status != "confirmed" or len(match.source_event_checksums) != 2:
+                    raise ValueError("corporate action evidence is not formally confirmed")
+                try:
+                    sources = tuple(
+                        record_by_checksum[item] for item in match.source_event_checksums
+                    )
+                except KeyError:
+                    raise ValueError("corporate action evidence records are incomplete") from None
+                first, second = sources
+                if (
+                    first.record_date != second.record_date
+                    or first.payable_date != second.payable_date
+                ):
+                    raise ValueError("corporate action source dates disagree")
+                if first.record_date is None or first.payable_date is None:
+                    raise ValueError("corporate action settlement dates are incomplete")
+                primary = first
+            else:
+                primary = NorthstarResearchContextExporter._formal_primary_action_record(
+                    match,
+                    record_by_checksum,
+                )
+            source_records = tuple(
+                record_by_checksum[checksum]
+                for checksum in match.source_event_checksums
+                if checksum in record_by_checksum
+            )
+            record_date = primary.record_date
+            payable_date = primary.payable_date
+            if source == DUAL_SOURCE_CORPORATE_ACTION_SOURCE:
+                record_dates = {item.record_date for item in source_records}
+                payable_dates = {item.payable_date for item in source_records}
+                record_date = next(iter(record_dates)) if len(record_dates) == 1 else None
+                payable_date = next(iter(payable_dates)) if len(payable_dates) == 1 else None
             actions.append(
                 {
                     "match_checksum": match.checksum,
                     "kind": "split" if match.action_type == "split" else "cash_dividend",
                     "ticker": match.ticker,
                     "ex_session": match.effective_date.isoformat(),
-                    "record_session": first.record_date.isoformat(),
-                    "payable_date": first.payable_date.isoformat(),
-                    "available_at": calendar.session_close(declaration_session).isoformat(),
+                    "record_session": None if record_date is None else record_date.isoformat(),
+                    "payable_date": None if payable_date is None else payable_date.isoformat(),
+                    # Alpaca's current endpoint exposes process_date, not a
+                    # guaranteed historical announcement timestamp. This event
+                    # is therefore bound only to its mechanical ex-session open
+                    # and is never exposed as a point-in-time alpha feature.
+                    "available_at": calendar.session_open(match.effective_date).isoformat(),
                     "ratio": None if match.ratio is None else str(match.ratio),
                     "cash_per_share": None if match.cash is None else str(match.cash),
                 }
             )
         return {
             "schema_version": 1,
-            "source": "alpaca-massive-corporate-actions-v1",
+            "source": source,
             "symbols": list(symbols),
             "start": start.isoformat(),
             "end": end.isoformat(),
-            "receipt_ids": list(coverage.receipt_ids),
-            "match_checksums": [item.checksum for item in coverage.matches],
+            "receipt_ids": sorted(coverage.receipt_ids),
+            "match_checksums": [item.checksum for item in ordered_matches],
             "actions": actions,
         }
+
+    @staticmethod
+    def _formal_primary_action_record(
+        match: CorporateActionMatch,
+        record_by_checksum: dict[str, CorporateActionRecord],
+    ) -> CorporateActionRecord:
+        source_records = tuple(
+            sorted(
+                (
+                    record_by_checksum[checksum]
+                    for checksum in match.source_event_checksums
+                    if checksum in record_by_checksum
+                ),
+                key=lambda item: item.checksum,
+            )
+        )
+        if (
+            not source_records
+            or not any(record.provider == "alpaca_corporate_actions" for record in source_records)
+            or any(
+                record.provider not in {"alpaca_corporate_actions", "massive_corporate_actions"}
+                for record in source_records
+            )
+        ):
+            raise ValueError("corporate action primary record is invalid")
+        primary = next(
+            (record for record in source_records if record.provider == "alpaca_corporate_actions"),
+            source_records[0],
+        )
+        supporting_checksums = tuple(
+            checksum for checksum in match.source_event_checksums if checksum != primary.checksum
+        )
+        providers = {record.provider: record for record in source_records}
+        if (
+            match.action_type == "dividend"
+            and match.status == "confirmed"
+            and set(providers) == {"alpaca_corporate_actions", "massive_corporate_actions"}
+        ):
+            restored = CorporateActionMatch.confirmed_dividend(
+                providers["alpaca_corporate_actions"],
+                providers["massive_corporate_actions"],
+            )
+        else:
+            restored = CorporateActionMatch.from_primary(
+                status=match.status,
+                record=primary,
+                supporting_checksums=supporting_checksums,
+            )
+        if restored.checksum != match.checksum:
+            raise ValueError("corporate action match authority is invalid")
+        if match.action_type == "dividend":
+            if (
+                match.status not in {"confirmed", "confirmed_primary"}
+                or match.cash is None
+                or match.cash <= 0
+                or match.currency != "USD"
+            ):
+                raise ValueError("corporate action evidence is not formally confirmed")
+        elif match.action_type == "split":
+            non_event_support = set(match.source_event_checksums) - set(record_by_checksum)
+            if (
+                match.status not in {"confirmed", "confirmed_primary"}
+                or match.ratio is None
+                or match.ratio <= 0
+                or (match.status == "confirmed" and not non_event_support)
+                or (match.status == "confirmed_primary" and bool(non_event_support))
+            ):
+                raise ValueError("corporate action evidence is not formally confirmed")
+        else:
+            raise ValueError("corporate action evidence is not formally confirmed")
+        return primary
 
     def verify_publication(self, artifact: ResearchContextArtifact) -> None:
         manifest = artifact.manifest
@@ -2074,6 +2569,31 @@ class NorthstarResearchContextExporter:
         return output
 
     @staticmethod
+    def _optional_cik_series(values: pd.Series) -> pd.Series:
+        numeric = pd.to_numeric(values, errors="coerce")
+        invalid = values.notna() & (numeric.isna() | numeric.le(0) | numeric.mod(1).ne(0))
+        invalid |= values.map(lambda value: isinstance(value, bool))
+        if invalid.any():
+            raise ValueError("LIVE snapshot CIK identity must be a positive integer or null")
+        return pd.Series(pd.array(numeric, dtype="Int64"), index=values.index, name="cik")
+
+    @classmethod
+    def _security_identity_frame(cls, frame: pd.DataFrame) -> pd.DataFrame:
+        if not {"session", "ticker", "cik"} <= set(frame):
+            raise ValueError("LIVE snapshot bars require point-in-time CIK identity")
+        ordered = frame.loc[:, ["session", "ticker", "cik"]].copy()
+        ordered["ticker"] = ordered["ticker"].astype(str).str.strip().str.upper()
+        ordered["cik"] = cls._optional_cik_series(ordered["cik"])
+        ordered = ordered.sort_values(["session", "ticker"], kind="stable", ignore_index=True)
+        if (
+            ordered.empty
+            or ordered["ticker"].eq("").any()
+            or ordered.duplicated(["session", "ticker"]).any()
+        ):
+            raise ValueError("LIVE snapshot point-in-time CIK keys are invalid")
+        return ordered.rename(columns={"session": "date"})
+
+    @staticmethod
     def _benchmark_close_frame(frame: pd.DataFrame) -> pd.DataFrame:
         ordered = frame.sort_values("session", kind="stable").copy()
         close = pd.to_numeric(ordered["value"], errors="coerce")
@@ -2396,7 +2916,7 @@ class AutoQuantHarness:
             "--dataset",
             str(dataset_path),
             "--template",
-            "ohlcv-research-desk",
+            "ohlcv-factor-lab",
         )
         identity = self._validate_complete_workspace(staging_workspace)
         self._fsync_tree(staging_workspace)

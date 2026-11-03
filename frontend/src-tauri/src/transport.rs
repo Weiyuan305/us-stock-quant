@@ -61,10 +61,38 @@ impl ApiRequest {
         {
             return Err("desktop_api_body_too_large");
         }
+        if body.as_ref().is_some_and(|value| {
+            serde_json::from_str::<serde_json::Value>(value)
+                .is_ok_and(|payload| requests_demo(&payload))
+        }) {
+            return Err("desktop_live_only");
+        }
         if matches!(method, Method::GET | Method::DELETE) && body.is_some() {
             return Err("desktop_invalid_api_body");
         }
         Ok(Self { method, path, body })
+    }
+}
+
+fn requests_demo(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(items) => items.iter().any(|(key, item)| {
+            (key == "mode"
+                && item
+                    .as_str()
+                    .is_some_and(|mode| mode.eq_ignore_ascii_case("demo")))
+                || (key == "providers"
+                    && item.as_array().is_some_and(|providers| {
+                        providers.iter().any(|provider| {
+                            provider
+                                .as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case("demo"))
+                        })
+                    }))
+                || requests_demo(item)
+        }),
+        serde_json::Value::Array(items) => items.iter().any(requests_demo),
+        _ => false,
     }
 }
 
@@ -183,5 +211,13 @@ mod tests {
         );
         assert!(ApiRequest::parse("GET", "https://example.com".to_owned(), None).is_err());
         assert!(ApiRequest::parse("GET", "/api/v1/../private".to_owned(), None).is_err());
+        assert!(matches!(
+            ApiRequest::parse(
+                "POST",
+                "/api/v1/data/refresh".to_owned(),
+                Some(r#"{"mode":"demo"}"#.to_owned()),
+            ),
+            Err("desktop_live_only")
+        ));
     }
 }

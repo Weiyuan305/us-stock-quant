@@ -578,6 +578,46 @@ class ResearchArtifactStore:
                 raise ValueError("artifact metadata authority does not match evaluation")
         return restored
 
+    def read_verified(
+        self,
+        evaluation_id: str,
+        *,
+        expected_manifest: Mapping[str, Mapping[str, object]] | None = None,
+        expected_metadata: Mapping[str, object] | None = None,
+    ) -> dict[str, object]:
+        """Return checksum-verified artifacts in a JSON-compatible read model."""
+        restored = self.read_evaluation(
+            evaluation_id,
+            expected_manifest=expected_manifest,
+            expected_metadata=expected_metadata,
+        )
+        result: dict[str, object] = {}
+        for name, value in restored.items():
+            if isinstance(value, pd.DataFrame):
+                result[name] = [
+                    {
+                        key: (
+                            None
+                            if item is None
+                            or (
+                                not isinstance(item, (tuple, list, dict, str, date, datetime))
+                                and bool(pd.isna(item))
+                            )
+                            else item.item()
+                            if isinstance(item, np.generic)
+                            else item.isoformat()
+                            if isinstance(item, (date, datetime, pd.Timestamp))
+                            else item
+                        )
+                        for key, item in row.items()
+                    }
+                    for row in value.to_dict(orient="records")
+                ]
+            else:
+                result[name] = value
+        _validate_content(result)
+        return result
+
     def discard_evaluation(self, evaluation_id: str) -> None:
         """Remove an unreferenced publication abandoned at a cancelled DB boundary."""
         identity = self._identity(evaluation_id)

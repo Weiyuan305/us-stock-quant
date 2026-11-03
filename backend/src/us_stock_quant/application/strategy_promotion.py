@@ -24,6 +24,7 @@ from us_stock_quant.application.strategy_backtests import (
 )
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
+    REFERENCE_BASELINE_STRATEGY_ID,
     ResearchFailure,
     canonical_strategy_content_checksum,
 )
@@ -34,6 +35,7 @@ from us_stock_quant.infrastructure.orm import (
     BacktestORM,
     BacktestScenarioORM,
     BacktestScenarioPartitionORM,
+    CapitalReadinessAssessmentORM,
     ResearchContextSnapshotORM,
     StrategyActivationORM,
     StrategyBacktestTrialCompletionORM,
@@ -56,7 +58,6 @@ from us_stock_quant.infrastructure.research_repositories import (
 
 _WARNING_CODES = frozenset(
     {
-        "short_shadow_history",
         "optional_provider_coverage",
         "large_holding_change",
         "small_regime_sample",
@@ -81,6 +82,7 @@ _FAILURE_MESSAGES = {
     "judge_gate_failed": "Promotion gate validation failed.",
     "stale_evidence": "Research evidence is stale.",
     "activation_conflict": "Activation conflicts with the current state.",
+    "shadow_evidence_incomplete": "Hard shadow evidence is incomplete.",
 }
 
 
@@ -161,12 +163,14 @@ class _CandidateEvidence:
     formal: StrategyVersionDetail
     backtest_id: str
     trial_id: str
+    context_snapshot_id: str
     outcomes: tuple[ScenarioOutcome, ...]
     metrics: StrategyPromotionMetrics
     gates: tuple[StrategyGate, ...]
     required_warnings: tuple[str, ...]
     candidate_result: Mapping[str, object]
     formal_result: Mapping[str, object]
+    capital_readiness_checksum: str
     checksum: str
 
 
@@ -275,7 +279,7 @@ class PromotionService:
     ) -> tuple[tuple[FactorVersionDetail, ...], str | None]:
         with ResearchUnitOfWork(self.database) as unit:
             records, next_cursor = unit.factors.list_factor_versions(limit, cursor)
-            details = tuple(unit.factors.get_detail(record.id) for record in records)
+            details = tuple(unit.factors.get_summary_detail(record.id) for record in records)
         if any(detail is None for detail in details):
             raise ValueError("persisted factor version disappeared during listing")
         return tuple(detail for detail in details if detail is not None), next_cursor
@@ -364,7 +368,9 @@ class PromotionService:
                 pending is None and active_activation.replaced_strategy_version_id is not None
             )
             factor_records, _factor_cursor = unit.factors.list_factor_versions(100, None)
-            factor_details = tuple(unit.factors.get_detail(record.id) for record in factor_records)
+            factor_details = tuple(
+                unit.factors.get_summary_detail(record.id) for record in factor_records
+            )
             strategies, _strategy_cursor = unit.strategies.list_strategy_versions(100, None)
         if any(detail is None for detail in factor_details):
             raise ValueError("persisted factor version disappeared during overview")
@@ -489,6 +495,7 @@ class PromotionService:
                 evidence = self._candidate_evidence(unit, strategy_version_id)
                 if any(gate.state != "passed" for gate in evidence.gates):
                     raise PromotionError("judge_gate_failed")
+                self._assert_shadow_ready(session, evidence)
                 if requested_warnings != evidence.required_warnings:
                     raise ValueError("required warning acknowledgements do not match")
                 active = unit.activations.get_active(DataMode.LIVE)
@@ -973,6 +980,11 @@ class PromotionService:
         self._allocation(base_holdout.candidate_result_json, "candidate")
         self._allocation(base_holdout.formal_result_json, "formal")
         required_warnings = self._required_warnings(unit, candidate)
+        capital_readiness_checksum = self._capital_readiness_checksum(
+            session,
+            strategy_version_id=candidate.version.id,
+            context_snapshot_id=trial.context_snapshot_id,
+        )
         evidence_checksum = canonical_checksum(
             {
                 "authority": "northstar-promotion-request-evidence-v1",
@@ -988,6 +1000,7 @@ class PromotionService:
                 "reservation_checksum": trial.reservation_checksum,
                 "completion_checksum": completion.completion_checksum,
                 "partition_checksums": [row.checksum for row in partitions],
+                "capital_readiness_checksum": capital_readiness_checksum,
                 "required_warnings": list(required_warnings),
             }
         )
@@ -996,14 +1009,80 @@ class PromotionService:
             formal=formal,
             backtest_id=backtest_id,
             trial_id=trial.id,
+            context_snapshot_id=trial.context_snapshot_id,
             outcomes=outcomes,
             metrics=promotion_metrics,
             gates=gates,
             required_warnings=required_warnings,
             candidate_result=base_holdout.candidate_result_json,
             formal_result=base_holdout.formal_result_json,
+            capital_readiness_checksum=capital_readiness_checksum,
             checksum=evidence_checksum,
         )
+
+    @staticmethod
+    def _capital_readiness_checksum(
+        session,  # type: ignore[no-untyped-def]
+        *,
+        strategy_version_id: str,
+        context_snapshot_id: str,
+    ) -> str:
+        row = session.scalar(
+            select(CapitalReadinessAssessmentORM)
+            .where(
+                CapitalReadinessAssessmentORM.strategy_version_id == strategy_version_id,
+                CapitalReadinessAssessmentORM.context_snapshot_id == context_snapshot_id,
+            )
+            .order_by(
+                CapitalReadinessAssessmentORM.created_at.desc(),
+                CapitalReadinessAssessmentORM.id.desc(),
+            )
+            .limit(1)
+        )
+        if row is None:
+            raise PromotionError("shadow_evidence_incomplete")
+        expected = canonical_checksum(
+            {
+                "authority": "capital-reference-assessment-v1",
+                "strategy_version_id": row.strategy_version_id,
+                "context_snapshot_id": row.context_snapshot_id,
+                "qlib_run_id": row.qlib_run_id,
+                "inputs": row.inputs_json,
+                "assessment": {
+                    "policy_version": row.policy_version,
+                    "state": row.state,
+                    "ready": row.ready,
+                    "gates": row.gates_json,
+                },
+            }
+        )
+        if row.checksum != expected:
+            raise PromotionError("stale_evidence")
+        gates = {
+            gate.get("code"): gate
+            for gate in row.gates_json
+            if isinstance(gate, Mapping) and type(gate.get("code")) is str
+        }
+        required = {"shadow_observations", "shadow_duration", "shadow_tracking_error"}
+        if (
+            row.policy_version != "capital-reference-v1"
+            or row.state != "capital_reference_ready"
+            or row.ready is not True
+            or not required <= set(gates)
+            or any(gates[code].get("passed") is not True for code in required)
+        ):
+            raise PromotionError("shadow_evidence_incomplete")
+        return row.checksum
+
+    @staticmethod
+    def _assert_shadow_ready(session, evidence: _CandidateEvidence) -> None:  # type: ignore[no-untyped-def]
+        observed = PromotionService._capital_readiness_checksum(
+            session,
+            strategy_version_id=evidence.candidate.version.id,
+            context_snapshot_id=evidence.context_snapshot_id,
+        )
+        if observed != evidence.capital_readiness_checksum:
+            raise PromotionError("stale_evidence")
 
     def _validate_partition(
         self,
@@ -1173,7 +1252,7 @@ class PromotionService:
     ) -> tuple[str, ...]:
         warnings: set[str] = set()
         for factor in candidate.factors:
-            detail = unit.factors.get_detail(factor.factor_version_id)
+            detail = unit.factors.get_summary_detail(factor.factor_version_id)
             if detail is None or not detail.evaluations:
                 continue
             latest = detail.evaluations[-1]
@@ -1244,6 +1323,8 @@ class PromotionService:
         active: ActiveStrategyRecord | None,
         pending: StrategyActivationRecord | None,
     ) -> str:
+        if strategy_version_id == REFERENCE_BASELINE_STRATEGY_ID:
+            return "reference"
         if active is not None and active.strategy_version_id == strategy_version_id:
             return "formal"
         if pending is not None and pending.strategy_version_id == strategy_version_id:

@@ -5,10 +5,13 @@ import { useApi } from "../../app/ApiProvider";
 
 const providerNames: Record<string, string> = {
   alpaca_sip: "Alpaca SIP",
+  massive_bars: "Massive Bars",
   twelve_data_bars: "Twelve Data Bars",
   alpaca_corporate_actions: "Alpaca Corporate Actions",
+  massive_corporate_actions: "Massive Corporate Actions",
   nasdaq_trader: "Nasdaq Trader",
   sec_edgar: "SEC EDGAR",
+  fdic_bankfind: "FDIC BankFind 历史季报",
   wikimedia_sp500: "Wikimedia S&P 500",
   us_treasury: "U.S. Treasury",
 };
@@ -56,6 +59,17 @@ export function DataAuthorityPanel({ client }: { client?: ApiClient } = {}) {
     return () => controller.abort();
   }, [load]);
 
+  useEffect(() => {
+    const reveal = () => {
+      if (window.location.hash === "#fdic-bankfind") {
+        document.getElementById("fdic-bankfind")?.scrollIntoView?.({ block: "start" });
+      }
+    };
+    reveal();
+    window.addEventListener("hashchange", reveal);
+    return () => window.removeEventListener("hashchange", reveal);
+  }, [items]);
+
   const refresh = async (ids: string[]) => {
     setBusy(ids.length === 1 ? ids[0] : "all");
     setError(null);
@@ -81,7 +95,7 @@ export function DataAuthorityPanel({ client }: { client?: ApiClient } = {}) {
     setError(null);
     setNotice(null);
     try {
-      const date = expiries[item.requirement_id] ?? expiry;
+      const date = expiries[item.requirement_id] ?? item.confirmed_until?.slice(0, 10) ?? expiry;
       await api.confirmDataAuthority({
         requirement_id: item.requirement_id,
         document_checksum: item.document_checksum,
@@ -89,6 +103,7 @@ export function DataAuthorityPanel({ client }: { client?: ApiClient } = {}) {
         confirmed: true,
       });
       setConfirmed((current) => ({ ...current, [item.requirement_id]: false }));
+      await load();
       setNotice(`${providerNames[item.provider] ?? item.provider} 已记录本机私有研究授权。`);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "授权确认失败");
@@ -108,21 +123,32 @@ export function DataAuthorityPanel({ client }: { client?: ApiClient } = {}) {
           刷新全部官方条款
         </button>
       </header>
-      <p>七个正式来源逐项确认。系统只保存条款 URL、内容校验和、授权范围与到期日，不展示凭据。</p>
+      <p>八个正式来源逐项确认；SEC 原始申报和 FDIC 历史季报分别为可选授权，不会自动确认。系统在本机保留官方条款副本、校验和、授权范围与到期日，不展示凭据。</p>
       {loading ? <p role="status">正在读取授权要求…</p> : null}
       {error ? <p role="alert">{error}</p> : null}
       {notice ? <p role="status">{notice}</p> : null}
       <div className="data-authority-requirements">
         {items.map((item) => {
-          const name = providerNames[item.provider] ?? item.provider;
+          const name = item.requirement_id === "sec_edgar/original_filing"
+            ? "SEC EDGAR 原始申报"
+            : providerNames[item.provider] ?? item.provider;
           const checked = confirmed[item.requirement_id] ?? false;
           return (
-            <article key={item.requirement_id} className="data-authority-requirement">
+            <article
+              key={item.requirement_id}
+              id={item.requirement_id === "fdic_bankfind/bank_call_reports" ? "fdic-bankfind" : undefined}
+              className="data-authority-requirement"
+            >
               <div>
                 <strong>{name}</strong>
                 <small>{item.dataset}</small>
               </div>
+              {item.requirement_id === "sec_edgar/original_filing" ? <p>可选授权 · 未授权前不会采集或保存原始申报，也不会启用依赖它的 v2 因子。</p> : null}
+              {item.requirement_id === "fdic_bankfind/bank_call_reports" ? <p>可选授权 · FRC、SBNY 等非 SEC Companyfacts 报告银行需独立核验 FDIC 证书号、原始报表和公开时间；不能仅凭季末日期用于点时回测。未授权前不采集或保存季报。<a href="/settings/providers#ffiec-pws">配置 FFIEC PWS 令牌 →</a></p> : null}
               <p>{item.permissions.map((permission) => permissionLabels[permission] ?? permission).join(" · ")}</p>
+              {item.confirmed_until ? (
+                <p>已确认 · 有效期至 {item.confirmed_until.slice(0, 10)}</p>
+              ) : item.requirement_id === "fdic_bankfind/bank_call_reports" ? <p>尚未确认 · 未授权前不会抓取或保存</p> : null}
               <p>
                 校验和：<code>{item.document_checksum ? `${item.document_checksum.slice(0, 12)}…` : "尚未抓取"}</code>
                 {item.captured_at ? ` · 抓取于 ${new Date(item.captured_at).toLocaleString("zh-CN")}` : ""}
@@ -134,7 +160,7 @@ export function DataAuthorityPanel({ client }: { client?: ApiClient } = {}) {
                   到期日
                   <input
                     type="date"
-                    value={expiries[item.requirement_id] ?? expiry}
+                    value={expiries[item.requirement_id] ?? item.confirmed_until?.slice(0, 10) ?? expiry}
                     onChange={(event) => setExpiries((current) => ({ ...current, [item.requirement_id]: event.target.value }))}
                   />
                 </label>

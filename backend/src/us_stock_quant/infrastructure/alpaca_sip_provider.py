@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from types import MappingProxyType
@@ -17,8 +18,11 @@ from us_stock_quant.domain.market_evidence import EvidenceRequest, MarketEvidenc
 _URL = "https://data.alpaca.markets/v2/stocks/bars"
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _MAX_PAGES = 100
+_MAX_SYMBOLS_PER_REQUEST = 100
+_MAX_SYMBOLS = 2_000
 _ERRORS = MappingProxyType(
     {
+        "evidence_authentication_failed": False,
         "evidence_entitlement_unavailable": False,
         "evidence_rate_limited": True,
         "evidence_provider_unavailable": True,
@@ -40,6 +44,21 @@ def _rfc3339(value: datetime) -> str:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("market evidence query time is invalid")
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _is_zero_liquidity_terminal_sentinel(item: dict[str, object]) -> bool:
+    prices = tuple(item[key] for key in ("o", "h", "l", "c"))
+    return (
+        all(type(value) in {int, float} for value in prices)
+        and all(math.isfinite(float(value)) and float(value) > 0 for value in prices)
+        and len({float(value) for value in prices}) == 1
+        and type(item["v"]) in {int, float}
+        and float(item["v"]) == 0
+        and type(item["n"]) is int
+        and item["n"] == 0
+        and type(item["vw"]) in {int, float}
+        and float(item["vw"]) == 0
+    )
 
 
 class EvidenceProviderError(RuntimeError):
@@ -99,7 +118,7 @@ class CapturedEvidence:
     pages: tuple[CapturedPage, ...]
     rows: tuple[MarketEvidenceRow, ...]
     received_at: datetime
-    parser_version: str = "alpaca-sip-bars-v1"
+    parser_version: str = "alpaca-sip-bars-v2"
 
 
 class AlpacaSipEvidenceProvider:
@@ -144,15 +163,17 @@ class AlpacaSipEvidenceProvider:
             or request.kind != "daily_bars"
             or request.feed != "sip"
             or request.timeframe != "1Day"
-            or request.adjustment != "raw"
+            or request.adjustment not in {"raw", "all"}
         ):
             raise ValueError("Alpaca SIP request policy is invalid")
         headers = {
             "APCA-API-KEY-ID": self._api_key.get_secret_value(),
             "APCA-API-SECRET-KEY": self._secret_key.get_secret_value(),
         }
+        provider_symbols = {symbol.replace("-", "."): symbol for symbol in request.symbols}
+        if len(provider_symbols) != len(request.symbols) or len(provider_symbols) > _MAX_SYMBOLS:
+            raise ValueError("Alpaca SIP symbol mapping is ambiguous")
         params = {
-            "symbols": ",".join(request.symbols),
             "timeframe": request.timeframe,
             "feed": request.feed,
             "adjustment": request.adjustment,
@@ -163,44 +184,56 @@ class AlpacaSipEvidenceProvider:
         }
         pages: list[CapturedPage] = []
         rows: list[MarketEvidenceRow] = []
-        seen_tokens: set[str] = set()
-        token: str | None = None
+        provider_items = tuple(provider_symbols.items())
         try:
             with httpx.Client(
                 timeout=30,
                 follow_redirects=False,
                 transport=self._transport,
             ) as client:
-                for sequence in range(1, _MAX_PAGES + 1):
-                    page_params = dict(params)
-                    if token is not None:
-                        page_params["page_token"] = token
-                    response = client.get(_URL, params=page_params, headers=headers)
-                    if 300 <= response.status_code < 400:
-                        raise EvidenceProviderError("evidence_invalid_response", False)
-                    if response.status_code >= 400:
-                        self._raise_http(response.status_code)
-                    content = response.content
-                    if len(content) > _MAX_RESPONSE_BYTES:
-                        raise EvidenceProviderError("evidence_invalid_response", False)
-                    pages.append(
-                        CapturedPage(
-                            sequence=sequence,
-                            content=content,
-                            sha256=hashlib.sha256(content).hexdigest(),
-                        )
+                for batch_start in range(0, len(provider_items), _MAX_SYMBOLS_PER_REQUEST):
+                    batch_symbols = dict(
+                        provider_items[batch_start : batch_start + _MAX_SYMBOLS_PER_REQUEST]
                     )
-                    payload = self._payload(content)
-                    rows.extend(self._rows(request, payload["bars"]))
-                    next_token = payload["next_page_token"]
-                    if next_token is None:
-                        break
-                    if type(next_token) is not str or not next_token or next_token in seen_tokens:
+                    seen_tokens: set[str] = set()
+                    token: str | None = None
+                    for _page in range(_MAX_PAGES):
+                        page_params = {
+                            **params,
+                            "symbols": ",".join(batch_symbols),
+                        }
+                        if token is not None:
+                            page_params["page_token"] = token
+                        response = client.get(_URL, params=page_params, headers=headers)
+                        if 300 <= response.status_code < 400:
+                            raise EvidenceProviderError("evidence_invalid_response", False)
+                        if response.status_code >= 400:
+                            self._raise_http(response.status_code, request=request)
+                        content = response.content
+                        if len(content) > _MAX_RESPONSE_BYTES:
+                            raise EvidenceProviderError("evidence_invalid_response", False)
+                        pages.append(
+                            CapturedPage(
+                                sequence=len(pages) + 1,
+                                content=content,
+                                sha256=hashlib.sha256(content).hexdigest(),
+                            )
+                        )
+                        payload = self._payload(content)
+                        rows.extend(self._rows(request, payload["bars"], batch_symbols))
+                        next_token = payload["next_page_token"]
+                        if next_token is None:
+                            break
+                        if (
+                            type(next_token) is not str
+                            or not next_token
+                            or next_token in seen_tokens
+                        ):
+                            raise EvidenceProviderError("evidence_invalid_response", False)
+                        seen_tokens.add(next_token)
+                        token = next_token
+                    else:
                         raise EvidenceProviderError("evidence_invalid_response", False)
-                    seen_tokens.add(next_token)
-                    token = next_token
-                else:
-                    raise EvidenceProviderError("evidence_invalid_response", False)
         except EvidenceProviderError as error:
             raise error.for_source("alpaca_sip", "us_equity_daily_bars") from error
         except httpx.HTTPError as error:
@@ -217,7 +250,7 @@ class AlpacaSipEvidenceProvider:
                 provider="alpaca_sip",
                 dataset="us_equity_daily_bars",
             ) from None
-        if not rows or {row.ticker for row in rows} != set(request.symbols):
+        if not rows:
             raise EvidenceProviderError(
                 "evidence_invalid_response",
                 False,
@@ -235,9 +268,18 @@ class AlpacaSipEvidenceProvider:
         ordered = tuple(sorted(rows, key=lambda row: (row.ticker, row.session)))
         return CapturedEvidence(request, tuple(pages), ordered, self._clock().astimezone(UTC))
 
-    @staticmethod
-    def _raise_http(status: int) -> None:
-        if status in {401, 402, 403}:
+    def _raise_http(self, status: int, *, request: EvidenceRequest) -> None:
+        if status == 401:
+            raise EvidenceProviderError("evidence_authentication_failed", False)
+        if status == 403 and self._clock().astimezone(UTC) < (
+            self._calendar.session_close(request.end) + timedelta(minutes=15)
+        ):
+            # Alpaca Basic permits historical SIP bars once the most recent
+            # 15-minute window has elapsed.  A request made just after the
+            # close therefore looks like an entitlement failure even though
+            # the same credential succeeds when the embargo expires.
+            raise EvidenceProviderError("evidence_rate_limited", True)
+        if status in {402, 403}:
             raise EvidenceProviderError("evidence_entitlement_unavailable", False)
         if status == 429:
             raise EvidenceProviderError("evidence_rate_limited", True)
@@ -262,13 +304,19 @@ class AlpacaSipEvidenceProvider:
             raise ValueError("Alpaca SIP bars schema is invalid")
         return value
 
-    def _rows(self, request: EvidenceRequest, bars: object) -> tuple[MarketEvidenceRow, ...]:
-        if not isinstance(bars, dict) or not set(bars).issubset(request.symbols):
+    def _rows(
+        self,
+        request: EvidenceRequest,
+        bars: object,
+        provider_symbols: dict[str, str],
+    ) -> tuple[MarketEvidenceRow, ...]:
+        if not isinstance(bars, dict) or not set(bars).issubset(provider_symbols):
             raise ValueError("Alpaca SIP symbol scope is invalid")
         result: list[MarketEvidenceRow] = []
-        for ticker, values in bars.items():
-            if type(ticker) is not str or not isinstance(values, list):
+        for provider_ticker, values in bars.items():
+            if type(provider_ticker) is not str or not isinstance(values, list):
                 raise ValueError("Alpaca SIP bars schema is invalid")
+            ticker = provider_symbols[provider_ticker]
             for item in values:
                 if not isinstance(item, dict) or set(item) != {
                     "o",
@@ -281,6 +329,8 @@ class AlpacaSipEvidenceProvider:
                     "t",
                 }:
                     raise ValueError("Alpaca SIP bar schema is invalid")
+                if _is_zero_liquidity_terminal_sentinel(item):
+                    continue
                 timestamp = datetime.fromisoformat(str(item["t"]).replace("Z", "+00:00"))
                 if timestamp.tzinfo is None or timestamp.utcoffset() is None:
                     raise ValueError("Alpaca SIP timestamp is invalid")

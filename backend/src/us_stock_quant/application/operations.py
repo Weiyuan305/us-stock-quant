@@ -29,7 +29,7 @@ from us_stock_quant.infrastructure.orm import (
 from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
 _NEW_YORK = ZoneInfo("America/New_York")
-_SCHEDULE_POLICY = "northstar-local-operations-v1"
+_SCHEDULE_POLICY = "northstar-local-operations-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +202,7 @@ class LocalResearchOperationHandlers:
         backtests: Any | None = None,
         data_bootstrap: Any | None = None,
         research_universe: Any | None = None,
+        data_authorities: Any | None = None,
     ) -> None:
         self.database = database
         self.live_publication = live_publication
@@ -215,6 +216,7 @@ class LocalResearchOperationHandlers:
         self.backtests = backtests
         self.data_bootstrap = data_bootstrap
         self.research_universe = research_universe
+        self.data_authorities = data_authorities
         self.health = health
         self.backup = backup or _UnavailableBackupPort()
 
@@ -252,6 +254,36 @@ class LocalResearchOperationHandlers:
 
     def live_refresh(self, target: date, identity: str) -> OperationPhaseOutcome:
         del identity
+        if self.data is not None and self.data_authorities is not None:
+            try:
+                active = self.data.active_snapshot(DataMode.LIVE)
+                authority = self.data_authorities.active_status()
+            except (KeyError, RuntimeError, ValueError):
+                active = None
+                authority = None
+            formal = (
+                authority.get("formal_data_available") if isinstance(authority, Mapping) else None
+            )
+            if (
+                active is not None
+                and getattr(active, "mode", None) is DataMode.LIVE
+                and getattr(active, "latest_session", None) == target
+                and getattr(getattr(active, "state", None), "value", None) in {"fresh", "partial"}
+                and isinstance(authority, Mapping)
+                and authority.get("snapshot_id") == getattr(active, "id", None)
+                and isinstance(formal, Mapping)
+                and formal.get("historical_backtest") is True
+                and formal.get("live_decision") is True
+            ):
+                return OperationPhaseOutcome.succeeded(
+                    canonical_checksum(
+                        {
+                            "snapshot_id": active.id,
+                            "session": active.latest_session.isoformat(),
+                            "state": active.state.value,
+                        }
+                    )
+                )
         snapshot = self.live_publication.run(years=10)
         if snapshot.mode is not DataMode.LIVE or snapshot.latest_session != target:
             raise RuntimeError("LIVE publication target session disagrees")
@@ -268,10 +300,7 @@ class LocalResearchOperationHandlers:
     def bootstrap_data(self, target: date, identity: str) -> OperationPhaseOutcome:
         del identity
         if self.data_bootstrap is None or self.research_universe is None:
-            return OperationPhaseOutcome.partial(
-                OperationFailure("license_missing", False),
-                canonical_checksum({"state": "license_missing", "session": target}),
-            )
+            return OperationPhaseOutcome.skipped("optional_twelve_split_check")
         rows = self.research_universe.symbols()
         research_symbols = tuple(
             sorted(
@@ -298,12 +327,41 @@ class LocalResearchOperationHandlers:
                 OperationFailure("point_in_time_incomplete", False),
                 canonical_checksum({"state": "point_in_time_incomplete", "session": target}),
             )
+        start = target - timedelta(days=round(365.25 * 10))
+        split_candidates: tuple[str, ...] = ()
+        corporate_failure: OperationFailure | None = None
+        if self.corporate_actions is not None:
+            try:
+                coverage = self.corporate_actions.refresh(
+                    symbols=scope,
+                    start=start,
+                    end=target,
+                )
+                failures = tuple(getattr(coverage, "provider_failures", ()))
+                if failures:
+                    corporate_failure = OperationFailure(
+                        failures[0].code,
+                        any(item.retryable for item in failures),
+                    )
+                split_candidates = tuple(
+                    sorted(
+                        {
+                            str(item.ticker)
+                            for item in getattr(coverage, "records", ())
+                            if getattr(item, "action_type", None) == "split"
+                            and str(getattr(item, "ticker", "")) in scope
+                        }
+                    )
+                )
+            except EvidenceProviderError as error:
+                corporate_failure = self._evidence_failure(error)
+        if not split_candidates:
+            return OperationPhaseOutcome.skipped("no_split_candidates")
         self.data_bootstrap.enqueue_scope(
-            scope,
-            target - timedelta(days=round(365.25 * 10)),
+            split_candidates,
+            start,
             target,
-            holding_symbols=holdings,
-            decision_symbols=research_symbols,
+            split_candidates=split_candidates,
         )
         progress = self.data_bootstrap.run_once(limit=100)
         checksum = getattr(progress, "checksum", None) or canonical_checksum(
@@ -315,7 +373,18 @@ class LocalResearchOperationHandlers:
             }
         )
         if progress.completed == progress.total and not progress.blocking_reasons:
+            if corporate_failure is not None:
+                return OperationPhaseOutcome.partial(corporate_failure, checksum)
             return OperationPhaseOutcome.succeeded(checksum)
+        if (
+            progress.completed > 0
+            and progress.completed < progress.total
+            and progress.next_retry_at is None
+            and set(progress.blocking_reasons) == {"schema_changed"}
+        ):
+            return OperationPhaseOutcome.succeeded(checksum)
+        if set(progress.blocking_reasons) == {"license_missing"}:
+            return OperationPhaseOutcome.skipped("optional_twelve_split_check")
         priority = {
             "license_missing": 0,
             "reauthorization_required": 1,
@@ -344,8 +413,26 @@ class LocalResearchOperationHandlers:
         portfolio = self.portfolios.default(DataMode.LIVE)
         if portfolio is None or not portfolio.get("positions"):
             return OperationPhaseOutcome.skipped("holding_overlay")
-        run_id = self.holding_sync.sync(portfolio["id"])
-        return OperationPhaseOutcome.succeeded(canonical_checksum({"holding_sync_run_id": run_id}))
+        portfolio_id = self.holding_sync.sync(portfolio["id"])
+        status = self.holding_sync.status(portfolio_id)
+        if not isinstance(status, Mapping):
+            return OperationPhaseOutcome.partial(
+                OperationFailure("holding_sync_partial", True),
+                canonical_checksum({"portfolio_id": portfolio_id, "state": "missing"}),
+            )
+        items = status.get("items")
+        ready = (
+            status.get("state") == "ready"
+            and isinstance(items, list)
+            and bool(items)
+            and all(isinstance(item, Mapping) and item.get("state") == "ready" for item in items)
+        )
+        checksum = canonical_checksum(status)
+        if ready:
+            return OperationPhaseOutcome.succeeded(checksum)
+        return OperationPhaseOutcome.partial(
+            OperationFailure("holding_sync_partial", True), checksum
+        )
 
     def strategy_validation(self, target: date, identity: str) -> OperationPhaseOutcome:
         del target, identity
@@ -379,6 +466,8 @@ class LocalResearchOperationHandlers:
                 "events": result.event_count,
             }
         )
+        if result.status.value == "partial" and result.source_count > 0 and result.event_count > 0:
+            return OperationPhaseOutcome.succeeded(checksum)
         if result.status.value in {"failed", "partial"}:
             return OperationPhaseOutcome.partial(
                 OperationFailure("news_refresh_partial", True), checksum
@@ -459,6 +548,7 @@ class LocalResearchOperationHandlers:
     def _evidence_failure(error: EvidenceProviderError) -> OperationFailure:
         code = error.code
         if code not in {
+            "evidence_authentication_failed",
             "evidence_entitlement_unavailable",
             "evidence_rate_limited",
             "evidence_provider_unavailable",
@@ -469,6 +559,31 @@ class LocalResearchOperationHandlers:
 
     def evidence(self, target: date, identity: str) -> OperationPhaseOutcome:
         del identity
+        if self.data_authorities is not None:
+            snapshot = self.data.active_snapshot(DataMode.LIVE)
+            status = self.data_authorities.active_status()
+            formal = status.get("formal_data_available", {})
+            required_sources = {
+                "alpaca_sip/us_equity_daily_bars",
+                "massive_bars/us_equity_daily_bars",
+                "alpaca_corporate_actions/us_equity_corporate_actions",
+                "massive_corporate_actions/us_equity_corporate_actions",
+                "nasdaq_trader/us_equity_listings",
+                "sec_edgar/company_facts",
+                "wikimedia_sp500/historical_membership",
+                "us_treasury/daily_rates",
+            }
+            if (
+                snapshot.latest_session != target
+                or status.get("snapshot_id") != snapshot.id
+                or formal != {"historical_backtest": True, "live_decision": True}
+                or set(status.get("sources", ())) != required_sources
+            ):
+                return OperationPhaseOutcome.partial(
+                    OperationFailure("evidence_conflict", False),
+                    canonical_checksum(status),
+                )
+            return OperationPhaseOutcome.succeeded(canonical_checksum(status))
         return self.refresh_evidence(self._symbols(), target, target)
 
     def capital_readiness(self, target: date, identity: str) -> OperationPhaseOutcome:
@@ -514,7 +629,7 @@ class OperationsOrchestrator:
         "post_backup",
     )
     _FATAL = frozenset({"schema_audit", "pre_backup", "live_publication"})
-    _BLOCKING = frozenset({"data_bootstrap"})
+    _BLOCKING: frozenset[str] = frozenset()
     _FAILURES = MappingProxyType(
         {
             "schema_audit": OperationFailure("schema_audit_failed", False),
@@ -628,7 +743,12 @@ class OperationsOrchestrator:
         result: OperationsExecutionResult | None = None
         for operation in due:
             result = self._run(operation, observed)
+            if result.safe_failure is not None and result.safe_failure.code == "backup_failed":
+                # All catch-up sessions share the same runtime and backup
+                # destination. Retrying every date cannot repair that failure.
+                break
         assert result is not None
+        self._notify(result)
         return result
 
     def _run(self, operation: DueOperation, observed: datetime) -> OperationsExecutionResult:
@@ -649,6 +769,7 @@ class OperationsOrchestrator:
         fatal = False
         blocked = False
         first_failure: OperationFailure | None = None
+        fatal_failure: OperationFailure | None = None
         saw_partial = False
         for sequence, phase in enumerate(self.PHASES, start=1):
             step_input = canonical_checksum(
@@ -672,6 +793,8 @@ class OperationsOrchestrator:
                 )
                 previous = existing.output_checksum or existing.checksum
                 fatal = fatal or (phase in self._FATAL and existing.status == "failed")
+                if phase in self._FATAL and existing.status in {"partial", "failed"}:
+                    fatal_failure = fatal_failure or existing.failure
                 blocked = blocked or (
                     phase in self._BLOCKING and existing.status in {"partial", "failed"}
                 )
@@ -700,6 +823,8 @@ class OperationsOrchestrator:
                 {"phase": phase, "status": outcome.status}
             )
             first_failure = first_failure or outcome.failure
+            if phase in self._FATAL and outcome.status in {"partial", "failed"}:
+                fatal_failure = fatal_failure or outcome.failure
             saw_partial = saw_partial or outcome.status in {"partial", "failed"}
             fatal = fatal or (phase in self._FATAL and outcome.status in {"partial", "failed"})
             blocked = blocked or (
@@ -715,7 +840,7 @@ class OperationsOrchestrator:
             reservation.run_id,
             status=status,
             output_checksum=output_checksum,
-            failure=first_failure,
+            failure=fatal_failure or first_failure,
             owner=self.owner,
             fence=reservation.fence,
             now=self.clock(),
@@ -723,11 +848,12 @@ class OperationsOrchestrator:
         completed = self.repository.get(reservation.run_id)
         assert completed is not None
         result = self._result(completed)
-        self._notify(result)
         return result
 
     def _notify(self, result: OperationsExecutionResult) -> None:
-        if self.notifier is None:
+        if self.notifier is None or result.status not in {"succeeded", "partial", "failed"}:
+            return
+        if result.safe_failure is None and result.status != "succeeded":
             return
         code = "refresh_succeeded"
         if result.safe_failure is not None:
@@ -738,7 +864,7 @@ class OperationsOrchestrator:
             else:
                 return
         try:
-            self.notifier(OperationNotification(code))  # type: ignore[arg-type]
+            self.notifier(OperationNotification(code, session=result.target_session))  # type: ignore[arg-type]
         except BaseException:
             return
 

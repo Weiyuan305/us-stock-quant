@@ -71,7 +71,8 @@ _BAR_COLUMNS = frozenset(
 )
 _VWAP_COLUMNS = frozenset(("vwap", "vwap_provider", "vwap_available_at"))
 _CORPORATE_ACTION_POLICY = (
-    "split_before_ex_session_open_then_cash_dividend_to_prior_close_holders_using_post_split_shares"
+    "accounting_only_effective_by_ex_session_open_split_then_cash_dividend_"
+    "to_prior_close_holders_using_post_split_shares"
 )
 _CORPORATE_ACTION_UNAVAILABLE_REASON = "source_does_not_publish_point_in_time_actions"
 _BIWEEKLY_POLICY_EPOCH = date(1970, 1, 5)
@@ -324,7 +325,7 @@ class CorporateAction:
     kind: CorporateActionKind
     ticker: str
     ex_session: date
-    record_session: date
+    record_session: date | None
     available_at: datetime
     ratio: float | None = None
     cash_per_share: float | None = None
@@ -332,7 +333,8 @@ class CorporateAction:
     def __post_init__(self) -> None:
         _ticker(self.ticker, field="corporate action ticker")
         _strict_date(self.ex_session, field="corporate action ex session")
-        _strict_date(self.record_session, field="corporate action record session")
+        if self.record_session is not None:
+            _strict_date(self.record_session, field="corporate action record session")
         object.__setattr__(
             self,
             "available_at",
@@ -361,7 +363,7 @@ class CorporateAction:
         *,
         ticker: str,
         ex_session: date,
-        record_session: date,
+        record_session: date | None,
         available_at: datetime,
         ratio: float,
     ) -> CorporateAction:
@@ -373,7 +375,7 @@ class CorporateAction:
         *,
         ticker: str,
         ex_session: date,
-        record_session: date,
+        record_session: date | None,
         available_at: datetime,
         cash_per_share: float,
     ) -> CorporateAction:
@@ -493,13 +495,14 @@ class CorporateActionEvidence:
         for action in ordered_actions:
             if action.ticker not in normalized_symbols or not start <= action.ex_session <= end:
                 raise ValueError("corporate action falls outside declared coverage")
-            if not calendar.is_session(action.ex_session) or not calendar.is_session(
-                action.record_session
-            ):
-                raise ValueError("corporate action sessions must be exact XNYS sessions")
-            decision_session = calendar.previous_session(action.ex_session)
-            if action.available_at > _session_close_utc(calendar, decision_session):
-                raise ValueError("corporate action was not available by the prior decision close")
+            if not calendar.is_session(action.ex_session):
+                raise ValueError("corporate action ex dates must be exact XNYS sessions")
+            # Corporate actions are mechanical portfolio-accounting events, never
+            # factor inputs or signals. Historical providers need not prove an
+            # announcement timestamp, but an event must be effective by the open
+            # at which the simulator applies it; later knowledge is rejected.
+            if action.available_at > calendar.session_open(action.ex_session):
+                raise ValueError("corporate action was not effective by the ex-session open")
         if status == "complete":
             if reason is not None:
                 raise ValueError("complete corporate action evidence cannot have a reason")

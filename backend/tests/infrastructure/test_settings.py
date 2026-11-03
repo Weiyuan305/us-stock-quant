@@ -36,7 +36,7 @@ def test_settings_report_configuration_without_exposing_secret_values(tmp_path: 
         "alpaca_sip": True,
         "twelve_data": False,
         "finnhub_quotes": False,
-        "massive_legacy_diagnostic": False,
+        "massive": False,
         "sec": True,
     }
     assert "key-value" not in repr(settings)
@@ -61,7 +61,7 @@ def test_blank_optional_credentials_are_unconfigured(tmp_path: Path) -> None:
         "alpaca_sip": False,
         "twelve_data": False,
         "finnhub_quotes": False,
-        "massive_legacy_diagnostic": False,
+        "massive": False,
         "sec": False,
     }
 
@@ -78,7 +78,7 @@ def test_quote_provider_settings_are_boolean_and_secret_safe() -> None:
         "alpaca_sip": False,
         "twelve_data": False,
         "finnhub_quotes": True,
-        "massive_legacy_diagnostic": True,
+        "massive": True,
         "sec": False,
     }
     assert "test-finnhub" not in repr(settings)

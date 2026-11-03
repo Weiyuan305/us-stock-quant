@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from us_stock_quant.application import strategy_compiler as strategy_compiler_module
 from us_stock_quant.application.strategy_compiler import (
     AgentStrategyProposal,
     StrategyCompiler,
@@ -46,6 +47,16 @@ class Catalog:
 
     def save(self, version, factors) -> None:  # type: ignore[no-untyped-def]
         self.saved.append((version, factors))
+
+    def require_discovery_blend(self, **binding: object):  # type: ignore[no-untyped-def]
+        factor_ids = tuple(binding["factor_version_ids"])  # type: ignore[arg-type]
+        if set(factor_ids) != self.qualified:
+            raise ValueError("factor discovery blend authority is invalid")
+        factors = tuple(
+            SimpleNamespace(recipe=recipe(name=f"factor-{index}"))
+            for index, _ in enumerate(factor_ids)
+        )
+        return factors, 17
 
 
 def proposal_payload() -> dict[str, object]:
@@ -121,3 +132,35 @@ def test_compiler_rejects_unqualified_factor_and_persists_only_qualified_recipe(
     assert version.recipe.hard_risk_policy_id == "northstar-hard-risk-v1"
     assert version.recipe.factors[0].factor_version_id == factor_id
     assert len(catalog.saved) == 1
+
+
+def test_discovery_compiler_uses_authorized_weights_and_parent_target_size() -> None:
+    recipes = (recipe(name="factor-0"), recipe(name="factor-1"), recipe(name="factor-2"))
+    ids = tuple(canonical_factor_id(item) for item in recipes)
+    catalog = Catalog(set(ids))
+
+    version = StrategyCompiler(
+        catalog,
+        clock=lambda: datetime(2026, 9, 3, tzinfo=UTC),
+    ).compile_discovery(
+        parent_version_id="strategy-price-baseline-v2",
+        batch_id="batch-1",
+        run_id="quant-run-1",
+        factor_version_ids=ids,
+        evaluation_ids=tuple(f"evaluation-{index}" for index in range(3)),
+        weights={ids[0]: 1 / 3, ids[1]: 1 / 3, ids[2]: 1 / 3},
+    )
+
+    assert version.recipe.target_size == 17
+    assert version.recipe.rebalance_rule == "biweekly"
+    assert version.recipe.hard_risk_policy_id == "northstar-hard-risk-v1"
+    assert tuple(item.weight for item in version.recipe.factors) == pytest.approx((1 / 3,) * 3)
+    assert len(catalog.saved) == 1
+
+
+def test_database_catalog_normalizes_naive_sqlite_timestamps_to_utc() -> None:
+    catalog_type = strategy_compiler_module._DatabaseStrategyCatalog
+
+    assert catalog_type._db_time(datetime(2026, 9, 3, 12, 30)).isoformat() == (
+        "2026-09-03T12:30:00+00:00"
+    )

@@ -12,7 +12,7 @@ from us_stock_quant.infrastructure.database import Database
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 PREVIOUS_REVISION = "20260820_0015"
-HEAD_REVISION = "20260831_0026"
+HEAD_REVISION = "20260905_0031"
 
 
 def _config(path: Path) -> Config:

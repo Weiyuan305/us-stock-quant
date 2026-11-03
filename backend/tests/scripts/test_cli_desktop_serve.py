@@ -49,7 +49,7 @@ def test_cli_desktop_serve_reads_secret_launch_from_stdin_only(tmp_path: Path) -
         assert selector.select(timeout=20), "desktop Core did not emit readiness"
         ready_line = process.stdout.readline()
         ready = json.loads(ready_line)
-        assert set(ready) == {"event", "pid", "port"}
+        assert set(ready) == {"event", "pid", "port"}, ready
         assert ready["event"] == "ready"
 
         deadline = time.monotonic() + 20

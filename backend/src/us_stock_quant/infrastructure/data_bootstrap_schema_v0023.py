@@ -133,6 +133,7 @@ def assert_data_bootstrap_schema_v0023(
     connection: Connection,
     *,
     require_triggers: bool,
+    check_data: bool = True,
 ) -> str:
     inspector = inspect(connection)
     present = TABLES.intersection(inspector.get_table_names())
@@ -182,8 +183,10 @@ def assert_data_bootstrap_schema_v0023(
         if actual != set(expected):
             raise RuntimeError("data bootstrap schema mismatch: triggers")
 
-    violations = tuple(connection.exec_driver_sql("PRAGMA foreign_key_check"))
-    if violations:
+    if check_data and any(
+        connection.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+        for table in TABLES
+    ):
         raise RuntimeError("data bootstrap foreign keys are invalid")
     return "current"
 

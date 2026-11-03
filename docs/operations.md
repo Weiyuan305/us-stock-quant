@@ -33,11 +33,11 @@ make web
 
 ## 正式数据源配置
 
-1. 在 [Alpaca](https://app.alpaca.markets/signup) 注册账号并创建 Market Data API key，把 key 写入本地 `.env` 的 `ALPACA_API_KEY` 与 `ALPACA_SECRET_KEY`。正式日线证据固定请求 `feed=sip`；Basic/IEX 凭据不能通过正式验收，必须确认账户具有 SIP 数据权限。
+1. 在 [Alpaca](https://app.alpaca.markets/signup) 注册账号并创建 Market Data API key，把 key 写入本地 `.env` 的 `ALPACA_API_KEY` 与 `ALPACA_SECRET_KEY`。正式日线证据固定请求 `feed=sip`，但只请求已结束且距当前至少 15 分钟的历史时段；Alpaca Basic 免费凭据可用于这条收盘后链路，不需购买实时 SIP。如在 15 分钟限制窗口内返回 403，系统会标记为可重试的延迟限制；窗口外的 402/403 才记为真实 entitlement 缺失。
 2. 在 [Finnhub](https://finnhub.io/) 创建免费 key，写入 `FINNHUB_API_KEY`。同一密钥同时服务个股新闻与报价；报价层启动时先取得 REST 快照，再为 Alpaca 未覆盖的股票建立独立 WebSocket，最多 50 个代码。
-3. 在 [Twelve Data](https://twelvedata.com/register) 注册 Basic key，写入 `TWELVE_DATA_API_KEY`。正式链路按股票、日期范围和 request checksum 分批抓取未复权日线，与 Alpaca 逐 OHLCV 核验。内置预算为每分钟 8、每日 800 credits；分钟额度按服务端 `Retry-After` 重试，免费日额度用尽时精确等待到下一个 UTC 00:00。任务始终落盘为 `rate_limited` 并保留进度，不会每分钟空转重试、清空进度或降级成其他数据。
+3. 在 [Massive](https://massive.com/dashboard/signup) 注册 Stocks Basic/free key，写入 `MASSIVE_API_KEY`。正式链路只对当前决策股票池加 SPY/QQQ 抓取最近 729 个自然日的未复权日线，与 Alpaca raw 同窗口逐 OHLCV 核验；同时保存 Massive splits/dividends 原始页核验公司行动。十年主历史仍来自 Alpaca SIP raw/all 双视图。客户端默认按免费层 5 次请求/分钟串行节流，不会把 Massive 的两年范围描述成十年覆盖。可选的 `TWELVE_DATA_API_KEY` 只用于盘中报价补充和出现拆股候选时的 raw/splits 调整核验，不属于正式八源集合，也不能替代 Massive。
 4. SEC 无需 API key，但自动访问必须可识别。在 `SEC_USER_AGENT` 填写 `Northstar your-email@example.com` 一类的“应用名 联系邮箱”，不要伪造浏览器 User-Agent。
-5. Nasdaq Trader、Wikimedia S&P 500 修订历史和 U.S. Treasury 日利率无需 API key，但仍要逐来源核对官方条款并登记用途授权。Wikimedia 会同时固定分析时点的当前成分页与历史变更页 revision，逐页记录标题、时间和内容哈希，兼容只有新增或只有移除的真实变更，再用历史月末 revision 复核；市场风险由 Alpaca 的 SPY 复权收盘价确定性计算 RV20，不读取 CBOE VIX。Yahoo、Massive、CBOE 与 FRED 都不是新 v2 正式快照来源。
+5. Nasdaq Trader、Wikimedia S&P 500 修订历史和 U.S. Treasury 日利率无需 API key，但仍要逐来源核对官方条款并登记用途授权。Wikimedia 会同时固定分析时点的当前成分页与历史变更页 revision，逐页记录标题、时间和内容哈希，兼容只有新增或只有移除的真实变更，再用历史月末 revision 复核；市场风险由 Alpaca 的 SPY 复权收盘价确定性计算 RV20，不读取 CBOE VIX。Yahoo、CBOE 与 FRED 都不是新 v2 正式快照来源。
 
 `.env` 已被 Git 忽略；不要把密钥写进源码、截图、日志或前端 `VITE_*` 变量。检查配置状态时访问：
 
@@ -92,19 +92,20 @@ curl -sS -X POST http://127.0.0.1:8000/api/v1/providers/data-authority/grants \
   }'
 ```
 
-正式刷新只接受以下七个来源/数据集，集合必须完全一致；多一个旧来源或少一个正式来源都会阻止新快照发布：
+正式刷新只接受以下八个来源/数据集，集合必须完全一致；多一个旧来源或少一个正式来源都会阻止新快照发布：
 
 | provider | dataset | 最低用途权限 |
 | --- | --- | --- |
 | `alpaca_sip` | `us_equity_daily_bars` | LIVE、历史回测、原始存储、衍生存储 |
-| `twelve_data_bars` | `us_equity_daily_bars` | LIVE、历史回测、原始存储、衍生存储 |
+| `massive_bars` | `us_equity_daily_bars` | LIVE、历史回测、原始存储、衍生存储 |
 | `alpaca_corporate_actions` | `us_equity_corporate_actions` | LIVE、历史回测、原始存储 |
+| `massive_corporate_actions` | `us_equity_corporate_actions` | LIVE、历史回测、原始存储 |
 | `nasdaq_trader` | `us_equity_listings` | LIVE、历史回测 |
 | `sec_edgar` | `company_facts` | LIVE、历史回测；有原始存储授权时保存原文页 |
 | `wikimedia_sp500` | `historical_membership` | LIVE、历史回测、原始存储、衍生存储 |
 | `us_treasury` | `daily_rates` | LIVE、历史回测、原始存储、衍生存储 |
 
-推荐在网页“更多 → 正式数据授权”操作：先点“刷新全部官方条款”，逐项核对 provider、dataset、权限、官方 HTTPS URL、抓取时间和 SHA-256。七个复选框默认都不勾选；只有本人阅读后逐项勾选并确认，系统才创建不可变许可声明与用途授权。检查当前状态和分批进度：
+推荐在网页“更多 → 正式数据授权”操作：先点“刷新全部官方条款”，逐项核对 provider、dataset、权限、官方 HTTPS URL、抓取时间和 SHA-256。八个复选框默认都不勾选；只有本人阅读后逐项勾选并确认，系统才创建不可变许可声明与用途授权。检查当前状态和分批进度：
 
 ```bash
 curl -sS http://127.0.0.1:8000/api/v1/providers/data-authority/requirements
@@ -165,7 +166,7 @@ curl -s http://127.0.0.1:8000/api/v1/today?mode=live
 
 Qlib 或 AutoQuant 本地工作进程中断后，重新提交相同 authority 会按 request checksum 和 fsync 后的原子目录恢复；内容冲突、软链接、硬链接、越界成员和残缺 JSON 会 fail closed。不要手工修改 `runtime/quant-research`、`runtime/capital-reference` 或数据库中的不可变记录。
 
-正式 v2 快照把 Alpaca SIP 原始股票日线、Twelve Data 未复权日线、Alpaca 公司行动、Nasdaq 上市身份、SEC 点时事实、Wikimedia 点时成员、Treasury 利率、SPY RV20 计算结果和七份用途授权绑定到同一不可变 authority。池外持仓的 Yahoo/Massive 兼容读取仍是单独的旧覆盖层，不能获得 v2 正式 authority，也不能进入正式因子或回测。若资本参考显示缺少真实 VWAP、公司行动或点时证据，应运行本页的权威验收器定位 receipt 或授权，不得隐藏阻断。
+正式 v2 快照把十年 Alpaca SIP 原始股票日线、最近两年 Massive 未复权核验日线、Alpaca/Massive 公司行动、Nasdaq 上市身份、SEC 点时事实、Wikimedia 点时成员、Treasury 利率、SPY RV20 计算结果和八份用途授权绑定到同一不可变 authority。Massive 核验范围固定为当前决策股票加 SPY/QQQ，并把起止日和股票数写入收据；池外持仓的 Yahoo/Massive 兼容读取仍是单独覆盖层，不能自动获得 v2 正式 authority。若资本参考显示缺少真实 VWAP、公司行动或点时证据，应运行本页的权威验收器定位 receipt 或授权，不得隐藏阻断。
 
 研究页的“策略可信度”是唯一就绪状态，不得根据 CAGR 或 Sharpe 自行推断可用性。Price Baseline V2 与当前四因子筛选分开运行；后者仍依赖当前质量/估值快照，尚未完成 SEC 点时基本面历史验证。
 
@@ -206,6 +207,35 @@ sqlite3 runtime/quant.sqlite3 \
 ## 因子研究、策略晋级与回滚
 
 研究工作台的四个页签分别展示运行总览、因子版本、固定回测和策略版本。正式流程是：启动 Agent 研究 → 人工批准运行 → Agent 在开发数据内提出结构化因子 → 固定 Judge 登记每一次尝试 → 编译候选策略 → 固定五场景组合回测 → 人工申请启用 → 下一次成功 LIVE 刷新原子发布。Agent 不能修改门槛、成本、purge/embargo、最终 252 日留出集、硬风险规则或试验计数。
+
+自动因子生命周期完成后，可用只读验收器复核已经落盘的权威记录；它不会重跑模型、回测或数据抓取，也不会读取或输出密钥：
+
+```bash
+backend/.venv/bin/python scripts/verify-factor-lifecycle.py \
+  --mode live \
+  --runtime runtime \
+  --run-id <研究运行 ID> \
+  --max-rounds 15 \
+  --negative-control-evaluation-id <随机噪声负对照评估 ID> \
+  --output /private/tmp/northstar-factor-lifecycle.json
+```
+
+`--max-rounds` 默认是 15，可在 3–20 之间设置，并且必须与落盘运行的锁定值一致。`--negative-control-evaluation-id` 在正式验收时应提供：该评估必须是随机噪声负对照、结论必须为 `blocked` 或 `failed`，并且已经进入不可修改的失败因子库；未提供时，报告会明确把负对照门禁标为“未请求”，不会伪装成已验证。
+
+报告包含上下文与数据 checksum、因子/评估/策略/回测/trial/lifecycle ID、固定五情景、SPY 与点时可投资等权双基准、负对照门禁、active strategy 前后 checksum、同一决策快照 ID，以及可选安装包 checksum。只有 `verified=true` 才表示这条既有记录的结构和权威绑定完整；它不等于因子必然盈利，也不绕过影子期限和人工激活。
+
+工作日美东收盘后的 `.github/workflows/factor-lifecycle-nightly.yml` 只做有界真实来源诊断，不调用模型、不生成交易结论。其脱敏报告把失败固定分成 `authentication`、`entitlement`、`rate_limit`、`provider_outage`、`stale_data` 和 `product_defect`；外部额度或权限阻断会保留为真实状态，绝不改用 Demo。可在本机使用自己的环境配置执行严格验收：
+
+```bash
+backend/.venv/bin/python scripts/verify-official-providers.py \
+  --project-root . \
+  --output /private/tmp/northstar-provider-acceptance.json \
+  --strict
+```
+
+该命令会消费少量供应商请求额度；输出只含来源名、行数、最新交易日、收据 checksum 和安全错误码。Massive 是正式快照最近两年的独立次证据，不能替代 Alpaca SIP 十年主证据，也不能绕过数据许可授权。
+
+诊断中 `authentication` 表示密钥无效或认证失败（HTTP 401），`entitlement` 表示密钥有效但套餐或数据权限不足（HTTP 402/403）。两者不能合并，也不能用缓存、IEX 或演示数据掩盖。
 
 “申请启用”成功后页面只显示“等待下一次 LIVE 刷新”，此时 Today 决策和正式策略仍是旧版本。刷新成功后，`/api/v1/research/overview` 返回新的 `active_strategy.activation_id`，页面才显示新的当前正式策略和“申请回滚”。回滚请求也不会立即改变指针；下一次成功 LIVE 刷新才重新启用 `replaced_strategy_version_id`。刷新、激活或回滚中任一步失败，旧活动快照、筛选、信号批次、Today 决策和正式策略一起保留，pending 请求可安全重试，既有历史记录不可修改。
 
@@ -342,7 +372,7 @@ npm --prefix frontend audit
 ### 限流、断线和来源异常
 
 - 429 或信用预算耗尽：不要删除 `runtime/`，也不要立即高频重试。等待供应商分钟/日窗口恢复后再运行 `make live`；上一份已提升快照和最后有效报价仍可读。
-- Alpaca/Finnhub 断线：两条流分别按 1/2/4/8/16/30 秒上限退避重连，单源失败不会停止另一源。Twelve Data 免费额度专用于正式历史 bootstrap 和 Alpaca 双源核验，绝不参加 15 秒盘中轮询；没有合格盘中报价时，网页使用带快照交易日和来源标识的正式日线参考价，不显示空价格或把旧值伪装成实时。
+- Alpaca/Finnhub 断线：两条流分别按 1/2/4/8/16/30 秒上限退避重连，单源失败不会停止另一源。Massive 正式核验按 5 次请求/分钟串行运行，不参加 15 秒盘中轮询；Twelve Data 仅用于可选补充。没有合格盘中报价时，网页使用带快照交易日和来源标识的正式日线参考价，不显示空价格或把旧值伪装成实时。
 - SEC 403/429：检查 User-Agent 是否包含真实联系邮箱，停止并发抓取，等待访问恢复。SEC 官方总上限是每秒 10 次，本项目节奏更保守。
 - schema_changed：停止把新响应提升为有效快照，查看 `GET /api/v1/providers/status` 后升级映射与测试；不要靠跳过校验强行写库。
 - 新闻来源的 `schema_changed` 或单条异常数据：原响应不会直接进入可见事件，安全字段进入隔离记录；其余来源继续，运行按真实结果标记 `partial` 或 `failed`。
@@ -351,7 +381,7 @@ npm --prefix frontend audit
 
 ## 真实供应商冒烟测试与使用边界
 
-只有在本地 `.env` 已配置 Alpaca、Twelve Data 与 SEC，并明确接受向七个官方来源发送 AAPL、SPY、INTC 代码或公开日期范围后，才运行完整流程：
+只有在本地 `.env` 已配置 Alpaca、Massive 与 SEC，并明确接受向八个官方来源发送 AAPL、SPY、INTC 代码或公开日期范围后，才运行完整流程：
 
 ```bash
 backend/.venv/bin/python -m us_stock_quant.cli db-upgrade
@@ -361,13 +391,13 @@ backend/.venv/bin/python -m us_stock_quant.cli operations run-due
 backend/.venv/bin/python scripts/verify-live-data-authority.py --runtime runtime
 ```
 
-冒烟测试强制检查 Alpaca SIP 股票日线、Twelve Data 日线、Alpaca 公司行动、Nasdaq Trader、SEC Company Facts、Wikimedia 点时成员和 U.S. Treasury 利率，且不打印凭据。调度先执行 `data_bootstrap`；Twelve Data 达到免费额度时本轮应为 `partial/rate_limited`，不会发送失败通知，并由本机常驻调度每 15 分钟检查一次可继续任务。只有进度完成后才执行新 LIVE 发布。权限不足、限流、返回结构变化和任一正式来源缺失都不能被记作全量成功；未设置 `NORTHSTAR_LIVE_SMOKE=1` 时测试会跳过，跳过绝不算真实验收通过。
+冒烟测试强制检查 Alpaca SIP 十年股票日线、Massive 最近两年核验日线、Alpaca 公司行动、Nasdaq Trader、SEC Company Facts、Wikimedia 点时成员和 U.S. Treasury 利率，且不打印凭据。Massive 客户端按免费层节流；HTTP 429、权限不足、返回结构变化和任一正式来源缺失都不能被记作全量成功。可选 Twelve Data 拆股核验被限流时只保留待处理候选，不得伪装为已验证。未设置 `NORTHSTAR_LIVE_SMOKE=1` 时测试会跳过，跳过绝不算真实验收通过。
 
-标准输出始终只有固定的脱敏 JSON，不含错误堆栈、请求 URL、原文或凭据。退出码 `0` 才表示活动 LIVE 快照的两类 v2 authority、严格七源集合、条款哈希、底层原始/衍生 receipt、最新 XNYS session、Alpaca/Twelve OHLCV 重算核验、SEC 点时边界、Wikimedia 历史成员价格覆盖、Treasury 数据和 SPY RV20 重算同时通过；`2` 是证据/授权尚未完整，`3` 是校验值或点时完整性失败，`4` 是运行库不可读。CI fixture 不能替代本机真实 runtime 验收。
+标准输出始终只有固定的脱敏 JSON，不含错误堆栈、请求 URL、原文或凭据。退出码 `0` 才表示活动 LIVE 快照的两类 v2 authority、严格八源集合、条款哈希、底层原始/衍生 receipt、最新 XNYS session、Alpaca raw/all 双视图、Alpaca/Massive 同窗口 OHLCV 重算核验、双源公司行动原始页、Massive 两年范围和当前决策股票范围、SEC 点时边界、Wikimedia 历史成员价格覆盖、Treasury 数据和 SPY RV20 重算同时通过；`2` 是证据/授权尚未完整，`3` 是校验值或点时完整性失败，`4` 是运行库不可读。CI fixture 不能替代本机真实 runtime 验收。
 
 ### v1 旧 artifact 说明
 
-既有 v1 快照可能引用 `massive_bars`、`massive_corporate_actions`、`cboe_indices`、`federal_reserve_fred` 或 `sp500_reference`。这些只允许只读展示与迁移诊断，不能被新 v2 协调器、验收器或发布门禁计入正式来源。不要删除旧 artifact；新快照成功后仍保留它们用于审计。
+既有 v1 快照可能引用 `massive_bars`、`massive_corporate_actions`、`cboe_indices`、`federal_reserve_fred` 或 `sp500_reference`。旧 artifact 不会仅凭 provider 名称被新 v2 协调器计入正式来源；只有新请求范围、原始收据、许可和 manifest 全部绑定后，`massive_bars` 才能成为 v2 次证据。不要删除旧 artifact；新快照成功后仍保留它们用于审计。
 
 官方供应商测试被跳过不算通过，部分 manifest 不算正式数据成功，本机验收报告不得提交到 Git。外部订阅权限失败必须保留安全的 provider/dataset 原因码；不能通过切换 Demo、IEX、Yahoo 或删除检查把命令改成退出 `0`。
 

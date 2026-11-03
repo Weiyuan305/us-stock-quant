@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -360,6 +360,58 @@ def test_strict_research_read_shapes_and_keyset_lists(
     assert strategies.json()["items"][0]["activation_eligible"] is True
     assert strategy.json()["scenarios"][0]["code"] == "base_open"
     assert difference.json()["target_size"] == {"formal": 20, "candidate": 15}
+
+
+@pytest.mark.parametrize("lifecycle_state", ["qualified_not_active", "blocked", "failed"])
+def test_factor_evidence_endpoint_returns_verified_dual_benchmark_read_model(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    lifecycle_state: str,
+) -> None:
+    class Evidence:
+        def read(self, factor_version_id: str):  # type: ignore[no-untyped-def]
+            if factor_version_id == "missing":
+                return None
+            return SimpleNamespace(
+                factor_version_id=factor_version_id,
+                lifecycle_state=lifecycle_state,
+                semantic_trial_count=4,
+                first_hard_failure="cost_rejected",
+                analytics={"rolling_metrics": [{"horizon": 20, "rank_ic": 0.03}]},
+                equity=(
+                    {
+                        "session": date(2026, 8, 18),
+                        "candidate": 1.01,
+                        "SPY": 1.0,
+                        "investable_equal_weight": 1.005,
+                    },
+                ),
+                partitions=(
+                    {
+                        "partition": "final_holdout",
+                        "start_session": date(2025, 8, 18),
+                        "end_session": date(2026, 8, 18),
+                        "metrics": {"net_return_gain": 0.01},
+                        "checksum": CHECKSUM,
+                    },
+                ),
+                benchmarks=("SPY", "investable_equal_weight"),
+                strategy_version_id="strategy-1",
+                backtest_id="backtest-1",
+                backtest_trial_id="trial-1",
+            )
+
+    monkeypatch.setattr(client.app.state.container, "factor_evidence", Evidence(), raising=False)
+
+    response = client.get("/api/v1/research/factors/factor-1/evidence")
+    missing = client.get("/api/v1/research/factors/missing/evidence")
+
+    assert response.status_code == 200
+    assert response.json()["lifecycle_state"] == lifecycle_state
+    assert response.json()["benchmarks"] == ["SPY", "investable_equal_weight"]
+    assert response.json()["equity"][0]["candidate"] == 1.01
+    assert response.json()["first_hard_failure"] == "cost_rejected"
+    assert missing.status_code == 404
 
 
 def test_real_persisted_candidate_serializes_through_the_public_endpoint(

@@ -62,6 +62,22 @@ test("allows the documented example environment file", async () => {
   assert.deepEqual(findings, []);
 });
 
+test("detects an FFIEC PWS token through the default environment list", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "northstar-ffiec-secret-"));
+  const fixture = path.join(directory, "bank-provider.log");
+  const secret = "ffiec-test-token-value-123456";
+  const previous = process.env.FFIEC_PWS_TOKEN;
+  process.env.FFIEC_PWS_TOKEN = secret;
+  await writeFile(fixture, `provider=${secret}\n`);
+  try {
+    assert.deepEqual(await scanPaths([fixture]), [fixture]);
+  } finally {
+    if (previous === undefined) delete process.env.FFIEC_PWS_TOKEN;
+    else process.env.FFIEC_PWS_TOKEN = previous;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("rejects portable artifacts, database files, and private environment files by path", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "northstar-sensitive-paths-"));
   const blockedNames = [

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -25,6 +25,8 @@ from us_stock_quant.infrastructure.alpaca_sip_provider import (
     AlpacaSipEvidenceProvider,
     EvidenceProviderError,
 )
+from us_stock_quant.infrastructure.ffiec_pws_provider import FfiecPwsProvider
+from us_stock_quant.infrastructure.ffiec_token_store import FfiecTokenStore
 from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuoteProvider
 from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
     MassiveCorporateActionsProvider,
@@ -40,6 +42,29 @@ from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
 from us_stock_quant.infrastructure.twelve_data_history_provider import TwelveDataHistoryProvider
 from us_stock_quant.infrastructure.twelve_data_provider import TwelveDataProvider
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import HttpWikimediaRevisionClient
+
+_LEGACY_PROVIDER_ALIASES = {
+    "nasdaq-trader": "nasdaq_trader",
+    "twelve-data": "twelve_data_bars",
+    "sec-edgar": "sec_edgar",
+    "us-treasury": "us_treasury",
+    "wikimedia-sp500": "wikimedia_sp500",
+}
+
+
+def _provider_tokens(value: object) -> set[str]:
+    if isinstance(value, (list, tuple)):
+        result: set[str] = set()
+        for item in value:
+            result.update(_provider_tokens(item))
+        return result
+    if type(value) is not str:
+        return set()
+    return {
+        _LEGACY_PROVIDER_ALIASES.get(token, token.replace("-", "_"))
+        for token in value.split("+")
+        if token
+    }
 
 
 class ProviderHealthService:
@@ -67,7 +92,27 @@ class ProviderHealthService:
             live = None
         live_providers = live.get("providers", {}) if live is not None else {}
         live_at = live.get("created_at") if live is not None else None
-        latest_quotes = self.quotes.list()
+        try:
+            live_manifest = self.data.manifest(DataMode.LIVE) if live is not None else None
+        except (AttributeError, KeyError):
+            live_manifest = None
+        manifest_metadata = (
+            live_manifest.get("metadata", {}) if isinstance(live_manifest, Mapping) else {}
+        )
+        historical_universe_state = (
+            live.get("historical_universe_state")
+            if live is not None and live.get("historical_universe_state") is not None
+            else manifest_metadata.get("historical_universe_state")
+        )
+        available_files = (
+            set(live.get("available_files", ()))
+            if live is not None and live.get("available_files") is not None
+            else set(live_manifest.get("files", {}))
+            if isinstance(live_manifest, Mapping)
+            else set()
+        )
+        latest = getattr(self.quote_hub, "latest", None)
+        latest_quotes = latest() if callable(latest) else self.quotes.list()
         quote_times: dict[str, datetime] = {}
         for quote in latest_quotes:
             previous = quote_times.get(quote.provider)
@@ -92,7 +137,88 @@ class ProviderHealthService:
                 "twelve-data": tuple(self.quote_hub.plan.polling),
             }
         )
-        close_providers = set(str(live_providers.get("close_check", "")).split("+"))
+        close_providers = _provider_tokens(live_providers.get("close_check"))
+
+        def realtime_coverage(
+            provider: str,
+            symbols: tuple[str, ...],
+            *,
+            configured: bool,
+            role: str,
+            stream_count: int,
+            rest_count: int = 0,
+            stream_limit: int,
+        ) -> dict[str, Any]:
+            assigned = tuple(dict.fromkeys(symbols))
+            assigned_set = set(assigned)
+            fresh = {
+                quote.ticker
+                for quote in latest_quotes
+                if quote.provider == provider
+                and quote.ticker in assigned_set
+                and quote.latency_state.value == "realtime"
+            }
+            missing = len(assigned) - len(fresh)
+            state = (
+                "unconfigured"
+                if not configured
+                else "healthy"
+                if assigned and not missing
+                else "degraded"
+                if fresh
+                else "pending"
+            )
+            if state == "healthy":
+                message = (
+                    "Live IEX quote received"
+                    if provider == "alpaca"
+                    else "Finnhub realtime quote received"
+                )
+            elif state == "degraded":
+                message = "Fresh quotes cover only part of assigned symbols"
+            elif not configured:
+                message = (
+                    "Set Alpaca credentials to enable realtime quotes"
+                    if provider == "alpaca"
+                    else "Add a Finnhub credential to enable overflow realtime quotes"
+                )
+            else:
+                message = (
+                    "Credentials configured; no IEX quote recorded yet"
+                    if provider == "alpaca"
+                    else "Credential configured; no Finnhub quote recorded yet"
+                )
+            return {
+                "provider": provider,
+                "role": role,
+                "configured": configured,
+                "state": state,
+                "last_success_at": quote_times.get(provider),
+                "message": message,
+                "usage": {
+                    "streaming_symbols": stream_count,
+                    "rest_polling_symbols": rest_count,
+                    "fresh_symbols": len(fresh),
+                    "missing_or_stale_symbols": missing,
+                    "streaming_limit": stream_limit,
+                },
+            }
+
+        def snapshot_providers(metadata_key: str) -> set[str]:
+            aliases = {
+                "listings": ("listings", "universe"),
+                "bars_secondary": ("bars_secondary", "close_check"),
+            }.get(metadata_key, (metadata_key,))
+            resolved: set[str] = set()
+            for key in aliases:
+                resolved.update(_provider_tokens(live_providers.get(key)))
+            if (
+                metadata_key == "historical_universe"
+                and historical_universe_state == "available"
+                and "universe_history" in available_files
+            ):
+                resolved.add("wikimedia_sp500")
+            return resolved
 
         def daily(
             provider: str,
@@ -103,7 +229,7 @@ class ProviderHealthService:
             configured: bool = True,
             usage: dict[str, int] | None = None,
         ) -> dict[str, Any]:
-            healthy = live_providers.get(metadata_key) == expected
+            healthy = expected in snapshot_providers(metadata_key)
             return {
                 "provider": provider,
                 "role": role,
@@ -111,9 +237,9 @@ class ProviderHealthService:
                 "state": "healthy" if healthy else "pending" if configured else "unconfigured",
                 "last_success_at": live_at if healthy else None,
                 "message": (
-                    "Verified in the active formal live snapshot"
+                    "Verified in the active LIVE snapshot"
                     if healthy
-                    else "Configured; no verified formal live snapshot is active yet"
+                    else "Configured; no verified LIVE snapshot is active yet"
                     if configured
                     else "Required credentials are not configured"
                 ),
@@ -130,8 +256,15 @@ class ProviderHealthService:
                 configured=alpaca_configured,
             ),
             daily(
-                "twelve-data",
+                "massive-bars",
                 "formal_secondary_bars",
+                "bars_secondary",
+                "massive_bars",
+                configured=massive_configured,
+            ),
+            daily(
+                "twelve-data",
+                "supplemental_split_check",
                 "bars_secondary",
                 "twelve_data_bars",
                 configured=twelve_configured,
@@ -148,23 +281,30 @@ class ProviderHealthService:
                 "alpaca_corporate_actions",
                 configured=alpaca_configured,
             ),
+            daily(
+                "massive-corporate-actions",
+                "corporate_actions_verification",
+                "corporate_actions",
+                "massive_corporate_actions",
+                configured=massive_configured,
+            ),
             {
                 "provider": "sec-edgar",
                 "role": "fundamentals",
                 "configured": sec_configured,
                 "state": (
                     "healthy"
-                    if live_providers.get("fundamentals") == "sec_edgar"
+                    if "sec_edgar" in snapshot_providers("fundamentals")
                     else "unconfigured"
                     if not sec_configured
                     else "pending"
                 ),
                 "last_success_at": (
-                    live_at if live_providers.get("fundamentals") == "sec_edgar" else None
+                    live_at if "sec_edgar" in snapshot_providers("fundamentals") else None
                 ),
                 "message": (
                     "SEC company facts available in active snapshot"
-                    if live_providers.get("fundamentals") == "sec_edgar"
+                    if "sec_edgar" in snapshot_providers("fundamentals")
                     else "Add a declared SEC user agent to enable company facts"
                     if not sec_configured
                     else "SEC user agent configured; no company facts recorded yet"
@@ -183,71 +323,29 @@ class ProviderHealthService:
                 "macro",
                 "us_treasury",
             ),
-            {
-                "provider": "alpaca",
-                "role": "realtime_quotes",
-                "configured": alpaca_configured,
-                "state": (
-                    "healthy"
-                    if "alpaca" in quote_times
-                    else "unconfigured"
-                    if not alpaca_configured
-                    else "pending"
-                ),
-                "last_success_at": quote_times.get("alpaca"),
-                "message": (
-                    "Live IEX quote received"
-                    if "alpaca" in quote_times
-                    else "Set Alpaca credentials to enable realtime quotes"
-                    if not alpaca_configured
-                    else "Credentials configured; no IEX quote recorded yet"
-                ),
-                "usage": {
-                    "streaming_symbols": len(assignments["alpaca"]),
-                    "streaming_limit": 30,
-                },
-            },
-            {
-                "provider": "finnhub",
-                "role": "realtime_quote_overflow",
-                "configured": finnhub_configured,
-                "state": (
-                    "healthy"
-                    if "finnhub" in quote_times
-                    else "unconfigured"
-                    if not finnhub_configured
-                    else "pending"
-                ),
-                "last_success_at": quote_times.get("finnhub"),
-                "message": (
-                    "Finnhub realtime quote received"
-                    if "finnhub" in quote_times
-                    else "Add a Finnhub credential to enable overflow realtime quotes"
-                    if not finnhub_configured
-                    else "Credential configured; no Finnhub quote recorded yet"
-                ),
-                "usage": {
-                    "streaming_symbols": len(assignments["finnhub"]),
-                    "streaming_limit": 50,
-                },
-            },
+            realtime_coverage(
+                "alpaca",
+                tuple(assignments.get("alpaca", ())),
+                configured=alpaca_configured,
+                role="realtime_quotes",
+                stream_count=len(assignments.get("alpaca", ())),
+                stream_limit=30,
+            ),
+            realtime_coverage(
+                "finnhub",
+                tuple((*assignments.get("finnhub", ()), *assignments.get("finnhub-rest", ()))),
+                configured=finnhub_configured,
+                role="realtime_quote_overflow",
+                stream_count=len(assignments.get("finnhub", ())),
+                rest_count=len(assignments.get("finnhub-rest", ())),
+                stream_limit=50,
+            ),
         ]
         legacy_references = {
-            "massive-bars": live_providers.get("bars_secondary") == "massive_bars",
-            "cboe-indices": live_providers.get("index") == "cboe_indices",
-            "federal-reserve-fred": live_providers.get("macro") == "federal_reserve_fred",
+            "cboe-indices": "cboe_indices" in snapshot_providers("index"),
+            "federal-reserve-fred": "federal_reserve_fred" in snapshot_providers("macro"),
             "massive": "massive" in close_providers,
         }
-        if legacy_references["massive-bars"]:
-            providers.append(
-                daily(
-                    "massive-bars",
-                    "legacy_diagnostic",
-                    "bars_secondary",
-                    "massive_bars",
-                    configured=massive_configured,
-                )
-            )
         if legacy_references["cboe-indices"]:
             providers.append(
                 daily(
@@ -304,6 +402,7 @@ def _safe_error(error: Exception, now: datetime) -> SafeProviderError:
         return SafeProviderError(code, error.retryable, retry_at)  # type: ignore[arg-type]
     if isinstance(error, EvidenceProviderError):
         codes = {
+            "evidence_authentication_failed": "authentication_failed",
             "evidence_entitlement_unavailable": "entitlement_missing",
             "evidence_rate_limited": "rate_limited",
             "evidence_provider_unavailable": "network_unavailable",
@@ -333,13 +432,17 @@ class LiveProviderCapabilityTester:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         transport: httpx.BaseTransport | None = None,
+        ffiec_tokens: FfiecTokenStore | None = None,
     ) -> None:
         self.settings = settings
         self.news_registry = news_registry
         self.clock = clock
         self.transport = transport
+        self.ffiec_tokens = ffiec_tokens
 
     def _configured(self, provider_id: ProviderId) -> bool:
+        if provider_id == "ffiec_pws":
+            return self.settings.ffiec_pws_token is not None or self.ffiec_tokens is not None
         mapping = {
             "alpaca": bool(self.settings.alpaca_api_key and self.settings.alpaca_secret_key),
             "twelve_data": self.settings.twelve_data_api_key is not None,
@@ -537,7 +640,7 @@ class LiveProviderCapabilityTester:
             attempt(
                 "fundamentals",
                 lambda: SecFundamentalProvider(
-                    self.settings.sec_user_agent,
+                    self.settings.sec_user_agent.get_secret_value(),
                     transport=self.transport,
                     clock=self.clock,
                 ).fundamentals_with_evidence(["AAPL"], now, {"AAPL": 1.0}),
@@ -549,6 +652,46 @@ class LiveProviderCapabilityTester:
         elif provider_id == "openai_compatible":
             attempt("news_analysis", lambda: self._openai(non_secret))
             capabilities["agent_research"] = capabilities["news_analysis"]
+        elif provider_id == "ffiec_pws":
+            username = non_secret.get("username")
+            token = self.settings.ffiec_pws_token
+            if token is None and self.ffiec_tokens is not None:
+                from pydantic import SecretStr
+
+                try:
+                    stored = self.ffiec_tokens.get()
+                except Exception:
+                    return ProviderConnectionResult(
+                        provider_id,
+                        "unavailable",
+                        {name: "unavailable" for name in capabilities},
+                        None,
+                        now,
+                        SafeProviderError("internal_failure", False),
+                    )
+                token = SecretStr(stored) if stored else None
+            if type(username) is not str or not username.strip() or token is None:
+                return ProviderConnectionResult(
+                    provider_id,
+                    "unconfigured",
+                    {name: "unavailable" for name in capabilities},
+                    None,
+                    now,
+                    SafeProviderError("credential_missing", False),
+                )
+            ffiec = FfiecPwsProvider(username, token, transport=self.transport)
+            periods: tuple[date, ...] = ()
+
+            def fetch_periods() -> None:
+                nonlocal periods
+                periods = ffiec.reporting_periods()
+
+            attempt("reporting_periods", fetch_periods)
+            if periods:
+                latest = max(periods)
+                attempt("submission_times", lambda: ffiec.submission_times(latest, latest))
+            else:
+                capabilities["submission_times"] = "unknown"
         elif provider_id == "nasdaq_trader":
             attempt(
                 "symbol_master",

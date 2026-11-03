@@ -31,6 +31,7 @@ class ProviderSettings(BaseSettings):
     news_ai_base_url: str | None = None
     news_ai_api_key: SecretStr | None = None
     news_ai_model: str | None = None
+    ffiec_pws_token: SecretStr | None = None
     news_background_enabled: bool = True
 
     def __init__(self, **values: object) -> None:
@@ -57,6 +58,7 @@ class ProviderSettings(BaseSettings):
         "news_ai_base_url",
         "news_ai_api_key",
         "news_ai_model",
+        "ffiec_pws_token",
         mode="before",
     )
     @classmethod
@@ -93,7 +95,7 @@ class ProviderSettings(BaseSettings):
             "alpaca_sip": alpaca_configured,
             "twelve_data": self.twelve_data_api_key is not None,
             "finnhub_quotes": self.finnhub_api_key is not None,
-            "massive_legacy_diagnostic": self.massive_api_key is not None,
+            "massive": self.massive_api_key is not None,
             "sec": self.sec_user_agent is not None,
         }
 

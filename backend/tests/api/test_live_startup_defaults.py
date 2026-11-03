@@ -10,6 +10,7 @@ from us_stock_quant.api.app import create_default_app
 from us_stock_quant.api.errors import ApiError
 from us_stock_quant.api.routes.system import data_status
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.ffiec_token_store import MacFfiecTokenStore
 
 
 def test_default_app_factory_never_auto_seeds_demo(monkeypatch) -> None:  # type: ignore[no-untyped-def]
@@ -23,7 +24,8 @@ def test_default_app_factory_never_auto_seeds_demo(monkeypatch) -> None:  # type
     monkeypatch.setattr("us_stock_quant.api.app.create_app", create_app)
 
     assert create_default_app() is sentinel
-    assert captured == {"auto_seed": False}
+    assert captured["auto_seed"] is False
+    assert isinstance(captured["ffiec_token_store"], MacFfiecTokenStore)
 
 
 def test_live_status_reports_fixed_refresh_failure_for_inconsistent_startup() -> None:
@@ -56,6 +58,7 @@ def test_cli_serve_never_auto_seeds_demo(
 
     assert cli.main(["--runtime", str(tmp_path), "serve"]) == 0
     assert captured["auto_seed"] is False
+    assert isinstance(captured["ffiec_token_store"], MacFfiecTokenStore)
     assert captured["app"] is sentinel
 
 

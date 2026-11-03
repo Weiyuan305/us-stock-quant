@@ -158,9 +158,15 @@ class DataUsageAuthorityService:
     ) -> DataUsageGrant:
         observed = _aware(now, "data usage authority resolution time")
         with self.database.session_factory() as session:
-            attestation = session.scalar(
-                select(DataLicenseAttestationORM)
+            authorities = session.execute(
+                select(DataUsageAuthorityORM, DataLicenseAttestationORM)
+                .join(
+                    DataLicenseAttestationORM,
+                    DataUsageAuthorityORM.license_attestation_id == DataLicenseAttestationORM.id,
+                )
                 .where(
+                    DataUsageAuthorityORM.provider == provider,
+                    DataUsageAuthorityORM.dataset == dataset,
                     DataLicenseAttestationORM.provider == provider,
                     DataLicenseAttestationORM.usage_scope == "private_research",
                     DataLicenseAttestationORM.private_research_permitted.is_(True),
@@ -170,41 +176,74 @@ class DataUsageAuthorityService:
                     DataLicenseAttestationORM.expires_at.desc(),
                     DataLicenseAttestationORM.created_at.desc(),
                     DataLicenseAttestationORM.id.desc(),
-                )
-                .limit(1)
-            )
-            if attestation is None:
-                raise LookupError("active data usage authority was not found")
-            authorities = tuple(
-                session.scalars(
-                    select(DataUsageAuthorityORM)
-                    .where(
-                        DataUsageAuthorityORM.provider == provider,
-                        DataUsageAuthorityORM.dataset == dataset,
-                        DataUsageAuthorityORM.license_attestation_id == attestation.id,
-                    )
-                    .order_by(
-                        DataUsageAuthorityORM.created_at.desc(),
-                        DataUsageAuthorityORM.id.desc(),
-                    )
+                    DataUsageAuthorityORM.created_at.desc(),
+                    DataUsageAuthorityORM.id.desc(),
                 )
             )
-            row = next(
-                (authority for authority in authorities if purpose in authority.permissions_json),
-                None,
+            for row, attestation in authorities:
+                if purpose not in row.permissions_json:
+                    continue
+                grant = DataUsageGrant.create(
+                    provider=row.provider,
+                    dataset=row.dataset,
+                    license_attestation_id=row.license_attestation_id,
+                    permissions=tuple(row.permissions_json),
+                    expires_at=_db_time(attestation.expires_at),
+                )
+                if not self._matches(row, grant):
+                    raise ValueError("immutable data usage authority conflict")
+                return grant
+            raise LookupError("active data usage authority was not found")
+
+    def confirmed_until(
+        self,
+        *,
+        provider: str,
+        dataset: str,
+        terms_url: str,
+        document_checksum: str,
+        permissions: tuple[DataPermission, ...],
+    ) -> datetime | None:
+        observed = _aware(self.clock(), "data usage authority clock")
+        with self.database.session_factory() as session:
+            rows = session.execute(
+                select(DataUsageAuthorityORM, DataLicenseAttestationORM)
+                .join(
+                    DataLicenseAttestationORM,
+                    DataUsageAuthorityORM.license_attestation_id == DataLicenseAttestationORM.id,
+                )
+                .where(
+                    DataUsageAuthorityORM.provider == provider,
+                    DataUsageAuthorityORM.dataset == dataset,
+                    DataLicenseAttestationORM.provider == provider,
+                    DataLicenseAttestationORM.terms_url == terms_url,
+                    DataLicenseAttestationORM.document_checksum == document_checksum,
+                    DataLicenseAttestationORM.expires_at > observed,
+                )
+                .order_by(DataLicenseAttestationORM.expires_at.desc())
             )
-            if row is None:
-                raise LookupError("active data usage authority was not found")
-            grant = DataUsageGrant.create(
-                provider=row.provider,
-                dataset=row.dataset,
-                license_attestation_id=row.license_attestation_id,
-                permissions=tuple(row.permissions_json),
-                expires_at=_db_time(attestation.expires_at),
-            )
-            if not self._matches(row, grant):
-                raise ValueError("immutable data usage authority conflict")
-            return grant
+            for row, attestation in rows:
+                expiry = _db_time(attestation.expires_at)
+                if not set(permissions) <= set(
+                    row.permissions_json
+                ) or not self._attestation_matches(
+                    attestation,
+                    provider=provider,
+                    terms_url=terms_url,
+                    document_checksum=document_checksum,
+                    expires_at=expiry,
+                ):
+                    continue
+                grant = DataUsageGrant.create(
+                    provider=provider,
+                    dataset=dataset,
+                    license_attestation_id=attestation.id,
+                    permissions=tuple(row.permissions_json),
+                    expires_at=expiry,
+                )
+                if self._matches(row, grant):
+                    return expiry
+        return None
 
     @staticmethod
     def _matches(row: DataUsageAuthorityORM, grant: DataUsageGrant) -> bool:

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-export const RESEARCH_VIEWS = ["overview", "factors", "backtests", "versions"] as const;
+export const RESEARCH_VIEWS = ["overview", "batches", "factors", "backtests", "versions"] as const;
 export type ResearchView = (typeof RESEARCH_VIEWS)[number];
 
 const subscribers = new Set<() => void>();

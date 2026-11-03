@@ -4,6 +4,8 @@ from us_stock_quant.api.routes import (
     backtests,
     capital_reference,
     desktop,
+    factor_discovery,
+    ffiec_pws,
     market,
     news,
     operations,
@@ -31,6 +33,7 @@ ROUTERS = (
     market.router,
     today.router,
     provider_configuration.router,
+    ffiec_pws.router,
     providers.router,
     quotes.router,
     screenings.router,
@@ -39,6 +42,7 @@ ROUTERS = (
     backtests.router,
     capital_reference.router,
     research_promotion.router,
+    factor_discovery.router,
     research.router,
 )
 

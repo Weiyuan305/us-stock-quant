@@ -23,6 +23,7 @@ from us_stock_quant.application.strategy_backtests import (
     evaluate_strategy_gates,
 )
 from us_stock_quant.domain.factor_judge import purged_walk_forward
+from us_stock_quant.domain.research_protocol import FACTOR_PROMOTION_V1
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.strategy_backtest import (
     BenchmarkPoint,
@@ -442,6 +443,43 @@ def test_strategy_inputs_require_contiguous_xnys_sessions_and_exact_close_availa
         )
 
 
+def test_strategy_inputs_accept_exact_outer_holdout_embargo(tmp_path: Path) -> None:
+    from us_stock_quant.domain.calendar import TradingCalendar
+
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    inputs = _inputs(database, "context-outer-holdout", "snapshot-outer-holdout")
+    calendar = TradingCalendar()
+    future = calendar.future_sessions(
+        inputs.development_sessions[-1],
+        FACTOR_PROMOTION_V1.purge_sessions + FACTOR_PROMOTION_V1.holdout_sessions,
+    )
+    holdout = future[FACTOR_PROMOTION_V1.purge_sessions :]
+    remap = dict(zip(inputs.holdout_sessions, holdout, strict=True))
+    scores = inputs.factor_scores.copy()
+    scores["session"] = scores["session"].map(lambda item: remap.get(item, item))
+    scores["available_at"] = scores["session"].map(_session_close)
+
+    result = _strategy_backtest_inputs(
+        strategy_version_id=inputs.strategy_version_id,
+        parent_version_id=inputs.parent_version_id,
+        context_snapshot_id=inputs.context_snapshot_id,
+        context_checksum=inputs.context_checksum,
+        source_snapshot_id=inputs.source_snapshot_id,
+        strategy=inputs.strategy,
+        factor_scores=scores,
+        development_sessions=inputs.development_sessions,
+        holdout_sessions=holdout,
+        folds=inputs.folds,
+        evaluation_ids=inputs.evaluation_ids,
+        deflated_sharpe_probability=inputs.deflated_sharpe_probability,
+        generation=inputs.generation,
+        authority_checksum=inputs.authority_checksum,
+    )
+
+    assert result.holdout_sessions == holdout
+
+
 @pytest.fixture
 def promotion_service(tmp_path: Path):  # type: ignore[no-untyped-def]
     from us_stock_quant.application.strategy_backtests import StrategyBacktestService
@@ -486,6 +524,15 @@ def test_complete_scenario_set_is_atomic_persisted_and_idempotent(promotion_serv
     assert first.persisted is True
     assert first.status == "completed"
     assert len(first.scenarios) == 5
+    with database.session_factory() as session:
+        trial = session.scalar(select(StrategyBacktestTrialORM))
+        assert trial is not None
+    assert service.trial_id_for_run(first.id) == trial.id
+    assert service.completed_lifecycle_outcome(BASELINE_ID, context_id) == (
+        first.id,
+        trial.id,
+        tuple(gate.state for gate in first.gates),
+    )
     assert authority.verify_calls == 4
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(BacktestORM)) == 1

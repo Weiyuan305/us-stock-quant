@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Protocol
 
 from us_stock_quant.application.data_bootstrap import DataBootstrapService
 from us_stock_quant.application.operations import OperationsOrchestrator
@@ -12,12 +13,17 @@ from us_stock_quant.infrastructure.provider_configuration_repositories import (
 )
 
 
+class LifecycleRecovery(Protocol):
+    def recover_interrupted(self) -> int: ...
+
+
 class DesktopScheduler:
     def __init__(
         self,
         *,
         bootstrap: DataBootstrapService | None,
         operations: OperationsOrchestrator | None,
+        lifecycle: LifecycleRecovery | None = None,
         settings: DesktopConfigurationRepository,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         heartbeat_seconds: float = 30.0,
@@ -27,6 +33,7 @@ class DesktopScheduler:
             raise ValueError("desktop scheduler configuration is invalid")
         self.bootstrap = bootstrap
         self.operations = operations
+        self.lifecycle = lifecycle
         self.settings = settings
         self.clock = clock
         self.heartbeat_seconds = heartbeat_seconds
@@ -93,13 +100,22 @@ class DesktopScheduler:
 
     async def tick(self) -> dict[str, object]:
         async with self._lock:
-            if self.paused() or self.bootstrap is None:
+            if self.paused():
+                return self.summary()
+            if self.lifecycle is not None:
+                await asyncio.to_thread(self.lifecycle.recover_interrupted)
+            if self.bootstrap is None:
                 return self.summary()
             progress = self.bootstrap.progress()
             now = self.clock().astimezone(UTC)
             if progress.next_retry_at is not None and progress.next_retry_at > now:
                 return self.summary()
-            if progress.completed < progress.total:
+            isolated_terminal_schema = (
+                progress.completed > 0
+                and progress.next_retry_at is None
+                and set(progress.blocking_reasons) == {"schema_changed"}
+            )
+            if progress.completed < progress.total and not isolated_terminal_schema:
                 await asyncio.to_thread(self.bootstrap.run_once, limit=self.batch_limit)
             elif progress.total > 0 and self.operations is not None:
                 await asyncio.to_thread(self.operations.run_due, now)

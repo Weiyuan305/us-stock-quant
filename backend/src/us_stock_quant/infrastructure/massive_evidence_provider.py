@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import math
+import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
@@ -58,18 +60,34 @@ class MassiveBarsEvidenceProvider:
         *,
         transport: httpx.BaseTransport | None = None,
         clock=lambda: datetime.now(UTC),  # type: ignore[no-untyped-def]
+        requests_per_minute: int | None = 5,
+        monotonic: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], None] = time.sleep,
     ) -> None:
         if not isinstance(api_key, SecretStr) or not api_key.get_secret_value():
             raise ValueError("Massive evidence key is required")
         self._api_key = api_key
         self._transport = transport
         self._clock = clock
+        if requests_per_minute is not None and (
+            type(requests_per_minute) is not int or not 1 <= requests_per_minute <= 1_000
+        ):
+            raise ValueError("Massive request rate is invalid")
+        self._request_interval = None if requests_per_minute is None else 60.0 / requests_per_minute
+        self._monotonic = monotonic
+        self._sleeper = sleeper
+        self._last_request_at: float | None = None
         self._calendar = TradingCalendar()
 
     def __repr__(self) -> str:
         return "MassiveBarsEvidenceProvider(adjustment='raw', configured=True)"
 
-    def fetch(self, request: EvidenceRequest) -> CapturedEvidence:
+    def fetch(
+        self,
+        request: EvidenceRequest,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> CapturedEvidence:
         if (
             not isinstance(request, EvidenceRequest)
             or request.provider != "massive_bars"
@@ -88,7 +106,8 @@ class MassiveBarsEvidenceProvider:
                 follow_redirects=False,
                 transport=self._transport,
             ) as client:
-                for ticker in request.symbols:
+                total = len(request.symbols)
+                for completed, ticker in enumerate(request.symbols, start=1):
                     url = _URL.format(
                         ticker=ticker,
                         start=request.start.isoformat(),
@@ -101,10 +120,13 @@ class MassiveBarsEvidenceProvider:
                     }
                     seen: set[str] = set()
                     for _page_number in range(_MAX_PAGES):
-                        identity = str(httpx.URL(url, params=params))
+                        identity = str(
+                            httpx.URL(url) if params is None else httpx.URL(url, params=params)
+                        )
                         if identity in seen:
                             raise ValueError("Massive pagination cycle")
                         seen.add(identity)
+                        self._wait_for_request_slot()
                         response = client.get(url, params=params, headers=headers)
                         params = None
                         if 300 <= response.status_code < 400:
@@ -122,6 +144,8 @@ class MassiveBarsEvidenceProvider:
                         url = next_url
                     else:
                         raise ValueError("Massive pagination exceeds page limit")
+                    if progress is not None:
+                        progress(completed, total)
         except EvidenceProviderError as error:
             raise error.for_source("massive_bars", "us_equity_daily_bars") from error
         except httpx.HTTPError as error:
@@ -162,9 +186,20 @@ class MassiveBarsEvidenceProvider:
             parser_version="massive-raw-bars-v1",
         )
 
+    def _wait_for_request_slot(self) -> None:
+        now = self._monotonic()
+        if self._request_interval is not None and self._last_request_at is not None:
+            remaining = self._request_interval - (now - self._last_request_at)
+            if remaining > 0:
+                self._sleeper(remaining)
+                now = self._monotonic()
+        self._last_request_at = now
+
     @staticmethod
     def _raise_http(status: int) -> None:
-        if status in {401, 402, 403}:
+        if status == 401:
+            raise EvidenceProviderError("evidence_authentication_failed", False)
+        if status in {402, 403}:
             raise EvidenceProviderError("evidence_entitlement_unavailable", False)
         if status == 429:
             raise EvidenceProviderError("evidence_rate_limited", True)
@@ -207,14 +242,15 @@ class MassiveBarsEvidenceProvider:
             raise ValueError("Massive request identity is invalid")
         return value
 
+    @staticmethod
     def _rows(
-        self,
         request: EvidenceRequest,
         ticker: str,
         values: object,
     ) -> tuple[MarketEvidenceRow, ...]:
         if not isinstance(values, list):
             raise ValueError("Massive results schema is invalid")
+        calendar = TradingCalendar()
         result: list[MarketEvidenceRow] = []
         for item in values:
             required = _INDEX_REQUIRED_ROW_KEYS if ticker.startswith("I:") else _REQUIRED_ROW_KEYS
@@ -224,7 +260,7 @@ class MassiveBarsEvidenceProvider:
                 or not set(item).issubset(_ROW_KEYS)
             ):
                 raise ValueError("Massive bar schema is invalid")
-            timestamp = self._number(item["t"], "timestamp", positive=True)
+            timestamp = MassiveBarsEvidenceProvider._number(item["t"], "timestamp", positive=True)
             session = (
                 datetime.fromtimestamp(timestamp / 1000, tz=UTC)
                 .astimezone(ZoneInfo("America/New_York"))
@@ -243,7 +279,7 @@ class MassiveBarsEvidenceProvider:
                     volume=item.get("v", 0),
                     trade_count=item.get("n", 0),
                     vwap=item.get("vw", item["c"]),
-                    available_at=self._calendar.session_close(session),
+                    available_at=calendar.session_close(session),
                 )
             )
         return tuple(result)

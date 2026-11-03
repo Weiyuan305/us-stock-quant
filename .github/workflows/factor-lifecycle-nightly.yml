@@ -1,0 +1,85 @@
+name: Factor lifecycle real-provider diagnostics
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "30 2 * * 2-6"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: northstar-factor-lifecycle-nightly
+  cancel-in-progress: false
+
+env:
+  ALPACA_API_KEY: ${{ secrets.ALPACA_API_KEY }}
+  ALPACA_SECRET_KEY: ${{ secrets.ALPACA_SECRET_KEY }}
+  TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+  MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
+  SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONHASHSEED: "0"
+  TZ: UTC
+
+jobs:
+  official-providers:
+    name: Official provider receipts and failure classes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Set up Python 3.12
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Install official-provider runtime
+        run: python -m pip install -e "backend[dev]"
+      - name: Verify diagnostic contracts offline
+        run: >-
+          python -m pytest
+          backend/tests/scripts/test_verify_official_providers.py
+          backend/tests/integration/test_official_provider_smoke.py
+          --collect-only -q
+      - name: Run bounded real-provider diagnostics
+        run: >-
+          python scripts/verify-official-providers.py
+          --output runtime/provider-acceptance.json
+      - name: Publish safe summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f runtime/provider-acceptance.json ]]; then
+            echo "Provider report was not produced." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("runtime/provider-acceptance.json").read_text())
+          print(f"## Real-provider status: {report['status']}")
+          print("| source | status | classification | safe code |")
+          print("| --- | --- | --- | --- |")
+          for item in report["providers"]:
+              print(
+                  f"| {item['name']} | {item['status']} | "
+                  f"{item.get('classification', '-')} | {item.get('safe_code', '-')} |"
+              )
+          PY
+      - name: Scan tracked sources for credentials
+        if: always()
+        run: node scripts/verify-no-secret.mjs
+      - name: Upload safe provider report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: northstar-provider-acceptance-${{ github.run_id }}
+          path: runtime/provider-acceptance.json
+          if-no-files-found: error
+          retention-days: 30

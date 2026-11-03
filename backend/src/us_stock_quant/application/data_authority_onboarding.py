@@ -16,6 +16,7 @@ class AuthorityRequirement:
     dataset: str
     terms_url: str
     permissions: tuple[DataPermission, ...]
+    required: bool = True
 
 
 REQUIREMENTS = (
@@ -27,10 +28,10 @@ REQUIREMENTS = (
         ("live_decision", "historical_backtest", "raw_storage", "derived_storage"),
     ),
     AuthorityRequirement(
-        "twelve_data_bars/us_equity_daily_bars",
-        "twelve_data_bars",
+        "massive_bars/us_equity_daily_bars",
+        "massive_bars",
         "us_equity_daily_bars",
-        "https://twelvedata.com/terms",
+        "https://massive.com/terms/market_data_terms.pdf",
         ("live_decision", "historical_backtest", "raw_storage", "derived_storage"),
     ),
     AuthorityRequirement(
@@ -38,6 +39,13 @@ REQUIREMENTS = (
         "alpaca_corporate_actions",
         "us_equity_corporate_actions",
         "https://files.alpaca.markets/disclosures/library/TermsAndConditions.pdf",
+        ("live_decision", "historical_backtest", "raw_storage"),
+    ),
+    AuthorityRequirement(
+        "massive_corporate_actions/us_equity_corporate_actions",
+        "massive_corporate_actions",
+        "us_equity_corporate_actions",
+        "https://massive.com/terms/market_data_terms.pdf",
         ("live_decision", "historical_backtest", "raw_storage"),
     ),
     AuthorityRequirement(
@@ -53,6 +61,22 @@ REQUIREMENTS = (
         "company_facts",
         "https://www.sec.gov/about/webmaster-frequently-asked-questions",
         ("live_decision", "historical_backtest", "raw_storage"),
+    ),
+    AuthorityRequirement(
+        "sec_edgar/original_filing",
+        "sec_edgar",
+        "original_filing",
+        "https://www.sec.gov/about/webmaster-frequently-asked-questions",
+        ("historical_backtest", "raw_storage"),
+        required=False,
+    ),
+    AuthorityRequirement(
+        "fdic_bankfind/bank_call_reports",
+        "fdic_bankfind",
+        "bank_call_reports",
+        "https://www.fdic.gov/about/website-policies",
+        ("historical_backtest", "raw_storage"),
+        required=False,
     ),
     AuthorityRequirement(
         "wikimedia_sp500/historical_membership",
@@ -112,10 +136,22 @@ class DataAuthorityOnboardingService:
                     "dataset": requirement.dataset,
                     "terms_url": requirement.terms_url,
                     "permissions": list(requirement.permissions),
+                    "required": requirement.required,
                     "document_checksum": (
                         capture.document_checksum if capture is not None else None
                     ),
                     "captured_at": capture.captured_at if capture is not None else None,
+                    "confirmed_until": (
+                        self.usage_authority.confirmed_until(
+                            provider=requirement.provider,
+                            dataset=requirement.dataset,
+                            terms_url=requirement.terms_url,
+                            document_checksum=capture.document_checksum,
+                            permissions=requirement.permissions,
+                        )
+                        if capture is not None
+                        else None
+                    ),
                 }
             )
         return tuple(result)

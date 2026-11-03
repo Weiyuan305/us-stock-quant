@@ -11,7 +11,12 @@ def test_provider_configuration_never_returns_secret_values(client: TestClient) 
 
     assert response.status_code == 200, response.text
     body = response.json()
-    assert len(body["items"]) == 15
+    assert len(body["items"]) == 16
+    ffiec = next(item for item in body["items"] if item["provider_id"] == "ffiec_pws")
+    assert ffiec["credential_fields"] == [
+        {"field": "username", "label": "PWS 用户名", "secret": False, "required": True},
+        {"field": "token", "label": "REST 安全令牌", "secret": True, "required": True},
+    ]
     assert body["items"][0]["registration_url"].startswith("https://")
     assert "api_key_value" not in json.dumps(body).lower()
     assert "password_value" not in json.dumps(body).lower()

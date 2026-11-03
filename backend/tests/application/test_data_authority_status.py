@@ -23,7 +23,7 @@ class Onboarding:
     def status(self):  # type: ignore[no-untyped-def]
         return (
             {
-                "provider": "twelve_data_bars",
+                "provider": "massive_bars",
                 "dataset": "us_equity_daily_bars",
                 "document_checksum": None,
             },
@@ -57,20 +57,35 @@ def test_status_is_truthful_before_first_snapshot() -> None:
     assert status["active_snapshot_id"] is None
     assert status["progress"] == {
         "completed": 0,
-        "total": 3,
+        "total": 0,
         "next_retry_at": None,
     }
     assert status["blockers"] == [
         {
             "code": "license_missing",
-            "provider": "twelve_data_bars",
+            "provider": "massive_bars",
             "dataset": "us_equity_daily_bars",
             "ticker": None,
         }
     ]
 
 
-def test_status_keeps_last_qualified_snapshot_when_new_bootstrap_is_blocked(
+def test_optional_original_filing_permission_does_not_block_existing_live_status() -> None:
+    service = DataAuthorityStatusService(
+        SimpleNamespace(),
+        MissingData(),
+        usage_authority=MissingAuthority(),
+        clock=lambda: NOW,
+    )
+    blockers = service._authorization_blockers(
+        ({"provider": "sec_edgar", "dataset": "original_filing", "required": False},),
+        NOW,
+    )
+
+    assert blockers == []
+
+
+def test_optional_twelve_bootstrap_does_not_block_last_qualified_snapshot(
     monkeypatch,
 ) -> None:  # type: ignore[no-untyped-def]
     snapshot = SimpleNamespace(
@@ -127,7 +142,59 @@ def test_status_keeps_last_qualified_snapshot_when_new_bootstrap_is_blocked(
 
     status = service.status()
 
-    assert status["state"] == "using_last_qualified"
+    assert status["state"] == "ready"
     assert status["active_snapshot_id"] == "live-qualified"
     assert status["snapshot_age_seconds"] == 7200
-    assert status["blockers"][0]["code"] == "rate_limited"
+    assert status["blockers"] == []
+
+
+def test_active_snapshot_exclusions_are_partial_not_last_qualified(
+    monkeypatch,
+) -> None:  # type: ignore[no-untyped-def]
+    snapshot = SimpleNamespace(
+        id="live-partial",
+        state=DataState.FRESH,
+        latest_session="2026-08-27",
+    )
+
+    class Data:
+        def active_snapshot(self, mode: DataMode):  # type: ignore[no-untyped-def]
+            assert mode is DataMode.LIVE
+            return snapshot
+
+    class NoRequirements:
+        def status(self):  # type: ignore[no-untyped-def]
+            return ()
+
+    service = DataAuthorityStatusService(
+        SimpleNamespace(),
+        Data(),  # type: ignore[arg-type]
+        onboarding=NoRequirements(),  # type: ignore[arg-type]
+        clock=lambda: NOW,
+    )
+    monkeypatch.setattr(
+        service,
+        "for_snapshot",
+        lambda _snapshot_id: (
+            SimpleNamespace(
+                purpose="live_decision",
+                checksum="a" * 64,
+                as_of=NOW - timedelta(hours=2),
+                sources=(),
+                exclusions=(("FRC", "historical_price_coverage_incomplete"),),
+            ),
+        ),
+    )
+
+    status = service.status()
+
+    assert status["state"] == "partial"
+    assert status["active_snapshot_id"] == "live-partial"
+    assert status["blockers"] == [
+        {
+            "code": "point_in_time_incomplete",
+            "provider": None,
+            "dataset": None,
+            "ticker": "FRC",
+        }
+    ]

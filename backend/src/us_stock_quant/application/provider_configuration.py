@@ -13,6 +13,7 @@ from us_stock_quant.domain.provider_configuration import (
     ProviderId,
     provider_registry,
 )
+from us_stock_quant.infrastructure.ffiec_token_store import FfiecTokenStore
 from us_stock_quant.infrastructure.provider_configuration_repositories import (
     DesktopConfigurationRepository,
 )
@@ -83,10 +84,21 @@ def _secret_presence(settings: ProviderSettings) -> dict[ProviderId, dict[str, b
         "yahoo": {},
         "federal_reserve": {},
         "openfda": {},
+        "ffiec_pws": {"token": settings.ffiec_pws_token is not None},
     }
 
 
 def _safe_non_secret(provider_id: ProviderId, values: Mapping[str, PersistedValue]) -> None:
+    if provider_id == "ffiec_pws":
+        username = values.get("username")
+        if (
+            type(username) is not str
+            or not username.strip()
+            or len(username) > 100
+            or any(ord(character) < 33 or ord(character) > 126 for character in username)
+        ):
+            raise ValueError("PWS username is invalid")
+        return
     if provider_id != "openai_compatible" or "base_url" not in values:
         return
     value = values["base_url"]
@@ -111,17 +123,20 @@ class ProviderConfigurationService:
         settings: ProviderSettings,
         tester: ProviderCapabilityTester,
         *,
+        ffiec_tokens: FfiecTokenStore | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.repository = repository
         self.settings = settings
         self.tester = tester
+        self.ffiec_tokens = ffiec_tokens
         self.clock = clock
 
     def _read(self, provider_id: ProviderId) -> dict[str, object]:
         definition = provider_registry()[provider_id]
         stored = self.repository.get_provider(provider_id)
-        present = _secret_presence(self.settings)[provider_id]
+        present = self._presence(provider_id)
+
         suffixes = {
             field.name: (
                 stored.secret_suffix.get(field.name)
@@ -154,6 +169,15 @@ class ProviderConfigurationService:
             "updated_at": stored.updated_at if stored is not None else None,
         }
 
+    def _presence(self, provider_id: ProviderId) -> dict[str, bool]:
+        present = _secret_presence(self.settings)[provider_id]
+        if provider_id == "ffiec_pws" and self.ffiec_tokens is not None:
+            try:
+                present["token"] = present["token"] or self.ffiec_tokens.get() is not None
+            except Exception:
+                pass
+        return present
+
     def list(self) -> tuple[dict[str, object], ...]:
         return tuple(self._read(provider_id) for provider_id in provider_registry())
 
@@ -174,7 +198,7 @@ class ProviderConfigurationService:
             raise LookupError("provider is unknown")
         identifier: ProviderId = provider_id  # type: ignore[assignment]
         _safe_non_secret(identifier, non_secret)
-        present = _secret_presence(self.settings)[identifier]
+        present = self._presence(identifier)
         if any(not present.get(field, False) for field in secret_suffix):
             raise ValueError("secret suffix has no configured credential")
         self.repository.put_provider(

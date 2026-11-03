@@ -37,6 +37,28 @@ def test_static_frontend_serves_spa_assets_and_never_masks_api_or_assets(tmp_pat
     assert "northstar-spa" not in client.get("/api/v1/not-real").text
 
 
+def test_deep_link_resolves_relative_vite_assets_from_site_root(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    dist = _dist(tmp_path / "dist")
+    (dist / "index.html").write_text(
+        '<html><head><script src="./assets/app-a1b2c3.js"></script></head>'
+        "<body>northstar-spa</body></html>",
+        encoding="utf-8",
+    )
+    client = TestClient(
+        create_app(
+            runtime_path=tmp_path / "runtime",
+            frontend_dist=dist,
+            provider_settings=ProviderSettings(),
+        )
+    )
+
+    response = client.get("/settings/providers")
+
+    assert response.status_code == 200
+    assert '<base href="/">' in response.text
+    assert "northstar-spa" in response.text
+
+
 def test_static_frontend_rejects_symlink_and_oversized_build(tmp_path) -> None:  # type: ignore[no-untyped-def]
     dist = _dist(tmp_path / "dist")
     linked = tmp_path / "linked"

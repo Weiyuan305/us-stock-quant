@@ -83,6 +83,38 @@ def test_artifacts_publish_atomically_and_read_verifies_exact_members(tmp_path: 
     assert not list((tmp_path / "research" / "factor-evaluations").glob("*.staging-*"))
 
 
+def test_verified_artifact_read_returns_only_json_safe_allowlisted_evidence(tmp_path: Path) -> None:
+    store = ResearchArtifactStore(tmp_path)
+    manifest = store.write_evaluation(EVALUATION_ID, frames())
+
+    restored = store.read_verified(EVALUATION_ID, expected_manifest=manifest)
+
+    assert restored["rolling_metrics"] == [
+        {
+            "horizon": 20,
+            "pearson_ic": 1.0,
+            "rank_ic": 1.0,
+            "icir": 1.0,
+            "direction_hit_rate": 0.75,
+        }
+    ]
+    assert restored["gate_evidence"] == frames()["gate_evidence"]
+    assert set(restored) == set(frames())
+
+
+def test_verified_artifact_read_maps_allowed_missing_metrics_to_json_null(tmp_path: Path) -> None:
+    store = ResearchArtifactStore(tmp_path)
+    payload = frames()
+    payload["neutralization_residuals"] = pd.DataFrame(
+        [{"neutralized_rank_ic": float("nan"), "turnover": 0.2}]
+    )
+    manifest = store.write_evaluation(EVALUATION_ID, payload)
+
+    restored = store.read_verified(EVALUATION_ID, expected_manifest=manifest)
+
+    assert restored["neutralization_residuals"] == [{"neutralized_rank_ic": None, "turnover": 0.2}]
+
+
 def test_artifacts_are_content_addressed_idempotent_and_conflict_on_changed_content(
     tmp_path: Path,
 ) -> None:

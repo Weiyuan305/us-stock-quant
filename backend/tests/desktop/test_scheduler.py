@@ -35,6 +35,35 @@ class FakeBootstrap:
         return self.progress_value
 
 
+class FakeLifecycle:
+    def __init__(self) -> None:
+        self.recoveries = 0
+
+    def recover_interrupted(self) -> int:
+        self.recoveries += 1
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_scheduler_recovers_factor_lifecycle_jobs_each_active_tick(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = Database.from_path(tmp_path / "lifecycle-scheduler.sqlite3")
+    database.initialize()
+    lifecycle = FakeLifecycle()
+    try:
+        scheduler = DesktopScheduler(
+            bootstrap=None,
+            operations=None,
+            lifecycle=lifecycle,
+            settings=DesktopConfigurationRepository(database),
+        )
+
+        await scheduler.tick()
+
+        assert lifecycle.recoveries == 1
+    finally:
+        database.engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_scheduler_resumes_due_bootstrap_after_wake(tmp_path) -> None:  # type: ignore[no-untyped-def]
     now = [datetime(2026, 8, 31, 1, tzinfo=UTC)]
@@ -89,6 +118,46 @@ async def test_daily_quota_wait_does_not_busy_loop(tmp_path) -> None:  # type: i
 
         assert bootstrap.run_limits == []
         assert scheduler.summary()["next_retry_at"] == datetime(2026, 9, 1, tzinfo=UTC)
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_terminal_schema_isolation_does_not_prevent_live_operations(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    bootstrap = FakeBootstrap(
+        BootstrapProgress.create(
+            completed=61,
+            total=63,
+            next_retry_at=None,
+            blocking_reasons=("schema_changed",),
+        )
+    )
+
+    class Operations:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def run_due(self, _now: datetime) -> None:
+            self.calls += 1
+
+        def status(self):  # type: ignore[no-untyped-def]
+            return type("Status", (), {"current_run": None})()
+
+    operations = Operations()
+    database = Database.from_path(tmp_path / "scheduler.sqlite3")
+    database.initialize()
+    try:
+        scheduler = DesktopScheduler(
+            bootstrap=bootstrap,  # type: ignore[arg-type]
+            operations=operations,  # type: ignore[arg-type]
+            settings=DesktopConfigurationRepository(database),
+            clock=lambda: datetime(2026, 8, 31, 1, tzinfo=UTC),
+        )
+
+        await scheduler.tick()
+
+        assert bootstrap.run_limits == []
+        assert operations.calls == 1
     finally:
         database.engine.dispose()
 

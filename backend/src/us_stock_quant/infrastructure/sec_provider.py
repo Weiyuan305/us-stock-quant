@@ -17,12 +17,45 @@ from us_stock_quant.domain.fundamentals import FinancialFact, compute_company_fu
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MATERIALIZED_FACT_TAGS_BY_TAXONOMY = {
+    "us-gaap": frozenset(
+        {
+            "Assets",
+            "CommonStockSharesOutstanding",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtAndCapitalLeaseObligationsCurrent",
+            "LongTermDebtAndFinanceLeaseObligationsCurrent",
+            "LongTermDebtAndFinanceLeaseObligationsNoncurrent",
+            "LongTermDebtCurrent",
+            "LongTermDebtNoncurrent",
+            "NetCashProvidedByUsedInOperatingActivities",
+            "NetIncomeLoss",
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            "ProfitLoss",
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "Revenues",
+            "SalesRevenueNet",
+            "StockholdersEquity",
+            "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+        }
+    ),
+    "dei": frozenset({"EntityCommonStockSharesOutstanding"}),
+}
 
 
 def _aware(value: datetime, name: str) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware")
     return value.astimezone(UTC)
+
+
+def _canonical_cik(value: object) -> int | None:
+    if type(value) is int:
+        return value if value > 0 else None
+    if type(value) is str and 1 <= len(value) <= 10 and value.isascii() and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
 
 
 def _json_value(value: object) -> object:
@@ -87,6 +120,34 @@ class SecEvidencePage:
 
 
 @dataclass(frozen=True, slots=True)
+class SecEvidenceGap:
+    cik: int
+    tickers: tuple[str, ...]
+    status_code: Literal[404]
+    received_at: datetime
+
+    @classmethod
+    def create(
+        cls,
+        cik: int,
+        tickers: tuple[str, ...],
+        status_code: int,
+        received_at: datetime,
+    ) -> SecEvidenceGap:
+        if (
+            type(cik) is not int
+            or cik <= 0
+            or type(tickers) is not tuple
+            or not tickers
+            or any(type(ticker) is not str or not ticker for ticker in tickers)
+            or tickers != tuple(sorted(set(tickers)))
+            or status_code != 404
+        ):
+            raise ValueError("SEC evidence gap is invalid")
+        return cls(cik, tickers, 404, _aware(received_at, "received_at"))
+
+
+@dataclass(frozen=True, slots=True)
 class SecEvidenceBundle:
     fundamentals: pd.DataFrame
     facts: pd.DataFrame
@@ -95,6 +156,7 @@ class SecEvidenceBundle:
     fundamentals_checksum: str
     facts_checksum: str
     content_checksum: str
+    gaps: tuple[SecEvidenceGap, ...] = ()
 
     @classmethod
     def create(
@@ -103,6 +165,8 @@ class SecEvidenceBundle:
         facts: pd.DataFrame,
         pages: tuple[SecEvidencePage, ...],
         received_at: datetime,
+        *,
+        gaps: tuple[SecEvidenceGap, ...] = (),
     ) -> SecEvidenceBundle:
         if not isinstance(fundamentals, pd.DataFrame) or not isinstance(facts, pd.DataFrame):
             raise ValueError("SEC evidence frames are invalid")
@@ -112,8 +176,12 @@ class SecEvidenceBundle:
             or any(not isinstance(page, SecEvidencePage) for page in pages)
             or any(page.received_at > received for page in pages)
             or pages[0].kind != "ticker_map"
+            or type(gaps) is not tuple
+            or any(not isinstance(gap, SecEvidenceGap) for gap in gaps)
+            or any(gap.received_at > received for gap in gaps)
+            or tuple(gap.cik for gap in gaps) != tuple(sorted({gap.cik for gap in gaps}))
         ):
-            raise ValueError("SEC evidence pages are invalid")
+            raise ValueError("SEC evidence pages or gaps are invalid")
         fundamentals_checksum = _frame_checksum(fundamentals)
         facts_checksum = _frame_checksum(facts)
         identity = {
@@ -130,6 +198,16 @@ class SecEvidenceBundle:
             "received_at": received.isoformat(),
             "fundamentals_checksum": fundamentals_checksum,
             "facts_checksum": facts_checksum,
+            "gaps": [
+                {
+                    "cik": gap.cik,
+                    "kind": "company_facts_not_found",
+                    "received_at": gap.received_at.isoformat(),
+                    "status_code": gap.status_code,
+                    "tickers": list(gap.tickers),
+                }
+                for gap in gaps
+            ],
         }
         checksum = hashlib.sha256(
             json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
@@ -142,6 +220,7 @@ class SecEvidenceBundle:
             fundamentals_checksum,
             facts_checksum,
             checksum,
+            tuple(gaps),
         )
 
 
@@ -198,6 +277,8 @@ class SecFundamentalProvider:
             payload = json.loads(content)
             if not isinstance(payload, dict):
                 raise ValueError("root must be an object")
+            if kind == "company_facts" and _canonical_cik(payload.get("cik")) != cik:
+                raise ValueError("companyfacts CIK does not match the requested endpoint")
             received_at = _aware(self.clock(), "clock")
             return payload, SecEvidencePage.create(kind, cik, content, received_at)
         except httpx.HTTPStatusError as error:
@@ -261,11 +342,16 @@ class SecFundamentalProvider:
 
     @staticmethod
     def map_company_facts(ticker: str, payload: Mapping[str, Any]) -> list[FinancialFact]:
-        cik = int(payload["cik"])
+        cik = _canonical_cik(payload.get("cik"))
+        if cik is None:
+            raise ValueError("SEC companyfacts CIK is invalid")
         result: list[FinancialFact] = []
         identities: set[FinancialFact] = set()
         for taxonomy, tagged in payload.get("facts", {}).items():
+            allowed_tags = _MATERIALIZED_FACT_TAGS_BY_TAXONOMY.get(taxonomy, frozenset())
             for tag, definition in tagged.items():
+                if tag not in allowed_tags:
+                    continue
                 for unit, entries in definition.get("units", {}).items():
                     for entry in entries:
                         try:
@@ -307,6 +393,7 @@ class SecFundamentalProvider:
     def _facts_frame(facts: list[FinancialFact]) -> pd.DataFrame:
         columns = [
             "ticker",
+            "cik",
             "tag",
             "value",
             "unit",
@@ -324,6 +411,7 @@ class SecFundamentalProvider:
             [
                 {
                     "ticker": fact.ticker,
+                    "cik": fact.cik,
                     "tag": fact.tag,
                     "value": fact.value,
                     "unit": fact.unit,
@@ -356,8 +444,49 @@ class SecFundamentalProvider:
         tickers: list[str],
         decision_time: datetime,
         latest_prices: Mapping[str, float],
+        *,
+        cik_by_ticker: Mapping[str, int] | None = None,
+        historical_ciks_by_ticker: Mapping[str, tuple[int, ...]] | None = None,
     ) -> SecEvidenceBundle:
         decision = _aware(decision_time, "decision_time")
+        normalized_tickers = [ticker.upper().replace(".", "-") for ticker in tickers]
+        requested_tickers = set(normalized_tickers)
+        pinned_ciks: dict[str, int] = {}
+        if cik_by_ticker is not None and not isinstance(cik_by_ticker, Mapping):
+            raise ValueError("SEC pinned ticker identity is invalid")
+        for raw_ticker, raw_cik in (cik_by_ticker or {}).items():
+            if type(raw_ticker) is not str:
+                raise ValueError("SEC pinned ticker identity is invalid")
+            ticker = raw_ticker.upper().replace(".", "-")
+            if (
+                not ticker
+                or ticker not in requested_tickers
+                or ticker in pinned_ciks
+                or type(raw_cik) is not int
+                or raw_cik <= 0
+            ):
+                raise ValueError("SEC pinned ticker identity is invalid")
+            pinned_ciks[ticker] = raw_cik
+        historical_ciks: dict[str, tuple[int, ...]] = {}
+        if historical_ciks_by_ticker is not None and not isinstance(
+            historical_ciks_by_ticker, Mapping
+        ):
+            raise ValueError("SEC historical ticker identity is invalid")
+        for raw_ticker, raw_ciks in (historical_ciks_by_ticker or {}).items():
+            if type(raw_ticker) is not str:
+                raise ValueError("SEC historical ticker identity is invalid")
+            ticker = raw_ticker.upper().replace(".", "-")
+            if (
+                not ticker
+                or ticker not in requested_tickers
+                or ticker in historical_ciks
+                or type(raw_ciks) is not tuple
+                or not raw_ciks
+                or any(type(cik) is not int or cik <= 0 for cik in raw_ciks)
+                or len(set(raw_ciks)) != len(raw_ciks)
+            ):
+                raise ValueError("SEC historical ticker identity is invalid")
+            historical_ciks[ticker] = raw_ciks
         headers = {
             "User-Agent": self.user_agent,
             "Accept-Encoding": "gzip, deflate",
@@ -366,6 +495,7 @@ class SecFundamentalProvider:
         rows: list[dict[str, Any]] = []
         all_facts: list[FinancialFact] = []
         pages: list[SecEvidencePage] = []
+        gaps: list[SecEvidenceGap] = []
         with httpx.Client(
             headers=headers,
             timeout=30,
@@ -377,26 +507,70 @@ class SecFundamentalProvider:
             )
             pages.append(ticker_page)
             ticker_map = self._ticker_map(ticker_payload)
-            for raw_ticker in tickers:
-                ticker = raw_ticker.upper().replace(".", "-")
-                cik = ticker_map.get(ticker)
-                if cik is None:
-                    continue
-                payload, page = self._get_page(
-                    client,
-                    self.FACTS_URL.format(cik=cik),
-                    "company_facts",
-                    cik,
+            current_ciks = {
+                ticker: cik
+                for ticker in normalized_tickers
+                if (
+                    cik := (
+                        ticker_map.get(ticker) if cik_by_ticker is None else pinned_ciks.get(ticker)
+                    )
                 )
+                is not None
+            }
+            ciks_by_ticker: dict[str, tuple[int, ...]] = {}
+            for ticker in normalized_tickers:
+                cik_sequence = (*historical_ciks.get(ticker, ()),)
+                current_cik = current_ciks.get(ticker)
+                if current_cik is not None and current_cik not in cik_sequence:
+                    cik_sequence = (*cik_sequence, current_cik)
+                ciks_by_ticker[ticker] = cik_sequence
+            resolved: dict[int, list[str]] = {}
+            for ticker in normalized_tickers:
+                if not ciks_by_ticker[ticker]:
+                    continue
+                if current_ciks.get(ticker) is not None and ticker not in latest_prices:
+                    raise ValueError("SEC ticker price is unavailable")
+                for cik in ciks_by_ticker[ticker]:
+                    resolved.setdefault(cik, []).append(ticker)
+            facts_by_ticker_and_cik: dict[tuple[str, int], list[FinancialFact]] = {}
+            for cik in sorted(resolved):
+                try:
+                    payload, page = self._get_page(
+                        client,
+                        self.FACTS_URL.format(cik=cik),
+                        "company_facts",
+                        cik,
+                    )
+                except ProviderError as error:
+                    is_current_identity = any(
+                        current_ciks.get(ticker) == cik for ticker in resolved[cik]
+                    )
+                    if error.status_code != 404 or is_current_identity:
+                        raise
+                    gaps.append(
+                        SecEvidenceGap.create(
+                            cik,
+                            tuple(sorted(set(resolved[cik]))),
+                            404,
+                            self.clock(),
+                        )
+                    )
+                    continue
                 pages.append(page)
-                facts = [
-                    fact
-                    for fact in self.map_company_facts(ticker, payload)
-                    if fact.available_at <= decision
-                ]
-                all_facts.extend(facts)
+                for ticker in resolved[cik]:
+                    facts = [
+                        fact
+                        for fact in self.map_company_facts(ticker, payload)
+                        if fact.available_at <= decision
+                    ]
+                    facts_by_ticker_and_cik[(ticker, cik)] = facts
+                    all_facts.extend(facts)
+            for ticker in normalized_tickers:
+                current_cik = current_ciks.get(ticker)
+                if current_cik is None:
+                    continue
                 result = compute_company_fundamentals(
-                    facts,
+                    facts_by_ticker_and_cik[(ticker, current_cik)],
                     decision_time=decision,
                     price=latest_prices[ticker],
                 )
@@ -415,12 +589,15 @@ class SecFundamentalProvider:
                         "provider": result.provider,
                     }
                 )
-        received_at = max(page.received_at for page in pages)
+        received_at = max(
+            [*(page.received_at for page in pages), *(gap.received_at for gap in gaps)]
+        )
         return SecEvidenceBundle.create(
             pd.DataFrame(rows),
             self._facts_frame(all_facts),
             tuple(pages),
             received_at,
+            gaps=tuple(gaps),
         )
 
     def fundamentals(
@@ -433,4 +610,9 @@ class SecFundamentalProvider:
         return current
 
 
-__all__ = ["SecEvidenceBundle", "SecEvidencePage", "SecFundamentalProvider"]
+__all__ = [
+    "SecEvidenceBundle",
+    "SecEvidenceGap",
+    "SecEvidencePage",
+    "SecFundamentalProvider",
+]

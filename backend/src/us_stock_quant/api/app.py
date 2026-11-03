@@ -19,6 +19,7 @@ from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLaunch
 from us_stock_quant.desktop.scheduler import DesktopScheduler
 from us_stock_quant.desktop.session_auth import DesktopSessionAuthMiddleware
 from us_stock_quant.domain.models import DataMode
+from us_stock_quant.infrastructure.ffiec_token_store import FfiecTokenStore, MacFfiecTokenStore
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
 
@@ -30,6 +31,7 @@ def create_app(
     ai_research_service: TradingAgentsService | None = None,
     desktop_agent_launcher: DesktopAgentLauncher | None = None,
     provider_settings: ProviderSettings | None = None,
+    ffiec_token_store: FfiecTokenStore | None = None,
     frontend_dist: Path | None = None,
     desktop_session_token: str | SecretStr | None = None,
     allowed_origins: tuple[str, ...] | None = None,
@@ -46,10 +48,12 @@ def create_app(
         ai_research_service=ai_research_service,
         desktop_agent_launcher=desktop_agent_launcher,
         provider_settings=provider_settings,
+        ffiec_token_store=ffiec_token_store,
     )
     container.desktop_scheduler = DesktopScheduler(
         bootstrap=container.data_bootstrap,
         operations=container.operations,
+        lifecycle=container.factor_lifecycle,
         settings=container.desktop_onboarding.repository,
     )
 
@@ -87,6 +91,11 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.container = container
+    app.state.allowed_origins = tuple(
+        allowed_origins
+        if allowed_origins is not None
+        else ("http://127.0.0.1:5173", "http://localhost:5173")
+    )
     app.state.auto_seed_demo = auto_seed
     app.add_middleware(
         CORSMiddleware,
@@ -96,7 +105,7 @@ def create_app(
             else ("http://127.0.0.1:5173", "http://localhost:5173")
         ),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT"],
+        allow_methods=["GET", "POST", "PUT", "DELETE"],
         allow_headers=["Content-Type", "X-Northstar-Session"],
     )
     if desktop_session_token is not None:
@@ -126,4 +135,4 @@ def run() -> None:
 
 
 def create_default_app() -> FastAPI:
-    return create_app(auto_seed=False)
+    return create_app(auto_seed=False, ffiec_token_store=MacFfiecTokenStore())

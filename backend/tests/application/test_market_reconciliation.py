@@ -62,10 +62,8 @@ def test_reconciliation_requires_95_percent_of_each_primary_symbol() -> None:
     assert result.coverage_ratio == pytest.approx(0.25)
     assert result.status_by_symbol == {"AAPL": "missing", "MSFT": "missing"}
     assert result.maximum_difference_by_symbol == {"AAPL": 0.0, "MSFT": None}
-    assert result.exclusions == (
-        ("AAPL", "secondary_market_data_missing"),
-        ("MSFT", "secondary_market_data_missing"),
-    )
+    assert result.exclusions == ()
+    assert result.price_mismatch_ratio_by_symbol == {"AAPL": 0.0, "MSFT": None}
 
 
 def test_reconciliation_checks_ohlc_and_volume_with_explicit_tolerances() -> None:
@@ -107,6 +105,7 @@ def test_reconciliation_checks_ohlc_and_volume_with_explicit_tolerances() -> Non
         "price_absolute": 0.01,
         "price_bps": 10.0,
         "volume_ratio": 0.05,
+        "price_mismatch_ratio": 0.05,
     }
 
 
@@ -131,3 +130,41 @@ def test_any_ohlcv_mismatch_is_evidence_mismatch_and_secondary_never_wins() -> N
 
     assert result.status_by_symbol == {"INTC": "evidence_mismatch"}
     assert result.exclusions == (("INTC", "evidence_mismatch"),)
+
+
+def test_volume_disagreement_is_audited_without_rejecting_primary_prices() -> None:
+    primary = _frame("a" * 64, {"INTC": (35.0, 35.5)})
+    secondary = primary.assign(volume=2_000_000.0, receipt_id="b" * 64)
+
+    result = MarketEvidenceReconciler().reconcile(primary, secondary)
+
+    assert result.status_by_symbol == {"INTC": "passed"}
+    assert result.exclusions == ()
+    assert result.volume_mismatch_ratio_by_symbol == {"INTC": 1.0}
+
+
+def test_isolated_historical_price_outlier_does_not_reject_entire_symbol() -> None:
+    sessions = pd.date_range("2026-07-01", periods=21, freq="B").date
+    primary = pd.DataFrame(
+        [
+            {
+                "ticker": "INTC",
+                "session": session,
+                "open": 35.0,
+                "high": 35.0,
+                "low": 35.0,
+                "close": 35.0,
+                "volume": 1_000_000.0,
+                "receipt_id": "a" * 64,
+            }
+            for session in sessions
+        ]
+    )
+    secondary = primary.assign(receipt_id="b" * 64)
+    secondary.loc[0, ["open", "high", "low", "close"]] = 40.0
+
+    result = MarketEvidenceReconciler().reconcile(primary, secondary)
+
+    assert result.price_mismatch_ratio_by_symbol["INTC"] == pytest.approx(1 / 21)
+    assert result.status_by_symbol == {"INTC": "passed"}
+    assert result.exclusions == ()

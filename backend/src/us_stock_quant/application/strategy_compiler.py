@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from us_stock_quant.application.research_execution import assert_execution_authority
+from us_stock_quant.domain.factor_discovery import public_evidence_ten_v1
 from us_stock_quant.domain.research_protocol import (
     FactorRecipe,
     StrategyFactor,
@@ -23,12 +24,18 @@ from us_stock_quant.domain.research_protocol import (
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
+    ActiveStrategyORM,
     AgentTrialAttemptCompletionORM,
     AgentTrialAttemptORM,
     AgentTrialProposalORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
     FactorDevelopmentEvaluationORM,
+    FactorDiscoveryBatchORM,
+    FactorDiscoveryCandidateORM,
+    FactorDiscoveryEventORM,
+    FactorEvaluationORM,
+    FactorJudgeAttemptCompletionORM,
     FactorVersionORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
@@ -168,6 +175,17 @@ class StrategyCatalog(Protocol):
         version: StrategyVersion,
         factors: Sequence[StrategyVersionFactorRecord],
     ) -> None: ...
+
+    def require_discovery_blend(
+        self,
+        *,
+        batch_id: str,
+        run_id: str,
+        parent_version_id: str,
+        factor_version_ids: tuple[str, ...],
+        evaluation_ids: tuple[str, ...],
+        weights: Mapping[str, float],
+    ): ...  # type: ignore[no-untyped-def]
 
 
 class CandidateLockAuthorityValidator:
@@ -408,6 +426,12 @@ class _DatabaseStrategyCatalog:
         self.artifact_store = artifact_store
         self.validator = CandidateLockAuthorityValidator(database, artifact_store)
 
+    @staticmethod
+    def _db_time(value: datetime) -> datetime:
+        """Restore UTC lost when SQLite round-trips timezone-aware timestamps."""
+
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
     def require_parent(self, version_id: str) -> None:
         with ResearchUnitOfWork(self.database) as unit:
             if unit.strategies.get_detail(version_id) is None:
@@ -435,6 +459,154 @@ class _DatabaseStrategyCatalog:
         if detail is None:
             raise ValueError("candidate lock authority is invalid")
         return detail.domain
+
+    def require_discovery_blend(
+        self,
+        *,
+        batch_id: str,
+        run_id: str,
+        parent_version_id: str,
+        factor_version_ids: tuple[str, ...],
+        evaluation_ids: tuple[str, ...],
+        weights: Mapping[str, float],
+    ):  # type: ignore[no-untyped-def]
+        """Verify the immutable ten-candidate batch before strategy compilation."""
+
+        try:
+            template = public_evidence_ten_v1()
+            with self.database.session_factory() as session:
+                batch = session.get(FactorDiscoveryBatchORM, batch_id)
+                run = session.get(QuantResearchRunORM, run_id)
+                active = session.get(ActiveStrategyORM, "live")
+                if batch is None or run is None or active is None:
+                    raise ValueError
+                context = session.get(ResearchContextSnapshotORM, batch.context_snapshot_id)
+                candidates = tuple(
+                    session.scalars(
+                        select(FactorDiscoveryCandidateORM)
+                        .where(FactorDiscoveryCandidateORM.batch_id == batch_id)
+                        .order_by(FactorDiscoveryCandidateORM.sequence)
+                    ).all()
+                )
+                events = tuple(
+                    session.scalars(
+                        select(FactorDiscoveryEventORM)
+                        .where(FactorDiscoveryEventORM.batch_id == batch_id)
+                        .order_by(FactorDiscoveryEventORM.sequence)
+                    ).all()
+                )
+                if (
+                    batch.template_id != template.id
+                    or batch.template_checksum != template.checksum
+                    or batch.preregistered_trial_count != 10
+                    or len(candidates) != 10
+                    or context is None
+                    or context.run_id != run_id
+                    or run.mode != "live"
+                    or run.state != "running"
+                    or run.context_id != context.id
+                    or context.manifest_json.get("mode") != "live"
+                    or context.manifest_json.get("strategy_id") != parent_version_id
+                    or active.strategy_version_id != parent_version_id
+                ):
+                    raise ValueError
+                assert_execution_authority(run)
+                previous: str | None = None
+                projected: dict[str, tuple[str, dict[str, object]]] = {}
+                blend_payload: dict[str, object] | None = None
+                for sequence, event in enumerate(events, start=1):
+                    body = {
+                        "batch_id": batch_id,
+                        "candidate_id": event.candidate_id,
+                        "sequence": sequence,
+                        "event_type": event.event_type,
+                        "from_state": event.from_state,
+                        "to_state": event.to_state,
+                        "payload": event.payload_json,
+                        "previous_checksum": previous,
+                    }
+                    if (
+                        event.sequence != sequence
+                        or event.previous_checksum != previous
+                        or event.checksum != canonical_checksum(body)
+                    ):
+                        raise ValueError
+                    previous = event.checksum
+                    if event.candidate_id is not None:
+                        prior_payload = projected.get(event.candidate_id, ("", {}))[1]
+                        projected[event.candidate_id] = (
+                            event.to_state,
+                            {**prior_payload, **event.payload_json},
+                        )
+                    elif event.event_type == "blend_created":
+                        blend_payload = dict(event.payload_json)
+                if blend_payload is None or blend_payload.get("state") != "created":
+                    raise ValueError
+                if tuple(
+                    blend_payload.get("included_factor_ids", ())
+                ) != factor_version_ids or dict(blend_payload.get("weights", {})) != dict(weights):
+                    raise ValueError
+                source_evaluations = blend_payload.get("source_evaluations")
+                if not isinstance(source_evaluations, dict):
+                    raise ValueError
+                expected_evaluations = tuple(
+                    source_evaluations.get(item) for item in factor_version_ids
+                )
+                if expected_evaluations != evaluation_ids:
+                    raise ValueError
+                by_factor = {item.factor_version_id: item for item in candidates}
+                if set(factor_version_ids) - set(by_factor):
+                    raise ValueError
+                rows: list[tuple[FactorEvaluationORM, FactorJudgeAttemptCompletionORM]] = []
+                for factor_id, evaluation_id in zip(
+                    factor_version_ids, evaluation_ids, strict=True
+                ):
+                    candidate = by_factor[factor_id]
+                    state, evidence = projected.get(candidate.id, ("", {}))
+                    evaluation = session.get(FactorEvaluationORM, evaluation_id)
+                    completion = session.get(FactorJudgeAttemptCompletionORM, evaluation_id)
+                    if (
+                        state != "qualified"
+                        or evidence.get("evaluation_id") != evaluation_id
+                        or evaluation is None
+                        or evaluation.factor_version_id != factor_id
+                        or evaluation.context_snapshot_id != context.id
+                        or evaluation.verdict != "qualified"
+                        or completion is None
+                        or completion.evaluation_id != evaluation_id
+                        or completion.evaluation_checksum != evaluation.checksum
+                    ):
+                        raise ValueError
+                    rows.append((evaluation, completion))
+            versions = []
+            with ResearchUnitOfWork(self.database) as unit:
+                parent = unit.strategies.get_detail(parent_version_id)
+                if parent is None:
+                    raise ValueError
+                for factor_id in factor_version_ids:
+                    detail = unit.factors.get_detail(factor_id)
+                    if detail is None:
+                        raise ValueError
+                    versions.append(detail.domain)
+            for evaluation, _completion in rows:
+                self.artifact_store.read_evaluation(
+                    evaluation.id,
+                    expected_manifest=evaluation.artifacts_manifest_json,
+                    expected_metadata={
+                        "schema_version": 1,
+                        "mode": "live",
+                        "evaluation_id": evaluation.id,
+                        "factor_version_id": evaluation.factor_version_id,
+                        "context_snapshot_id": evaluation.context_snapshot_id,
+                        "data_manifest_checksum": evaluation.data_manifest_checksum,
+                        "judge_policy_version": evaluation.judge_policy_version,
+                        "verdict": evaluation.verdict,
+                        "created_at": self._db_time(evaluation.created_at).isoformat(),
+                    },
+                )
+            return tuple(versions), parent.domain.target_size
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("factor discovery blend authority is invalid") from None
 
     def _proposal_for(self, run_id: str, proposal_checksum: str) -> object:
         with self.database.session_factory() as session:
@@ -630,6 +802,87 @@ class StrategyCompiler:
             for item in recipe.factors
         )
         self.catalog.save(version, records)
+        return version
+
+    def compile_discovery(
+        self,
+        *,
+        parent_version_id: str,
+        batch_id: str,
+        run_id: str,
+        factor_version_ids: tuple[str, ...],
+        evaluation_ids: tuple[str, ...],
+        weights: Mapping[str, float],
+    ) -> StrategyVersion:
+        """Compile a preregistered discovery blend without outcome weight search."""
+
+        factor_ids = tuple(factor_version_ids)
+        evaluation_ids = tuple(evaluation_ids)
+        normalized_weights = {key: float(value) for key, value in weights.items()}
+        if (
+            not parent_version_id
+            or not batch_id
+            or not run_id
+            or len(factor_ids) < 3
+            or len(factor_ids) != len(set(factor_ids))
+            or len(evaluation_ids) != len(factor_ids)
+            or set(normalized_weights) != set(factor_ids)
+            or any(not math.isfinite(value) or value <= 0 for value in normalized_weights.values())
+            or not math.isclose(sum(normalized_weights.values()), 1.0, abs_tol=1e-9)
+        ):
+            raise ValueError("factor discovery blend authority is invalid")
+        versions, target_size = self.catalog.require_discovery_blend(
+            batch_id=batch_id,
+            run_id=run_id,
+            parent_version_id=parent_version_id,
+            factor_version_ids=factor_ids,
+            evaluation_ids=evaluation_ids,
+            weights=normalized_weights,
+        )
+        recipes = tuple(item.recipe for item in versions)
+        if (
+            tuple(canonical_factor_id(item) for item in recipes) != factor_ids
+            or type(target_size) is not int
+            or not 5 <= target_size <= 40
+        ):
+            raise ValueError("factor discovery blend authority is invalid")
+        recipe = StrategyRecipe.create(
+            factors=tuple(
+                StrategyFactor(
+                    factor_id,
+                    normalized_weights[factor_id],
+                    factor_recipe.expected_direction,
+                )
+                for factor_id, factor_recipe in zip(factor_ids, recipes, strict=True)
+            ),
+            target_size=target_size,
+            rebalance_rule="biweekly",
+            hard_risk_policy_id="northstar-hard-risk-v1",
+        )
+        version_id = canonical_strategy_id(parent_version_id, recipe)
+        version = StrategyVersion(
+            id=version_id,
+            parent_version_id=parent_version_id,
+            recipe=recipe,
+            created_by_run_id=run_id,
+            content_checksum=canonical_strategy_content_checksum(recipe),
+            created_at=self.clock(),
+        )
+        self.catalog.save(
+            version,
+            tuple(
+                StrategyVersionFactorRecord(
+                    id=None,
+                    strategy_version_id=version_id,
+                    factor_version_id=item.factor_version_id,
+                    weight=item.weight,
+                    direction=item.direction,
+                    transform_json={"operator": "identity"},
+                    missing_policy_json={"missing": None},
+                )
+                for item in recipe.factors
+            ),
+        )
         return version
 
 

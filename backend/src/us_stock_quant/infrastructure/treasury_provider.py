@@ -103,7 +103,12 @@ class TreasuryRateProvider:
                 provider="us_treasury",
                 dataset="daily_rates",
             ) from error
-        result = pd.concat(frames, ignore_index=True)
+        non_empty_frames = [frame for frame in frames if not frame.empty]
+        result = (
+            pd.concat(non_empty_frames, ignore_index=True)
+            if non_empty_frames
+            else pd.DataFrame(columns=["observation_date", "term", "value"])
+        )
         conflicts = result.groupby(["observation_date", "term"])["value"].nunique()
         if conflicts.gt(1).any():
             raise ProviderError(

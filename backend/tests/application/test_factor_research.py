@@ -408,6 +408,13 @@ def test_public_evaluate_is_development_only_and_never_reserves_final_judge(
 
         assert evaluation.protocol == "development"
         assert evaluation.factor_version_id == version.id
+        oos_returns = evaluation.metrics["walk_forward_oos_returns"]
+        assert isinstance(oos_returns, list)
+        assert len(oos_returns) > 2
+        assert all(len(item) == 2 for item in oos_returns)
+        assert {item[0] for item in oos_returns} <= set(
+            evaluation.metrics["walk_forward_validation_sessions"]
+        )
         assert builder.calls == [True]
         with database.session_factory() as session:
             assert session.query(FactorDevelopmentEvaluationORM).count() == 1
@@ -1008,6 +1015,49 @@ def test_panel_failure_before_repository_issue_does_not_invent_judge_attempt_aft
             assert "raw provider" not in str(run.error_json)
     finally:
         restarted.engine.dispose()
+
+
+def test_batch_candidate_judge_failure_does_not_terminalize_sibling_run(
+    tmp_path: Path,
+) -> None:
+    database = database_with_run(tmp_path / "isolated-candidate-failure.sqlite3")
+    now = datetime(2026, 8, 18, tzinfo=UTC)
+    with database.session_factory.begin() as session:
+        run = session.get(QuantResearchRunORM, "quant-run-1")
+        assert run is not None
+        run.context_id = "golden-context"
+        session.add(
+            ResearchContextSnapshotORM(
+                id="golden-context",
+                run_id="quant-run-1",
+                checksum="b" * 64,
+                relative_path="authorities/quant-run-1/context/manifest.json",
+                manifest_json={},
+                created_at=now,
+            )
+        )
+
+    class FailingBuilder:
+        def build(self, *_args: object, **_kwargs: object) -> ResearchPanel:
+            raise RuntimeError("one candidate panel failed")
+
+    service = FactorResearchService(
+        database,
+        panel_builder=FailingBuilder(),
+        artifact_store=ResearchArtifactStore(tmp_path / "runtime"),
+        clock=lambda: now,
+    )
+    version = service.register(judge_recipe(), "quant-run-1")
+    try:
+        with pytest.raises(RuntimeError, match="one candidate"):
+            service.evaluate_final_candidate(version.id, "golden-context")
+        with database.session_factory() as session:
+            run = session.get(QuantResearchRunORM, "quant-run-1")
+            assert run is not None
+            assert run.state == "running"
+            assert run.error_json is None
+    finally:
+        database.engine.dispose()
 
 
 @pytest.mark.parametrize(

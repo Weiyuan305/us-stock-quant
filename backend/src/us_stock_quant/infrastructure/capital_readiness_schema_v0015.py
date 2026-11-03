@@ -207,7 +207,12 @@ def capital_readiness_trigger_sql() -> dict[str, str]:
     }
 
 
-def assert_capital_readiness_schema_v0015(connection: Connection, *, require_triggers: bool) -> str:
+def assert_capital_readiness_schema_v0015(
+    connection: Connection,
+    *,
+    require_triggers: bool,
+    check_data: bool = True,
+) -> str:
     present = TABLES.intersection(inspect(connection).get_table_names())
     if not present:
         return "absent"
@@ -262,8 +267,10 @@ def assert_capital_readiness_schema_v0015(connection: Connection, *, require_tri
         }
         if actual_triggers != normalized_expected:
             raise RuntimeError("capital readiness authority schema mismatch: triggers")
-    violations = tuple(connection.exec_driver_sql("PRAGMA foreign_key_check"))
-    if violations:
+    if check_data and any(
+        connection.exec_driver_sql(f"PRAGMA foreign_key_check('{table}')").first() is not None
+        for table in TABLES
+    ):
         raise RuntimeError("capital readiness authority foreign keys are invalid")
     return "current"
 

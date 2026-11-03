@@ -13,6 +13,7 @@ from tests.support.backtest_evidence import (
     session_close,
 )
 from us_stock_quant.application.capital_reference import CapitalReferenceService
+from us_stock_quant.application.factor_lifecycle import FactorLifecycleService
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.strategy_backtest import CorporateAction
@@ -28,6 +29,7 @@ from us_stock_quant.infrastructure.orm import (
     SignalBatchORM,
     SignalORM,
     SignalOutcomeORM,
+    StrategyVersionEventORM,
     StrategyVersionORM,
 )
 
@@ -277,6 +279,57 @@ def test_capital_assessment_fails_closed_and_is_idempotent(capital) -> None:  # 
     assert "provider_license_unverified" in warnings
     with database.session_factory() as session:
         assert len(tuple(session.scalars(select(CapitalReadinessAssessmentORM)))) == 1
+        events = tuple(
+            session.scalars(
+                select(StrategyVersionEventORM).where(
+                    StrategyVersionEventORM.strategy_version_id == STRATEGY_ID,
+                    StrategyVersionEventORM.event_type == "shadow_started",
+                )
+            )
+        )
+        assert len(events) == 1
+        assert events[0].payload_json == {"snapshot_id": CONTEXT_ID}
+
+
+def test_capital_assessment_forwards_fixed_monitoring_state_to_lifecycle(
+    capital, monkeypatch
+) -> None:  # type: ignore[no-untyped-def]
+    service, database = capital
+    service.run_qlib(STRATEGY_ID, CONTEXT_ID)
+    result = service.assess(STRATEGY_ID, CONTEXT_ID)
+    observed: dict[str, object] = {}
+
+    def record_monitoring(
+        cls,
+        session,
+        *,
+        strategy_version_id,
+        assessment_checksum,
+        assessment_state,
+        now,
+    ):  # type: ignore[no-untyped-def]
+        observed.update(
+            strategy_version_id=strategy_version_id,
+            assessment_checksum=assessment_checksum,
+            assessment_state=assessment_state,
+            now=now,
+        )
+        return None
+
+    monkeypatch.setattr(
+        FactorLifecycleService,
+        "record_monitoring_in_session",
+        classmethod(record_monitoring),
+    )
+    service.factor_lifecycle = object()  # type: ignore[assignment]
+    with database.session_factory.begin() as session:
+        assessment = session.get(CapitalReadinessAssessmentORM, result["id"])
+        assert assessment is not None
+        service._record_assessment_event(session, assessment)  # noqa: SLF001
+
+    assert observed["strategy_version_id"] == STRATEGY_ID
+    assert observed["assessment_checksum"] == result["checksum"]
+    assert observed["assessment_state"] == "blocked"
 
 
 def test_private_research_license_attestations_are_auditable_and_remove_only_exact_sources(

@@ -21,8 +21,10 @@ def test_live_data_refresh_routes_only_through_atomic_publication(
     calls: list[str] = []
     container = client.app.state.container
 
-    def publish():  # type: ignore[no-untyped-def]
+    def publish(*, progress):  # type: ignore[no-untyped-def]
         calls.append("live_publication.run")
+        progress("wikimedia_completed", 0.2)
+        progress("snapshot_published", 0.99)
         return type("Snapshot", (), {"id": "live-atomic"})()
 
     monkeypatch.setattr(container.live_publication, "run", publish)
@@ -33,6 +35,7 @@ def test_live_data_refresh_routes_only_through_atomic_publication(
     assert accepted.status_code == 202
     assert calls == ["live_publication.run"]
     assert run.json()["state"] == "succeeded"
+    assert run.json()["progress"] == 1.0
     assert run.json()["result_id"] == "live-atomic"
 
 
@@ -258,6 +261,7 @@ def _company_decision_payload() -> dict[str, object]:
         "price_source": "latest_adjusted_close",
         "positive_drivers": ["盈利质量"],
         "risk_driver": "集中度",
+        "factor_contributions": [],
         "factor_details": {
             "group_scores": {
                 "momentum": 80.0,
@@ -287,6 +291,10 @@ def _company_decision_payload() -> dict[str, object]:
         "executable_notional": None,
         "executable_side": None,
         "execution_reason_codes": ["formal_backtest_missing"],
+        "risk_exit": None,
+        "planned_max_loss": None,
+        "risk_budget": None,
+        "kelly_cap": None,
     }
     return {
         "authority": {
@@ -354,6 +362,7 @@ def _company_decision_payload() -> dict[str, object]:
             "coverage": 0.95,
             "positive_drivers": ["盈利质量"],
             "risk_driver": "集中度",
+            "factor_contributions": [],
             "factor_details": action["factor_details"],
         },
         "strategy_evidence": {

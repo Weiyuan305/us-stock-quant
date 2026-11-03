@@ -27,6 +27,7 @@ from us_stock_quant.domain.execution_sizing import (
     SizingRequest,
     size_manual_actions,
 )
+from us_stock_quant.domain.research_protocol import REFERENCE_BASELINE_STRATEGY_ID
 from us_stock_quant.infrastructure.account_repositories import AccountRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
@@ -532,6 +533,12 @@ class PersonalAccountService:
             fee_fixed=Decimal(str(values["fee_fixed"])),
             fee_rate=Decimal(str(values["fee_rate"])),
             allow_unsettled_sale_proceeds=bool(values["allow_unsettled_sale_proceeds"]),
+            single_trade_risk_ratio=Decimal(
+                str(values.get("single_trade_risk_ratio", Decimal("0.02")))
+            ),
+            daily_loss_halt_ratio=Decimal(
+                str(values.get("daily_loss_halt_ratio", Decimal("0.05")))
+            ),
         )
         return self.repository.save_execution_profile(profile)
 
@@ -599,6 +606,9 @@ class PersonalAccountService:
                 formal_strategy_version_id=(
                     None if strategy_version_id is None else str(strategy_version_id)
                 ),
+                formal_strategy_is_reference=(
+                    strategy_version_id == REFERENCE_BASELINE_STRATEGY_ID
+                ),
                 formal_backtest_id=backtest_id,
                 promotion_gates_passed=formal_validation_passed,
                 account_snapshot_id=(
@@ -614,6 +624,24 @@ class PersonalAccountService:
         readiness_assessment_id = self._persist_readiness(result.get("decision_id"), assessment)
         orders_by_ticker: dict[str, object] = {}
         sizing_reasons: tuple[str, ...] = ()
+        opening_equity: Decimal | None = None
+        current_equity: Decimal | None = None
+        if account is not None and account_snapshot is not None:
+            current_state = account_snapshot.get("state")
+            if (
+                isinstance(current_state, dict)
+                and current_state.get("valuation_state") == "complete"
+            ):
+                current_equity = Decimal(str(current_state["total_value"]))
+                same_session = [
+                    snapshot
+                    for snapshot in self.repository.list_daily_snapshots(str(account["id"]))
+                    if snapshot["session"] == account_snapshot["session"]
+                    and isinstance(snapshot.get("state"), dict)
+                    and snapshot["state"].get("valuation_state") == "complete"  # type: ignore[union-attr]
+                ]
+                if same_session:
+                    opening_equity = Decimal(str(same_session[0]["state"]["total_value"]))  # type: ignore[index]
         if (
             ledger is not None
             and profile is not None
@@ -629,6 +657,18 @@ class PersonalAccountService:
                 for item in actions
                 if item.get("ticker") not in {None, "CASH"}
             }
+            risk_exits = {
+                str(item["ticker"]): Decimal(str(item["risk_exit"]))
+                for item in actions
+                if item.get("ticker") not in {None, "CASH"} and item.get("risk_exit") is not None
+            }
+            capital_payload = result.get("capital_evidence")
+            raw_kelly = (
+                capital_payload.get("kelly_cap") if isinstance(capital_payload, dict) else None
+            )
+            kelly_caps = (
+                {} if raw_kelly is None else {ticker: Decimal(str(raw_kelly)) for ticker in targets}
+            )
             sizing = size_manual_actions(
                 SizingRequest(
                     readiness=assessment.state,
@@ -641,6 +681,10 @@ class PersonalAccountService:
                     target_weights=targets,
                     sectors=sectors,
                     profile=profile,
+                    risk_exits=risk_exits,
+                    kelly_caps=kelly_caps,
+                    opening_equity=opening_equity,
+                    current_equity=current_equity,
                 )
             )
             orders_by_ticker = {order.ticker: order for order in sizing.orders}
@@ -669,10 +713,29 @@ class PersonalAccountService:
                     else None
                 )
                 item["executable_side"] = "hold" if item["executable_shares"] == 0 else None
+                item["planned_max_loss"] = None
+                item["risk_budget"] = None
+                item["kelly_cap"] = None
             else:
                 item["executable_shares"] = float(order.quantity)  # type: ignore[union-attr]
                 item["executable_notional"] = float(order.notional)  # type: ignore[union-attr]
                 item["executable_side"] = order.side  # type: ignore[union-attr]
+                item["risk_exit"] = (
+                    None if order.risk_exit is None else float(order.risk_exit)  # type: ignore[union-attr]
+                )
+                item["planned_max_loss"] = (
+                    None
+                    if order.planned_max_loss is None  # type: ignore[union-attr]
+                    else float(order.planned_max_loss)  # type: ignore[union-attr]
+                )
+                item["risk_budget"] = (
+                    None
+                    if order.risk_budget is None  # type: ignore[union-attr]
+                    else float(order.risk_budget)  # type: ignore[union-attr]
+                )
+                item["kelly_cap"] = (
+                    None if order.kelly_cap is None else float(order.kelly_cap)  # type: ignore[union-attr]
+                )
             item["execution_reason_codes"] = list(sizing_reasons)
         execution_plan_id = self._persist_execution_plan(
             result=result,
@@ -785,6 +848,10 @@ class PersonalAccountService:
                 "executable_notional": item.get("executable_notional"),
                 "executable_side": item.get("executable_side"),
                 "execution_reason_codes": item.get("execution_reason_codes"),
+                "risk_exit": item.get("risk_exit"),
+                "planned_max_loss": item.get("planned_max_loss"),
+                "risk_budget": item.get("risk_budget"),
+                "kelly_cap": item.get("kelly_cap"),
             }
             for item in sorted(actions, key=lambda value: str(value["ticker"]))
         ]

@@ -920,9 +920,14 @@ def _validate_v2_action(
         }
     )
     has_factor_details = "factor_details" in action
+    has_factor_contributions = "factor_contributions" in action
+    has_risk_exit = "risk_exit" in action
     _validate_exact_keys(
         action,
-        keys | ({"factor_details"} if has_factor_details else set()),
+        keys
+        | ({"factor_details"} if has_factor_details else set())
+        | ({"factor_contributions"} if has_factor_contributions else set())
+        | ({"risk_exit"} if has_risk_exit else set()),
         "today decision v2 action",
     )
     action_type = action["action"]
@@ -1029,6 +1034,22 @@ def _validate_v2_action(
             action["risk_driver"], "today decision risk driver", 240
         ),
         **(
+            {
+                "risk_exit": _nullable_finite(
+                    action["risk_exit"],
+                    "today decision risk exit",
+                    minimum=0,
+                )
+            }
+            if has_risk_exit
+            else {}
+        ),
+        **(
+            {"factor_contributions": _validate_factor_contributions(action["factor_contributions"])}
+            if has_factor_contributions
+            else {}
+        ),
+        **(
             {"factor_details": _validate_factor_details(action["factor_details"])}
             if has_factor_details
             else {}
@@ -1096,6 +1117,85 @@ def _validate_v2_action(
         ):
             raise ValueError("official action direction is inconsistent")
     return MappingProxyType(normalized)
+
+
+def _validate_factor_contributions(value: object) -> tuple[Mapping[str, object], ...]:
+    if not isinstance(value, tuple) or len(value) > 64:
+        raise ValueError("today decision factor contributions are invalid")
+    result: list[Mapping[str, object]] = []
+    identities: set[str] = set()
+    for item in value:
+        contribution = _freeze_mapping(item, "today decision factor contribution")
+        _validate_exact_keys(
+            contribution,
+            frozenset(
+                {
+                    "factor_version_id",
+                    "family",
+                    "standardized_value",
+                    "weight",
+                    "direction",
+                    "contribution",
+                    "state",
+                }
+            ),
+            "today decision factor contribution",
+        )
+        factor_id = _safe_text(
+            contribution["factor_version_id"],  # type: ignore[arg-type]
+            "factor contribution identity",
+            64,
+        )
+        if factor_id in identities:
+            raise ValueError("today decision factor contributions are duplicated")
+        identities.add(factor_id)
+        family = _safe_text(
+            contribution["family"],  # type: ignore[arg-type]
+            "factor contribution family",
+            80,
+        )
+        weight = _bounded_ratio(
+            contribution["weight"],
+            "factor contribution weight",
+        )
+        direction = contribution["direction"]
+        state = contribution["state"]
+        if direction not in {-1, 1} or state not in {"available", "missing"}:
+            raise ValueError("today decision factor contribution state is invalid")
+        standardized = _nullable_finite(
+            contribution["standardized_value"],
+            "factor standardized value",
+            minimum=-1_000_000,
+            maximum=1_000_000,
+        )
+        amount = _nullable_finite(
+            contribution["contribution"],
+            "factor contribution",
+            minimum=-1_000_000,
+            maximum=1_000_000,
+        )
+        if (state == "missing") != (standardized is None and amount is None):
+            raise ValueError("today decision factor contribution availability is invalid")
+        if standardized is not None and not math.isclose(
+            amount or 0.0,
+            standardized * weight * direction,
+            abs_tol=1e-7,
+        ):
+            raise ValueError("today decision factor contribution calculation is invalid")
+        result.append(
+            MappingProxyType(
+                {
+                    "factor_version_id": factor_id,
+                    "family": family,
+                    "standardized_value": standardized,
+                    "weight": weight,
+                    "direction": direction,
+                    "contribution": amount,
+                    "state": state,
+                }
+            )
+        )
+    return tuple(result)
 
 
 def _factor_recipe_from_record(record: FactorVersionRecord) -> FactorRecipe:
@@ -2485,6 +2585,14 @@ class FactorRepository:
                 value.isoformat()
                 for value in panel.holdout_sessions  # type: ignore[attr-defined]
             ],
+            "factor_to_strategy_embargo_sessions": [
+                value.isoformat()
+                for value in panel.factor_to_strategy_embargo_sessions  # type: ignore[attr-defined]
+            ],
+            "strategy_holdout_sessions": [
+                value.isoformat()
+                for value in panel.strategy_holdout_sessions  # type: ignore[attr-defined]
+            ],
             "manifest": _thaw_json(panel.manifest),  # type: ignore[attr-defined]
         }
 
@@ -2492,7 +2600,7 @@ class FactorRepository:
     def _panel_from_evidence(cls, value: object, checksum: str) -> object:
         from us_stock_quant.application.point_in_time import CoverageReport, ResearchPanel
 
-        expected_keys = {
+        legacy_keys = {
             "factor_version_id",
             "context_snapshot_id",
             "features",
@@ -2504,9 +2612,13 @@ class FactorRepository:
             "holdout_sessions",
             "manifest",
         }
+        three_layer_keys = legacy_keys | {
+            "factor_to_strategy_embargo_sessions",
+            "strategy_holdout_sessions",
+        }
         if (
             not isinstance(value, Mapping)
-            or set(value) != expected_keys
+            or frozenset(value) not in {frozenset(legacy_keys), frozenset(three_layer_keys)}
             or canonical_checksum(value) != checksum
         ):
             raise ValueError("persisted Judge panel evidence is invalid")
@@ -2542,6 +2654,13 @@ class FactorRepository:
             )
             development = tuple(date.fromisoformat(item) for item in value["development_sessions"])
             holdout = tuple(date.fromisoformat(item) for item in value["holdout_sessions"])
+            embargo = tuple(
+                date.fromisoformat(item)
+                for item in value.get("factor_to_strategy_embargo_sessions", ())
+            )
+            strategy_holdout = tuple(
+                date.fromisoformat(item) for item in value.get("strategy_holdout_sessions", ())
+            )
             panel = ResearchPanel(
                 factor_version_id=value["factor_version_id"],
                 context_snapshot_id=value["context_snapshot_id"],
@@ -2552,6 +2671,8 @@ class FactorRepository:
                 manifest_checksum=value["manifest_checksum"],
                 development_sessions=development,
                 holdout_sessions=holdout,
+                factor_to_strategy_embargo_sessions=embargo,
+                strategy_holdout_sessions=strategy_holdout,
                 manifest=value["manifest"],
             )
         except (KeyError, TypeError, ValueError) as error:
@@ -3519,12 +3640,142 @@ class FactorRepository:
             ).all()
         )
         for evaluation in evaluations:
-            attempt = self.session.get(FactorJudgeAttemptORM, evaluation.id)
-            completion = self.session.get(FactorJudgeAttemptCompletionORM, evaluation.id)
-            if attempt is None or completion is None:
-                raise ValueError("persisted Judge evaluation lacks durable authority")
-            self._validate_completion_row(self.session, attempt, completion)
+            self._validate_completion_summary(evaluation)
         return FactorVersionDetail(version, evaluations, version.to_domain())
+
+    def get_summary_detail(self, version_id: str) -> FactorVersionDetail | None:
+        """Load one factor and only its latest bounded evaluation summary.
+
+        Full Judge panels and aligned factor values remain available to the
+        explicit evidence verifier, but must never be replayed by list or
+        overview requests.
+        """
+
+        self.token.assert_active()
+        row = self.session.get(FactorVersionORM, version_id)
+        if row is None:
+            return None
+        version = _factor_version_from_row(row)
+        recipe = version.to_domain().recipe
+        evaluation_row = self.session.scalar(
+            select(FactorEvaluationORM)
+            .where(FactorEvaluationORM.factor_version_id == version_id)
+            .order_by(FactorEvaluationORM.created_at.desc(), FactorEvaluationORM.id.desc())
+            .limit(1)
+        )
+        evaluations: tuple[FactorEvaluationRecord, ...] = ()
+        if evaluation_row is not None:
+            evaluation = _evaluation_from_row(evaluation_row, recipe)
+            self._validate_completion_summary(evaluation)
+            evaluations = (evaluation,)
+        return FactorVersionDetail(version, evaluations, version.to_domain())
+
+    def _validate_completion_summary(self, record: FactorEvaluationRecord) -> None:
+        """Validate the immutable Judge binding without loading multi-megabyte JSON evidence."""
+
+        row = (
+            self.session.execute(
+                select(
+                    FactorJudgeAttemptORM.id.label("attempt_id"),
+                    FactorJudgeAttemptORM.factor_version_id.label("attempt_factor_version_id"),
+                    FactorJudgeAttemptORM.context_snapshot_id.label("attempt_context_snapshot_id"),
+                    FactorJudgeAttemptORM.sequence.label("attempt_sequence"),
+                    FactorJudgeAttemptORM.panel_manifest_checksum.label(
+                        "attempt_panel_manifest_checksum"
+                    ),
+                    FactorJudgeAttemptORM.judge_policy_version.label(
+                        "attempt_judge_policy_version"
+                    ),
+                    FactorJudgeAttemptORM.existing_factor_registry_checksum.label(
+                        "attempt_existing_factor_registry_checksum"
+                    ),
+                    FactorJudgeAttemptORM.completed_trial_registry_checksum.label(
+                        "attempt_completed_trial_registry_checksum"
+                    ),
+                    FactorJudgeAttemptORM.reservation_checksum.label(
+                        "attempt_reservation_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.evaluation_id.label("completion_evaluation_id"),
+                    FactorJudgeAttemptCompletionORM.evaluation_checksum.label(
+                        "completion_evaluation_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.observed_oos_sharpe.label(
+                        "completion_observed_oos_sharpe"
+                    ),
+                    FactorJudgeAttemptCompletionORM.metrics_checksum.label(
+                        "completion_metrics_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.gates_checksum.label(
+                        "completion_gates_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.holdout_checksum.label(
+                        "completion_holdout_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.factor_values_checksum.label(
+                        "completion_factor_values_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.completion_checksum.label(
+                        "completion_checksum"
+                    ),
+                    FactorJudgeAttemptCompletionORM.completed_at.label("completion_completed_at"),
+                )
+                .select_from(FactorJudgeAttemptCompletionORM)
+                .join(
+                    FactorJudgeAttemptORM,
+                    FactorJudgeAttemptORM.id == FactorJudgeAttemptCompletionORM.attempt_id,
+                )
+                .where(FactorJudgeAttemptCompletionORM.evaluation_id == record.id)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            raise ValueError("persisted Judge evaluation lacks durable authority")
+        evidence = record.metrics_json.get("judge_evidence")
+        if not isinstance(evidence, Mapping):
+            raise ValueError("persisted Judge completion evidence is invalid")
+        holdout = evidence.get("holdout")
+        if not isinstance(holdout, Mapping):
+            raise ValueError("persisted Judge holdout evidence is invalid")
+        completed_at = _from_db_time(row["completion_completed_at"])
+        payload = {
+            "attempt_id": row["attempt_id"],
+            "reservation_checksum": row["attempt_reservation_checksum"],
+            "evaluation_id": row["completion_evaluation_id"],
+            "evaluation_checksum": row["completion_evaluation_checksum"],
+            "observed_oos_sharpe": row["completion_observed_oos_sharpe"],
+            "metrics_checksum": row["completion_metrics_checksum"],
+            "gates_checksum": row["completion_gates_checksum"],
+            "holdout_checksum": row["completion_holdout_checksum"],
+            "factor_values_checksum": row["completion_factor_values_checksum"],
+            "completed_at": completed_at,
+        }
+        expected_authority = {
+            "authority_snapshot_checksum": row["attempt_reservation_checksum"],
+            "current_attempt_id": row["attempt_id"],
+            "current_attempt_sequence": row["attempt_sequence"],
+            "existing_factor_registry_checksum": row["attempt_existing_factor_registry_checksum"],
+            "completed_trial_registry_checksum": row["attempt_completed_trial_registry_checksum"],
+        }
+        if (
+            row["attempt_id"] != record.id
+            or row["completion_evaluation_id"] != record.id
+            or row["attempt_factor_version_id"] != record.factor_version_id
+            or row["attempt_context_snapshot_id"] != record.context_snapshot_id
+            or row["attempt_panel_manifest_checksum"] != record.data_manifest_checksum
+            or row["attempt_judge_policy_version"] != record.judge_policy_version
+            or row["completion_evaluation_checksum"] != record.checksum
+            or row["completion_metrics_checksum"]
+            != canonical_checksum(_thaw_json(record.metrics_json))
+            or row["completion_gates_checksum"] != canonical_checksum(_thaw_json(record.gates_json))
+            or row["completion_holdout_checksum"] != holdout.get("evidence_checksum")
+            or row["completion_observed_oos_sharpe"] != evidence.get("observed_oos_sharpe")
+            or evidence.get("available_at") != record.created_at.isoformat()
+            or completed_at != record.created_at
+            or any(evidence.get(key) != value for key, value in expected_authority.items())
+            or row["completion_checksum"] != canonical_checksum(payload)
+        ):
+            raise ValueError("persisted Judge completion authority is invalid")
 
     def list_factor_versions(
         self, limit: int, cursor: str | None

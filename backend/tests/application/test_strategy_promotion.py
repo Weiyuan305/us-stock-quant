@@ -21,6 +21,10 @@ from us_stock_quant.application.strategy_backtests import (
     _strategy_backtest_inputs,
 )
 from us_stock_quant.application.strategy_promotion import PromotionError, PromotionService
+from us_stock_quant.domain.capital_readiness import (
+    CapitalReferenceInputs,
+    assess_capital_readiness,
+)
 from us_stock_quant.domain.factor_judge import purged_walk_forward
 from us_stock_quant.domain.research_protocol import (
     StrategyFactor,
@@ -36,6 +40,7 @@ from us_stock_quant.domain.strategy_backtest import (
 )
 from us_stock_quant.infrastructure.factor_research_schema_v0011 import BASELINE_ID
 from us_stock_quant.infrastructure.orm import (
+    CapitalReadinessAssessmentORM,
     DataSnapshotORM,
     PortfolioORM,
     PositionORM,
@@ -44,6 +49,7 @@ from us_stock_quant.infrastructure.orm import (
     StrategyVersionEventORM,
 )
 from us_stock_quant.infrastructure.research_repositories import (
+    FactorRepository,
     ResearchUnitOfWork,
     StrategyVersionEventRecord,
     StrategyVersionFactorRecord,
@@ -185,7 +191,12 @@ def _candidate(database, context_id: str, snapshot_id: str, context_checksum: st
     return candidate_id, inputs
 
 
-def _build_promotion_fixture(tmp_path: Path, runner):  # type: ignore[no-untyped-def]
+def _build_promotion_fixture(
+    tmp_path: Path,
+    runner,  # type: ignore[no-untyped-def]
+    *,
+    capital_ready: bool = True,
+):  # type: ignore[no-untyped-def]
     sessions = _sessions()
     persisted = _persist_task4_context(
         tmp_path,
@@ -216,9 +227,65 @@ def _build_promotion_fixture(tmp_path: Path, runner):  # type: ignore[no-untyped
     )
     result = backtests.run(candidate_id, context_id, protocol="promotion")
     assert result.persisted is True
+    _add_capital_assessment(database, candidate_id, context_id, ready=capital_ready)
     clock = _TickClock()
     service = PromotionService(database, clock=clock, actor_id="local-user")
     return service, database, candidate_id, clock, result
+
+
+def _add_capital_assessment(
+    database,  # type: ignore[no-untyped-def]
+    strategy_version_id: str,
+    context_snapshot_id: str,
+    *,
+    ready: bool,
+) -> None:
+    inputs = CapitalReferenceInputs(
+        mode="live",
+        historical_promotion_passed=True,
+        authoritative_data_complete=True,
+        qlib_baselines_completed=True,
+        qlib_incremental_rank_ic=0.02,
+        qlib_seed_runs=20,
+        dsr_probability=0.99,
+        pbo_probability=0.10,
+        execution_calibration_complete=True,
+        stress_tests_passed=True,
+        rebalance_rule="weekly",
+        shadow_observations=52 if ready else 51,
+        shadow_sessions=252 if ready else 251,
+        shadow_tracking_error=0.01,
+        unresolved_warnings=(),
+    )
+    assessment = assess_capital_readiness(inputs)
+    inputs_json = {"policy_inputs": inputs.to_json()}
+    assessment_json = assessment.to_json()
+    checksum = canonical_checksum(
+        {
+            "authority": "capital-reference-assessment-v1",
+            "strategy_version_id": strategy_version_id,
+            "context_snapshot_id": context_snapshot_id,
+            "qlib_run_id": None,
+            "inputs": inputs_json,
+            "assessment": assessment_json,
+        }
+    )
+    with database.session_factory.begin() as session:
+        session.add(
+            CapitalReadinessAssessmentORM(
+                id=f"capital-{checksum[:24]}",
+                strategy_version_id=strategy_version_id,
+                context_snapshot_id=context_snapshot_id,
+                qlib_run_id=None,
+                policy_version=assessment.policy_version,
+                state=assessment.state,
+                ready=assessment.ready,
+                inputs_json=inputs_json,
+                gates_json=[gate.to_json() for gate in assessment.gates],
+                checksum=checksum,
+                created_at=datetime(2026, 8, 19, 12, 30, tzinfo=UTC),
+            )
+        )
 
 
 @pytest.fixture
@@ -252,6 +319,24 @@ def test_approval_creates_pending_without_changing_active_pointer(promotion_fixt
         assert event.payload_json == {}
 
 
+def test_passing_backtest_cannot_activate_before_hard_shadow_minimum(tmp_path: Path) -> None:
+    service, _database, candidate_id, _clock, _result = _build_promotion_fixture(
+        tmp_path,
+        _QualifiedRunner(),
+        capital_ready=False,
+    )
+
+    with pytest.raises(PromotionError) as captured:
+        service.request_activation(
+            candidate_id,
+            warnings=(),
+            note="Wait for the full shadow record",
+            idempotency_key="request-shadow-incomplete",
+        )
+
+    assert captured.value.failure.code == "shadow_evidence_incomplete"
+
+
 def test_failed_fixed_gate_blocks_even_with_warning_acknowledgement(tmp_path: Path) -> None:
     service, database, candidate_id, _clock, result = _build_promotion_fixture(
         tmp_path, DeterministicRunner()
@@ -261,7 +346,7 @@ def test_failed_fixed_gate_blocks_even_with_warning_acknowledgement(tmp_path: Pa
     with pytest.raises(PromotionError) as captured:
         service.request_activation(
             candidate_id,
-            warnings=("short_shadow_history",),
+            warnings=("optional_provider_coverage",),
             note="I understand",
             idempotency_key="request-gate-failure",
         )
@@ -601,6 +686,37 @@ def test_overview_and_details_derive_status_without_mutating_versions(promotion_
         assert session.get(StrategyActivationORM, activation.id) is not None
         assert session.get(PortfolioORM, "not-created-by-promotion") is None
         assert session.scalar(select(func.count()).select_from(PositionORM)) == 0
+
+
+def test_seeded_active_baseline_is_reference_until_it_passes_fixed_judge(
+    promotion_fixture,
+) -> None:  # type: ignore[no-untyped-def]
+    service, _database, _candidate_id, _clock = promotion_fixture
+
+    overview = service.overview()
+    baseline = next(item for item in overview.strategies if item.detail.version.id == BASELINE_ID)
+
+    assert overview.active_strategy.strategy_version_id == BASELINE_ID
+    assert baseline.status == "reference"
+    assert baseline.backtest_id is None
+    assert baseline.activation_eligible is False
+
+
+def test_overview_uses_bounded_factor_summaries_without_replaying_judge_panels(
+    promotion_fixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # type: ignore[no-untyped-def]
+    service, _database, _candidate_id, _clock = promotion_fixture
+
+    def reject_deep_factor_read(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("overview must not replay full Judge panels")
+
+    monkeypatch.setattr(FactorRepository, "get_detail", reject_deep_factor_read)
+
+    overview = service.overview()
+
+    assert overview.factors
+    assert all(len(item.evaluations) <= 1 for item in overview.factors)
 
 
 def test_overview_exposes_durable_rollback_authority_after_activation(

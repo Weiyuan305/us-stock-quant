@@ -67,7 +67,54 @@ def test_publication_is_content_addressed_canonical_and_replay_safe(tmp_path: Pa
         raw
         == json.dumps(decoded, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
     )
+    assert decoded["schema_version"] == 2
+    assert decoded["row_count"] == 1
+    assert len(decoded["row_checksums_sha256"]) == 64
+    assert "row_checksums" not in decoded
     assert store.verify(RECEIPT, CAPTURED.request) == first
+    assert store.read_pages(RECEIPT, CAPTURED.request) == (PAGE,)
+
+
+def test_publication_accepts_bounded_multi_batch_page_count(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    pages = tuple(
+        CapturedPage.from_bytes(sequence, f'{{"page":{sequence}}}'.encode())
+        for sequence in range(1, 102)
+    )
+    captured = CapturedEvidence(
+        request=REQUEST,
+        pages=pages,
+        rows=(ROW,),
+        received_at=NOW,
+    )
+    receipt = EvidenceReceipt.create(
+        request=REQUEST,
+        page_checksums=tuple(page.sha256 for page in pages),
+        rows=captured.rows,
+        received_at=NOW,
+        parser_version=captured.parser_version,
+    )
+
+    relative = store.publish(receipt, captured)
+
+    assert store.verify(receipt, REQUEST) == relative
+    assert len(tuple((tmp_path / relative).glob("page-*.json"))) == 101
+
+
+def test_verify_keeps_legacy_v1_manifest_compatibility(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    relative = store.publish(RECEIPT, CAPTURED)
+    manifest_path = tmp_path / relative / "manifest.json"
+    manifest = json.loads(manifest_path.read_bytes())
+    manifest.pop("row_count")
+    manifest.pop("row_checksums_sha256")
+    manifest["row_checksums"] = list(RECEIPT.row_checksums)
+    manifest["schema_version"] = 1
+    manifest_path.write_bytes(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    )
+
+    assert store.verify(RECEIPT, REQUEST) == relative
 
 
 def test_existing_publication_with_changed_bytes_is_immutable_conflict(tmp_path: Path) -> None:

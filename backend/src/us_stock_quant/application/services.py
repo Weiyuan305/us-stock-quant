@@ -14,6 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from us_stock_quant.domain.backtest import run_price_baseline_backtest
+from us_stock_quant.domain.decision_risk import atr14_risk_exit
 from us_stock_quant.domain.errors import ModeMismatchError, StaleDataError
 from us_stock_quant.domain.factors import compute_price_factors
 from us_stock_quant.domain.market_regime import (
@@ -206,8 +207,12 @@ class DataService:
 class DataAuthorityStatusService:
     _SOURCE_ROLES = {
         ("alpaca_sip", "us_equity_daily_bars"): "primary_bars",
+        ("massive_bars", "us_equity_daily_bars"): "secondary_bars",
         ("twelve_data_bars", "us_equity_daily_bars"): "secondary_bars",
         ("alpaca_corporate_actions", "us_equity_corporate_actions"): ("corporate_actions"),
+        ("massive_corporate_actions", "us_equity_corporate_actions"): (
+            "corporate_actions_verification"
+        ),
         ("nasdaq_trader", "us_equity_listings"): "listings",
         ("sec_edgar", "company_facts"): "fundamentals",
         ("wikimedia_sp500", "historical_membership"): "historical_universe",
@@ -321,26 +326,9 @@ class DataAuthorityStatusService:
                 )
 
         requirements = self._requirements()
-        blockers = self._authorization_blockers(requirements, now)
+        authorization_blockers = self._authorization_blockers(requirements, now)
         progress = self._bootstrap_progress(now)
-        authorized_keys = {
-            (item["provider"], item["dataset"])
-            for item in blockers
-            if item["code"] in {"license_missing", "reauthorization_required"}
-        }
-        for reason in progress.blocking_reasons:
-            key = ("twelve_data_bars", "us_equity_daily_bars")
-            if key not in authorized_keys:
-                blockers.append(
-                    {
-                        "code": reason,
-                        "provider": key[0],
-                        "dataset": key[1],
-                        "ticker": None,
-                    }
-                )
-        blockers.extend(exclusions)
-        blockers = self._ordered_blockers(blockers)
+        blockers = self._ordered_blockers([*authorization_blockers, *exclusions])
 
         sources = []
         for requirement in requirements:
@@ -370,7 +358,7 @@ class DataAuthorityStatusService:
         snapshot_age = None
         if as_of is not None:
             snapshot_age = max(0, int((now - as_of.astimezone(UTC)).total_seconds()))
-        if snapshot is not None and blockers:
+        if snapshot is not None and authorization_blockers:
             state = "using_last_qualified"
         elif snapshot is not None and (
             snapshot.state is not DataState.FRESH or any(item.exclusions for item in authorities)
@@ -400,16 +388,22 @@ class DataAuthorityStatusService:
 
     def _requirements(self) -> tuple[dict[str, object], ...]:
         if self.onboarding is not None:
-            return tuple(self.onboarding.status())  # type: ignore[attr-defined]
+            return tuple(
+                item
+                for item in self.onboarding.status()  # type: ignore[attr-defined]
+                if item.get("required", True) is not False
+            )
         from us_stock_quant.application.data_authority_onboarding import REQUIREMENTS
 
         return tuple(
             {
                 "provider": item.provider,
                 "dataset": item.dataset,
+                "required": item.required,
                 "document_checksum": None,
             }
             for item in REQUIREMENTS
+            if item.required
         )
 
     def _authorization_blockers(
@@ -421,6 +415,8 @@ class DataAuthorityStatusService:
             return []
         blockers: list[dict[str, object]] = []
         for requirement in requirements:
+            if requirement.get("required", True) is False:
+                continue
             provider = str(requirement["provider"])
             dataset = str(requirement["dataset"])
             reason = None
@@ -481,14 +477,13 @@ class DataAuthorityStatusService:
     def _bootstrap_progress(self, now: datetime):  # type: ignore[no-untyped-def]
         from us_stock_quant.domain.data_bootstrap import BootstrapProgress
 
-        if self.bootstrap_repository is None:
-            return BootstrapProgress.create(
-                completed=0,
-                total=0,
-                next_retry_at=None,
-                blocking_reasons=(),
-            )
-        return self.bootstrap_repository.progress(now)  # type: ignore[attr-defined,no-any-return]
+        del now
+        return BootstrapProgress.create(
+            completed=0,
+            total=0,
+            next_retry_at=None,
+            blocking_reasons=(),
+        )
 
     @classmethod
     def _ordered_blockers(
@@ -609,11 +604,13 @@ class ScreeningService:
                 closes, benchmark.iloc[-len(closes) :].reset_index(drop=True)
             )
             fundamental = fundamentals.loc[ticker]
+            risk_exit = atr14_risk_exit(history.iloc[-15:])
             rows.append(
                 {
                     "ticker": ticker,
                     "sector": str(history.iloc[-1]["sector"]),
                     "price": float(closes.iloc[-1]),
+                    "risk_exit": None if risk_exit is None else float(risk_exit),
                     "median_dollar_volume_20d": float(
                         (history["close"].astype(float) * history["volume"].astype(float))
                         .iloc[-20:]
@@ -1373,11 +1370,18 @@ class TodayDecisionService:
             raise ValueError("capital reference evidence is invalid")
         if ready is not (state == "capital_reference_ready"):
             raise ValueError("capital reference state is inconsistent")
+        inputs = assessment.get("inputs")
+        risk_sizing = inputs.get("risk_sizing") if isinstance(inputs, Mapping) else None
+        raw_kelly = risk_sizing.get("kelly_cap") if isinstance(risk_sizing, Mapping) else None
+        kelly_cap = None if raw_kelly is None else float(raw_kelly)
+        if kelly_cap is not None and (not np.isfinite(kelly_cap) or not 0 <= kelly_cap <= 1):
+            raise ValueError("capital reference Kelly evidence is invalid")
         return {
             "state": state,
             "ready": ready,
             "checksum": checksum,
             "limitations": [] if ready else ["capital_reference_not_ready"],
+            "kelly_cap": kelly_cap,
         }
 
     @staticmethod
@@ -1486,6 +1490,7 @@ class TodayDecisionService:
                         "cost_basis": None,
                         "unrealized_return": None,
                         "risk_share": None,
+                        "factor_contributions": [],
                         "positive_drivers": [],
                         "risk_driver": None,
                     }
@@ -1505,17 +1510,19 @@ class TodayDecisionService:
                 position is not None and position.get("analysis_origin") == "holding_overlay"
             )
             if overlay_position:
-                actions.append(
-                    overlay_builder.build(
-                        position,
-                        target=target,
-                        account_value=account_value,
-                        volatility=volatility,
-                        risk_contribution=risk_contributions.get(ticker),
-                        news=news_by_ticker.get(ticker),
-                        weight_tolerance=TodayDecisionService.WEIGHT_TOLERANCE,
-                    )
+                overlay_action = overlay_builder.build(
+                    position,
+                    target=target,
+                    account_value=account_value,
+                    volatility=volatility,
+                    risk_contribution=risk_contributions.get(ticker),
+                    news=news_by_ticker.get(ticker),
+                    weight_tolerance=TodayDecisionService.WEIGHT_TOLERANCE,
                 )
+                overlay_action["factor_contributions"] = list(
+                    row.get("factor_contributions", []) if row else []
+                )
+                actions.append(overlay_action)
                 continue
             target_weight = float(target["weight"]) if target is not None else 0.0
             target_value = account_value * target_weight
@@ -1588,6 +1595,9 @@ class TodayDecisionService:
                     ),
                     "positive_drivers": list(row.get("positive_drivers", [])) if row else [],
                     "risk_driver": row.get("risk_driver") if row else None,
+                    "factor_contributions": list(
+                        row.get("factor_contributions", []) if row else []
+                    ),
                     "news_evidence_state": "unavailable" if news is None else "available",
                 }
             )
@@ -1796,6 +1806,10 @@ class TodayDecisionService:
                     "price_source": "latest_adjusted_close",
                     "positive_drivers": list(item.get("positive_drivers", [])),
                     "risk_driver": item.get("risk_driver"),
+                    "risk_exit": item.get("risk_exit", row.get("risk_exit")),
+                    "factor_contributions": list(
+                        item.get("factor_contributions", row.get("factor_contributions", []))
+                    ),
                     **({"factor_details": factor_details} if factor_details is not None else {}),
                     "overlay_state": (
                         "holding_overlay"
@@ -2019,6 +2033,7 @@ class TodayDecisionService:
                         "state": capital_evidence["state"],
                         "checksum": capital_evidence["checksum"],
                         "limitations": capital_evidence["limitations"],
+                        "kelly_cap": capital_evidence.get("kelly_cap"),
                     }
                 ),
                 "unavailable_positions": (
@@ -2644,6 +2659,7 @@ class BacktestService:
                 "snapshot_id": row.snapshot_id,
                 "mode": row.mode,
                 "strategy": row.strategy,
+                "strategy_version_id": row.strategy_version_id,
                 "parameters": row.parameters_json,
                 "metrics": row.metrics_json,
                 "checksum": row.checksum,
@@ -2772,6 +2788,31 @@ class ResearchService:
             ],
             "limitations": ["需要先运行价格策略 V2 回测。"],
             "created_at": None,
+        }
+
+    def strategy_benchmark(self, mode: DataMode = DataMode.LIVE) -> dict[str, Any] | None:
+        evidence = self.strategy_evidence(mode)
+        backtest_id = evidence.get("backtest_id")
+        if (
+            evidence.get("status") not in {"research_only", "paper_ready"}
+            or type(backtest_id) is not str
+        ):
+            return None
+        backtest = self.backtests.get(backtest_id)
+        points = self.backtests.equity(backtest_id)
+        snapshot = self.data.active_snapshot(mode)
+        if (
+            backtest is None
+            or points is None
+            or backtest["snapshot_id"] != snapshot.id
+            or backtest.get("strategy_version_id") is None
+        ):
+            return None
+        return {
+            "backtest_id": backtest_id,
+            "snapshot_id": snapshot.id,
+            "strategy_version_id": backtest["strategy_version_id"],
+            "points": points,
         }
 
     def create_factor_study(

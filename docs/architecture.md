@@ -18,7 +18,7 @@ Northstar 是一个本地优先、研究优先的模块化单体。网页、API�
  SQLite metadata/latest quotes + immutable Parquet snapshots
                  │
  ┌────────── formal daily authority ──────────┐  ┌── intraday ──┐
- Alpaca SIP primary + Twelve historical check    Alpaca IEX stream
+ Alpaca SIP 10y + Massive recent 2y check        Alpaca IEX stream
  Alpaca actions · Nasdaq listings · SEC PIT      Finnhub stream
  Wikimedia dual revision · Treasury · grants     dated daily reference
 
@@ -54,7 +54,7 @@ SQLite 中的 active 快照是读取的权威依据，`active.json` 只是可修
 
 ## 两条数据时间线
 
-`DailySnapshotCoordinator` 负责可复现的正式研究快照。Alpaca SIP 提供未复权股票日线主证据，Massive 逐标的逐交易日独立核验，Alpaca 与 Massive 公司行动共同确认后才生成调整序列；Nasdaq Trader 提供当前上市名单，SEC 提供按 `available_at` 生效的点时事实，CBOE 提供 VIX，FRED 提供 3M/10Y 官方序列，固定提交提供历史成员关系。每项来源都绑定用户确认的用途授权与内容校验值；任一正式来源、权限或完整性失败都不会提升候选快照，也不会转用 Demo/Yahoo/IEX 补洞。
+`DailySnapshotCoordinator` 负责可复现的正式研究快照。Alpaca SIP 对同一十年范围分别保存 `adjustment=raw` 和 `adjustment=all` 两份官方日线收据：未复权视图用于成交量、VWAP 和 Massive 逐日核验，官方全复权视图用于收益与因子计算；两份日期/股票网格必须一致。Massive 仅对当前决策股票与 SPY/QQQ 的最近两年逐标的、逐交易日独立核验，范围和数量写入不可变收据。Alpaca 与 Massive 的公司行动原始页和标准化事件共同保留作归因审计；事件元数据不能精确互认时留下警告，但只要 Alpaca 官方全复权视图完整且价格关系自洽，就不会因此删除整只股票。全复权行缺失或 OHLC 调整关系冲突时，只隔离受影响股票。Nasdaq Trader 提供当前上市名单，SEC 提供按 `available_at` 生效的点时事实，U.S. Treasury 提供 3M/10Y 官方序列，Wikimedia 固定 revision 提供历史成员关系，SPY 日线确定性生成 RV20。每项正式来源都绑定用户确认的用途授权与内容校验值；任一正式来源、权限或完整性失败都不会提升候选快照，也不会转用 Demo/Yahoo/IEX 补洞。
 
 `QuoteHub` 负责易失的盘中观察。Alpaca 订阅优先的前 30 只，Finnhub 独立订阅其余最多 50 只；任一流断线不会取消另一条流，Twelve Data 只补没有可用流报价的代码。最新报价与风险提醒写入 SQLite，WebSocket 将同一标准合同推给网页和未来客户端。盘中行情不会写回日线因子或改动已发布排名，避免把不同可得时点的数据混为一谈。
 

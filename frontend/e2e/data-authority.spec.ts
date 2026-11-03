@@ -3,8 +3,9 @@ import { expect, test, type Page } from "@playwright/test";
 const checksum = "a".repeat(64);
 const sources = [
   ["alpaca_sip", "us_equity_daily_bars", "Alpaca SIP"],
-  ["twelve_data_bars", "us_equity_daily_bars", "Twelve Data Bars"],
+  ["massive_bars", "us_equity_daily_bars", "Massive Bars"],
   ["alpaca_corporate_actions", "us_equity_corporate_actions", "Alpaca Corporate Actions"],
+  ["massive_corporate_actions", "us_equity_corporate_actions", "Massive Corporate Actions"],
   ["nasdaq_trader", "us_equity_listings", "Nasdaq Trader"],
   ["sec_edgar", "company_facts", "SEC EDGAR"],
   ["wikimedia_sp500", "historical_membership", "Wikimedia S&P 500"],
@@ -26,13 +27,13 @@ async function mockAuthorityStatus(
         latest_session: state === "ready" ? "2026-08-27" : null,
         snapshot_age_seconds: state === "ready" ? 3600 : null,
         progress: {
-          completed: state === "ready" ? 7 : 4,
-          total: 7,
+          completed: state === "ready" ? 8 : 4,
+          total: 8,
           next_retry_at: state === "rate_limited" ? "2026-08-28T12:05:00Z" : null,
         },
         blockers: state === "rate_limited" ? [{
           code: "rate_limited",
-          provider: "twelve_data_bars",
+          provider: "massive_bars",
           dataset: "us_equity_daily_bars",
           ticker: "INTC",
         }] : [],
@@ -40,7 +41,7 @@ async function mockAuthorityStatus(
           provider,
           dataset,
           role: provider === "alpaca_sip" ? "primary" : "formal",
-          state: state === "ready" ? "ready" : provider === "twelve_data_bars" ? "awaiting" : "ready",
+          state: state === "ready" ? "ready" : provider === "massive_bars" ? "awaiting" : "ready",
           latest_available_at: state === "ready" ? "2026-08-27T21:00:00Z" : null,
         })),
       }),
@@ -48,7 +49,7 @@ async function mockAuthorityStatus(
   });
 }
 
-test("@desktop authority onboarding shows exactly seven sources and never preconfirms", async ({ page }) => {
+test("@desktop authority onboarding shows exactly eight sources and never preconfirms", async ({ page }) => {
   await mockAuthorityStatus(page, "ready");
   await page.route("**/api/v1/providers/data-authority/requirements", async (route) => {
     await route.fulfill({
@@ -87,7 +88,7 @@ test("@desktop authority onboarding shows exactly seven sources and never precon
   await page.goto("/more");
   await expect(page.getByRole("heading", { name: "正式数据授权" })).toBeVisible();
   const cards = page.locator(".data-authority-requirement");
-  await expect(cards).toHaveCount(7);
+  await expect(cards).toHaveCount(8);
   for (const [, , name] of sources) {
     await expect(page.getByText(name, { exact: true })).toBeVisible();
     await expect(page.getByRole("link", { name: `查看 ${name} 官方条款` })).toHaveAttribute(
@@ -115,7 +116,7 @@ test("@desktop rate limits show resumable progress without generic unavailable c
   await page.goto("/today");
 
   await expect(page.getByText("数据源限流，已安排继续同步")).toBeVisible();
-  await expect(page.getByText("4 / 7")).toBeVisible();
+  await expect(page.getByText("4 / 8")).toBeVisible();
   await expect(page.getByText(/自动继续/).first()).toBeVisible();
   await expect(page.getByLabel("正式数据权威状态")).not.toContainText("不可用");
   await expect(page.getByLabel("正式数据权威状态")).not.toContainText("Demo");

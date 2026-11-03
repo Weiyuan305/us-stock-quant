@@ -31,7 +31,10 @@ def test_daily_bars_requests_unadjusted_point_in_time_series() -> None:
             "symbol": "INTC",
             "interval": "1day",
             "start_date": "2026-08-26",
-            "end_date": "2026-08-27",
+            # Twelve Data treats a date-only end_date as an exclusive midnight
+            # boundary. Request the following calendar day while the parser
+            # continues to enforce the caller's inclusive END boundary.
+            "end_date": "2026-08-28",
             "adjust": "none",
             "order": "ASC",
             "outputsize": "5000",
@@ -61,6 +64,7 @@ def test_daily_bars_requests_unadjusted_point_in_time_series() -> None:
     assert capture.raw_sha256 == sha256(RAW_RESPONSE).hexdigest()
     assert capture.frame["session"].tolist() == [START, END]
     assert capture.frame["available_at"].map(lambda item: item.tzinfo is not None).all()
+    assert type(capture.available_at) is datetime
     assert "test-key" not in repr(provider)
 
 

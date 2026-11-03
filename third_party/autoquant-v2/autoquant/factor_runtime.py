@@ -176,7 +176,12 @@ def _candidate_function(module: Any) -> Any:
     return candidate
 
 
-def _run_factor_once(module: Any, panel: pd.DataFrame) -> pd.Series:
+def _run_factor_once(
+    module: Any,
+    panel: pd.DataFrame,
+    *,
+    allow_empty: bool = False,
+) -> pd.Series:
     candidate = _candidate_function(module)
     supplied = panel.copy(deep=True)
     before = supplied.copy(deep=True)
@@ -217,7 +222,7 @@ def _run_factor_once(module: Any, panel: pd.DataFrame) -> pd.Series:
             "factor.non-finite",
             "Factor Series cannot contain infinity",
         )
-    if not np.isfinite(values).any():
+    if not allow_empty and not np.isfinite(values).any():
         raise FactorRuntimeError(
             "factor.empty",
             "Factor Series has no finite observation",
@@ -228,9 +233,15 @@ def _run_factor_once(module: Any, panel: pd.DataFrame) -> pd.Series:
 def _run_components_once(
     module: Any,
     panel: pd.DataFrame,
+    *,
+    allow_empty: bool = False,
 ) -> FactorComponents | None:
     try:
-        return compute_factor_components(module, panel.copy(deep=True))
+        return compute_factor_components(
+            module,
+            panel.copy(deep=True),
+            allow_empty=allow_empty,
+        )
     except FactorComponentError as error:
         raise FactorRuntimeError(error.code, str(error)) from error
 
@@ -377,7 +388,10 @@ def evaluate_factor(
     if audit_causality:
         for cutoff in _timestamp_cuts(panel):
             prefix_panel = panel.loc[panel["timestamp"] <= cutoff].copy()
-            prefix = _run_factor_once(module, prefix_panel)
+            # A causal rolling factor may have a legitimate all-missing warmup
+            # prefix even though the complete evaluation sample has finite
+            # observations. The full-panel execution above remains strict.
+            prefix = _run_factor_once(module, prefix_panel, allow_empty=True)
             expected = first.loc[prefix_panel.index]
             if not _values_equal(expected, prefix):
                 raise FactorRuntimeError(
@@ -385,7 +399,11 @@ def evaluate_factor(
                     "Past panel factor values change when future timestamps "
                     "are withheld",
                 )
-            prefix_components = _run_components_once(module, prefix_panel)
+            prefix_components = _run_components_once(
+                module,
+                prefix_panel,
+                allow_empty=True,
+            )
             if components is None and prefix_components is not None:
                 raise FactorRuntimeError(
                     "factor.components-nondeterministic",

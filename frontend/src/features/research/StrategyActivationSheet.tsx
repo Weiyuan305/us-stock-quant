@@ -4,7 +4,7 @@ import { ApiError } from "../../api/client";
 import type { ActivationWarning } from "../../api/contracts";
 
 const WARNING_LABELS: Record<ActivationWarning, string> = {
-  short_shadow_history: "影子运行历史较短",
+  short_shadow_history: "旧版影子历史不足（不可绕过）",
   optional_provider_coverage: "可选数据源覆盖受限",
   large_holding_change: "候选持仓变化较大",
   small_regime_sample: "市场状态样本较少",

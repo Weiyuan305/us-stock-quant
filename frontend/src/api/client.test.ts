@@ -214,7 +214,79 @@ it("strictly decodes safe operations status", async () => {
   await expect(hostile.operationsStatus()).rejects.toMatchObject({ code: "invalid_response" });
 });
 
+it("accepts every completed phase from the real operations workflow", async () => {
+  const currentRun = {
+    id: "c84a13d765fedaeb17d65599337ad428a1cac09045a077e3131b972e863ccc33",
+    target_session: "2026-09-03",
+    status: "succeeded",
+    phases: [
+      "schema_audit",
+      "pre_backup",
+      "data_bootstrap",
+      "live_publication",
+      "strategy_validation",
+      "holding_overlay",
+      "news",
+      "evidence",
+      "capital_readiness",
+      "health",
+      "post_backup",
+    ],
+  };
+  const client = new ApiClient("", async () =>
+    jsonResponse({ ...operationsStatusJson, current_run: currentRun }),
+  );
+
+  await expect(client.operationsStatus()).resolves.toMatchObject({ current_run: currentRun });
+});
+
 describe("ApiClient", () => {
+  it("accepts an older eight-source authority response while preserving new optional flags", async () => {
+    const base = {
+      requirement_id: "sec_edgar/company_facts",
+      provider: "sec_edgar",
+      dataset: "company_facts",
+      terms_url: "https://www.sec.gov/about/webmaster-frequently-asked-questions",
+      permissions: ["historical_backtest", "raw_storage"],
+      document_checksum: null,
+      captured_at: null,
+      confirmed_until: null,
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(jsonResponse({ items: [base] }))
+      .mockResolvedValueOnce(jsonResponse({ items: [{ ...base, required: true }, {
+        ...base,
+        requirement_id: "sec_edgar/original_filing",
+        dataset: "original_filing",
+        required: false,
+      }] }));
+    const client = new ApiClient("", fetcher);
+
+    expect((await client.dataAuthorityRequirements()).items[0].required).toBe(true);
+    expect((await client.dataAuthorityRequirements()).items.map((item) => item.required)).toEqual([true, false]);
+  });
+  it("accepts ten authority requirements while keeping FDIC unconfirmed", async () => {
+    const items = Array.from({ length: 10 }, (_, index) => ({
+      requirement_id: index === 9 ? "fdic_bankfind/bank_call_reports" : `provider_${index}/dataset`,
+      provider: index === 9 ? "fdic_bankfind" : `provider_${index}`,
+      dataset: index === 9 ? "bank_call_reports" : "dataset",
+      terms_url: "https://www.fdic.gov/about/website-policies",
+      permissions: ["historical_backtest", "raw_storage"],
+      required: index !== 9,
+      document_checksum: null,
+      captured_at: null,
+      confirmed_until: null,
+    }));
+    const client = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse({ items })));
+
+    await expect(client.dataAuthorityRequirements()).resolves.toMatchObject({
+      items: expect.arrayContaining([expect.objectContaining({
+        requirement_id: "fdic_bankfind/bank_call_reports",
+        required: false,
+        confirmed_until: null,
+      })]),
+    });
+  });
   it("creates and reads a strict LIVE quantitative research run", async () => {
     const run = {
       id: "quant-run-1",
@@ -499,7 +571,7 @@ describe("ApiClient", () => {
     const providerIds = [
       "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
       "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
-      "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+      "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda", "ffiec_pws",
     ];
     const item = (provider_id: string) => ({
       provider_id,
@@ -527,7 +599,7 @@ describe("ApiClient", () => {
       }), { status: 200 }));
     const client = new ApiClient("", fetcher);
 
-    await expect(client.providerConfigurations()).resolves.toHaveLength(15);
+    await expect(client.providerConfigurations()).resolves.toHaveLength(16);
     await expect(client.testProviderConfiguration("alpaca")).resolves.toMatchObject({
       state: "degraded",
       capabilities: { quotes: "available", bars: "unavailable" },
@@ -1547,6 +1619,19 @@ const researchFactorDetailJson = {
   observation_policy: { as_of: "session_close", lag_sessions: 1, missing: null },
   evaluations: [researchEvaluationJson],
 };
+const researchFactorEvidenceJson = {
+  factor_version_id: "factor-1",
+  lifecycle_state: "blocked",
+  semantic_trial_count: 3,
+  first_hard_failure: "coverage_insufficient",
+  analytics: {},
+  equity: [],
+  partitions: [],
+  benchmarks: ["SPY", "investable_equal_weight"],
+  strategy_version_id: null,
+  backtest_id: null,
+  backtest_trial_id: null,
+};
 const researchStrategyGatesJson = researchStrategyGateCodes.map((code) => ({
   code,
   state: "passed",
@@ -1643,6 +1728,35 @@ const researchOverviewJson = {
   factors: [researchFactorSummaryJson],
   strategies: [researchStrategySummaryJson],
 };
+const factorDiscoveryBatchJson = {
+  id: "discovery-batch-1",
+  template_id: "northstar-public-evidence-ten-v1",
+  template_checksum: researchChecksum,
+  context_snapshot_id: "context-1",
+  state: "completed",
+  counts: { qualified: 10, rejected: 0, blocked: 0, failed: 0 },
+  candidates: Array.from({ length: 10 }, (_, index) => ({
+    id: `candidate-${index + 1}`,
+    sequence: index + 1,
+    name: `公开因子 ${index + 1}`,
+    family: `family-${index + 1}`,
+    factor_version_id: `factor-${index + 1}`,
+    trial_attempt_id: `trial-${index + 1}`,
+    recipe_checksum: researchChecksum,
+    state: "qualified",
+    development_evaluation_id: `development-${index + 1}`,
+    evaluation_id: `evaluation-${index + 1}`,
+    safe_failure_code: null,
+    checksum: researchChecksum,
+  })),
+  blend: null,
+  challenger_strategy_version_id: null,
+  strategy_lifecycle_state: null,
+  backtest_id: null,
+  strategy_failure_code: null,
+  checksum: researchChecksum,
+  created_at: "2026-09-03T10:00:00Z",
+};
 
 function directJsonResponse(payload: unknown, status = 200): Response {
   return {
@@ -1653,6 +1767,33 @@ function directJsonResponse(payload: unknown, status = 200): Response {
 }
 
 describe("research promotion client", () => {
+  it("strictly decodes exact ten-candidate discovery batches", async () => {
+    const validFetcher = vi.fn().mockResolvedValue(
+      jsonResponse({ items: [factorDiscoveryBatchJson], next_cursor: null }),
+    );
+    const validClient = new ApiClient("", validFetcher);
+
+    await expect(validClient.factorDiscoveryBatches()).resolves.toMatchObject({
+      items: [{ counts: { qualified: 10 }, candidates: expect.any(Array) }],
+    });
+    expect(validFetcher).toHaveBeenCalledWith(
+      "/api/v1/research/factor-discovery-batches?limit=20",
+      expect.objectContaining({ signal: undefined }),
+    );
+
+    const invalidClient = new ApiClient("", vi.fn().mockResolvedValue(jsonResponse({
+      items: [{
+        ...factorDiscoveryBatchJson,
+        candidates: factorDiscoveryBatchJson.candidates.slice(0, 9),
+        counts: { qualified: 9, rejected: 0, blocked: 0, failed: 0 },
+      }],
+      next_cursor: null,
+    })));
+    await expect(invalidClient.factorDiscoveryBatches()).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
   it("strictly decodes every read surface and keeps formal research LIVE-only", async () => {
     const fetcher = vi
       .fn()
@@ -1699,6 +1840,27 @@ describe("research promotion client", () => {
     ]);
     expect(fetcher.mock.calls.every((call) => call[1]?.signal === controller.signal)).toBe(true);
   });
+
+  it.each(["blocked", "failed"] as const)(
+    "decodes %s factor evidence without changing it into another lifecycle state",
+    async (lifecycleState) => {
+      const fetcher = vi.fn().mockResolvedValue(jsonResponse({
+        ...researchFactorEvidenceJson,
+        lifecycle_state: lifecycleState,
+        first_hard_failure: lifecycleState === "blocked" ? "coverage_insufficient" : "execution_failed",
+      }));
+      const client = new ApiClient("", fetcher);
+
+      await expect(client.factorEvidence("factor-1")).resolves.toMatchObject({
+        factor_version_id: "factor-1",
+        lifecycle_state: lifecycleState,
+      });
+      expect(fetcher).toHaveBeenCalledWith(
+        "/api/v1/research/factors/factor-1/evidence?mode=live",
+        expect.objectContaining({ signal: undefined }),
+      );
+    },
+  );
 
   it("encodes cursors and rejects invalid list inputs before fetching", async () => {
     const fetcher = vi.fn().mockResolvedValue(

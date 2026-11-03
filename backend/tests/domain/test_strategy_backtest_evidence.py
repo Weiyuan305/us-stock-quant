@@ -235,6 +235,41 @@ def test_task4_without_corporate_action_evidence_is_structured_unavailable() -> 
     assert result.trades == ()
 
 
+def test_corporate_actions_are_accounting_events_effective_no_later_than_ex_open() -> None:
+    calendar = TradingCalendar()
+    sessions = _sessions()
+    frame = _bars(sessions)
+    ex_session = date(2026, 7, 6)
+    common = {
+        "ticker": "A",
+        "ex_session": ex_session,
+        "record_session": date(2026, 7, 2),
+        "ratio": 2.0,
+    }
+
+    evidence = _actions(
+        frame,
+        actions=(
+            CorporateAction.split(
+                available_at=calendar.session_open(ex_session),
+                **common,
+            ),
+        ),
+    )
+
+    assert evidence.actions[0].available_at == calendar.session_open(ex_session)
+    with pytest.raises(ValueError, match="effective by the ex-session open"):
+        _actions(
+            frame,
+            actions=(
+                CorporateAction.split(
+                    available_at=calendar.session_close(ex_session),
+                    **common,
+                ),
+            ),
+        )
+
+
 def test_unavailable_bundle_still_rejects_invalid_or_unbounded_score_frames() -> None:
     sessions = _sessions()
     frame = _bars(sessions)

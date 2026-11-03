@@ -60,7 +60,7 @@ export function AuthorityStatusBanner({ status }: { status: DataAuthorityStatus 
       <div>
         <div className="status-heading">
           <strong>{copy.title}</strong>
-          <span>七源正式证据</span>
+          <span>{status.progress.total > 0 ? `${status.progress.total} 源正式证据` : "正式证据"}</span>
         </div>
         <p>{copy.detail}{status.latest_session ? ` · 最近交易日 ${status.latest_session}` : ""}</p>
         {status.progress.total > 0 ? (

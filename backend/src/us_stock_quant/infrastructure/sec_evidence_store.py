@@ -13,7 +13,7 @@ from us_stock_quant.infrastructure.sec_provider import SecEvidenceBundle
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _MAX_PAGE_BYTES = 16 * 1024 * 1024
-_MAX_PAGES = 100
+_MAX_PAGES = 1_024
 _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 
 
@@ -125,7 +125,7 @@ def _timestamp(value: object) -> datetime:
 
 def _manifest(bundle: SecEvidenceBundle, raw_stored: bool) -> dict[str, object]:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "content_checksum": bundle.content_checksum,
         "received_at": bundle.received_at.isoformat(),
         "fundamentals_checksum": bundle.fundamentals_checksum,
@@ -140,6 +140,16 @@ def _manifest(bundle: SecEvidenceBundle, raw_stored: bool) -> dict[str, object]:
                 "received_at": page.received_at.isoformat(),
             }
             for sequence, page in enumerate(bundle.pages, start=1)
+        ],
+        "gaps": [
+            {
+                "cik": gap.cik,
+                "kind": "company_facts_not_found",
+                "received_at": gap.received_at.isoformat(),
+                "status_code": gap.status_code,
+                "tickers": list(gap.tickers),
+            }
+            for gap in bundle.gaps
         ],
     }
 
@@ -171,6 +181,7 @@ class SecEvidenceStore:
             bundle.facts,
             bundle.pages,
             bundle.received_at,
+            gaps=bundle.gaps,
         )
         if (
             len(bundle.pages) > _MAX_PAGES
@@ -237,20 +248,23 @@ class SecEvidenceStore:
             value = json.loads(raw)
         except (UnicodeError, json.JSONDecodeError):
             raise ValueError("SEC evidence integrity validation failed") from None
+        schema_version = value.get("schema_version") if isinstance(value, dict) else None
+        expected_keys = {
+            "schema_version",
+            "content_checksum",
+            "received_at",
+            "fundamentals_checksum",
+            "facts_checksum",
+            "raw_stored",
+            "pages",
+        }
+        if schema_version == 2:
+            expected_keys.add("gaps")
         if (
             raw != _canonical(value)
             or not isinstance(value, dict)
-            or set(value)
-            != {
-                "schema_version",
-                "content_checksum",
-                "received_at",
-                "fundamentals_checksum",
-                "facts_checksum",
-                "raw_stored",
-                "pages",
-            }
-            or value["schema_version"] != 1
+            or set(value) != expected_keys
+            or schema_version not in {1, 2}
             or value["content_checksum"] != identity
             or _SHA256.fullmatch(str(value["fundamentals_checksum"])) is None
             or _SHA256.fullmatch(str(value["facts_checksum"])) is None
@@ -303,16 +317,47 @@ class SecEvidenceStore:
                     or hashlib.sha256(payload).hexdigest() != page["sha256"]
                 ):
                     raise ValueError("SEC evidence integrity validation failed")
-        computed = hashlib.sha256(
-            _canonical(
+        gap_identity: list[dict[str, object]] = []
+        gaps = value.get("gaps", [])
+        if not isinstance(gaps, list) or len(gaps) > _MAX_PAGES:
+            raise ValueError("SEC evidence integrity validation failed")
+        previous_cik = 0
+        for gap in gaps:
+            if (
+                not isinstance(gap, dict)
+                or set(gap) != {"cik", "kind", "received_at", "status_code", "tickers"}
+                or type(gap["cik"]) is not int
+                or gap["cik"] <= previous_cik
+                or gap["kind"] != "company_facts_not_found"
+                or gap["status_code"] != 404
+                or not isinstance(gap["tickers"], list)
+                or not gap["tickers"]
+                or any(type(ticker) is not str or not ticker for ticker in gap["tickers"])
+                or gap["tickers"] != sorted(set(gap["tickers"]))
+            ):
+                raise ValueError("SEC evidence integrity validation failed")
+            gap_received_at = _timestamp(gap["received_at"])
+            if gap_received_at > received_at:
+                raise ValueError("SEC evidence integrity validation failed")
+            previous_cik = gap["cik"]
+            gap_identity.append(
                 {
-                    "pages": page_identity,
-                    "received_at": received_at.isoformat(),
-                    "fundamentals_checksum": value["fundamentals_checksum"],
-                    "facts_checksum": value["facts_checksum"],
+                    "cik": gap["cik"],
+                    "kind": gap["kind"],
+                    "received_at": gap_received_at.isoformat(),
+                    "status_code": gap["status_code"],
+                    "tickers": gap["tickers"],
                 }
             )
-        ).hexdigest()
+        checksum_identity: dict[str, object] = {
+            "pages": page_identity,
+            "received_at": received_at.isoformat(),
+            "fundamentals_checksum": value["fundamentals_checksum"],
+            "facts_checksum": value["facts_checksum"],
+        }
+        if schema_version == 2:
+            checksum_identity["gaps"] = gap_identity
+        computed = hashlib.sha256(_canonical(checksum_identity)).hexdigest()
         if computed != identity:
             raise ValueError("SEC evidence artifact members are invalid")
         try:

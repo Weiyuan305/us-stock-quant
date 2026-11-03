@@ -24,6 +24,7 @@ from us_stock_quant.application.quant_research import ResearchContextArtifact
 from us_stock_quant.application.quant_research_adapters import (
     AutoQuantHarness,
     NorthstarResearchContextExporter,
+    _feature_name,
 )
 from us_stock_quant.application.research_execution import (
     ResearchExecutionAuthority,
@@ -36,6 +37,7 @@ from us_stock_quant.domain.market_evidence import (
     CorporateActionRecord,
     EvidenceRequest,
     MarketEvidenceRow,
+    SplitAdjustmentCheck,
 )
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
 from us_stock_quant.domain.universe_history import membership_frame
@@ -61,7 +63,7 @@ from us_stock_quant.infrastructure.orm import (
 
 def bars() -> pd.DataFrame:
     calendar = xcals.get_calendar("XNYS")
-    sessions = calendar.sessions_in_range("2018-01-01", "2024-12-30")
+    sessions = calendar.sessions_in_range("2018-01-01", "2026-04-07")
     rows: list[dict[str, object]] = []
     for offset, ticker in enumerate(("AAPL", "AMD", "MSFT", "NVDA", "COST", "SPY")):
         close = 100 + offset * 10 + np.arange(len(sessions), dtype=float) * (0.1 + offset * 0.01)
@@ -81,10 +83,22 @@ def bars() -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def test_feature_name_compacts_long_sec_tags_without_collision_or_data_loss() -> None:
+    shared = "SensitivityAnalysisOfFairValueOfInterestsContinuedToBeHeldByTransferor"
+    first = _feature_name(shared + "DiscountRatePercent")
+    second = _feature_name(shared + "PrepaymentSpeedPercent")
+
+    assert first == _feature_name(shared + "DiscountRatePercent")
+    assert first != second
+    assert len(first) <= 72
+    assert len(second) <= 72
+    assert first.startswith("sensitivity_analysis_of_fair_value")
+
+
 class Data:
     def active_snapshot(self, mode: DataMode) -> SnapshotRef:
         assert mode is DataMode.LIVE
-        return SnapshotRef("live-snapshot-1", mode, date(2024, 12, 30), DataState.FRESH)
+        return SnapshotRef("live-snapshot-1", mode, date(2026, 4, 7), DataState.FRESH)
 
     def manifest(self, mode: DataMode) -> dict[str, object]:
         assert mode is DataMode.LIVE
@@ -120,6 +134,78 @@ class Data:
         raise AssertionError(kind)
 
 
+class RiskExposureData(Data):
+    _sectors = {
+        "AAPL": "Information Technology",
+        "AMD": "Information Technology",
+        "COST": "Consumer Staples",
+        "MSFT": "Information Technology",
+        "NVDA": "Information Technology",
+    }
+
+    def manifest(self, mode: DataMode) -> dict[str, object]:
+        manifest = super().manifest(mode)
+        return {**manifest, "files": {"sec_factor_facts": {"path": "unused-in-test"}}}
+
+    def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+        if kind == "bars":
+            return (
+                super()
+                .read_frame(kind, mode)
+                .assign(sector=lambda frame: frame["ticker"].map(self._sectors))
+            )
+        if kind == "sec_factor_facts":
+            available = datetime(2017, 3, 1, 21, tzinfo=UTC)
+            return pd.DataFrame(
+                [
+                    {
+                        "ticker": ticker,
+                        "tag": "EntityCommonStockSharesOutstanding",
+                        "value": float(1_000_000_000 + index * 100_000_000),
+                        "unit": "shares",
+                        "period_start": date(2016, 12, 31),
+                        "period_end": date(2016, 12, 31),
+                        "fiscal_year": 2016,
+                        "fiscal_period": "FY",
+                        "form": "10-K",
+                        "filing_date": available.date(),
+                        "accepted_at": available,
+                        "available_at": available,
+                        "accession": f"{ticker}-2016-shares",
+                    }
+                    for index, ticker in enumerate(sorted(self._sectors))
+                ]
+            )
+        return super().read_frame(kind, mode)
+
+
+class ShortHistoryData(Data):
+    def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+        frame = super().read_frame(kind, mode)
+        if "session" in frame:
+            return frame.loc[pd.to_datetime(frame["session"]).dt.date <= date(2024, 12, 30)]
+        return frame
+
+
+def test_context_export_requires_feature_warmup_and_two_independent_holdouts(
+    tmp_path: Path,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=ShortHistoryData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ValueError, match="2016|warm-up|outer holdout"):
+        exporter.freeze(
+            "quant-run-short-three-layer-history",
+            question="Require independent factor and strategy holdouts.",
+            include_trading_reports=False,
+        )
+
+
 class Research:
     def strategy_evidence(self, mode: DataMode) -> dict[str, object]:
         assert mode is DataMode.LIVE
@@ -131,12 +217,55 @@ class Research:
             "snapshot_id": "live-snapshot-1",
             "checks": [{"code": "holdout", "state": "passed", "message": "ready"}],
             "limitations": [],
-            "created_at": datetime(2024, 12, 31, tzinfo=UTC),
+            "created_at": datetime(2026, 4, 8, tzinfo=UTC),
         }
 
     def factor_studies(self, mode: DataMode) -> list[dict[str, object]]:
         assert mode is DataMode.LIVE
         return []
+
+
+class CompleteBenchmarkData(Data):
+    def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+        if kind != "market":
+            return super().read_frame(kind, mode)
+        spy = super().read_frame(kind, mode)
+        qqq = spy.assign(series="QQQ", value=lambda frame: frame["value"] * 1.1)
+        return pd.concat([spy, qqq], ignore_index=True)
+
+
+class CompleteBenchmarkResearch(Research):
+    def strategy_benchmark(self, mode: DataMode) -> dict[str, object]:
+        assert mode is DataMode.LIVE
+        sessions = xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2026-04-07")
+        return {
+            "backtest_id": "backtest-1",
+            "snapshot_id": "live-snapshot-1",
+            "strategy_version_id": "strategy-price-baseline-v2",
+            "points": [
+                {"session": item.date(), "nav": 100_000.0 + offset}
+                for offset, item in enumerate(sessions)
+            ],
+        }
+
+
+class RaggedMembershipData(Data):
+    def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+        if kind == "bars":
+            source = bars()
+            meta = source.loc[source["ticker"].eq("AAPL")].assign(ticker="META")
+            return pd.concat([source.loc[source["ticker"].ne("SPY")], meta], ignore_index=True)
+        if kind == "universe_history":
+            return membership_frame(
+                {
+                    date(2018, 1, 1): {"AAPL", "AMD", "COST", "META", "MSFT"},
+                    date(2021, 1, 4): {"AAPL", "AMD", "COST", "MSFT", "NVDA"},
+                },
+                source="test-history",
+                version="test-v1",
+                checksum="a" * 64,
+            )
+        return super().read_frame(kind, mode)
 
 
 class Screenings:
@@ -236,6 +365,291 @@ class FixedCorporateActions:
             formal_available=True,
             records=(first, second),
             receipt_ids=("a" * 64, "b" * 64),
+        )
+
+
+class UnavailableCorporateActions:
+    def refresh(
+        self, *, symbols: tuple[str, ...], start: date, end: date
+    ) -> CorporateActionCoverage:
+        assert symbols and start < end
+        return CorporateActionCoverage(matches=(), formal_available=False)
+
+
+def test_context_export_uses_canonical_unavailable_corporate_action_evidence(
+    tmp_path: Path,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=Data(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+        corporate_actions=UnavailableCorporateActions(),
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-unavailable-actions",
+        question="Preserve canonical unavailable corporate action evidence.",
+        include_trading_reports=False,
+    )
+
+    assert artifact.manifest["market_data"]["corporate_action_evidence"] == {
+        "status": "unavailable",
+        "reason": "corporate_action_sources_disagree",
+    }
+
+
+def test_corporate_action_payload_accepts_primary_dividend_without_fabricating_dates() -> None:
+    record = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-aapl-dividend",
+        ticker="AAPL",
+        declaration_date=date(2024, 5, 2),
+        effective_date=date(2024, 5, 10),
+        record_date=None,
+        payable_date=None,
+        cash=Decimal("0.25"),
+        currency="USD",
+        received_at=datetime(2024, 5, 2, 18, tzinfo=UTC),
+        receipt_id="a" * 64,
+    )
+    match = CorporateActionMatch.from_primary(status="confirmed_primary", record=record)
+
+    payload = NorthstarResearchContextExporter._corporate_action_payload(
+        CorporateActionCoverage(
+            matches=(match,),
+            formal_available=True,
+            records=(record,),
+            receipt_ids=("a" * 64,),
+            receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+        ),
+        symbols=("AAPL",),
+        start=date(2024, 5, 1),
+        end=date(2024, 5, 31),
+    )
+
+    assert payload["source"] == "alpaca-twelve-corporate-actions-v2"
+    assert payload["actions"] == [
+        {
+            "match_checksum": match.checksum,
+            "kind": "cash_dividend",
+            "ticker": "AAPL",
+            "ex_session": "2024-05-10",
+            "record_session": None,
+            "payable_date": None,
+            "available_at": TradingCalendar().session_open(date(2024, 5, 10)).isoformat(),
+            "ratio": None,
+            "cash_per_share": "0.25",
+        }
+    ]
+
+
+def test_corporate_action_payload_preserves_dual_source_dividend_confirmation() -> None:
+    alpaca = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-acn-dividend",
+        ticker="ACN",
+        declaration_date=date(2024, 5, 2),
+        effective_date=date(2024, 5, 10),
+        record_date=date(2024, 5, 13),
+        payable_date=date(2024, 5, 16),
+        cash=Decimal("1.29"),
+        currency=None,
+        received_at=datetime(2024, 5, 2, 18, tzinfo=UTC),
+        receipt_id="a" * 64,
+    )
+    massive = CorporateActionRecord.dividend(
+        provider="massive_corporate_actions",
+        provider_event_id="massive-acn-dividend",
+        ticker="ACN",
+        declaration_date=None,
+        effective_date=date(2024, 5, 10),
+        record_date=date(2024, 5, 13),
+        payable_date=date(2024, 5, 17),
+        cash=Decimal("1.29"),
+        currency="USD",
+        received_at=datetime(2024, 5, 2, 18, tzinfo=UTC),
+        receipt_id="b" * 64,
+    )
+    match = CorporateActionMatch.confirmed_dividend(alpaca, massive)
+
+    payload = NorthstarResearchContextExporter._corporate_action_payload(
+        CorporateActionCoverage(
+            matches=(match,),
+            formal_available=True,
+            records=(alpaca, massive),
+            receipt_ids=("a" * 64, "b" * 64),
+            receipt_by_provider=(
+                ("alpaca_corporate_actions", "a" * 64),
+                ("massive_corporate_actions", "b" * 64),
+            ),
+        ),
+        symbols=("ACN",),
+        start=date(2024, 5, 1),
+        end=date(2024, 5, 31),
+    )
+
+    assert payload["source"] == "alpaca-massive-twelve-corporate-actions-v3"
+    assert payload["actions"] == [
+        {
+            "match_checksum": match.checksum,
+            "kind": "cash_dividend",
+            "ticker": "ACN",
+            "ex_session": "2024-05-10",
+            "record_session": "2024-05-13",
+            "payable_date": None,
+            "available_at": TradingCalendar().session_open(date(2024, 5, 10)).isoformat(),
+            "ratio": None,
+            "cash_per_share": "1.29",
+        }
+    ]
+
+
+def test_corporate_action_payload_canonicalizes_multiple_matches_and_receipts() -> None:
+    records = tuple(
+        CorporateActionRecord.dividend(
+            provider="alpaca_corporate_actions",
+            provider_event_id=f"alpaca-{ticker.lower()}-dividend",
+            ticker=ticker,
+            declaration_date=date(2024, 5, 2),
+            effective_date=date(2024, 5, 10),
+            record_date=None,
+            payable_date=None,
+            cash=Decimal(cash),
+            currency="USD",
+            received_at=datetime(2024, 5, 2, 18, tzinfo=UTC),
+            receipt_id="a" * 64,
+        )
+        for ticker, cash in (("AAPL", "0.25"), ("MSFT", "0.75"))
+    )
+    matches = tuple(
+        CorporateActionMatch.from_primary(status="confirmed_primary", record=record)
+        for record in records
+    )
+    reversed_matches = tuple(reversed(sorted(matches, key=lambda item: item.checksum)))
+
+    payload = NorthstarResearchContextExporter._corporate_action_payload(
+        CorporateActionCoverage(
+            matches=reversed_matches,
+            formal_available=True,
+            records=tuple(reversed(records)),
+            receipt_ids=("a" * 64,),
+            receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+        ),
+        symbols=("AAPL", "MSFT"),
+        start=date(2024, 5, 1),
+        end=date(2024, 5, 31),
+    )
+
+    expected = sorted(match.checksum for match in matches)
+    assert payload["match_checksums"] == expected
+    assert [item["match_checksum"] for item in payload["actions"]] == expected
+
+
+def test_corporate_action_payload_accepts_split_confirmed_by_adjustment_receipts() -> None:
+    record = CorporateActionRecord.split(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-nvda-split",
+        ticker="NVDA",
+        declaration_date=date(2024, 5, 20),
+        effective_date=date(2024, 6, 10),
+        record_date=date(2024, 6, 8),
+        payable_date=date(2024, 6, 7),
+        ratio=Decimal("10"),
+        received_at=datetime(2024, 5, 20, 18, tzinfo=UTC),
+        receipt_id="a" * 64,
+    )
+    check = SplitAdjustmentCheck.create(
+        ticker="NVDA",
+        effective_date=date(2024, 6, 10),
+        ratio=Decimal("10"),
+        raw_receipt_id="b" * 64,
+        adjusted_receipt_id="c" * 64,
+        observed_at=datetime(2024, 6, 11, tzinfo=UTC),
+    )
+    match = CorporateActionMatch.from_primary(
+        status="confirmed",
+        record=record,
+        supporting_checksums=(check.checksum,),
+    )
+
+    payload = NorthstarResearchContextExporter._corporate_action_payload(
+        CorporateActionCoverage(
+            matches=(match,),
+            formal_available=True,
+            records=(record,),
+            receipt_ids=("a" * 64,),
+            receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+        ),
+        symbols=("NVDA",),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+    )
+
+    assert payload["source"] == "alpaca-twelve-corporate-actions-v2"
+    assert payload["actions"][0]["ratio"] == str(match.ratio)
+
+
+def test_corporate_action_payload_accepts_primary_split_without_optional_twelve() -> None:
+    record = CorporateActionRecord.split(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-nvda-primary-split",
+        ticker="NVDA",
+        declaration_date=date(2024, 5, 20),
+        effective_date=date(2024, 6, 10),
+        record_date=date(2024, 6, 8),
+        payable_date=date(2024, 6, 7),
+        ratio=Decimal("10"),
+        received_at=datetime(2024, 5, 20, 18, tzinfo=UTC),
+        receipt_id="a" * 64,
+    )
+    match = CorporateActionMatch.from_primary(status="confirmed_primary", record=record)
+
+    payload = NorthstarResearchContextExporter._corporate_action_payload(
+        CorporateActionCoverage(
+            matches=(match,),
+            formal_available=True,
+            records=(record,),
+            receipt_ids=("a" * 64,),
+            receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+        ),
+        symbols=("NVDA",),
+        start=date(2024, 5, 1),
+        end=date(2024, 6, 30),
+    )
+
+    assert payload["actions"][0]["ratio"] == str(match.ratio)
+
+
+def test_corporate_action_payload_rejects_unconfirmed_primary_action() -> None:
+    record = CorporateActionRecord.dividend(
+        provider="alpaca_corporate_actions",
+        provider_event_id="alpaca-aapl-dividend",
+        ticker="AAPL",
+        declaration_date=date(2024, 5, 2),
+        effective_date=date(2024, 5, 10),
+        record_date=None,
+        payable_date=None,
+        cash=Decimal("0.25"),
+        currency="USD",
+        received_at=datetime(2024, 5, 2, 18, tzinfo=UTC),
+        receipt_id="a" * 64,
+    )
+    match = CorporateActionMatch.from_primary(status="single_source", record=record)
+
+    with pytest.raises(ValueError, match="not formally confirmed"):
+        NorthstarResearchContextExporter._corporate_action_payload(
+            CorporateActionCoverage(
+                matches=(match,),
+                formal_available=True,
+                records=(record,),
+                receipt_ids=("a" * 64,),
+                receipt_by_provider=(("alpaca_corporate_actions", "a" * 64),),
+            ),
+            symbols=("AAPL",),
+            start=date(2024, 5, 1),
+            end=date(2024, 5, 31),
         )
 
 
@@ -391,12 +805,26 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "taxes",
     ):
         assert forbidden not in agent_text
-    all_sessions = xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")
-    development = all_sessions[:-252]
-    assert manifest["market_data"]["common_sessions"] == len(development)
+    all_sessions = xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2026-04-07")
+    research_axis = all_sessions[-1824:]
+    research_sessions = tuple((*research_axis[:1512], *research_axis[1572:]))
+    development = research_sessions[:1260]
+    factor_holdout = research_sessions[1260:1512]
+    outcome_embargo = research_axis[1512:1572]
+    strategy_holdout = research_axis[1572:]
+    assert manifest["market_data"]["common_sessions"] == len(research_sessions)
     assert manifest["market_data"]["expected_sessions"] == [
-        item.date().isoformat() for item in development
+        item.date().isoformat() for item in all_sessions
     ]
+    assert manifest["market_data"]["partitions"] == {
+        "warmup_sessions": [item.date().isoformat() for item in all_sessions[:-1824]],
+        "development_sessions": [item.date().isoformat() for item in development],
+        "factor_holdout_sessions": [item.date().isoformat() for item in factor_holdout],
+        "factor_to_strategy_embargo_sessions": [
+            item.date().isoformat() for item in outcome_embargo
+        ],
+        "strategy_holdout_sessions": [item.date().isoformat() for item in strategy_holdout],
+    }
     assert manifest["market_data"]["benchmark_source"] == "snapshot.market.SPY.adjusted_close"
     assert manifest["market_data"]["price_basis"] == "raw_tradeable"
     assert manifest["market_data"]["volume_basis"] == "raw_shares"
@@ -406,6 +834,12 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "reason": "source_does_not_publish_point_in_time_actions",
     }
     assert package["priceAdjustment"] == "raw"
+    assert package["schemaVersion"] == 4
+    assert package["panelPolicy"] == {
+        "alignment": "observed-only",
+        "missingObservation": "absent-no-fill",
+    }
+
     assert "corporateActions" not in package
     assert [item["symbol"] for item in package["assets"]] == [
         "AAPL",
@@ -424,6 +858,10 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
     assert "benchmarkPolicy" not in request
     assert (root / "ohlcv" / "AAPL.csv").is_file()
     assert pd.read_csv(root / "benchmarks" / "SPY.csv").columns.tolist() == ["date", "close"]
+    equal_weight = pd.read_csv(root / "benchmarks" / "investable_equal_weight.levels.csv")
+    assert equal_weight.columns.tolist() == ["date", "available_at", "level"]
+    assert len(equal_weight) == len(all_sessions)
+    assert equal_weight.iloc[0]["level"] == pytest.approx(1.0)
     assert pd.read_csv(root / "ohlcv" / "AAPL.csv").columns.tolist() == [
         "date",
         "open",
@@ -433,16 +871,124 @@ def test_context_export_is_live_only_aligned_and_content_addressed(tmp_path: Pat
         "adjusted_close",
         "volume",
     ]
-    assert len(pd.read_csv(root / "ohlcv" / "AAPL.csv")) == len(development)
-    assert all_sessions[-1].date().isoformat() not in set(
-        pd.read_csv(root / "ohlcv" / "AAPL.csv")["date"]
-    )
+    assert len(pd.read_csv(root / "ohlcv" / "AAPL.csv")) == len(all_sessions)
+    exported_dates = set(pd.read_csv(root / "ohlcv" / "AAPL.csv")["date"])
+    assert all_sessions[-1].date().isoformat() in exported_dates
     assert "holdout" not in agent_text
     assert "demo" not in agent_text
 
     (agent_root / "agent-context.json").write_text(json.dumps(agent_context, indent=2) + "\n")
     with pytest.raises(RuntimeError, match="publication binding"):
         exporter.verify_publication(artifact)
+
+
+@pytest.mark.parametrize("zero_shares", [False, True])
+def test_context_export_freezes_point_in_time_sector_and_market_cap_exposures(
+    tmp_path: Path,
+    zero_shares: bool,
+) -> None:
+    class PossiblyMissingSharesData(RiskExposureData):
+        def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+            frame = super().read_frame(kind, mode)
+            if kind == "sec_factor_facts" and zero_shares:
+                frame.loc[frame["ticker"].eq("AAPL"), "value"] = 0.0
+            return frame
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=PossiblyMissingSharesData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-risk-exposures",
+        question="Freeze point-in-time neutralization exposures.",
+        include_trading_reports=False,
+    )
+
+    root = tmp_path / "authorities" / "quant-run-risk-exposures" / "context"
+    risk = pd.read_csv(root / "risk-exposures.csv")
+    assert risk.columns.tolist() == [
+        "date",
+        "ticker",
+        "sector",
+        "market_cap",
+        "market_cap_available_at",
+        "market_cap_period_end",
+        "market_cap_accession",
+    ]
+    assert len(risk) == sum(
+        len(item["symbols"])
+        for item in json.loads((root / "development-membership.json").read_text())["membership"]
+    )
+    assert risk["sector"].notna().all()
+    if zero_shares:
+        missing = risk.loc[risk["ticker"].eq("AAPL")]
+        assert not missing.empty
+        assert missing["market_cap"].isna().all()
+        assert missing["market_cap_available_at"].isna().all()
+        assert missing["market_cap_accession"].eq("[]").all()
+        assert risk.loc[~risk["ticker"].eq("AAPL"), "market_cap"].gt(0).all()
+    else:
+        assert risk["market_cap"].gt(0).all()
+    assert artifact.manifest["market_data"]["risk_exposure_manifest"] == "risk-exposures.csv"
+    assert any(record["path"] == "risk-exposures.csv" for record in artifact.manifest["files"])
+
+
+def test_context_export_publishes_exact_spy_qqq_and_formal_strategy_benchmarks(
+    tmp_path: Path,
+) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=CompleteBenchmarkData(),  # type: ignore[arg-type]
+        research=CompleteBenchmarkResearch(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-complete-benchmarks",
+        question="Publish exact benchmark evidence.",
+        include_trading_reports=False,
+    )
+
+    evidence = artifact.manifest["market_data"]["benchmark_evidence"]
+    assert evidence["status"] == "complete"
+    assert {item["name"] for item in evidence["items"]} == {
+        "SPY",
+        "QQQ",
+        "formal_strategy",
+    }
+    root = tmp_path / "authorities" / "quant-run-complete-benchmarks" / "context"
+    for name in ("SPY", "QQQ", "formal_strategy"):
+        frame = pd.read_csv(root / "benchmarks" / f"{name}.levels.csv")
+        assert frame.columns.tolist() == ["date", "level", "available_at"]
+        assert len(frame) == len(artifact.manifest["market_data"]["expected_sessions"])
+
+
+def test_ragged_factor_package_keeps_pre_membership_observations(tmp_path: Path) -> None:
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=RaggedMembershipData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-ragged-history",
+        question="Preserve causal rolling history.",
+        include_trading_reports=False,
+    )
+
+    root = tmp_path / "authorities" / "quant-run-ragged-history" / "context"
+    nvda = pd.read_csv(root / "ohlcv" / "NVDA.csv")
+    membership = json.loads((root / "development-membership.json").read_text())
+    nvda_member_days = sum("NVDA" in item["symbols"] for item in membership["membership"])
+    assert len(artifact.manifest["market_data"]["expected_sessions"]) == len(nvda)
+    assert len(nvda) > nvda_member_days
 
 
 def test_context_export_binds_repository_owned_sip_receipt_without_private_account_data(
@@ -499,7 +1045,7 @@ def test_context_export_binds_repository_owned_sip_receipt_without_private_accou
     actions = json.loads((root / "market-evidence" / "corporate-actions.json").read_text())
     assert actions["actions"] == [
         {
-            "available_at": "2020-05-20T20:00:00+00:00",
+            "available_at": "2020-06-08T13:30:00+00:00",
             "cash_per_share": None,
             "ex_session": "2020-06-08",
             "kind": "split",
@@ -585,6 +1131,149 @@ def test_context_exporter_preserves_raw_ohlcv_and_available_adjusted_close() -> 
             "volume": 100_000.0,
         }
     ]
+
+
+def test_context_export_freezes_point_in_time_cik_identity_from_exact_snapshot(
+    tmp_path: Path,
+) -> None:
+    class ExactCikData(Data):
+        def manifest_for_snapshot(self, snapshot_id: str, mode: DataMode) -> dict[str, object]:
+            assert snapshot_id == "live-snapshot-1"
+            return self.manifest(mode)
+
+        def read_frame_for_snapshot(
+            self, kind: str, snapshot_id: str, mode: DataMode
+        ) -> pd.DataFrame:
+            assert snapshot_id == "live-snapshot-1"
+            frame = self.read_frame(kind, mode)
+            if kind == "bars":
+                ciks = {
+                    "AAPL": 320193,
+                    "AMD": 2488,
+                    "COST": 909832,
+                    "MSFT": 789019,
+                    "NVDA": 1045810,
+                }
+                return frame.assign(cik=frame["ticker"].map(ciks).astype("Int64"))
+            return frame
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=ExactCikData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    artifact = exporter.freeze(
+        "quant-run-cik-identity",
+        question="Freeze point-in-time legal-entity identity.",
+        include_trading_reports=False,
+    )
+
+    assert artifact.manifest["market_data"]["security_identity_manifest"] == (
+        "security-identities.csv"
+    )
+    identities = pd.read_csv(
+        tmp_path / "authorities" / "quant-run-cik-identity" / "context" / "security-identities.csv",
+        dtype={"cik": "Int64"},
+    )
+    assert identities.columns.tolist() == ["date", "ticker", "cik"]
+    assert identities["cik"].notna().all()
+    assert set(identities.loc[identities["ticker"].eq("AAPL"), "cik"]) == {320193}
+
+
+def test_context_export_fails_closed_when_exact_snapshot_omits_cik(tmp_path: Path) -> None:
+    class ExactLegacyData(Data):
+        def manifest_for_snapshot(self, snapshot_id: str, mode: DataMode) -> dict[str, object]:
+            assert snapshot_id == "live-snapshot-1"
+            return self.manifest(mode)
+
+        def read_frame_for_snapshot(
+            self, kind: str, snapshot_id: str, mode: DataMode
+        ) -> pd.DataFrame:
+            assert snapshot_id == "live-snapshot-1"
+            return self.read_frame(kind, mode)
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=ExactLegacyData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(ValueError, match="CIK"):
+        exporter.freeze(
+            "quant-run-missing-cik",
+            question="Reject an exact LIVE snapshot without identity.",
+            include_trading_reports=False,
+        )
+
+
+def test_context_export_risk_exposure_is_bound_to_the_same_point_in_time_cik(
+    tmp_path: Path,
+) -> None:
+    ciks = {
+        "AAPL": 320193,
+        "AMD": 2488,
+        "COST": 909832,
+        "MSFT": 789019,
+        "NVDA": 1045810,
+    }
+
+    class ExactCikRiskData(RiskExposureData):
+        def manifest_for_snapshot(self, snapshot_id: str, mode: DataMode) -> dict[str, object]:
+            assert snapshot_id == "live-snapshot-1"
+            return self.manifest(mode)
+
+        def read_frame_for_snapshot(
+            self, kind: str, snapshot_id: str, mode: DataMode
+        ) -> pd.DataFrame:
+            assert snapshot_id == "live-snapshot-1"
+            frame = self.read_frame(kind, mode)
+            if kind == "bars":
+                return frame.assign(cik=frame["ticker"].map(ciks).astype("Int64"))
+            if kind == "sec_factor_facts":
+                result = frame.copy()
+                result.insert(1, "cik", result["ticker"].map(ciks).astype("Int64"))
+                predecessor = result.loc[result["ticker"].eq("AAPL")].iloc[0].copy()
+                predecessor["cik"] = 111
+                predecessor["value"] = 9_000_000_000.0
+                predecessor["period_start"] = date(2017, 12, 31)
+                predecessor["period_end"] = date(2017, 12, 31)
+                predecessor["accession"] = "aapl-predecessor-shares"
+                return pd.concat([result, predecessor.to_frame().T], ignore_index=True)
+            return frame
+
+    exporter = NorthstarResearchContextExporter(
+        tmp_path,
+        data=ExactCikRiskData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    exporter.freeze(
+        "quant-run-cik-risk",
+        question="Keep market capitalization on the same legal entity.",
+        include_trading_reports=False,
+    )
+
+    risk = pd.read_csv(
+        tmp_path / "authorities" / "quant-run-cik-risk" / "context" / "risk-exposures.csv"
+    )
+    assert "cik" in risk
+    aapl = risk.loc[risk["ticker"].eq("AAPL")].iloc[-1]
+    latest_close = (
+        ExactCikRiskData()
+        .read_frame("bars", DataMode.LIVE)
+        .loc[lambda frame: frame["ticker"].eq("AAPL"), "close"]
+        .iloc[-1]
+    )
+    assert int(aapl["cik"]) == 320193
+    assert aapl["market_cap"] == pytest.approx(1_000_000_000.0 * latest_close)
+    assert "aapl-predecessor-shares" not in set(risk["market_cap_accession"])
 
 
 def test_context_discard_never_removes_exact_database_bound_recovered_publication(
@@ -1759,7 +2448,8 @@ def test_autoquant_development_inputs_use_exact_historical_membership_not_curren
         screening=CurrentScreening(("AAPL", "AMD", "MSFT", "NVDA", "TSLA")),
     )
     assert first == changed_current
-    assert "TSLA" not in json.loads(first["membership"])["asset_union"]
+    assert "TSLA" in json.loads(first["membership"])["asset_union"]
+    assert b"TSLA" not in first["agent"]
 
     changed_development = exported(
         "changed-development",
@@ -1768,6 +2458,102 @@ def test_autoquant_development_inputs_use_exact_historical_membership_not_curren
     )
     assert first != changed_development
     assert "TSLA" in json.loads(changed_development["membership"])["asset_union"]
+
+
+def test_autoquant_broad_index_history_uses_prior_liquidity_to_build_bounded_membership(
+    tmp_path: Path,
+) -> None:
+    calendar = xcals.get_calendar("XNYS")
+    sessions = tuple(item.date() for item in calendar.sessions_in_range("2017-01-03", "2026-04-07"))
+    symbols = tuple(f"S{index:03d}" for index in range(90))
+
+    class BroadHistoricalData(Data):
+        def read_frame(self, kind: str, mode: DataMode) -> pd.DataFrame:
+            if kind == "universe_history":
+                return membership_frame(
+                    {sessions[0]: set(symbols)},
+                    source="test-sp500-history",
+                    version="test-v1",
+                    checksum="c" * 64,
+                )
+            if kind == "bars":
+                rows = []
+                for index, symbol in enumerate(symbols):
+                    for offset, session in enumerate(sessions):
+                        close = 100.0 + offset * 0.01
+                        rows.append(
+                            {
+                                "session": session,
+                                "ticker": symbol,
+                                "open": close,
+                                "high": close * 1.01,
+                                "low": close * 0.99,
+                                "close": close,
+                                "adjusted_close": close,
+                                "volume": float(100 - index) * 10_000.0,
+                            }
+                        )
+                return pd.DataFrame(rows)
+            if kind == "market":
+                return pd.DataFrame(
+                    {
+                        "session": sessions,
+                        "series": "SPY",
+                        "value": [100.0 + offset * 0.01 for offset in range(len(sessions))],
+                    }
+                )
+            return super().read_frame(kind, mode)
+
+    root = tmp_path / "broad"
+    exporter = NorthstarResearchContextExporter(
+        root,
+        data=BroadHistoricalData(),  # type: ignore[arg-type]
+        research=Research(),  # type: ignore[arg-type]
+        screenings=Screenings(),  # type: ignore[arg-type]
+        portfolios=Portfolios(),  # type: ignore[arg-type]
+    )
+
+    exporter.freeze(
+        "quant-run-broad-history",
+        question="Build a bounded point-in-time liquid research universe.",
+        include_trading_reports=False,
+    )
+
+    manifest = json.loads(
+        (
+            root
+            / "authorities"
+            / "quant-run-broad-history"
+            / "context"
+            / "development-membership.json"
+        ).read_text()
+    )
+    assert len(manifest["membership"]) == len(sessions) - 63
+    assert manifest["membership"][0]["session"] == sessions[63].isoformat()
+    assert {len(item["symbols"]) for item in manifest["membership"]} == {60}
+    assert manifest["asset_union"] == list(symbols[:60])
+    assert manifest["selection"] == {
+        "method": "trailing_median_dollar_volume",
+        "target_size": 60,
+        "lookback_sessions": 63,
+        "minimum_observation_ratio": 0.8,
+        "minimum_member_coverage": 0.75,
+        "information_lag_sessions": 1,
+    }
+    context = json.loads(
+        (root / "authorities" / "quant-run-broad-history" / "context" / "manifest.json").read_text()
+    )
+    partitions = context["market_data"]["partitions"]
+    partition_axis = [
+        *partitions["warmup_sessions"],
+        *partitions["development_sessions"],
+        *partitions["factor_holdout_sessions"],
+        *partitions["factor_to_strategy_embargo_sessions"],
+        *partitions["strategy_holdout_sessions"],
+    ]
+    membership_axis = [item["session"] for item in manifest["membership"]]
+    assert context["market_data"]["expected_sessions"] == membership_axis
+    assert partition_axis == membership_axis
 
 
 def test_trading_report_signature_mismatch_fails_instead_of_silent_omission(
@@ -1790,7 +2576,7 @@ def test_trading_report_signature_mismatch_fails_instead_of_silent_omission(
         )
 
 
-def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
+def test_context_export_rejects_sparse_investable_benchmark_without_renormalizing(
     tmp_path: Path,
 ) -> None:
     missing_session = bars().loc[lambda frame: frame["ticker"].eq("AAPL"), "session"].iloc[200]
@@ -1812,24 +2598,17 @@ def test_context_export_preserves_sparse_asset_rows_on_canonical_expected_axis(
         portfolios=Portfolios(),  # type: ignore[arg-type]
     )
 
-    artifact = exporter.freeze(
-        "quant-run-sparse",
-        question="Preserve canonical sessions.",
-        include_trading_reports=False,
-    )
+    with pytest.raises(
+        ValueError,
+        match="LIVE investable equal-weight evidence is incomplete",
+    ):
+        exporter.freeze(
+            "quant-run-sparse",
+            question="Preserve canonical sessions.",
+            include_trading_reports=False,
+        )
 
-    root = tmp_path / "authorities" / "quant-run-sparse" / "context"
-    expected = artifact.manifest["market_data"]["expected_sessions"]
-    aapl = pd.read_csv(root / "ohlcv" / "AAPL.csv")
-    benchmark = pd.read_csv(root / "benchmarks" / "SPY.csv")
-    development_count = (
-        len(xcals.get_calendar("XNYS").sessions_in_range("2018-01-01", "2024-12-30")) - 252
-    )
-    assert len(expected) == development_count
-    assert len(aapl) == development_count - 1
-    assert missing_session.isoformat() in expected
-    assert missing_session.isoformat() not in set(aapl["date"])
-    assert benchmark["date"].tolist() == expected
+    assert not (tmp_path / "authorities" / "quant-run-sparse" / "context").exists()
 
 
 def test_context_export_freezes_exact_news_evidence_without_content(tmp_path: Path) -> None:
@@ -2075,7 +2854,14 @@ def test_context_export_pins_all_snapshot_reads_under_live_refresh_lock(tmp_path
         ) -> pd.DataFrame:
             assert self.locked
             self.exact_reads.append((kind, snapshot_id))
-            return super().read_frame(kind, mode)
+            frame = super().read_frame(kind, mode)
+            if kind == "bars":
+                ciks = {
+                    ticker: index
+                    for index, ticker in enumerate(sorted(frame["ticker"].unique()), start=1)
+                }
+                return frame.assign(cik=frame["ticker"].map(ciks).astype("Int64"))
+            return frame
 
     data = SwitchingData()
 
@@ -2129,7 +2915,10 @@ def test_context_export_fails_closed_when_common_history_is_insufficient(tmp_pat
             include_trading_reports=False,
         )
     except ValueError as error:
-        assert str(error) == "LIVE research history cannot isolate the fixed final sample"
+        assert str(error) == (
+            "LIVE research history requires 2076 sessions for warm-up and independent "
+            "factor and strategy holdouts"
+        )
     else:
         raise AssertionError("insufficient LIVE history must fail closed")
 
@@ -2282,6 +3071,12 @@ def test_autoquant_harness_uses_same_interpreter_and_parses_fixed_judge_evidence
     assert all(call["command"][0] == "/same/python3.12" for call in calls)  # type: ignore[index]
     assert all(call["shell"] is False for call in calls)
     assert all("not-logged" not in str(call["command"]) for call in calls)
+    intake = next(
+        call["command"]
+        for call in calls
+        if "project" in call["command"] and "intake" in call["command"]
+    )
+    assert intake[intake.index("--template") + 1] == "ohlcv-factor-lab"
 
 
 def test_autoquant_harness_roundtrips_exact_durable_proposal_from_legacy_envelope(

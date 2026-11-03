@@ -171,8 +171,8 @@ def score_strategy(frame: pd.DataFrame, resolved_strategy: ResolvedStrategy) -> 
         available_weight = available_weight.add(usable.astype(float) * link.weight)
         contributions.append(values.mul(link.weight * link.direction))
     result["factor_coverage"] = available_weight
-    result["score"] = pd.concat(contributions, axis=1).sum(axis=1, min_count=len(contributions))
-    result.loc[available_weight < 1.0 - 1e-12, "score"] = pd.NA
+    result["score"] = pd.concat(contributions, axis=1).sum(axis=1, min_count=1)
+    result.loc[available_weight < 0.70 - 1e-12, "score"] = pd.NA
     result = result.sort_values(["score", "ticker"], ascending=[False, True], na_position="last")
     result = result.reset_index(drop=True)
     result["rank"] = result["score"].notna().cumsum().where(result["score"].notna())

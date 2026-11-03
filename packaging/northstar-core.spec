@@ -21,7 +21,14 @@ a = Analysis(
     datas=datas,
     hiddenimports=hidden,
     hookspath=[str(root / "packaging" / "desktop-hooks")],
-    excludes=["pytest", "IPython", "notebook"],
+    excludes=[
+        "pytest",
+        "IPython",
+        "notebook",
+        "us_stock_quant.infrastructure.analytics_oracle",
+        "quantstats",
+        "skfolio",
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

@@ -23,6 +23,7 @@ from us_stock_quant.domain.models import DataMode
 from us_stock_quant.domain.news import NewsRunPhase
 from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.database import Database
+from us_stock_quant.infrastructure.ffiec_token_store import MacFfiecTokenStore
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.schema_revision import CURRENT_SCHEMA_REVISION
 
@@ -251,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
             create_app(
                 runtime_path=runtime,
                 auto_seed=False,
+                ffiec_token_store=MacFfiecTokenStore(),
                 frontend_dist=frontend_dist if frontend_dist.is_dir() else None,
             ),
             host=args.host,

@@ -14,7 +14,7 @@ async function installDesktopOnboardingFixture(page: Page) {
     const allIds = [
       "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
       "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
-      "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+      "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda", "ffiec_pws",
     ];
     const displayNames: Record<string, string> = {
       alpaca: "Alpaca", twelve_data: "Twelve Data", sec: "SEC EDGAR",
@@ -56,7 +56,7 @@ async function installDesktopOnboardingFixture(page: Page) {
     let confirmations = 0;
     let bootstrapChecks = 0;
     const calls: string[] = [];
-    const requirements = Array.from({ length: 7 }, (_, index) => ({
+    const requirements = Array.from({ length: 8 }, (_, index) => ({
       requirement_id: `requirement-${index + 1}`,
       provider: `official-${index + 1}`,
       dataset: `dataset-${index + 1}`,
@@ -134,7 +134,7 @@ async function installDesktopOnboardingFixture(page: Page) {
       }
       if (path === "/api/v1/providers/data-authority/confirmations" && method === "POST") {
         confirmations += 1;
-        termsReady = confirmations === 7;
+        termsReady = confirmations === 8;
         return json({ provider: "official", dataset: "dataset", license_attestation_id: "b".repeat(64), permissions: ["live_decision", "historical_backtest"], expires_at: "2027-08-31T10:00:00Z", checksum: "c".repeat(64) });
       }
       if (path === "/api/v1/desktop/tasks" && method === "GET") {
@@ -178,7 +178,7 @@ test("@desktop packaged onboarding uses user credentials, exact counts, and reac
 
   await page.getByRole("button", { name: "下一步：官方条款" }).click();
   await expect(page.getByRole("heading", { name: "官方条款" })).toBeVisible();
-  await expect(page.getByRole("button", { name: /查看官方条款/ })).toHaveCount(7);
+  await expect(page.getByRole("button", { name: /查看官方条款/ })).toHaveCount(8);
   await page.getByRole("button", { name: "我已逐项阅读并确认" }).click();
 
   await page.getByRole("button", { name: "下一步：真实数据初始化" }).click();

@@ -105,6 +105,8 @@ class ExecutionProfileRequest(BaseModel):
     fee_fixed: Decimal = Decimal("0")
     fee_rate: Decimal = Decimal("0")
     allow_unsettled_sale_proceeds: bool = False
+    single_trade_risk_ratio: Decimal = Decimal("0.02")
+    daily_loss_halt_ratio: Decimal = Decimal("0.05")
 
 
 class BacktestCreateRequest(BaseModel):
@@ -333,6 +335,16 @@ class CompanyFactorAvailabilityResponse(CompanyDecisionStrictModel):
     risk: bool
 
 
+class CompanyFactorContributionResponse(CompanyDecisionStrictModel):
+    factor_version_id: str
+    family: str
+    standardized_value: float | None
+    weight: float
+    direction: Literal[-1, 1]
+    contribution: float | None
+    state: Literal["available", "missing"]
+
+
 class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     ticker: str
     company_name: str
@@ -362,6 +374,7 @@ class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     price_source: Literal["latest_adjusted_close"]
     positive_drivers: list[str]
     risk_driver: str | None
+    factor_contributions: list[CompanyFactorContributionResponse]
     factor_details: CompanyFactorDetailsResponse | None = None
     overlay_state: Literal["base", "holding_overlay", "syncing", "unavailable"]
     evidence: CompanyDecisionEvidenceResponse
@@ -372,6 +385,10 @@ class CompanyOfficialDecisionResponse(CompanyDecisionStrictModel):
     executable_notional: float | None
     executable_side: Literal["buy", "sell", "hold"] | None
     execution_reason_codes: list[str]
+    risk_exit: float | None
+    planned_max_loss: float | None
+    risk_budget: float | None
+    kelly_cap: float | None
 
 
 class CompanyPortfolioSummaryResponse(CompanyDecisionStrictModel):
@@ -422,6 +439,7 @@ class CompanyPriceFactorsResponse(CompanyDecisionStrictModel):
     coverage: float | None
     positive_drivers: list[str]
     risk_driver: str | None
+    factor_contributions: list[CompanyFactorContributionResponse]
     factor_details: CompanyFactorDetailsResponse | None = None
 
 
@@ -493,10 +511,16 @@ ResearchFailureCode = Literal[
     "backtest_execution_failed",
     "stale_evidence",
     "activation_conflict",
+    "shadow_evidence_incomplete",
     "live_refresh_failed",
     "agent_failed",
 ]
 ActivationWarningCode = Literal[
+    "optional_provider_coverage",
+    "large_holding_change",
+    "small_regime_sample",
+]
+StoredActivationWarningCode = Literal[
     "short_shadow_history",
     "optional_provider_coverage",
     "large_holding_change",
@@ -764,6 +788,57 @@ class FactorVersionDetailRead(StrictResearchApiModel):
         return self
 
 
+class FactorEquityPointRead(StrictResearchApiModel):
+    session: date
+    candidate: float
+    spy: float | None = Field(alias="SPY")
+    investable_equal_weight: float | None
+
+
+class FactorBacktestPartitionRead(StrictResearchApiModel):
+    partition: Literal[
+        "full",
+        "walk_forward_1",
+        "walk_forward_2",
+        "walk_forward_3",
+        "walk_forward_4",
+        "walk_forward_5",
+        "final_holdout",
+    ]
+    start_session: date
+    end_session: date
+    metrics: dict[str, Any]
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class FactorEvidenceRead(StrictResearchApiModel):
+    factor_version_id: str = Field(min_length=1, max_length=64)
+    lifecycle_state: Literal[
+        "pending_backtest",
+        "backtest_running",
+        "qualified_not_active",
+        "strategy_candidate",
+        "shadow",
+        "active",
+        "blocked",
+        "failed",
+        "rejected",
+        "inconclusive",
+        "degraded",
+        "suspended",
+        "retired",
+    ]
+    semantic_trial_count: int = Field(ge=0)
+    first_hard_failure: str | None = Field(default=None, max_length=64)
+    analytics: dict[str, Any]
+    equity: tuple[FactorEquityPointRead, ...]
+    partitions: tuple[FactorBacktestPartitionRead, ...]
+    benchmarks: tuple[Literal["SPY"], Literal["investable_equal_weight"]]
+    strategy_version_id: str | None = Field(default=None, max_length=64)
+    backtest_id: str | None = Field(default=None, max_length=64)
+    backtest_trial_id: str | None = Field(default=None, max_length=64)
+
+
 class FactorVersionListResponse(StrictResearchApiModel):
     items: list[FactorVersionSummaryRead]
     next_cursor: str | None = Field(default=None, max_length=512, pattern=r"^[A-Za-z0-9_-]+$")
@@ -883,6 +958,7 @@ class StrategyVersionSummaryRead(StrictResearchApiModel):
     created_at: datetime
     status: Literal[
         "formal",
+        "reference",
         "pending",
         "candidate",
         "validating",
@@ -894,7 +970,7 @@ class StrategyVersionSummaryRead(StrictResearchApiModel):
     ]
     backtest_id: str | None = Field(default=None, max_length=64)
     gates: list[StrategyGateRead]
-    required_warnings: list[ActivationWarningCode]
+    required_warnings: list[StoredActivationWarningCode]
     activation_eligible: bool
     failure: ResearchFailureRead | None
 
@@ -1063,7 +1139,7 @@ class StrategyActivationRead(StrictResearchApiModel):
     effective_signal_batch_id: str | None = Field(default=None, max_length=64)
     rollback_of_activation_id: str | None = Field(default=None, max_length=64)
     state: Literal["pending", "activated", "failed", "cancelled", "superseded"]
-    warnings: list[ActivationWarningCode]
+    warnings: list[StoredActivationWarningCode]
     note: str = Field(min_length=1, max_length=1000)
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$")
     safe_error: ResearchFailureRead | None
@@ -1311,7 +1387,7 @@ class ProviderConfigurationRead(StrictApiModel):
 
 
 class ProviderConfigurationResponse(StrictApiModel):
-    items: list[ProviderConfigurationRead] = Field(min_length=15, max_length=15)
+    items: list[ProviderConfigurationRead] = Field(min_length=16, max_length=16)
 
 
 class ProviderConfigurationUpdateRequest(StrictApiModel):
@@ -1480,7 +1556,7 @@ class DataAuthorityStatusResponse(StrictApiModel):
     snapshot_age_seconds: int | None = Field(default=None, ge=0)
     progress: DataAuthorityProgressRead
     blockers: list[DataAuthorityBlockerRead]
-    sources: list[DataAuthoritySourceRead] = Field(max_length=7)
+    sources: list[DataAuthoritySourceRead] = Field(max_length=8)
 
 
 class DataUsageGrantRequest(StrictApiModel):
@@ -1515,16 +1591,18 @@ class DataAuthorityRequirementRead(StrictApiModel):
     permissions: list[
         Literal["live_decision", "historical_backtest", "raw_storage", "derived_storage"]
     ] = Field(min_length=1, max_length=4)
+    required: bool = True
     document_checksum: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     captured_at: datetime | None = None
+    confirmed_until: datetime | None = None
 
 
 class DataAuthorityRequirementsResponse(StrictApiModel):
-    items: list[DataAuthorityRequirementRead] = Field(max_length=7)
+    items: list[DataAuthorityRequirementRead] = Field(max_length=10)
 
 
 class DataAuthorityTermsRefreshRequest(StrictApiModel):
-    requirement_ids: list[str] = Field(default_factory=list, max_length=7)
+    requirement_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
 class DataAuthorityConfirmationRequest(StrictApiModel):
@@ -2256,3 +2334,82 @@ class OperationsStatusRead(StrictResearchApiModel):
         ]
     ] = Field(max_length=5)
     generated_at: datetime
+
+
+FactorDiscoveryCandidateState = Literal[
+    "registered",
+    "development_running",
+    "development_completed",
+    "judge_locked",
+    "qualified",
+    "rejected",
+    "blocked",
+    "failed",
+]
+
+
+class FactorDiscoveryCreateRequest(StrictResearchApiModel):
+    template_id: Literal["northstar-public-evidence-ten-v1"]
+    idempotency_key: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class FactorDiscoveryCandidateRead(StrictResearchApiModel):
+    id: str
+    sequence: int = Field(ge=1, le=10)
+    name: str
+    family: str
+    factor_version_id: str
+    trial_attempt_id: str
+    recipe_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    state: FactorDiscoveryCandidateState
+    development_evaluation_id: str | None
+    evaluation_id: str | None
+    safe_failure_code: str | None
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class FactorDiscoveryCountsRead(StrictResearchApiModel):
+    qualified: int = Field(ge=0, le=10)
+    rejected: int = Field(ge=0, le=10)
+    blocked: int = Field(ge=0, le=10)
+    failed: int = Field(ge=0, le=10)
+
+
+class FactorDiscoveryBlendRead(StrictResearchApiModel):
+    state: Literal[
+        "created",
+        "blocked_insufficient_families",
+        "blocked_evidence_incomplete",
+        "blocked_strategy_validation_failed",
+    ]
+    included_factor_ids: list[str] = Field(max_length=10)
+    weights: dict[str, float]
+    excluded: dict[str, str]
+    correlation_evidence_checksum: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    source_evaluation_ids: list[str] = Field(default_factory=list, max_length=10)
+    source_evaluations: dict[str, str] = Field(default_factory=dict)
+    development_sessions_checksum: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    safe_failure_code: str | None = None
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class FactorDiscoveryBatchRead(StrictResearchApiModel):
+    id: str
+    template_id: Literal["northstar-public-evidence-ten-v1"]
+    template_checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    context_snapshot_id: str
+    state: Literal["registered", "running", "completed", "partial", "failed"]
+    counts: FactorDiscoveryCountsRead
+    candidates: list[FactorDiscoveryCandidateRead] = Field(min_length=10, max_length=10)
+    blend: FactorDiscoveryBlendRead | None
+    challenger_strategy_version_id: str | None
+    strategy_lifecycle_state: str | None
+    backtest_id: str | None
+    strategy_failure_code: str | None
+    checksum: str = Field(pattern=r"^[0-9a-f]{64}$")
+    created_at: datetime
+
+
+class FactorDiscoveryBatchListRead(StrictResearchApiModel):
+    items: list[FactorDiscoveryBatchRead]
+    next_cursor: str | None

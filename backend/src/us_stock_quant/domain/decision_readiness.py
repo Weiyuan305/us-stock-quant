@@ -31,11 +31,14 @@ class DecisionReadinessInputs:
     promotion_gates_passed: bool
     account_snapshot_id: str | None
     execution_profile_id: str | None
+    formal_strategy_is_reference: bool = False
     capital_state: CapitalState = CapitalState.IMMATURE
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "demo"}:
             raise ValueError("decision readiness mode is invalid")
+        if type(self.formal_strategy_is_reference) is not bool:
+            raise ValueError("decision readiness strategy reference flag is invalid")
         raw_groups = (*self.required_factor_groups, *self.available_factor_groups)
         if any(type(group) is not str or not group.strip() for group in raw_groups):
             raise ValueError("decision readiness factor groups are invalid")
@@ -88,10 +91,13 @@ def assess_decision_readiness(
         reasons.append("target_weights_incomplete")
     if inputs.formal_strategy_version_id is None:
         reasons.append("formal_strategy_missing")
-    if inputs.formal_backtest_id is None:
-        reasons.append("formal_backtest_missing")
-    if not inputs.promotion_gates_passed:
-        reasons.append("promotion_gates_incomplete")
+    if inputs.formal_strategy_is_reference:
+        reasons.append("reference_strategy_only")
+    else:
+        if inputs.formal_backtest_id is None:
+            reasons.append("formal_backtest_missing")
+        if not inputs.promotion_gates_passed:
+            reasons.append("promotion_gates_incomplete")
     if inputs.account_snapshot_id is None:
         reasons.append("account_snapshot_missing")
     if inputs.execution_profile_id is None:
@@ -105,6 +111,7 @@ def assess_decision_readiness(
         "available_factor_groups": list(inputs.available_factor_groups),
         "target_weights_complete": inputs.target_weights_complete,
         "formal_strategy_version_id": inputs.formal_strategy_version_id,
+        "formal_strategy_is_reference": inputs.formal_strategy_is_reference,
         "formal_backtest_id": inputs.formal_backtest_id,
         "promotion_gates_passed": inputs.promotion_gates_passed,
         "account_snapshot_id": inputs.account_snapshot_id,

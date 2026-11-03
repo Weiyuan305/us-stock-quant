@@ -38,15 +38,16 @@ function formatTime(value: string): string {
 }
 
 function StrategyCard({ value, formal }: { value?: StrategyVersionSummary; formal: boolean }) {
+  const reference = formal && value?.status === "reference";
   return (
     <article className={formal ? "research-strategy-card formal" : "research-strategy-card"}>
-      <div className="research-card-label">{formal ? "当前正式" : "最新候选"}</div>
+      <div className="research-card-label">{reference ? "当前参考基线" : formal ? "当前正式" : "最新候选"}</div>
       {value ? (
         <>
           <strong>{value.id}</strong>
           <p>{value.target_size} 只 · {value.rebalance_rule} · {value.status}</p>
           <span className={`research-state state-${value.status}`}>
-            {formal ? "已用于 LIVE 决策" : value.activation_eligible ? "具备申请条件" : "仍需验证"}
+            {reference ? "仅用于研究比较" : formal ? "已用于 LIVE 决策" : value.activation_eligible ? "具备申请条件" : "仍需验证"}
           </span>
         </>
       ) : (
@@ -221,6 +222,7 @@ export function ResearchOverview() {
     (item) => item.id === overview.active_strategy.strategy_version_id,
   );
   const candidate = overview?.strategies.find((item) => item.id !== formal?.id);
+  const referenceActive = formal?.status === "reference";
   const gateStates = [
     ...(candidate?.gates ?? []),
     ...(overview?.factors.flatMap((item) => item.latest_evaluation?.gates ?? []) ?? []),
@@ -257,7 +259,7 @@ export function ResearchOverview() {
       {overview ? (
         <div className="research-overview-stack">
           <section aria-labelledby="overview-strategy-title">
-            <div className="research-section-title"><span>1</span><h3 id="overview-strategy-title">正式与候选</h3></div>
+            <div className="research-section-title"><span>1</span><h3 id="overview-strategy-title">{referenceActive ? "参考基线与候选" : "正式与候选"}</h3></div>
             <div className="research-strategy-pair">
               <StrategyCard value={formal} formal />
               <StrategyCard value={candidate} formal={false} />
