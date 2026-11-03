@@ -362,9 +362,11 @@ def test_strict_research_read_shapes_and_keyset_lists(
     assert difference.json()["target_size"] == {"formal": 20, "candidate": 15}
 
 
+@pytest.mark.parametrize("lifecycle_state", ["qualified_not_active", "blocked", "failed"])
 def test_factor_evidence_endpoint_returns_verified_dual_benchmark_read_model(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
+    lifecycle_state: str,
 ) -> None:
     class Evidence:
         def read(self, factor_version_id: str):  # type: ignore[no-untyped-def]
@@ -372,7 +374,7 @@ def test_factor_evidence_endpoint_returns_verified_dual_benchmark_read_model(
                 return None
             return SimpleNamespace(
                 factor_version_id=factor_version_id,
-                lifecycle_state="qualified_not_active",
+                lifecycle_state=lifecycle_state,
                 semantic_trial_count=4,
                 first_hard_failure="cost_rejected",
                 analytics={"rolling_metrics": [{"horizon": 20, "rank_ic": 0.03}]},
@@ -405,6 +407,7 @@ def test_factor_evidence_endpoint_returns_verified_dual_benchmark_read_model(
     missing = client.get("/api/v1/research/factors/missing/evidence")
 
     assert response.status_code == 200
+    assert response.json()["lifecycle_state"] == lifecycle_state
     assert response.json()["benchmarks"] == ["SPY", "investable_equal_weight"]
     assert response.json()["equity"][0]["candidate"] == 1.01
     assert response.json()["first_hard_failure"] == "cost_rejected"

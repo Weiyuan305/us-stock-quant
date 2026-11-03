@@ -13,6 +13,7 @@ const providerLinks: Record<string, string> = {
   "cboe-indices": "https://www.cboe.com/tradable_products/vix/vix_historical_data/",
   "federal-reserve-fred": "https://fred.stlouisfed.org/series/DGS10",
   "alpaca-corporate-actions": "https://docs.alpaca.markets/docs/corporate-actions-api",
+  "massive-corporate-actions": "https://massive.com/docs/rest/stocks/corporate-actions/dividends",
   "wikimedia-sp500": "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
   "us-treasury": "https://home.treasury.gov/treasury-daily-interest-rate-xml-feed",
 };
@@ -29,6 +30,7 @@ const providerNames: Record<string, string> = {
   "cboe-indices": "CBOE 指数",
   "federal-reserve-fred": "Federal Reserve FRED",
   "alpaca-corporate-actions": "Alpaca 公司行动",
+  "massive-corporate-actions": "Massive 公司行动核验",
   "wikimedia-sp500": "Wikimedia S&P 500 历史成分",
   "us-treasury": "美国财政部",
 };
@@ -43,6 +45,7 @@ const roleLabels: Record<string, string> = {
   formal_primary_bars: "正式股票日线主证据",
   formal_secondary_bars: "正式股票日线独立核验",
   corporate_actions: "公司行动点时证据",
+  corporate_actions_verification: "公司行动独立核验",
   historical_universe: "历史成分股点时证据",
   macro_rates: "利率与宏观",
 };
@@ -61,6 +64,9 @@ const messageLabels: Record<string, string> = {
   "Verified in the active formal live snapshot": "当前正式 LIVE 快照已验证",
   "Configured; no verified formal live snapshot is active yet":
     "来源已配置，但尚无通过权威校验的正式 LIVE 快照",
+  "Verified in the active LIVE snapshot": "当前 LIVE 快照已验证",
+  "Configured; no verified LIVE snapshot is active yet":
+    "来源已配置，但尚无通过校验的 LIVE 快照",
   "Required credentials are not configured": "正式数据凭据尚未配置",
   "Add a declared SEC user agent": "填写 SEC User-Agent 后启用公司基本面",
   "Add a declared SEC user agent to enable company facts":

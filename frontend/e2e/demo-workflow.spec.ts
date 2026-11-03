@@ -103,7 +103,10 @@ test("@desktop live fixture supports screening stock portfolio and formal resear
 test("@desktop formal research workbench exposes evidence without execution controls", async ({ page }) => {
   await page.goto("/research");
   await expect(page.getByRole("heading", { name: "研究总览" })).toBeVisible();
-  await expect(page.getByText("已用于 LIVE 决策")).toBeVisible();
+  // The isolated seed binds a reference baseline, not a promoted strategy.
+  await expect(page.getByText("当前参考基线")).toBeVisible();
+  await expect(page.getByText("仅用于研究比较")).toBeVisible();
+  await expect(page.getByText("已用于 LIVE 决策")).toHaveCount(0);
   await expect(page.getByText("Agent 只提出可验证假设", { exact: false })).toBeVisible();
   await expect(page.getByRole("link", { name: "因子库" })).toBeVisible();
   await expect(page.getByRole("link", { name: "回测实验" })).toBeVisible();

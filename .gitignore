@@ -19,6 +19,7 @@ frontend/dist/
 frontend/test-results/
 frontend/playwright-report/
 frontend/.playwright-cli/
+.playwright-cli/
 frontend/src-tauri/gen/
 frontend/src-tauri/target/
 build/desktop/

@@ -21,8 +21,10 @@ def test_live_data_refresh_routes_only_through_atomic_publication(
     calls: list[str] = []
     container = client.app.state.container
 
-    def publish():  # type: ignore[no-untyped-def]
+    def publish(*, progress):  # type: ignore[no-untyped-def]
         calls.append("live_publication.run")
+        progress("wikimedia_completed", 0.2)
+        progress("snapshot_published", 0.99)
         return type("Snapshot", (), {"id": "live-atomic"})()
 
     monkeypatch.setattr(container.live_publication, "run", publish)
@@ -33,6 +35,7 @@ def test_live_data_refresh_routes_only_through_atomic_publication(
     assert accepted.status_code == 202
     assert calls == ["live_publication.run"]
     assert run.json()["state"] == "succeeded"
+    assert run.json()["progress"] == 1.0
     assert run.json()["result_id"] == "live-atomic"
 
 

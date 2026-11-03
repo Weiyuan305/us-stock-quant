@@ -49,6 +49,7 @@ from us_stock_quant.infrastructure.orm import (
     StrategyVersionEventORM,
 )
 from us_stock_quant.infrastructure.research_repositories import (
+    FactorRepository,
     ResearchUnitOfWork,
     StrategyVersionEventRecord,
     StrategyVersionFactorRecord,
@@ -685,6 +686,37 @@ def test_overview_and_details_derive_status_without_mutating_versions(promotion_
         assert session.get(StrategyActivationORM, activation.id) is not None
         assert session.get(PortfolioORM, "not-created-by-promotion") is None
         assert session.scalar(select(func.count()).select_from(PositionORM)) == 0
+
+
+def test_seeded_active_baseline_is_reference_until_it_passes_fixed_judge(
+    promotion_fixture,
+) -> None:  # type: ignore[no-untyped-def]
+    service, _database, _candidate_id, _clock = promotion_fixture
+
+    overview = service.overview()
+    baseline = next(item for item in overview.strategies if item.detail.version.id == BASELINE_ID)
+
+    assert overview.active_strategy.strategy_version_id == BASELINE_ID
+    assert baseline.status == "reference"
+    assert baseline.backtest_id is None
+    assert baseline.activation_eligible is False
+
+
+def test_overview_uses_bounded_factor_summaries_without_replaying_judge_panels(
+    promotion_fixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # type: ignore[no-untyped-def]
+    service, _database, _candidate_id, _clock = promotion_fixture
+
+    def reject_deep_factor_read(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("overview must not replay full Judge panels")
+
+    monkeypatch.setattr(FactorRepository, "get_detail", reject_deep_factor_read)
+
+    overview = service.overview()
+
+    assert overview.factors
+    assert all(len(item.evaluations) <= 1 for item in overview.factors)
 
 
 def test_overview_exposes_durable_rollback_authority_after_activation(

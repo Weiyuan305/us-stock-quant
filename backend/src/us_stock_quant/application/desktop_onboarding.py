@@ -41,6 +41,8 @@ class DesktopOnboardingService:
         captures = {item["requirement_id"]: item for item in self.authority.status()}
         blockers: list[dict[str, object]] = []
         for requirement in self.authority.requirements():
+            if not requirement.required:
+                continue
             capture = captures.get(requirement.id)
             if capture is None or capture.get("document_checksum") is None:
                 blockers.append(

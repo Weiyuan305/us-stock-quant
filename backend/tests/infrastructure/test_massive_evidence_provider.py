@@ -97,6 +97,7 @@ def test_provider_captures_raw_pages_without_putting_credentials_in_urls(
         SecretStr(TEST_TOKEN),
         transport=httpx.MockTransport(handler),
         clock=lambda: NOW,
+        requests_per_minute=None,
     )
     request = EvidenceRequest.massive_daily_bars(("AAPL", "MSFT"), START, END)
 
@@ -108,6 +109,97 @@ def test_provider_captures_raw_pages_without_putting_credentials_in_urls(
     assert len(captured.pages) == 2
     assert len(calls) == 2
     assert TEST_TOKEN not in repr(provider)
+
+
+def test_provider_paces_multi_symbol_requests_for_the_free_plan() -> None:
+    timestamp = int(datetime(2026, 8, 20, 20, tzinfo=UTC).timestamp() * 1000)
+    elapsed = [0.0]
+    waits: list[float] = []
+
+    def sleeper(seconds: float) -> None:
+        waits.append(seconds)
+        elapsed[0] += seconds
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ticker = request.url.path.split("/")[4]
+        return httpx.Response(
+            200,
+            json={
+                "ticker": ticker,
+                "queryCount": 1,
+                "resultsCount": 1,
+                "adjusted": False,
+                "results": [
+                    {
+                        "o": 100.0,
+                        "h": 102.0,
+                        "l": 99.0,
+                        "c": 101.0,
+                        "v": 1_000_000,
+                        "n": 10_000,
+                        "vw": 100.5,
+                        "t": timestamp,
+                    }
+                ],
+                "status": "OK",
+            },
+        )
+
+    provider = MassiveBarsEvidenceProvider(
+        SecretStr(TEST_TOKEN),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+        monotonic=lambda: elapsed[0],
+        sleeper=sleeper,
+    )
+
+    provider.fetch(EvidenceRequest.massive_daily_bars(("AAPL", "MSFT"), START, END))
+
+    assert waits == [12.0]
+
+
+def test_provider_reports_each_completed_symbol_in_request_order() -> None:
+    timestamp = int(datetime(2026, 8, 20, 20, tzinfo=UTC).timestamp() * 1000)
+    completed: list[tuple[int, int]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ticker = request.url.path.split("/")[4]
+        return httpx.Response(
+            200,
+            json={
+                "ticker": ticker,
+                "queryCount": 1,
+                "resultsCount": 1,
+                "adjusted": False,
+                "results": [
+                    {
+                        "o": 100.0,
+                        "h": 102.0,
+                        "l": 99.0,
+                        "c": 101.0,
+                        "v": 1_000_000,
+                        "n": 10_000,
+                        "vw": 100.5,
+                        "t": timestamp,
+                    }
+                ],
+                "status": "OK",
+            },
+        )
+
+    provider = MassiveBarsEvidenceProvider(
+        SecretStr(TEST_TOKEN),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+        requests_per_minute=None,
+    )
+
+    provider.fetch(
+        EvidenceRequest.massive_daily_bars(("AAPL", "MSFT", "NVDA"), START, END),
+        progress=lambda done, total: completed.append((done, total)),
+    )
+
+    assert completed == [(1, 3), (2, 3), (3, 3)]
 
 
 def test_provider_normalizes_official_index_bars_without_inventing_trade_activity() -> None:
@@ -187,3 +279,59 @@ def test_provider_preserves_exact_source_for_network_failures() -> None:
     assert captured.value.code == "evidence_provider_unavailable"
     assert captured.value.provider == "massive_bars"
     assert captured.value.dataset == "us_equity_daily_bars"
+
+
+def test_massive_bars_preserve_distinct_cursor_urls_across_three_pages() -> None:
+    sessions = (
+        datetime(2026, 8, 20, 20, tzinfo=UTC),
+        datetime(2026, 8, 21, 20, tzinfo=UTC),
+    )
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(str(request.url))
+        cursor = request.url.params.get("cursor")
+        index = {None: 0, "page-2": 1, "page-3": 2}[cursor]
+        next_url = (
+            None
+            if index == 2
+            else f"https://api.massive.com/v2/aggs/ticker/AAPL/range/1/day/"
+            f"{START.isoformat()}/{END.isoformat()}?cursor=page-{index + 2}"
+        )
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "adjusted": False,
+                "status": "OK",
+                "results": (
+                    []
+                    if index == 0
+                    else [
+                        {
+                            "o": 100.0,
+                            "h": 102.0,
+                            "l": 99.0,
+                            "c": 101.0,
+                            "v": 1_000_000,
+                            "n": 10_000,
+                            "vw": 100.5,
+                            "t": int(sessions[index - 1].timestamp() * 1000),
+                        }
+                    ]
+                ),
+                "next_url": next_url,
+            },
+        )
+
+    captured = MassiveBarsEvidenceProvider(
+        SecretStr(TEST_TOKEN),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+        requests_per_minute=None,
+    ).fetch(EvidenceRequest.massive_daily_bars(("AAPL",), START, END))
+
+    assert len(captured.pages) == 3
+    assert len(captured.rows) == 2
+    assert "cursor=page-2" in requests[1]
+    assert "cursor=page-3" in requests[2]

@@ -93,7 +93,7 @@ def _metadata() -> sa.MetaData:
         sa.Column("provider_event_id", sa.String(128), nullable=False),
         sa.Column("ticker", sa.String(16), nullable=False),
         sa.Column("action_type", sa.String(16), nullable=False),
-        sa.Column("declaration_date", sa.Date(), nullable=False),
+        sa.Column("declaration_date", sa.Date(), nullable=True),
         sa.Column("effective_date", sa.Date(), nullable=False),
         sa.Column("record_date", sa.Date(), nullable=True),
         sa.Column("payable_date", sa.Date(), nullable=True),

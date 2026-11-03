@@ -163,7 +163,7 @@ class AlpacaSipEvidenceProvider:
             or request.kind != "daily_bars"
             or request.feed != "sip"
             or request.timeframe != "1Day"
-            or request.adjustment != "raw"
+            or request.adjustment not in {"raw", "all"}
         ):
             raise ValueError("Alpaca SIP request policy is invalid")
         headers = {
@@ -208,7 +208,7 @@ class AlpacaSipEvidenceProvider:
                         if 300 <= response.status_code < 400:
                             raise EvidenceProviderError("evidence_invalid_response", False)
                         if response.status_code >= 400:
-                            self._raise_http(response.status_code)
+                            self._raise_http(response.status_code, request=request)
                         content = response.content
                         if len(content) > _MAX_RESPONSE_BYTES:
                             raise EvidenceProviderError("evidence_invalid_response", False)
@@ -268,10 +268,17 @@ class AlpacaSipEvidenceProvider:
         ordered = tuple(sorted(rows, key=lambda row: (row.ticker, row.session)))
         return CapturedEvidence(request, tuple(pages), ordered, self._clock().astimezone(UTC))
 
-    @staticmethod
-    def _raise_http(status: int) -> None:
+    def _raise_http(self, status: int, *, request: EvidenceRequest) -> None:
         if status == 401:
             raise EvidenceProviderError("evidence_authentication_failed", False)
+        if status == 403 and self._clock().astimezone(UTC) < (
+            self._calendar.session_close(request.end) + timedelta(minutes=15)
+        ):
+            # Alpaca Basic permits historical SIP bars once the most recent
+            # 15-minute window has elapsed.  A request made just after the
+            # close therefore looks like an entitlement failure even though
+            # the same credential succeeds when the embargo expires.
+            raise EvidenceProviderError("evidence_rate_limited", True)
         if status in {402, 403}:
             raise EvidenceProviderError("evidence_entitlement_unavailable", False)
         if status == 429:

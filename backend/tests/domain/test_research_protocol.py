@@ -184,6 +184,7 @@ def _source_aware_evidence(
 def test_promotion_policy_is_exact_and_agent_cannot_override_it() -> None:
     assert FACTOR_PROMOTION_V1.version == "factor-promotion-v1"
     assert FACTOR_PROMOTION_V1.holdout_sessions == 252
+    assert FACTOR_PROMOTION_V1.strategy_holdout_sessions == 252
     assert FACTOR_PROMOTION_V1.minimum_rank_ic_20d == 0.02
     assert FACTOR_PROMOTION_V1.minimum_icir == 0.30
     assert FACTOR_PROMOTION_V1.maximum_rank_correlation == 0.85
@@ -1155,6 +1156,14 @@ def test_strategy_recipe_accepts_only_agent_editable_fields() -> None:
             rebalance_rule="intraday",
             hard_risk_policy_id="northstar-hard-risk-v1",
         )
+
+
+def test_strategy_factor_has_a_canonical_json_identity() -> None:
+    assert StrategyFactor("factor-a", 0.6, -1).to_json() == {
+        "factor_version_id": "factor-a",
+        "weight": 0.6,
+        "direction": -1,
+    }
 
 
 def test_strategy_recipe_normalizes_factor_order_for_canonical_ids() -> None:

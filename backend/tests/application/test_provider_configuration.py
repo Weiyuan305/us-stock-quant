@@ -49,7 +49,7 @@ def test_service_lists_fixed_registry_without_secret_values(tmp_path) -> None:  
 
         items = service.list()
 
-        assert len(items) == 15
+        assert len(items) == 16
         alpaca = next(item for item in items if item["provider_id"] == "alpaca")
         assert alpaca["secret_present"] == {"api_key_id": True, "secret_key": True}
         assert alpaca["secret_suffix"] == {"api_key_id": None, "secret_key": None}

@@ -1004,7 +1004,12 @@ def _neutralized_rank_ic(frame: pd.DataFrame, horizon: int) -> float | None:
         usable[size] = _numeric(usable[size])
         usable[beta] = _numeric(usable[beta])
         usable = usable.dropna().sort_values("ticker", kind="stable")
-        if len(usable) < 5 or usable[industry].nunique() < 2:
+        if (
+            not len(group)
+            or len(usable) / len(group) < FACTOR_PROMOTION_V1.minimum_median_coverage
+            or len(usable) < 5
+            or usable[industry].nunique() < 2
+        ):
             return None
         size_values = usable[size].to_numpy(dtype=float)
         if size == "market_cap":

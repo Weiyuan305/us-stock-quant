@@ -24,6 +24,7 @@ from us_stock_quant.application.strategy_backtests import (
 )
 from us_stock_quant.domain.research_protocol import (
     FACTOR_PROMOTION_V1,
+    REFERENCE_BASELINE_STRATEGY_ID,
     ResearchFailure,
     canonical_strategy_content_checksum,
 )
@@ -278,7 +279,7 @@ class PromotionService:
     ) -> tuple[tuple[FactorVersionDetail, ...], str | None]:
         with ResearchUnitOfWork(self.database) as unit:
             records, next_cursor = unit.factors.list_factor_versions(limit, cursor)
-            details = tuple(unit.factors.get_detail(record.id) for record in records)
+            details = tuple(unit.factors.get_summary_detail(record.id) for record in records)
         if any(detail is None for detail in details):
             raise ValueError("persisted factor version disappeared during listing")
         return tuple(detail for detail in details if detail is not None), next_cursor
@@ -367,7 +368,9 @@ class PromotionService:
                 pending is None and active_activation.replaced_strategy_version_id is not None
             )
             factor_records, _factor_cursor = unit.factors.list_factor_versions(100, None)
-            factor_details = tuple(unit.factors.get_detail(record.id) for record in factor_records)
+            factor_details = tuple(
+                unit.factors.get_summary_detail(record.id) for record in factor_records
+            )
             strategies, _strategy_cursor = unit.strategies.list_strategy_versions(100, None)
         if any(detail is None for detail in factor_details):
             raise ValueError("persisted factor version disappeared during overview")
@@ -1249,7 +1252,7 @@ class PromotionService:
     ) -> tuple[str, ...]:
         warnings: set[str] = set()
         for factor in candidate.factors:
-            detail = unit.factors.get_detail(factor.factor_version_id)
+            detail = unit.factors.get_summary_detail(factor.factor_version_id)
             if detail is None or not detail.evaluations:
                 continue
             latest = detail.evaluations[-1]
@@ -1320,6 +1323,8 @@ class PromotionService:
         active: ActiveStrategyRecord | None,
         pending: StrategyActivationRecord | None,
     ) -> str:
+        if strategy_version_id == REFERENCE_BASELINE_STRATEGY_ID:
+            return "reference"
         if active is not None and active.strategy_version_id == strategy_version_id:
             return "formal"
         if pending is not None and pending.strategy_version_id == strategy_version_id:

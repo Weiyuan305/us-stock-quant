@@ -52,6 +52,7 @@ it("describes a rate limit as scheduled continuation and shows progress", () => 
   );
 
   expect(screen.getByText("7 / 12")).toBeInTheDocument();
+  expect(screen.getByText("12 源正式证据")).toBeInTheDocument();
   expect(screen.getAllByText(/自动继续/)).toHaveLength(2);
   expect(document.body.textContent).not.toContain("不可用");
 });

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -9,6 +10,10 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from us_stock_quant.application.sec_factor_research import (
+    SEC_FOUR_FACTOR_COLUMNS,
+    sec_factor_candidate_tags,
+)
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.data_authority import (
     DataAuthorityManifest,
@@ -46,6 +51,181 @@ def _aware(value: datetime, field: str) -> datetime:
     if type(value) is not datetime or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field} must be timezone-aware")
     return value.astimezone(UTC)
+
+
+_UNIVERSE_EXPOSURE_COLUMNS = [
+    "effective_date",
+    "ticker",
+    "sector",
+    "cik",
+    "source",
+    "version",
+    "checksum",
+]
+
+
+def _historical_exposure_frame(
+    exposures: object,
+    *,
+    source: str,
+    version: str,
+) -> pd.DataFrame:
+    if not isinstance(exposures, dict) or not exposures:
+        raise ProviderError(
+            "Wikimedia historical sector and CIK evidence is incomplete",
+            category="point_in_time_incomplete",
+            retryable=False,
+            provider="wikimedia_sp500",
+            dataset="historical_membership",
+        )
+    normalized: list[dict[str, object]] = []
+    for effective_date, members in sorted(exposures.items()):
+        if type(effective_date) is not date or not isinstance(members, dict) or not members:
+            raise ValueError("historical universe exposure evidence is invalid")
+        for raw_ticker, exposure in sorted(members.items()):
+            ticker = str(raw_ticker).strip().upper().replace(".", "-")
+            sector = str(getattr(exposure, "sector", "")).strip()
+            cik = getattr(exposure, "cik", None)
+            if not ticker or not sector or (cik is not None and (type(cik) is not int or cik <= 0)):
+                raise ValueError("historical universe exposure evidence is invalid")
+            normalized.append(
+                {
+                    "effective_date": effective_date,
+                    "ticker": ticker,
+                    "sector": sector,
+                    "cik": cik,
+                }
+            )
+    identity_checksum = canonical_checksum(normalized)
+    frame = pd.DataFrame(normalized)
+    frame["source"] = source
+    frame["version"] = version
+    frame["checksum"] = identity_checksum
+    frame = frame[_UNIVERSE_EXPOSURE_COLUMNS].sort_values(
+        ["effective_date", "ticker"], ignore_index=True
+    )
+    if frame.duplicated(["effective_date", "ticker"]).any():
+        raise ValueError("historical universe exposure keys are duplicated")
+    return frame
+
+
+def _attach_point_in_time_sectors(
+    bars: pd.DataFrame,
+    exposures: pd.DataFrame,
+    *,
+    membership_by_session: dict[date, frozenset[str]],
+) -> pd.DataFrame:
+    result = bars.drop(columns=["sector", "cik"], errors="ignore").copy()
+    result["session"] = pd.to_datetime(result["session"], errors="raise")
+    exposure_dates = exposures.copy()
+    if "cik" not in exposure_dates:
+        exposure_dates["cik"] = np.nan
+    exposure_dates = exposure_dates[["effective_date", "ticker", "sector", "cik"]]
+    exposure_dates["effective_date"] = pd.to_datetime(
+        exposure_dates["effective_date"], errors="raise"
+    )
+    ordered_membership: list[tuple[pd.Timestamp, frozenset[str]]] = []
+    for session, tickers in sorted(membership_by_session.items()):
+        if type(session) is not date or not isinstance(tickers, frozenset) or not tickers:
+            raise ValueError("historical membership session evidence is invalid")
+        normalized_tickers = frozenset(
+            str(ticker).strip().upper().replace(".", "-") for ticker in tickers
+        )
+        if not all(normalized_tickers):
+            raise ValueError("historical membership session evidence is invalid")
+        ordered_membership.append((pd.Timestamp(session), normalized_tickers))
+
+    membership_dates = [session for session, _tickers in ordered_membership]
+    interval_by_ticker_session: dict[tuple[str, pd.Timestamp], int] = {}
+    interval_number_by_ticker: dict[str, int] = {}
+    previous_members: frozenset[str] = frozenset()
+    for session, members in ordered_membership:
+        for ticker in members:
+            if ticker not in previous_members:
+                interval_number_by_ticker[ticker] = interval_number_by_ticker.get(ticker, 0) + 1
+            interval_by_ticker_session[(ticker, session)] = interval_number_by_ticker[ticker]
+        previous_members = members
+
+    def exposure_interval(ticker: str, effective_date: pd.Timestamp) -> int | None:
+        session_index = bisect_right(membership_dates, effective_date) - 1
+        if session_index < 0:
+            return interval_by_ticker_session.get((ticker, membership_dates[0]))
+        return interval_by_ticker_session.get((ticker, membership_dates[session_index]))
+
+    exposure_dates["_membership_interval"] = [
+        exposure_interval(str(row.ticker), row.effective_date)
+        for row in exposure_dates.itertuples(index=False)
+    ]
+
+    parts: list[pd.DataFrame] = []
+    expected = sum(len(members) for _session, members in ordered_membership)
+    sector_available = 0
+    cik_available = 0
+    for ticker, ticker_bars in result.groupby("ticker", sort=False):
+        ordered = ticker_bars.sort_values("session", kind="stable").copy()
+        ordered["_membership_interval"] = [
+            interval_by_ticker_session.get((str(ticker), session)) for session in ordered["session"]
+        ]
+        ordered["_row_order"] = range(len(ordered))
+        ticker_exposures = exposure_dates.loc[exposure_dates["ticker"].eq(ticker)].sort_values(
+            "effective_date", kind="stable"
+        )
+        ticker_parts: list[pd.DataFrame] = []
+        outside_membership = ordered.loc[ordered["_membership_interval"].isna()].copy()
+        outside_membership["sector"] = np.nan
+        outside_membership["cik"] = np.nan
+        ticker_parts.append(outside_membership)
+        for interval in ordered["_membership_interval"].dropna().unique():
+            interval_bars = ordered.loc[ordered["_membership_interval"].eq(interval)].copy()
+            interval_exposures = ticker_exposures.loc[
+                ticker_exposures["_membership_interval"].eq(interval)
+            ]
+            if interval_exposures.empty:
+                interval_bars["sector"] = np.nan
+                interval_bars["cik"] = np.nan
+            else:
+                interval_bars = pd.merge_asof(
+                    interval_bars,
+                    interval_exposures[["effective_date", "sector", "cik"]],
+                    left_on="session",
+                    right_on="effective_date",
+                    direction="backward",
+                    allow_exact_matches=True,
+                ).drop(columns="effective_date")
+            ticker_parts.append(interval_bars)
+        ordered = pd.concat(ticker_parts, ignore_index=True).sort_values(
+            "_row_order", kind="stable"
+        )
+        eligible = ordered["_membership_interval"].notna()
+        eligible_rows = ordered.loc[eligible, ["session", "sector", "cik"]].copy()
+        sector_available += int(
+            eligible_rows.loc[eligible_rows["sector"].notna(), "session"].nunique()
+        )
+        eligible_ciks = pd.to_numeric(eligible_rows["cik"], errors="coerce")
+        valid_cik = eligible_ciks.notna() & eligible_ciks.gt(0) & eligible_ciks.mod(1).eq(0)
+        cik_available += int(eligible_rows.loc[valid_cik, "session"].nunique())
+        parts.append(ordered.drop(columns=["_membership_interval", "_row_order"]))
+    attached = pd.concat(parts, ignore_index=True).sort_values(
+        ["session", "ticker"], ignore_index=True
+    )
+    attached["session"] = attached["session"].dt.date
+    if expected == 0 or sector_available / expected < 0.95:
+        raise ProviderError(
+            "Wikimedia historical sector coverage is below 95%",
+            category="point_in_time_incomplete",
+            retryable=False,
+            provider="wikimedia_sp500",
+            dataset="historical_membership",
+        )
+    if cik_available / expected < 0.95:
+        raise ProviderError(
+            "Wikimedia historical CIK coverage is below 95%",
+            category="point_in_time_incomplete",
+            retryable=False,
+            provider="wikimedia_sp500",
+            dataset="historical_membership",
+        )
+    return attached
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +341,7 @@ class DailySnapshotCoordinator:
         universe: UniverseSnapshotEvidence,
         eligible_symbols: tuple[str, ...],
         reconciliation: object,
+        secondary_provider: str,
     ) -> DataAuthorityManifest:
         sources: list[SourceEvidence] = []
         receipts: list[SourceReceipt] = []
@@ -205,7 +386,7 @@ class DailySnapshotCoordinator:
 
         by_provider = {item.provider: item for item in receipts}
         primary = by_provider["alpaca_sip"]
-        secondary = by_provider["twelve_data_bars"]
+        secondary = by_provider[secondary_provider]
         mismatch_ratios = getattr(reconciliation, "price_mismatch_ratio_by_symbol", {})
         maxima = {
             "price_mismatch_ratio": max(
@@ -292,7 +473,12 @@ class DailySnapshotCoordinator:
             parser_version,
         )
 
-    def stage(self, *, years: int = 10) -> SnapshotCandidate:
+    def stage(
+        self,
+        *,
+        years: int = 10,
+        progress: Callable[..., None] | None = None,
+    ) -> SnapshotCandidate:
         if not 2 <= years <= 20:
             raise ValueError("live history must be between 2 and 20 years")
         started_at = _aware(self.clock(), "coordinator clock")
@@ -360,6 +546,11 @@ class DailySnapshotCoordinator:
             version=history_version,
             checksum=history_checksum,
         )
+        history_exposure_frame = _historical_exposure_frame(
+            getattr(historical_evidence, "exposures", None),
+            source="wikimedia_sp500",
+            version=history_version,
+        )
         expanded = expand_membership_by_session(history, sessions)
         historical_tickers = set().union(*expanded.values()) if expanded else set()
         if not historical_tickers:
@@ -367,22 +558,34 @@ class DailySnapshotCoordinator:
                 "historical universe has no coverage for the request",
                 retryable=False,
             )
+        if progress is not None:
+            progress("wikimedia_completed")
 
         market_symbols = tuple(sorted({*current, *historical_tickers, "SPY", "QQQ"}))
         build_market = getattr(self.market_data, "build", None)
         if not callable(build_market):
             raise ValueError("authoritative market data service is invalid")
-        market_result = build_market(
-            symbols=market_symbols,
-            start=start,
-            end=latest_expected,
-            as_of=started_at,
-            purpose="historical_backtest",
-        )
+        market_kwargs = {
+            "symbols": market_symbols,
+            "verification_symbols": tuple(sorted({*current, "SPY", "QQQ"})),
+            "start": start,
+            "end": latest_expected,
+            "as_of": started_at,
+            "purpose": "historical_backtest",
+        }
+        if progress is not None:
+            market_kwargs["progress"] = progress
+        market_result = build_market(**market_kwargs)
         bars = market_result.bars.copy()
         if bars.empty:
             raise ProviderError("authoritative market evidence is empty", retryable=True)
-        bars["sector"] = bars["ticker"].map(sectors)
+        bars = _attach_point_in_time_sectors(
+            bars,
+            history_exposure_frame,
+            membership_by_session=expanded,
+        )
+        if progress is not None:
+            progress("industry_exposures_completed")
         market_exclusions = list(market_result.exclusions)
         excluded = {ticker for ticker, _code in market_exclusions}
 
@@ -402,24 +605,84 @@ class DailySnapshotCoordinator:
             .tail(1)
         )
         latest_session = pd.to_datetime(latest_rows["session"], errors="raise").max().date()
-        latest_prices = dict(
+
+        all_latest_rows = (
+            bars.sort_values("session", kind="stable").groupby("ticker", sort=False).tail(1)
+        )
+        all_latest_prices = dict(
             zip(
-                latest_rows["ticker"],
-                latest_rows["adjusted_close"].astype(float),
+                all_latest_rows["ticker"].astype(str),
+                all_latest_rows["adjusted_close"].astype(float),
                 strict=True,
             )
         )
+        cik_by_ticker: dict[str, int] = {}
+        historical_ciks_by_ticker: dict[str, tuple[int, ...]] = {}
+        eligible_exposures = history_exposure_frame.loc[
+            pd.to_datetime(history_exposure_frame["effective_date"], errors="raise")
+            <= pd.Timestamp(latest_session)
+        ].sort_values(["ticker", "effective_date"], kind="stable")
+        for ticker, ticker_exposures in eligible_exposures.groupby("ticker", sort=False):
+            ordered_ciks: list[int] = []
+            for value in ticker_exposures["cik"].dropna().tolist():
+                if not float(value).is_integer() or int(value) <= 0:
+                    continue
+                cik = int(value)
+                if cik not in ordered_ciks:
+                    ordered_ciks.append(cik)
+            if ordered_ciks:
+                normalized_ticker = str(ticker)
+                historical_ciks_by_ticker[normalized_ticker] = tuple(ordered_ciks)
+        latest_members = expanded.get(latest_session, frozenset())
+        for row in all_latest_rows.itertuples(index=False):
+            ticker = str(row.ticker)
+            cik = getattr(row, "cik", None)
+            if (
+                pd.Timestamp(row.session).date() != latest_session
+                or ticker not in latest_members
+                or pd.isna(cik)
+                or not float(cik).is_integer()
+                or int(cik) <= 0
+            ):
+                continue
+            cik_by_ticker[ticker] = int(cik)
+        sec_tickers = sorted(({*historical_tickers, *usable}).intersection(all_latest_prices))
 
         sec_method = getattr(self.sec_provider, "fundamentals_with_evidence", None)
         if not callable(sec_method):
             raise ValueError("SEC evidence provider is invalid")
-        sec_bundle = sec_method(usable, started_at, latest_prices)
+        sec_bundle = sec_method(
+            sec_tickers,
+            started_at,
+            all_latest_prices,
+            cik_by_ticker={
+                ticker: cik_by_ticker[ticker] for ticker in sec_tickers if ticker in cik_by_ticker
+            },
+            historical_ciks_by_ticker={
+                ticker: historical_ciks_by_ticker[ticker]
+                for ticker in sec_tickers
+                if ticker in historical_ciks_by_ticker
+            },
+        )
         if not isinstance(sec_bundle, SecEvidenceBundle) or sec_bundle.facts.empty:
             raise ProviderError("SEC returned no point-in-time facts", retryable=True)
         fundamentals = sec_bundle.fundamentals.copy()
         facts = sec_bundle.facts.copy()
         if facts["available_at"].gt(started_at).any():
             raise ValueError("SEC evidence exceeds the snapshot decision time")
+        factor_tags = sec_factor_candidate_tags(
+            facts,
+            tuple(sorted(SEC_FOUR_FACTOR_COLUMNS)),
+        )
+        factor_facts = facts.loc[facts["tag"].isin(factor_tags)].copy()
+        if factor_facts.empty:
+            raise ProviderError(
+                "SEC returned no facts usable by the fixed factor candidates",
+                category="point_in_time_incomplete",
+                retryable=False,
+                provider="sec_edgar",
+                dataset="company_facts",
+            )
         observed_fundamentals = set(fundamentals["ticker"].astype(str))
         for ticker in usable:
             if ticker not in observed_fundamentals:
@@ -429,6 +692,8 @@ class DailySnapshotCoordinator:
         fundamentals["factor_coverage"] = pd.to_numeric(
             fundamentals["factor_coverage"], errors="coerce"
         ).fillna(0.0)
+        if progress is not None:
+            progress("sec_completed")
 
         (
             rates,
@@ -517,6 +782,11 @@ class DailySnapshotCoordinator:
             (ticker, "historical_price_coverage_incomplete")
             for ticker in sorted({ticker for _session, ticker in history_coverage.missing_pairs})
         ]
+        historical_exclusions.extend(
+            (ticker, "sec_historical_company_facts_not_found")
+            for gap in sec_bundle.gaps
+            for ticker in gap.tickers
+        )
         live_exclusions.extend(item for item in market_exclusions if item[0] in set(current))
         all_exclusions = tuple(sorted(set((*live_exclusions, *historical_exclusions))))
 
@@ -537,9 +807,12 @@ class DailySnapshotCoordinator:
             "fundamentals": fundamentals,
             "listings": listing.reset_index(drop=True),
             "rates": rates.reset_index(drop=True),
+            "sec_factor_facts": factor_facts,
+            "sec_fundamentals": sec_bundle.fundamentals.copy(),
             "sec_facts": facts,
             "universe": universe,
             "universe_history": history_frame,
+            "universe_exposures": history_exposure_frame,
             "market": market,
         }
 
@@ -548,16 +821,20 @@ class DailySnapshotCoordinator:
         action_raw_checksums = dict(market_result.corporate_action_raw_checksums)
         action_parser_versions = dict(market_result.corporate_action_parser_versions)
         action_row_counts = dict(market_result.corporate_action_row_counts)
-        required_action_providers = {"alpaca_corporate_actions"}
+        action_received_times = dict(market_result.corporate_action_received_times)
+        required_action_providers = {
+            "alpaca_corporate_actions",
+            "massive_corporate_actions",
+        }
         if (
             set(action_receipts) != required_action_providers
             or set(action_content_checksums) != required_action_providers
             or set(action_raw_checksums) != required_action_providers
             or set(action_parser_versions) != required_action_providers
             or set(action_row_counts) != required_action_providers
+            or set(action_received_times) != required_action_providers
         ):
             raise ProviderError("corporate action evidence receipts are incomplete", retryable=True)
-        action_latest = market_result.corporate_action_received_at
         listing_checksum = _frame_hash(listing)
         sec_raw_checksum = canonical_checksum([page.sha256 for page in sec_bundle.pages])
         history_raw_checksum = str(getattr(historical_evidence, "content_sha256", ""))
@@ -568,27 +845,48 @@ class DailySnapshotCoordinator:
             _SourceDescriptor(
                 provider="alpaca_sip",
                 dataset="us_equity_daily_bars",
-                evidence_ids=(market_result.primary_receipt_id,),
-                row_count=market_result.primary_row_count,
-                latest_available_at=market_result.primary_latest_available_at,
-                content_checksum=market_result.primary_content_checksum,
+                evidence_ids=(
+                    market_result.primary_receipt_id,
+                    market_result.primary_adjusted_receipt_id,
+                ),
+                row_count=(
+                    market_result.primary_row_count + market_result.primary_adjusted_row_count
+                ),
+                latest_available_at=max(
+                    market_result.primary_latest_available_at,
+                    market_result.primary_adjusted_latest_available_at,
+                ),
+                content_checksum=canonical_checksum(
+                    {
+                        "raw": market_result.primary_content_checksum,
+                        "all_adjusted": market_result.primary_adjusted_content_checksum,
+                    }
+                ),
                 symbol="UNIVERSE",
                 coverage_start=start,
                 coverage_end=latest_expected,
-                raw_checksum=market_result.primary_raw_checksum,
-                parser_version=market_result.primary_parser_version,
-                received_at=market_result.primary_received_at,
+                raw_checksum=canonical_checksum(
+                    {
+                        "raw": market_result.primary_raw_checksum,
+                        "all_adjusted": market_result.primary_adjusted_raw_checksum,
+                    }
+                ),
+                parser_version="alpaca-sip-raw-all-v1",
+                received_at=max(
+                    market_result.primary_received_at,
+                    market_result.primary_adjusted_received_at,
+                ),
             ),
             _SourceDescriptor(
-                provider="twelve_data_bars",
+                provider=market_result.secondary_provider,
                 dataset="us_equity_daily_bars",
                 evidence_ids=tuple(market_result.secondary_receipt_ids),
                 row_count=market_result.secondary_row_count,
                 latest_available_at=market_result.secondary_latest_available_at,
                 content_checksum=market_result.secondary_content_checksum,
                 symbol="UNIVERSE",
-                coverage_start=start,
-                coverage_end=latest_expected,
+                coverage_start=market_result.secondary_coverage_start,
+                coverage_end=market_result.secondary_coverage_end,
                 raw_checksum=market_result.secondary_raw_checksum,
                 parser_version=market_result.secondary_parser_version,
                 received_at=market_result.secondary_received_at,
@@ -599,14 +897,14 @@ class DailySnapshotCoordinator:
                     dataset="us_equity_corporate_actions",
                     evidence_ids=(action_receipts[provider],),
                     row_count=action_row_counts[provider],
-                    latest_available_at=action_latest,
+                    latest_available_at=action_received_times[provider],
                     content_checksum=action_content_checksums[provider],
                     symbol="UNIVERSE",
                     coverage_start=start,
                     coverage_end=latest_expected,
                     raw_checksum=action_raw_checksums[provider],
                     parser_version=action_parser_versions[provider],
-                    received_at=action_latest,
+                    received_at=action_received_times[provider],
                 )
                 for provider in sorted(required_action_providers)
             ),
@@ -635,7 +933,7 @@ class DailySnapshotCoordinator:
                 coverage_start=start,
                 coverage_end=latest_expected,
                 raw_checksum=sec_raw_checksum,
-                parser_version="sec-company-facts-v1",
+                parser_version="sec-company-facts-v2",
                 received_at=sec_bundle.received_at,
             ),
             _SourceDescriptor(
@@ -707,6 +1005,7 @@ class DailySnapshotCoordinator:
             universe=live_universe_evidence,
             eligible_symbols=tuple(sorted(usable)),
             reconciliation=market_result.reconciliation,
+            secondary_provider=market_result.secondary_provider,
         )
         historical_authority = self._authority(
             purpose="historical_backtest",
@@ -717,6 +1016,7 @@ class DailySnapshotCoordinator:
             universe=universe_evidence,
             eligible_symbols=tuple(sorted(usable)),
             reconciliation=market_result.reconciliation,
+            secondary_provider=market_result.secondary_provider,
         )
         authorities = tuple(
             sorted((live_authority, historical_authority), key=lambda item: item.purpose)
@@ -726,8 +1026,12 @@ class DailySnapshotCoordinator:
         stable_metadata = {
             "providers": {
                 "bars_primary": "alpaca_sip",
-                "bars_secondary": "twelve_data_bars",
-                "corporate_actions": "alpaca_corporate_actions",
+                "bars_primary_adjustments": "raw+all",
+                "bars_secondary": market_result.secondary_provider,
+                "corporate_actions": [
+                    "alpaca_corporate_actions",
+                    "massive_corporate_actions",
+                ],
                 "fundamentals": "sec_edgar",
                 "macro": rate_provider,
                 "listings": "nasdaq_trader",
@@ -742,6 +1046,10 @@ class DailySnapshotCoordinator:
             "exclusions": [
                 {"ticker": ticker, "code": code, "message": code.replace("_", " ")}
                 for ticker, code in all_exclusions
+            ],
+            "corporate_action_warnings": [
+                {"ticker": ticker, "code": code, "message": code.replace("_", " ")}
+                for ticker, code in market_result.corporate_action_warnings
             ],
             "fundamental_coverage": float(fundamentals["factor_coverage"].mean()),
             "macro_latest_date": max(rates["session"]),
@@ -791,6 +1099,16 @@ class DailySnapshotCoordinator:
             },
             "sec_evidence_path": str(sec_relative),
             "sec_raw_stored": raw_sec_storage,
+            "sec_evidence_gaps": [
+                {
+                    "cik": gap.cik,
+                    "code": "sec_historical_company_facts_not_found",
+                    "received_at": gap.received_at.isoformat(),
+                    "status_code": gap.status_code,
+                    "tickers": list(gap.tickers),
+                }
+                for gap in sec_bundle.gaps
+            ],
         }
         checksum = canonical_checksum(
             {
@@ -809,6 +1127,8 @@ class DailySnapshotCoordinator:
             "dataset_checksum": checksum,
         }
         staged = self.store.stage(snapshot_id, DataMode.LIVE, frames, metadata)
+        if progress is not None:
+            progress("snapshot_staged")
         snapshot = SnapshotRef(snapshot_id, DataMode.LIVE, latest_session, state)
         return SnapshotCandidate(snapshot, staged, checksum, authorities)
 

@@ -5,7 +5,7 @@ import stat
 from pathlib import Path, PurePosixPath
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 
 _MAX_BYTES = 128 * 1024 * 1024
 _MAX_MEMBERS = 10_000
@@ -60,7 +60,8 @@ def mount_static_frontend(app: FastAPI, root: Path) -> None:
             return FileResponse(target)
         if frontend_path.startswith("assets/") or relative.suffix:
             raise HTTPException(status_code=404, detail="Not Found")
-        return FileResponse(dist / "index.html")
+        index = (dist / "index.html").read_text(encoding="utf-8")
+        return HTMLResponse(index.replace("<head>", '<head><base href="/">', 1))
 
 
 __all__ = ["mount_static_frontend", "validate_frontend_dist"]

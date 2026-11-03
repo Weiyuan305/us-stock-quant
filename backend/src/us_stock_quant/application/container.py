@@ -21,6 +21,7 @@ from us_stock_quant.application.data_coordinator import DailySnapshotCoordinator
 from us_stock_quant.application.data_usage_authority import DataUsageAuthorityService
 from us_stock_quant.application.desktop_agent_launcher import DesktopAgentLauncher
 from us_stock_quant.application.desktop_onboarding import DesktopOnboardingService
+from us_stock_quant.application.factor_discovery import FactorDiscoveryService
 from us_stock_quant.application.factor_evidence import FactorEvidenceService
 from us_stock_quant.application.factor_lifecycle import FactorLifecycleService
 from us_stock_quant.application.factor_research import AgentTrialLedger, FactorResearchService
@@ -96,15 +97,24 @@ from us_stock_quant.infrastructure.demo_news_provider import DemoNewsProvider
 from us_stock_quant.infrastructure.demo_provider import DemoProvider
 from us_stock_quant.infrastructure.e2e_quote_provider import E2EQuoteProvider
 from us_stock_quant.infrastructure.federal_reserve_news_provider import FederalReserveNewsProvider
+from us_stock_quant.infrastructure.ffiec_token_store import FfiecTokenStore
 from us_stock_quant.infrastructure.finnhub_news_provider import FinnhubNewsProvider
 from us_stock_quant.infrastructure.finnhub_quote_provider import FinnhubQuoteProvider
 from us_stock_quant.infrastructure.gdelt_news_provider import GdeltNewsProvider
-from us_stock_quant.infrastructure.holding_data_provider import HoldingDataProvider
+from us_stock_quant.infrastructure.holding_data_provider import (
+    HoldingDataProvider,
+    PublishedHoldingHistoryProvider,
+    PublishedListingProvider,
+)
 from us_stock_quant.infrastructure.holding_repositories import HoldingRepository
 from us_stock_quant.infrastructure.macos_notifications import MacOSNotificationService
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
 from us_stock_quant.infrastructure.market_evidence_store import MarketEvidenceStore
 from us_stock_quant.infrastructure.marketaux_news_provider import MarketauxNewsProvider
+from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
+    MassiveCorporateActionsProvider,
+)
+from us_stock_quant.infrastructure.massive_evidence_provider import MassiveBarsEvidenceProvider
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.news_provider_base import NewsProviderRegistry
 from us_stock_quant.infrastructure.news_repositories import NewsRepository
@@ -154,7 +164,7 @@ from us_stock_quant.testing.e2e_holding_provider import (
 class _UnavailableFormalMarketData:
     def build(self, **_kwargs: object) -> None:
         raise ProviderError(
-            "Formal market data requires Alpaca SIP and Twelve Data configuration",
+            "Formal market data requires Alpaca SIP and Massive configuration",
             category="configuration",
             retryable=False,
         )
@@ -220,6 +230,7 @@ class Container:
         risk_budget_research: RiskBudgetResearchService | None = None,
         operations: OperationsOrchestrator | None = None,
         backups: RuntimeBackupService | None = None,
+        factor_discovery: FactorDiscoveryService | None = None,
     ) -> None:
         self.database = database
         self.personal_accounts = personal_accounts
@@ -243,6 +254,7 @@ class Container:
         self.factor_research = factor_research
         self.factor_lifecycle = factor_lifecycle
         self.factor_evidence = factor_evidence
+        self.factor_discovery = factor_discovery
         self.sec_factor_candidates = sec_factor_candidates
         self.risk_budget_research = risk_budget_research
         self.operations = operations
@@ -278,6 +290,7 @@ class Container:
         project_root: Path | None = None,
         inline_runs: bool = True,
         provider_settings: ProviderSettings | None = None,
+        ffiec_token_store: FfiecTokenStore | None = None,
         ai_research_service: TradingAgentsService | None = None,
         desktop_agent_launcher: DesktopAgentLauncher | None = None,
     ) -> Container:
@@ -351,6 +364,11 @@ class Container:
                     settings.alpaca_api_key,
                     settings.alpaca_secret_key,
                 ),
+                massive_provider=(
+                    MassiveCorporateActionsProvider(settings.massive_api_key)
+                    if settings.massive_api_key is not None
+                    else None
+                ),
             )
         sec_provider = (
             SecFundamentalProvider(settings.sec_user_agent.get_secret_value())
@@ -392,7 +410,7 @@ class Container:
         if (
             market_evidence is not None
             and corporate_actions is not None
-            and data_bootstrap is not None
+            and settings.massive_api_key is not None
         ):
             formal_market_data: object = AuthoritativeMarketDataService(
                 usage_authority=usage_authority,
@@ -402,6 +420,7 @@ class Container:
                 bootstrap_repository=bootstrap_repository,
                 bootstrap_evidence_store=bootstrap_evidence_store,
                 data_bootstrap=data_bootstrap,
+                massive_provider=MassiveBarsEvidenceProvider(settings.massive_api_key),
             )
         else:
             formal_market_data = _UnavailableFormalMarketData()
@@ -457,8 +476,8 @@ class Container:
             )
             if e2e_holdings
             else HoldingDataProvider(
-                NasdaqUniverseProvider(),
-                formal_market_data,
+                PublishedListingProvider(data),
+                PublishedHoldingHistoryProvider(data, data_authorities),
                 secondary_history=bootstrap_repository,
                 fundamental_provider=sec_provider,
             )
@@ -551,7 +570,8 @@ class Container:
         provider_configuration = ProviderConfigurationService(
             DesktopConfigurationRepository(database),
             settings,
-            LiveProviderCapabilityTester(settings, news_registry),
+            LiveProviderCapabilityTester(settings, news_registry, ffiec_tokens=ffiec_token_store),
+            ffiec_tokens=ffiec_token_store,
         )
         desktop_onboarding = DesktopOnboardingService(
             DesktopConfigurationRepository(database),
@@ -625,7 +645,7 @@ class Container:
             news_repository,
             news_universes,
             background_enabled=settings.news_background_enabled,
-            stream_provider=alpaca_news,
+            stream_provider=None if alpaca is not None else alpaca_news,
         )
         research = ResearchService(database, data, screenings, backtests)
         ai_research = ai_research_service or TradingAgentsService(
@@ -697,6 +717,14 @@ class Container:
             lifecycle=factor_lifecycle,
             inline=inline_runs,
         )
+        factor_discovery = FactorDiscoveryService(
+            database,
+            factor_research=factor_research,
+            trial_ledger=trial_ledger,
+            context_factory=quant_research.create_factor_discovery_context,
+            strategy_compiler=strategy_compiler,
+            lifecycle=factor_lifecycle,
+        )
         risk_budget_research = RiskBudgetResearchService(
             runtime_path / "research-artifacts",
             data=data,
@@ -736,6 +764,7 @@ class Container:
             factor_research=factor_research,
             factor_lifecycle=factor_lifecycle,
             factor_evidence=factor_evidence,
+            factor_discovery=factor_discovery,
             capital_reference=capital_reference,
             ai_research=ai_research,
             runs=runs,
@@ -776,6 +805,7 @@ class Container:
             backtests=backtests,
             data_bootstrap=data_bootstrap,
             research_universe=research_universe,
+            data_authorities=data_authorities,
         )
         container.operations = OperationsOrchestrator(
             OperationsRepository(database),
@@ -783,13 +813,17 @@ class Container:
             handlers=operation_handlers.mapping(),
             owner=f"local-{os.getpid()}",
             evidence_refresher=operation_handlers.refresh_evidence,
-            notifier=MacOSNotificationService().notify,
+            notifier=MacOSNotificationService(
+                state_directory=runtime_path / "operations-notifications",
+            ).notify,
         )
         return container
 
     def recover_startup(self) -> int:
         recovered = (
-            self.holding_sync.recover_interrupted()
+            self.runs.recover_abandoned()
+            + self.holding_sync.recover_interrupted()
+            + (0 if self.factor_discovery is None else self.factor_discovery.recover_interrupted())
             + self.quant_research.recover_interrupted()
             + self.factor_lifecycle.recover_interrupted()
         )

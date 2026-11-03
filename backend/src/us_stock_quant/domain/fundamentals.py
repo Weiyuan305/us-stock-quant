@@ -108,7 +108,9 @@ def compute_company_fundamentals(
     ticker = usable[0].ticker if usable else ""
     net_income = _ttm(usable, ("NetIncomeLoss", "ProfitLoss"), decision_time)
     revenue = _ttm(
-        usable, ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues"), decision_time
+        usable,
+        ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet"),
+        decision_time,
     )
     operating_cash = _ttm(usable, ("NetCashProvidedByUsedInOperatingActivities",), decision_time)
     capex = _ttm(usable, ("PaymentsToAcquirePropertyPlantAndEquipment",), decision_time)
@@ -122,13 +124,26 @@ def compute_company_fundamentals(
             "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
         ),
     )
-    debt = _latest_value(
+    debt_current = _latest_value(
         usable,
         (
             "LongTermDebtAndFinanceLeaseObligationsCurrent",
+            "LongTermDebtAndCapitalLeaseObligationsCurrent",
             "LongTermDebtCurrent",
+        ),
+    )
+    debt_noncurrent = _latest_value(
+        usable,
+        (
+            "LongTermDebtAndFinanceLeaseObligationsNoncurrent",
+            "LongTermDebtAndCapitalLeaseObligations",
             "LongTermDebtNoncurrent",
         ),
+    )
+    debt = (
+        debt_current + debt_noncurrent
+        if debt_current is not None and debt_noncurrent is not None
+        else None
     )
     shares = _latest_value(
         usable, ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding")

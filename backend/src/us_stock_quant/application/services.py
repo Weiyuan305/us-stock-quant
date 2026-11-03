@@ -207,8 +207,12 @@ class DataService:
 class DataAuthorityStatusService:
     _SOURCE_ROLES = {
         ("alpaca_sip", "us_equity_daily_bars"): "primary_bars",
+        ("massive_bars", "us_equity_daily_bars"): "secondary_bars",
         ("twelve_data_bars", "us_equity_daily_bars"): "secondary_bars",
         ("alpaca_corporate_actions", "us_equity_corporate_actions"): ("corporate_actions"),
+        ("massive_corporate_actions", "us_equity_corporate_actions"): (
+            "corporate_actions_verification"
+        ),
         ("nasdaq_trader", "us_equity_listings"): "listings",
         ("sec_edgar", "company_facts"): "fundamentals",
         ("wikimedia_sp500", "historical_membership"): "historical_universe",
@@ -322,26 +326,9 @@ class DataAuthorityStatusService:
                 )
 
         requirements = self._requirements()
-        blockers = self._authorization_blockers(requirements, now)
+        authorization_blockers = self._authorization_blockers(requirements, now)
         progress = self._bootstrap_progress(now)
-        authorized_keys = {
-            (item["provider"], item["dataset"])
-            for item in blockers
-            if item["code"] in {"license_missing", "reauthorization_required"}
-        }
-        for reason in progress.blocking_reasons:
-            key = ("twelve_data_bars", "us_equity_daily_bars")
-            if key not in authorized_keys:
-                blockers.append(
-                    {
-                        "code": reason,
-                        "provider": key[0],
-                        "dataset": key[1],
-                        "ticker": None,
-                    }
-                )
-        blockers.extend(exclusions)
-        blockers = self._ordered_blockers(blockers)
+        blockers = self._ordered_blockers([*authorization_blockers, *exclusions])
 
         sources = []
         for requirement in requirements:
@@ -371,7 +358,7 @@ class DataAuthorityStatusService:
         snapshot_age = None
         if as_of is not None:
             snapshot_age = max(0, int((now - as_of.astimezone(UTC)).total_seconds()))
-        if snapshot is not None and blockers:
+        if snapshot is not None and authorization_blockers:
             state = "using_last_qualified"
         elif snapshot is not None and (
             snapshot.state is not DataState.FRESH or any(item.exclusions for item in authorities)
@@ -401,16 +388,22 @@ class DataAuthorityStatusService:
 
     def _requirements(self) -> tuple[dict[str, object], ...]:
         if self.onboarding is not None:
-            return tuple(self.onboarding.status())  # type: ignore[attr-defined]
+            return tuple(
+                item
+                for item in self.onboarding.status()  # type: ignore[attr-defined]
+                if item.get("required", True) is not False
+            )
         from us_stock_quant.application.data_authority_onboarding import REQUIREMENTS
 
         return tuple(
             {
                 "provider": item.provider,
                 "dataset": item.dataset,
+                "required": item.required,
                 "document_checksum": None,
             }
             for item in REQUIREMENTS
+            if item.required
         )
 
     def _authorization_blockers(
@@ -422,6 +415,8 @@ class DataAuthorityStatusService:
             return []
         blockers: list[dict[str, object]] = []
         for requirement in requirements:
+            if requirement.get("required", True) is False:
+                continue
             provider = str(requirement["provider"])
             dataset = str(requirement["dataset"])
             reason = None
@@ -482,14 +477,13 @@ class DataAuthorityStatusService:
     def _bootstrap_progress(self, now: datetime):  # type: ignore[no-untyped-def]
         from us_stock_quant.domain.data_bootstrap import BootstrapProgress
 
-        if self.bootstrap_repository is None:
-            return BootstrapProgress.create(
-                completed=0,
-                total=0,
-                next_retry_at=None,
-                blocking_reasons=(),
-            )
-        return self.bootstrap_repository.progress(now)  # type: ignore[attr-defined,no-any-return]
+        del now
+        return BootstrapProgress.create(
+            completed=0,
+            total=0,
+            next_retry_at=None,
+            blocking_reasons=(),
+        )
 
     @classmethod
     def _ordered_blockers(

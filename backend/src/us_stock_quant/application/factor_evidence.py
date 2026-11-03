@@ -151,7 +151,9 @@ class FactorEvidenceService:
         return {
             "qualified": "qualified_not_active",
             "limited": "inconclusive",
-            "blocked": "rejected",
+            "blocked": "blocked",
+            # A persisted Judge verdict is a completed statistical rejection;
+            # retryable execution failures come from lifecycle jobs instead.
             "failed": "rejected",
             None: "inconclusive",
         }[verdict]

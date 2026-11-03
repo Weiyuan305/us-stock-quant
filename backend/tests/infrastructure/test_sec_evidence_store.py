@@ -9,7 +9,11 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from us_stock_quant.infrastructure.sec_provider import SecEvidenceBundle, SecEvidencePage
+from us_stock_quant.infrastructure.sec_provider import (
+    SecEvidenceBundle,
+    SecEvidenceGap,
+    SecEvidencePage,
+)
 
 NOW = datetime(2026, 8, 27, 12, tzinfo=UTC)
 TICKER_PAGE = b'{"0":{"cik_str":320193,"ticker":"AAPL"}}'
@@ -39,6 +43,36 @@ FACTS = pd.DataFrame(
     ]
 )
 BUNDLE = SecEvidenceBundle.create(FUNDAMENTALS, FACTS, PAGES, NOW)
+
+
+def test_missing_companyfacts_gap_is_bound_into_the_evidence_manifest(tmp_path: Path) -> None:
+    from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
+
+    gap = SecEvidenceGap.create(1_132_979, ("FRC",), 404, NOW)
+    bundle = SecEvidenceBundle.create(FUNDAMENTALS, FACTS, PAGES, NOW, gaps=(gap,))
+    store = SecEvidenceStore(tmp_path)
+
+    relative = store.publish(bundle, allow_raw_storage=False)
+    manifest = json.loads((tmp_path / relative / "manifest.json").read_bytes())
+
+    assert manifest["schema_version"] == 2
+    assert manifest["gaps"] == [
+        {
+            "cik": 1_132_979,
+            "kind": "company_facts_not_found",
+            "received_at": NOW.isoformat(),
+            "status_code": 404,
+            "tickers": ["FRC"],
+        }
+    ]
+    assert store.verify_identity(bundle.content_checksum)["gaps"] == manifest["gaps"]
+
+    manifest["gaps"][0]["tickers"] = ["AAPL"]
+    (tmp_path / relative / "manifest.json").write_bytes(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    )
+    with pytest.raises(ValueError, match="invalid"):
+        store.verify_identity(bundle.content_checksum)
 
 
 def test_raw_pages_are_persisted_only_with_exact_storage_authority(tmp_path: Path) -> None:
@@ -106,3 +140,48 @@ def test_sec_evidence_rejects_oversized_or_forged_page(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="page"):
         SecEvidenceStore(tmp_path).publish(bundle, allow_raw_storage=True)
+
+
+def test_sec_evidence_accepts_a_bounded_1024_page_capture(tmp_path: Path) -> None:
+    from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
+
+    pages = (
+        SecEvidencePage.create("ticker_map", None, TICKER_PAGE, NOW),
+        *(
+            SecEvidencePage.create(
+                "company_facts",
+                cik,
+                f'{{"cik":{cik},"facts":{{}}}}'.encode(),
+                NOW,
+            )
+            for cik in range(1, 1_024)
+        ),
+    )
+    bundle = SecEvidenceBundle.create(FUNDAMENTALS, FACTS, pages, NOW)
+    store = SecEvidenceStore(tmp_path)
+
+    relative = store.publish(bundle, allow_raw_storage=False)
+
+    assert len(store.verify_identity(bundle.content_checksum)["pages"]) == 1_024
+    assert store.verify(bundle) == relative
+
+
+def test_sec_evidence_rejects_more_than_1024_pages(tmp_path: Path) -> None:
+    from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
+
+    pages = (
+        SecEvidencePage.create("ticker_map", None, TICKER_PAGE, NOW),
+        *(
+            SecEvidencePage.create(
+                "company_facts",
+                cik,
+                f'{{"cik":{cik},"facts":{{}}}}'.encode(),
+                NOW,
+            )
+            for cik in range(1, 1_025)
+        ),
+    )
+    bundle = SecEvidenceBundle.create(FUNDAMENTALS, FACTS, pages, NOW)
+
+    with pytest.raises(ValueError, match="publication"):
+        SecEvidenceStore(tmp_path).publish(bundle, allow_raw_storage=False)

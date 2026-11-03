@@ -23,6 +23,7 @@ ProviderId = Literal[
     "yahoo",
     "federal_reserve",
     "openfda",
+    "ffiec_pws",
 ]
 type PersistedValue = str | bool | int | float | None
 
@@ -42,6 +43,7 @@ EXPECTED_PROVIDER_IDS: tuple[ProviderId, ...] = (
     "yahoo",
     "federal_reserve",
     "openfda",
+    "ffiec_pws",
 )
 
 _SAFE_NAME = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
@@ -229,6 +231,17 @@ _REGISTRY: Mapping[ProviderId, ProviderDefinition] = MappingProxyType(
             "https://open.fda.gov/",
             "https://open.fda.gov/apis/",
             ("regulatory_events",),
+        ),
+        "ffiec_pws": _definition(
+            "ffiec_pws",
+            "FFIEC PWS",
+            "https://cdr.ffiec.gov/public/PWS/PWSPage.aspx",
+            "https://cdr.ffiec.gov/public/Files/SIS611_-_Retrieve_Public_Data_via_Web_Service.pdf",
+            ("reporting_periods", "submission_times"),
+            (
+                CredentialField("username", "PWS 用户名", False),
+                CredentialField("token", "REST 安全令牌", True),
+            ),
         ),
     }
 )

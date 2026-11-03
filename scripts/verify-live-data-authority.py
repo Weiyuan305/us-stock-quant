@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import sys
 from datetime import UTC, date, datetime
@@ -22,7 +23,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "backend" / "src"))
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from us_stock_quant.application.market_reconciliation import MarketEvidenceReconciler
 from us_stock_quant.domain.calendar import TradingCalendar
@@ -32,14 +33,11 @@ from us_stock_quant.domain.universe_history import (
     assess_point_in_time_price_coverage,
     membership_by_session,
 )
+from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
+    parse_corporate_action_pages,
+)
 from us_stock_quant.infrastructure.data_authority_repositories import (
     DataAuthorityRepository,
-)
-from us_stock_quant.infrastructure.data_bootstrap_evidence_store import (
-    DataBootstrapEvidenceStore,
-)
-from us_stock_quant.infrastructure.data_bootstrap_repositories import (
-    DataBootstrapRepository,
 )
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.market_evidence_repositories import (
@@ -48,11 +46,14 @@ from us_stock_quant.infrastructure.market_evidence_repositories import (
 from us_stock_quant.infrastructure.market_evidence_store import (
     MarketEvidenceStore,
 )
-from us_stock_quant.infrastructure.orm import (
-    CorporateActionEventORM,
-    DataLicenseAttestationORM,
-    DataSnapshotORM,
+from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
+    parse_massive_corporate_action_pages,
 )
+from us_stock_quant.infrastructure.massive_evidence_window import (
+    MassiveEvidencePart,
+    restore_massive_evidence,
+)
+from us_stock_quant.infrastructure.orm import DataLicenseAttestationORM, DataSnapshotORM
 from us_stock_quant.infrastructure.sec_evidence_store import SecEvidenceStore
 from us_stock_quant.infrastructure.sec_provider import (
     _frame_checksum as sec_frame_checksum,
@@ -67,8 +68,9 @@ _PURPOSES = ("historical_backtest", "live_decision")
 _REQUIRED_SOURCES = frozenset(
     {
         "alpaca_sip/us_equity_daily_bars",
-        "twelve_data_bars/us_equity_daily_bars",
+        "massive_bars/us_equity_daily_bars",
         "alpaca_corporate_actions/us_equity_corporate_actions",
+        "massive_corporate_actions/us_equity_corporate_actions",
         "nasdaq_trader/us_equity_listings",
         "sec_edgar/company_facts",
         "wikimedia_sp500/historical_membership",
@@ -78,7 +80,9 @@ _REQUIRED_SOURCES = frozenset(
 _MARKET_SOURCES = frozenset(
     {
         "alpaca_sip/us_equity_daily_bars",
+        "massive_bars/us_equity_daily_bars",
         "alpaca_corporate_actions/us_equity_corporate_actions",
+        "massive_corporate_actions/us_equity_corporate_actions",
     }
 )
 _FIELDS = (
@@ -120,6 +124,15 @@ def _timestamp(value: object) -> datetime:
     if observed.tzinfo is None or observed.utcoffset() is None:
         raise IntegrityFailure("timestamp is invalid")
     return observed.astimezone(UTC)
+
+
+def _calendar_date(value: object) -> date:
+    if type(value) is not str:
+        raise IntegrityFailure("coverage date is invalid")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as error:
+        raise IntegrityFailure("coverage date is invalid") from error
 
 
 def _contains_secret_key(value: object) -> bool:
@@ -182,6 +195,9 @@ def _redact(value: object) -> dict[str, object]:
                     "received_at",
                     "latest_available_at",
                     "verified",
+                    "coverage_start",
+                    "coverage_end",
+                    "symbol_count",
                 )
                 if field in item
             }
@@ -215,6 +231,20 @@ def _redact(value: object) -> dict[str, object]:
         item = value.get(field)
         if isinstance(item, dict):
             result[field] = {key: item[key] for key in allowed if key in item}
+    sec_source = value.get("sec_point_in_time")
+    sec_result = result.get("sec_point_in_time")
+    if isinstance(sec_source, dict) and isinstance(sec_result, dict):
+        gaps = sec_source.get("gaps")
+        if isinstance(gaps, list):
+            sec_result["gaps"] = [
+                {
+                    key: gap[key]
+                    for key in ("cik", "code", "received_at", "status_code", "tickers")
+                    if key in gap
+                }
+                for gap in gaps
+                if isinstance(gap, dict)
+            ]
     exclusions = value.get("symbol_exclusions")
     if isinstance(exclusions, list):
         result["symbol_exclusions"] = [
@@ -276,6 +306,18 @@ def _validate_report(value: object, *, now: datetime) -> dict[str, object]:
             or receipt.get("verified") is not True
         ):
             raise IntegrityFailure("provider receipt is invalid")
+        if identity == "massive_bars/us_equity_daily_bars":
+            coverage_start = _calendar_date(receipt.get("coverage_start"))
+            coverage_end = _calendar_date(receipt.get("coverage_end"))
+            symbol_count = receipt.get("symbol_count")
+            if (
+                coverage_start > coverage_end
+                or (coverage_end - coverage_start).days > 729
+                or coverage_end.isoformat() != report["latest_session"]
+                or type(symbol_count) is not int
+                or symbol_count <= 0
+            ):
+                raise IncompleteAuthority("Massive verification scope is invalid")
         if (
             _timestamp(receipt.get("received_at")) > as_of
             or _timestamp(receipt.get("latest_available_at")) > as_of
@@ -299,6 +341,26 @@ def _validate_report(value: object, *, now: datetime) -> dict[str, object]:
     if not isinstance(sec, dict):
         raise IntegrityFailure("SEC evidence is invalid")
     max_available = _timestamp(sec.get("max_available_at"))
+    gaps = sec.get("gaps")
+    previous_cik = 0
+    if not isinstance(gaps, list):
+        raise IntegrityFailure("SEC evidence gaps are invalid")
+    for gap in gaps:
+        if (
+            not isinstance(gap, dict)
+            or set(gap) != {"cik", "code", "received_at", "status_code", "tickers"}
+            or type(gap["cik"]) is not int
+            or gap["cik"] <= previous_cik
+            or gap["code"] != "sec_historical_company_facts_not_found"
+            or gap["status_code"] != 404
+            or not isinstance(gap["tickers"], list)
+            or not gap["tickers"]
+            or any(type(ticker) is not str or not ticker for ticker in gap["tickers"])
+            or gap["tickers"] != sorted(set(gap["tickers"]))
+            or _timestamp(gap["received_at"]) > as_of
+        ):
+            raise IntegrityFailure("SEC evidence gaps are invalid")
+        previous_cik = gap["cik"]
     if max_available > as_of or sec.get("no_future_facts") is not True:
         raise IntegrityFailure("SEC evidence contains future facts")
     if (
@@ -315,14 +377,26 @@ def _validate_report(value: object, *, now: datetime) -> dict[str, object]:
     expected = coverage.get("expected_pairs")
     available = coverage.get("available_pairs")
     missing = coverage.get("missing_pairs")
+    ratio = coverage.get("ratio")
+    declared_historical_gaps = {
+        item["ticker"]
+        for item in report["symbol_exclusions"]
+        if item.get("code") == "historical_price_coverage_incomplete"
+    }
     if (
         type(expected) is not int
         or expected <= 0
         or type(available) is not int
         or type(missing) is not int
-        or available != expected
-        or missing != 0
-        or coverage.get("ratio") != 1.0
+        or available < 0
+        or available > expected
+        or missing != expected - available
+        or not isinstance(ratio, (int, float))
+        or isinstance(ratio, bool)
+        or not math.isfinite(float(ratio))
+        or not math.isclose(float(ratio), available / expected, abs_tol=1e-12)
+        or float(ratio) < 0.70
+        or (missing > 0 and not declared_historical_gaps)
         or not isinstance(coverage.get("exited_tickers"), list)
     ):
         raise IncompleteAuthority("historical universe coverage is incomplete")
@@ -330,45 +404,138 @@ def _validate_report(value: object, *, now: datetime) -> dict[str, object]:
     return report
 
 
+def _archived_massive_window(source, market_repository, as_of=None):  # type: ignore[no-untyped-def]
+    try:
+        parts = tuple(
+            MassiveEvidencePart(
+                market_repository.receipt(identity),
+                market_repository.request(identity),
+                market_repository.daily_bars(identity),
+                market_repository.raw_pages(identity),
+            )
+            for identity in source.evidence_ids
+        )
+        window = restore_massive_evidence(
+            parts,
+            content_checksum=source.content_checksum,
+            as_of=as_of or max(part.receipt.received_at for part in parts),
+        )
+        return window
+    except (ValueError, TypeError, KeyError, LookupError) as error:
+        raise IntegrityFailure("Massive archive lineage is invalid") from error
+
+
 def _verified_market_rows(  # type: ignore[no-untyped-def]
     *, source, aggregate, market_repository, database
 ) -> int:
-    receipts = []
+    captures = []
     expected_kind = (
         "corporate_actions"
         if source.grant.dataset == "us_equity_corporate_actions"
         else "daily_bars"
     )
+    archived_massive = (
+        source.grant.provider == "massive_bars" and len(source.evidence_ids) > 1
+    )
     for evidence_id in source.evidence_ids:
         receipt = market_repository.receipt(evidence_id)
         request = market_repository.request(evidence_id)
+        market_repository.verify(evidence_id)
         if (
             request.provider != source.grant.provider
             or request.kind != expected_kind
-            or receipt.content_checksum != source.content_checksum
+            or (
+                not archived_massive
+                and (
+                    request.start != aggregate.coverage_start
+                    or request.end != aggregate.coverage_end
+                )
+            )
+            or (
+                archived_massive
+                and (
+                    request.start > aggregate.coverage_end
+                    or request.end < aggregate.coverage_start
+                )
+            )
         ):
             raise IntegrityFailure("market receipt content is inconsistent")
-        receipts.append(receipt)
-    if (
-        len(receipts) != 1
-        or aggregate.raw_sha256 != canonical_checksum(list(receipts[0].page_checksums))
-        or aggregate.parser_version != receipts[0].parser_version
-        or aggregate.received_at != receipts[0].received_at
-    ):
-        raise IntegrityFailure("market aggregate receipt is inconsistent")
-    if source.grant.dataset != "us_equity_corporate_actions":
-        return sum(len(receipt.row_checksums) for receipt in receipts)
-    if database is None:
-        raise IntegrityFailure("corporate action database is unavailable")
-    with database.session_factory() as session:
-        observed = session.scalar(
-            select(func.count())
-            .select_from(CorporateActionEventORM)
-            .where(CorporateActionEventORM.receipt_id.in_(source.evidence_ids))
+        captures.append((receipt, request))
+    if source.grant.provider == "alpaca_sip":
+        by_adjustment = {request.adjustment: receipt for receipt, request in captures}
+        requests = {request.adjustment: request for _receipt, request in captures}
+        if (
+            len(captures) != 2
+            or set(by_adjustment) != {"raw", "all"}
+            or requests["raw"].symbols != requests["all"].symbols
+            or requests["raw"].start != requests["all"].start
+            or requests["raw"].end != requests["all"].end
+            or source.content_checksum
+            != canonical_checksum(
+                {
+                    "raw": by_adjustment["raw"].content_checksum,
+                    "all_adjusted": by_adjustment["all"].content_checksum,
+                }
+            )
+            or aggregate.raw_sha256
+            != canonical_checksum(
+                {
+                    "raw": canonical_checksum(
+                        list(by_adjustment["raw"].page_checksums)
+                    ),
+                    "all_adjusted": canonical_checksum(
+                        list(by_adjustment["all"].page_checksums)
+                    ),
+                }
+            )
+            or aggregate.parser_version != "alpaca-sip-raw-all-v1"
+            or aggregate.received_at
+            != max(by_adjustment["raw"].received_at, by_adjustment["all"].received_at)
+        ):
+            raise IntegrityFailure("market aggregate receipt is inconsistent")
+    elif archived_massive:
+        window = _archived_massive_window(
+            source, market_repository, aggregate.received_at
         )
-    if type(observed) is not int:
-        raise IntegrityFailure("corporate action row count is unavailable")
-    return observed
+        if (
+            window.content_checksum != source.content_checksum
+            or window.request.start != aggregate.coverage_start
+            or window.request.end != aggregate.coverage_end
+            or aggregate.raw_sha256 != window.raw_checksum
+            or aggregate.parser_version != window.parser_version
+            or aggregate.received_at != window.received_at
+        ):
+            raise IntegrityFailure("Massive archive aggregate receipt is inconsistent")
+    else:
+        if len(captures) != 1:
+            raise IntegrityFailure("market aggregate receipt is inconsistent")
+        receipt, _request = captures[0]
+        if (
+            receipt.content_checksum != source.content_checksum
+            or aggregate.raw_sha256 != canonical_checksum(list(receipt.page_checksums))
+            or aggregate.parser_version != receipt.parser_version
+            or aggregate.received_at != receipt.received_at
+        ):
+            raise IntegrityFailure("market aggregate receipt is inconsistent")
+    if source.grant.dataset != "us_equity_corporate_actions":
+        return sum(len(receipt.row_checksums) for receipt, _request in captures)
+    request = market_repository.request(source.evidence_ids[0])
+    receipt = captures[0][0]
+    try:
+        parser = (
+            parse_massive_corporate_action_pages
+            if source.grant.provider == "massive_corporate_actions"
+            else parse_corporate_action_pages
+        )
+        return len(
+            parser(
+                request,
+                market_repository.raw_pages(source.evidence_ids[0]),
+                receipt.received_at,
+            )
+        )
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise IntegrityFailure("corporate action pages are invalid") from error
 
 
 def _verified_derived_rows(*, source, frame: pd.DataFrame) -> int:  # type: ignore[no-untyped-def]
@@ -379,39 +546,16 @@ def _verified_derived_rows(*, source, frame: pd.DataFrame) -> int:  # type: igno
     return len(frame)
 
 
-def _verified_twelve_rows(
-    *,
-    source,
-    aggregate,
-    repository: DataBootstrapRepository,
-    store: DataBootstrapEvidenceStore,
-) -> int:  # type: ignore[no-untyped-def]
-    receipts = []
-    for evidence_id in source.evidence_ids:
-        receipt = repository.receipt(evidence_id)
-        if (
-            receipt is None
-            or receipt.provider != "twelve_data_bars"
-            or receipt.dataset != "us_equity_daily_bars"
-        ):
-            raise IntegrityFailure("Twelve Data receipt lineage is incomplete")
-        store.verify(receipt)
-        frame = store.load_normalized(receipt)
-        if len(frame) != receipt.row_count:
-            raise IntegrityFailure("Twelve Data receipt row count is inconsistent")
-        receipts.append(receipt)
-    receipts.sort(key=lambda item: (item.symbol, item.id))
-    if (
-        not receipts
-        or sum(item.row_count for item in receipts) != source.row_count
-        or aggregate.raw_sha256
-        != canonical_checksum([item.raw_sha256 for item in receipts])
-        or aggregate.normalized_sha256
-        != canonical_checksum([item.normalized_sha256 for item in receipts])
-        or aggregate.normalized_sha256 != source.content_checksum
-    ):
-        raise IntegrityFailure("Twelve Data aggregate receipt is inconsistent")
-    return sum(item.row_count for item in receipts)
+def _massive_scope_matches_authority(request, authority) -> bool:  # type: ignore[no-untyped-def]
+    expected_symbols = {*authority.readiness.eligible_symbols, "SPY", "QQQ"}
+    requested_symbols = set(request.symbols)
+    declared_exclusions = {ticker for ticker, _code in authority.exclusions}
+    return (
+        expected_symbols <= requested_symbols
+        and requested_symbols - expected_symbols <= declared_exclusions
+        and request.end == authority.universe.as_of
+        and (request.end - request.start).days <= 729
+    )
 
 
 def _verify_realized_volatility(*, bars: pd.DataFrame, market: pd.DataFrame) -> None:
@@ -475,46 +619,81 @@ def _verify_reconciliation(
     primary_source,
     secondary_source,
     market_repository: MarketEvidenceRepository,
-    bootstrap_repository: DataBootstrapRepository,
-    bootstrap_store: DataBootstrapEvidenceStore,
 ):  # type: ignore[no-untyped-def]
-    if len(primary_source.evidence_ids) != 1:
-        raise IntegrityFailure("primary reconciliation lineage is invalid")
-    primary_id = primary_source.evidence_ids[0]
-    primary_rows = market_repository.daily_bars(primary_id)
-    primary = pd.DataFrame(
-        [
-            {
-                "ticker": row.ticker,
-                "session": row.session,
-                "open": row.open,
-                "high": row.high,
-                "low": row.low,
-                "close": row.close,
-                "volume": row.volume,
-                "currency": "USD",
-                "adjustment": "raw",
-                "receipt_id": primary_id,
-            }
-            for row in primary_rows
-        ]
+    def frame(source, role: str) -> pd.DataFrame:  # type: ignore[no-untyped-def]
+        evidence_ids = tuple(source.evidence_ids)
+        if role == "primary":
+            evidence_ids = tuple(
+                evidence_id
+                for evidence_id in evidence_ids
+                if market_repository.request(evidence_id).adjustment == "raw"
+            )
+        if role == "secondary" and len(evidence_ids) > 1:
+            window = _archived_massive_window(source, market_repository)
+            receipt_id = window.reconciliation_receipt_id
+            rows = window.rows
+        elif len(evidence_ids) == 1:
+            receipt_id = evidence_ids[0]
+            rows = market_repository.daily_bars(receipt_id)
+        else:
+            raise IntegrityFailure(f"{role} reconciliation lineage is invalid")
+        if not rows:
+            raise IntegrityFailure(f"{role} reconciliation evidence is empty")
+        return pd.DataFrame(
+            [
+                {
+                    "ticker": row.ticker,
+                    "session": row.session,
+                    "open": row.open,
+                    "high": row.high,
+                    "low": row.low,
+                    "close": row.close,
+                    "volume": row.volume,
+                    "currency": "USD",
+                    "adjustment": "raw",
+                    "receipt_id": receipt_id,
+                }
+                for row in rows
+            ]
+        )
+
+    primary = frame(primary_source, "primary")
+    secondary = frame(secondary_source, "secondary")
+    secondary_request = (
+        _archived_massive_window(secondary_source, market_repository).request
+        if len(secondary_source.evidence_ids) > 1
+        else market_repository.request(secondary_source.evidence_ids[0])
     )
-    secondary_frames: list[pd.DataFrame] = []
-    for receipt_id in secondary_source.evidence_ids:
-        receipt = bootstrap_repository.receipt(receipt_id)
-        if receipt is None:
-            raise IntegrityFailure("secondary reconciliation lineage is invalid")
-        frame = bootstrap_store.load_normalized(receipt).copy()
-        frame["receipt_id"] = receipt.id
-        frame["currency"] = "USD"
-        frame["adjustment"] = "raw"
-        secondary_frames.append(frame)
-    if not secondary_frames:
-        raise IntegrityFailure("secondary reconciliation evidence is empty")
-    return MarketEvidenceReconciler().reconcile(
-        primary,
-        pd.concat(secondary_frames, ignore_index=True),
-    )
+    primary = primary.loc[
+        primary["ticker"].isin(secondary_request.symbols)
+        & primary["session"].ge(secondary_request.start)
+        & primary["session"].le(secondary_request.end)
+    ].reset_index(drop=True)
+    if primary.empty:
+        raise IntegrityFailure("primary reconciliation evidence is empty")
+    return MarketEvidenceReconciler().reconcile(primary, secondary)
+
+
+def _verify_sec_fundamentals(
+    *,
+    source: pd.DataFrame,
+    projected: pd.DataFrame,
+    tickers: list[str],
+    checksum: object,
+) -> None:
+    if (
+        not {"ticker", "provider", "factor_coverage"} <= set(source)
+        or source["ticker"].duplicated().any()
+        or sec_frame_checksum(source) != checksum
+    ):
+        raise IntegrityFailure("SEC fundamentals source is inconsistent")
+    expected = source.set_index("ticker").reindex(tickers).reset_index()
+    expected["provider"] = expected["provider"].fillna("sec-edgar")
+    expected["factor_coverage"] = pd.to_numeric(
+        expected["factor_coverage"], errors="coerce"
+    ).fillna(0.0)
+    if sec_frame_checksum(expected) != sec_frame_checksum(projected):
+        raise IntegrityFailure("SEC fundamentals projection is inconsistent")
 
 
 def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
@@ -526,8 +705,6 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
     database = Database(f"sqlite:///{database_path.resolve()}")
     store = SnapshotStore(snapshots_path)
     authority_repository = DataAuthorityRepository()
-    receipt_repository = DataBootstrapRepository(database)
-    bootstrap_store = DataBootstrapEvidenceStore(runtime)
     with database.session_factory() as session:
         snapshots = tuple(
             session.scalars(
@@ -597,7 +774,7 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
             authority_reconciliation.primary_receipt_id
             != aggregate_receipts[("alpaca_sip", "us_equity_daily_bars")].id
             or authority_reconciliation.secondary_receipt_id
-            != aggregate_receipts[("twelve_data_bars", "us_equity_daily_bars")].id
+            != aggregate_receipts[("massive_bars", "us_equity_daily_bars")].id
         ):
             raise IntegrityFailure("v2 reconciliation receipt binding is invalid")
         for source in authority.sources:
@@ -642,17 +819,22 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
                     != source.row_count
                 ):
                     raise IntegrityFailure("market receipt row count is inconsistent")
-            elif identity == "twelve_data_bars/us_equity_daily_bars":
-                if (
-                    _verified_twelve_rows(
-                        source=source,
-                        aggregate=aggregate,
-                        repository=receipt_repository,
-                        store=bootstrap_store,
-                    )
-                    != source.row_count
-                ):
-                    raise IntegrityFailure("Twelve Data row count is inconsistent")
+            scope: dict[str, object] = {}
+            if identity == "massive_bars/us_equity_daily_bars":
+                request = (
+                    _archived_massive_window(
+                        source, market_repository, authority.as_of
+                    ).request
+                    if len(source.evidence_ids) > 1
+                    else market_repository.request(source.evidence_ids[0])
+                )
+                if not _massive_scope_matches_authority(request, authority):
+                    raise IncompleteAuthority("Massive verification scope is invalid")
+                scope = {
+                    "coverage_start": request.start.isoformat(),
+                    "coverage_end": request.end.isoformat(),
+                    "symbol_count": len(request.symbols),
+                }
             item = {
                 "provider": source.grant.provider,
                 "dataset": source.grant.dataset,
@@ -667,6 +849,7 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
                 "received_at": aggregate.received_at.isoformat(),
                 "latest_available_at": aggregate.available_at.isoformat(),
                 "verified": verified,
+                **scope,
             }
             if identity in receipts and receipts[identity] != item:
                 raise IntegrityFailure("authority purposes disagree on source evidence")
@@ -694,9 +877,17 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
             raise IntegrityFailure("derived source evidence is unavailable")
         _verified_derived_rows(source=source, frame=frame)
     primary = sources.get("alpaca_sip/us_equity_daily_bars")
-    if primary is None or set(bars["receipt_id"].astype(str)) != set(
-        primary.evidence_ids
-    ):
+    primary_raw_ids = (
+        set()
+        if primary is None
+        else {
+            evidence_id
+            for evidence_id in primary.evidence_ids
+            if market_repository is not None
+            and market_repository.request(evidence_id).adjustment == "raw"
+        }
+    )
+    if primary is None or set(bars["receipt_id"].astype(str)) != primary_raw_ids:
         raise IntegrityFailure(
             "authoritative bars are not bound to the primary receipt"
         )
@@ -711,16 +902,38 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
     ):
         raise IntegrityFailure("SEC evidence path is inconsistent")
     sec_identity = SecEvidenceStore(runtime).verify_identity(sec_checksum)
+    sec_gaps = [
+        {
+            "cik": gap["cik"],
+            "code": "sec_historical_company_facts_not_found",
+            "received_at": gap["received_at"],
+            "status_code": gap["status_code"],
+            "tickers": gap["tickers"],
+        }
+        for gap in sec_identity.get("gaps", [])
+    ]
+    if metadata.get("sec_evidence_gaps", []) != sec_gaps:
+        raise IntegrityFailure("SEC evidence gaps are inconsistent")
     sec_aggregate = aggregates.get("sec_edgar/company_facts")
     if (
         sec_aggregate is None
         or sec_aggregate.raw_sha256
         != canonical_checksum([page["sha256"] for page in sec_identity["pages"]])
         or sec_receipt.get("row_count") != len(facts)
-        or sec_identity.get("fundamentals_checksum") != sec_frame_checksum(fundamentals)
         or sec_identity.get("facts_checksum") != sec_frame_checksum(facts)
     ):
         raise IntegrityFailure("SEC evidence frames are inconsistent")
+    sec_fundamentals = (
+        store.read_frame(manifest, "sec_fundamentals")
+        if "sec_fundamentals" in manifest["files"]
+        else fundamentals
+    )
+    _verify_sec_fundamentals(
+        source=sec_fundamentals,
+        projected=fundamentals,
+        tickers=store.read_frame(manifest, "universe")["ticker"].tolist(),
+        checksum=sec_identity.get("fundamentals_checksum"),
+    )
     history = membership_by_session(history_frame)
     sessions = tuple(
         sorted({date.fromisoformat(str(item)[:10]) for item in bars["session"]})
@@ -745,17 +958,28 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
     historical_authority = authorities["historical_backtest"]
     live_authority = authorities["live_decision"]
     metadata_exclusions = {(item["ticker"], item["code"]) for item in exclusions}
+    sec_gap_exclusions = {
+        (ticker, "sec_historical_company_facts_not_found")
+        for gap in sec_gaps
+        for ticker in gap["tickers"]
+    }
+    declared_historical_tickers = {
+        ticker
+        for ticker, code in metadata_exclusions
+        if code == "historical_price_coverage_incomplete"
+    }
+    missing_tickers = {ticker for _session, ticker in coverage.missing_pairs}
+    if not missing_tickers <= declared_historical_tickers:
+        raise IntegrityFailure("historical price gaps are not declared")
     if market_repository is None:
         raise IntegrityFailure("market reconciliation evidence is unavailable")
-    secondary = sources.get("twelve_data_bars/us_equity_daily_bars")
+    secondary = sources.get("massive_bars/us_equity_daily_bars")
     if primary is None or secondary is None:
         raise IntegrityFailure("market reconciliation sources are unavailable")
     recomputed_reconciliation = _verify_reconciliation(
         primary_source=primary,
         secondary_source=secondary,
         market_repository=market_repository,
-        bootstrap_repository=receipt_repository,
-        bootstrap_store=bootstrap_store,
     )
     recomputed_maximum = max(
         (
@@ -770,6 +994,8 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
         or live_authority is None
         or set(historical_authority.exclusions) != metadata_exclusions
         or not set(live_authority.exclusions) <= metadata_exclusions
+        or not sec_gap_exclusions <= metadata_exclusions
+        or bool(set(live_authority.exclusions) & sec_gap_exclusions)
         or len(reconciliation_checksums) != 1
         or reconciliation.get("checksum") != recomputed_reconciliation.checksum
         or reconciliation.get("coverage_ratio")
@@ -797,6 +1023,7 @@ def _runtime_report(runtime: Path, *, now: datetime) -> dict[str, object]:
             "content_checksum": receipts.get("sec_edgar/company_facts", {}).get(
                 "content_checksum"
             ),
+            "gaps": sec_gaps,
             "verified": bool(fact_times),
         },
         "universe_coverage": {

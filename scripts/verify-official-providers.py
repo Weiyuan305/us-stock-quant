@@ -36,9 +36,6 @@ from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
-from us_stock_quant.infrastructure.twelve_data_history_provider import (
-    TwelveDataHistoryProvider,
-)
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import (
     WikimediaSp500Provider,
 )
@@ -168,11 +165,25 @@ def official_probes(settings: ProviderSettings) -> tuple[ProviderProbe, ...]:
     def alpaca_bars() -> dict[str, object]:
         if settings.alpaca_api_key is None or settings.alpaca_secret_key is None:
             raise _missing("alpaca_sip")
-        capture = AlpacaSipEvidenceProvider(
+        provider = AlpacaSipEvidenceProvider(
             settings.alpaca_api_key, settings.alpaca_secret_key
-        ).fetch(EvidenceRequest.sip_daily_bars(("AAPL", "SPY"), start, end))
-        latest = max(row.session for row in capture.rows)
-        if latest != end or {row.ticker for row in capture.rows} != {"AAPL", "SPY"}:
+        )
+        raw = provider.fetch(
+            EvidenceRequest.sip_daily_bars(("AAPL", "SPY"), start, end)
+        )
+        adjusted = provider.fetch(
+            EvidenceRequest.sip_daily_bars(
+                ("AAPL", "SPY"), start, end, adjustment="all"
+            )
+        )
+        raw_grid = {(row.ticker, row.session) for row in raw.rows}
+        adjusted_grid = {(row.ticker, row.session) for row in adjusted.rows}
+        latest = max(row.session for row in raw.rows)
+        if (
+            latest != end
+            or {row.ticker for row in raw.rows} != {"AAPL", "SPY"}
+            or raw_grid != adjusted_grid
+        ):
             raise ProviderError(
                 "Alpaca SIP evidence is stale.",
                 category="stale",
@@ -182,30 +193,11 @@ def official_probes(settings: ProviderSettings) -> tuple[ProviderProbe, ...]:
             )
         return {
             "latest_session": latest.isoformat(),
-            "rows": len(capture.rows),
-            "pages": len(capture.pages),
-            "receipt_sha256": _receipt(capture.pages),
-        }
-
-    def twelve_bars() -> dict[str, object]:
-        if settings.twelve_data_api_key is None:
-            raise _missing("twelve_data_bars")
-        capture = TwelveDataHistoryProvider(settings.twelve_data_api_key).daily_bars(
-            "AAPL", start, end, adjust="none"
-        )
-        latest = capture.frame["session"].max()
-        if latest != end:
-            raise ProviderError(
-                "Twelve Data evidence is stale.",
-                category="stale",
-                retryable=True,
-                provider="twelve_data_bars",
-                dataset="us_equity_daily_bars",
-            )
-        return {
-            "latest_session": latest.isoformat(),
-            "rows": len(capture.frame),
-            "receipt_sha256": capture.raw_sha256,
+            "rows": len(raw.rows) + len(adjusted.rows),
+            "pages": len(raw.pages) + len(adjusted.pages),
+            "receipt_sha256": canonical_checksum(
+                {"raw": _receipt(raw.pages), "all_adjusted": _receipt(adjusted.pages)}
+            ),
         }
 
     def massive_bars() -> dict[str, object]:
@@ -316,7 +308,10 @@ def official_probes(settings: ProviderSettings) -> tuple[ProviderProbe, ...]:
     def massive_actions() -> dict[str, object]:
         if settings.massive_api_key is None:
             raise _missing("massive_corporate_actions")
-        capture = MassiveCorporateActionsProvider(settings.massive_api_key).fetch(
+        capture = MassiveCorporateActionsProvider(
+            settings.massive_api_key,
+            requests_per_minute=5,
+        ).fetch(
             symbols=("AAPL", "SPY"),
             start=now.date() - timedelta(days=120),
             end=now.date(),
@@ -329,7 +324,6 @@ def official_probes(settings: ProviderSettings) -> tuple[ProviderProbe, ...]:
 
     return (
         ProviderProbe("alpaca_sip", True, alpaca_bars),
-        ProviderProbe("twelve_data", True, twelve_bars),
         ProviderProbe("massive_bars", True, massive_bars),
         ProviderProbe("sec_edgar", True, sec_facts),
         ProviderProbe("us_treasury", True, treasury),

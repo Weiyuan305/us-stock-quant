@@ -113,6 +113,39 @@ def test_every_trial_is_reserved_before_proposal_and_next_turn_cannot_bypass_ope
         database.engine.dispose()
 
 
+def test_batch_reservation_atomically_preregisters_ten_contiguous_trials(
+    tmp_path: Path,
+) -> None:
+    database = database_with_context(tmp_path / "batch-reserve.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        reservations = ledger.reserve_batch("quant-run-1", "context-1", count=10)
+        assert tuple(item.sequence for item in reservations) == tuple(range(1, 11))
+        assert ledger.reserve_batch("quant-run-1", "context-1", count=10) == reservations
+        assert len({item.id for item in reservations}) == 10
+        with database.session_factory() as session:
+            assert session.query(AgentTrialAttemptORM).count() == 10
+        with pytest.raises(ValueError, match="open Agent trial"):
+            ledger.reserve("quant-run-1", "context-1", 11)
+    finally:
+        database.engine.dispose()
+
+
+def test_batch_reservation_rejects_partial_prior_state_without_adding_rows(
+    tmp_path: Path,
+) -> None:
+    database = database_with_context(tmp_path / "batch-reserve-partial.sqlite3")
+    ledger = AgentTrialLedger(database, clock=lambda: datetime(2026, 8, 18, tzinfo=UTC))
+    try:
+        ledger.reserve("quant-run-1", "context-1", 1)
+        with pytest.raises(ValueError, match="partial Agent trial batch"):
+            ledger.reserve_batch("quant-run-1", "context-1", count=10)
+        with database.session_factory() as session:
+            assert session.query(AgentTrialAttemptORM).count() == 1
+    finally:
+        database.engine.dispose()
+
+
 def test_stale_execution_fence_rejects_late_agent_callback_after_takeover(tmp_path: Path) -> None:
     database = database_with_context(tmp_path / "stale-fence.sqlite3")
     with database.session_factory.begin() as session:

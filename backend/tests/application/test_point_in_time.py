@@ -15,10 +15,12 @@ import pytest
 import us_stock_quant.application.point_in_time as point_in_time_module
 from us_stock_quant.application.point_in_time import (
     _SEC_COLUMNS,
+    PanelView,
     PointInTimePanelBuilder,
     ResearchPanel,
     _frame_checksum,
     _visible_join,
+    split_research_sessions,
 )
 from us_stock_quant.application.quant_research_adapters import build_frozen_news_evidence
 from us_stock_quant.application.sec_factor_research import FOUR_FACTOR_RECIPES
@@ -61,8 +63,37 @@ def _sessions(count: int = 620) -> tuple[date, ...]:
     calendar = xcals.get_calendar("XNYS")
     return tuple(
         timestamp.date()
-        for timestamp in calendar.sessions_in_range("2020-01-02", "2027-08-17")[:count]
+        for timestamp in calendar.sessions_in_range("2018-01-02", "2027-09-03")[:count]
     )
+
+
+def test_three_layer_research_partition_is_exact_and_non_overlapping() -> None:
+    sessions = _sessions(1824)
+
+    partitions = split_research_sessions(sessions)
+
+    assert len(partitions.development) == 1260
+    assert len(partitions.factor_holdout) == 252
+    assert len(partitions.factor_to_strategy_embargo) == 60
+    assert len(partitions.strategy_holdout) == 252
+    assert partitions.visible(PanelView.AGENT) == partitions.development
+    assert partitions.visible(PanelView.FACTOR_JUDGE) == (
+        partitions.development + partitions.factor_holdout
+    )
+    assert partitions.visible(PanelView.STRATEGY_BACKTEST) == (
+        partitions.development + partitions.factor_holdout + partitions.strategy_holdout
+    )
+    assert not set(partitions.development) & set(partitions.factor_holdout)
+    assert not set(partitions.factor_holdout) & set(partitions.strategy_holdout)
+    assert not set(partitions.factor_to_strategy_embargo) & set(partitions.strategy_holdout)
+
+
+def test_three_layer_research_partition_rejects_short_or_noncanonical_axes() -> None:
+    sessions = _sessions(1824)
+    with pytest.raises(ValueError, match="1824"):
+        split_research_sessions(sessions[:-1])
+    with pytest.raises(ValueError, match="canonical"):
+        split_research_sessions((*sessions[:-1], sessions[-2]))
 
 
 def _bars(sessions: tuple[date, ...], ticker: str, offset: float) -> pd.DataFrame:
@@ -136,6 +167,9 @@ def _write_context(
     corporate_action_evidence: dict[str, object] | None = None,
     corporate_action_payload: dict[str, object] | None = None,
     membership_by_session: dict[date, tuple[str, ...]] | None = None,
+    three_layer: bool = False,
+    risk_exposures: pd.DataFrame | None = None,
+    security_identities: pd.DataFrame | None = None,
 ) -> None:
     run_id = f"run-{context_id}"
     context_root = root / "runs" / run_id / "context"
@@ -204,6 +238,28 @@ def _write_context(
                 "sha256": _sha256(action_path),
             }
         )
+    if risk_exposures is not None:
+        risk_path = context_root / "risk-exposures.csv"
+        risk_exposures.to_csv(risk_path, index=False, lineterminator="\n")
+        files.append(
+            {
+                "path": "risk-exposures.csv",
+                "rows": len(risk_exposures),
+                "bytes": risk_path.stat().st_size,
+                "sha256": _sha256(risk_path),
+            }
+        )
+    if security_identities is not None:
+        identity_path = context_root / "security-identities.csv"
+        security_identities.to_csv(identity_path, index=False, lineterminator="\n")
+        files.append(
+            {
+                "path": "security-identities.csv",
+                "rows": len(security_identities),
+                "bytes": identity_path.stat().st_size,
+                "sha256": _sha256(identity_path),
+            }
+        )
     membership_symbols: list[str] | None = None
     if membership_by_session is not None:
         membership_symbols = sorted(
@@ -237,6 +293,20 @@ def _write_context(
                 "sha256": _sha256(membership_path),
             }
         )
+    partitions = None
+    if three_layer:
+        research = split_research_sessions(sessions[252:])
+        partitions = {
+            "warmup_sessions": [session.isoformat() for session in sessions[:252]],
+            "development_sessions": [session.isoformat() for session in research.development],
+            "factor_holdout_sessions": [session.isoformat() for session in research.factor_holdout],
+            "factor_to_strategy_embargo_sessions": [
+                session.isoformat() for session in research.factor_to_strategy_embargo
+            ],
+            "strategy_holdout_sessions": [
+                session.isoformat() for session in research.strategy_holdout
+            ],
+        }
     base_manifest = {
         "schema_version": 1,
         "mode": mode,
@@ -247,6 +317,7 @@ def _write_context(
         "market_data": {
             "calendar": "XNYS",
             "expected_sessions": [session.isoformat() for session in sessions],
+            **({"partitions": partitions} if partitions is not None else {}),
             "price_basis": "raw_tradeable",
             "volume_basis": "raw_shares",
             "adjusted_close_basis": "split_and_dividend_adjusted",
@@ -255,6 +326,16 @@ def _write_context(
                 "status": "unavailable",
                 "reason": "source_does_not_publish_point_in_time_actions",
             },
+            **(
+                {"risk_exposure_manifest": "risk-exposures.csv"}
+                if risk_exposures is not None
+                else {}
+            ),
+            **(
+                {"security_identity_manifest": "security-identities.csv"}
+                if security_identities is not None
+                else {}
+            ),
             **(
                 {
                     "membership_manifest": "development-membership.json",
@@ -313,6 +394,7 @@ def _source_snapshot(
     margin: float = 0.25,
     include_market: bool = True,
     include_sec: bool = True,
+    include_sec_factor_facts: bool = False,
     include_bars: bool = True,
 ) -> dict[str, Any]:
     calendar = xcals.get_calendar("XNYS")
@@ -400,6 +482,8 @@ def _source_snapshot(
         )
     if include_sec:
         frames["sec_facts"] = facts
+    if include_sec_factor_facts:
+        frames["sec_factor_facts"] = facts.assign(value=lambda frame: frame["value"] + 1.0)
     if include_market:
         frames["market"] = market
     staged = store.stage(snapshot_id, DataMode.LIVE, frames, {"provider": "test"})
@@ -530,6 +614,64 @@ def test_sec_materializes_only_referenced_tag_and_preserves_period_end(
     assert result.loc[0, "sec_margin"] == pytest.approx(0.25)
     assert result.loc[0, "sec_margin_period_end"] == date(2025, 3, 31)
     assert "sec_unused_tag" not in result
+
+
+def test_sec_feature_selection_uses_same_cik_and_never_falls_back_for_missing_identity(
+    panel_setup: dict[str, Any],
+) -> None:
+    decision = datetime(2025, 5, 2, 20, tzinfo=UTC)
+    features = pd.DataFrame(
+        [
+            {
+                "session": date(2025, 5, 1),
+                "ticker": "MERGED",
+                "cik": 222,
+                "decision_at": decision,
+            },
+            {
+                "session": date(2025, 5, 2),
+                "ticker": "MERGED",
+                "cik": pd.NA,
+                "decision_at": decision,
+            },
+        ]
+    )
+    columns = ("ticker", "cik", *_SEC_COLUMNS[1:])
+    facts = pd.DataFrame(
+        [
+            {
+                "ticker": "MERGED",
+                "cik": cik,
+                "tag": "margin",
+                "value": value,
+                "unit": "ratio",
+                "period_start": date(2025, 1, 1),
+                "period_end": date(2025, 3, 31),
+                "fiscal_year": 2025,
+                "fiscal_period": "Q1",
+                "form": "10-Q",
+                "filing_date": date(2025, 5, 1),
+                "accepted_at": datetime(2025, 5, 1, 19, tzinfo=UTC),
+                "available_at": datetime(2025, 5, 1, 19, tzinfo=UTC),
+                "accession": accession,
+            }
+            for cik, value, accession in (
+                (111, 0.99, "predecessor"),
+                (222, 0.25, "current"),
+            )
+        ],
+        columns=columns,
+    )
+
+    result = panel_setup["builder"]._sec_features(
+        features,
+        facts,
+        _recipe(FactorSource.SEC, "sec_margin"),
+    )
+
+    assert result.loc[result["cik"].eq(222), "sec_margin"].tolist() == [pytest.approx(0.25)]
+    assert result.loc[result["cik"].isna(), "sec_margin"].isna().all()
+    assert "predecessor" not in set(result["sec_margin_accession"].dropna())
 
 
 def test_sec_fixed_candidates_use_the_ttm_materializer(
@@ -893,6 +1035,181 @@ def test_agent_panel_excludes_holdout_and_returns_that_depend_on_it(
     )
 
 
+def test_explicit_panel_views_preserve_legacy_authority_and_fail_closed_for_outer_holdout(
+    panel_setup: dict[str, Any],
+) -> None:
+    builder = panel_setup["builder"]
+
+    agent = builder.build(panel_setup["price_factor"], "context-pinned", view=PanelView.AGENT)
+    judge = builder.build(
+        panel_setup["price_factor"], "context-pinned", view=PanelView.FACTOR_JUDGE
+    )
+
+    assert agent.holdout_sessions == ()
+    assert len(judge.holdout_sessions) == FACTOR_PROMOTION_V1.holdout_sessions
+    with pytest.raises(ValueError, match="outer holdout"):
+        builder.build(
+            panel_setup["price_factor"],
+            "context-pinned",
+            view=PanelView.STRATEGY_BACKTEST,
+        )
+
+
+def test_three_layer_context_exposes_only_the_sessions_authorized_for_each_view(
+    tmp_path: Path,
+) -> None:
+    sessions = _sessions(2076)
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    store = SnapshotStore(tmp_path / "snapshots")
+    snapshot = _source_snapshot(store, sessions, snapshot_id="snapshot-three-layer")
+    _persist_source_snapshot(database, snapshot, sessions[-1], active=True)
+    context_root = tmp_path / "quant-research"
+    risk = pd.DataFrame(
+        [
+            {
+                "date": session.isoformat(),
+                "ticker": ticker,
+                "sector": "Technology" if ticker == "AAPL" else "Industrials",
+                "market_cap": 1_000_000_000.0 + offset * 100_000_000.0,
+                "market_cap_available_at": datetime(2017, 3, 1, 21, tzinfo=UTC).isoformat(),
+                "market_cap_period_end": "2016-12-31",
+                "market_cap_accession": f'["{ticker}-shares"]',
+            }
+            for session in sessions
+            for offset, ticker in enumerate(("AAPL", "MSFT"))
+        ]
+    )
+    _write_context(
+        context_root,
+        database,
+        context_id="context-three-layer",
+        snapshot_manifest=snapshot,
+        sessions=sessions,
+        three_layer=True,
+        risk_exposures=risk,
+    )
+    factor_id = _add_factor(database, _recipe(FactorSource.PRICE_VOLUME, "momentum_12_1"))
+    builder = PointInTimePanelBuilder(database, store, context_root)
+
+    agent = builder.build(factor_id, "context-three-layer", view=PanelView.AGENT)
+    judge = builder.build(factor_id, "context-three-layer", view=PanelView.FACTOR_JUDGE)
+    strategy = builder.build(factor_id, "context-three-layer", view=PanelView.STRATEGY_BACKTEST)
+
+    assert len(agent.development_sessions) == 1260
+    assert agent.holdout_sessions == ()
+    assert len(judge.holdout_sessions) == 252
+    assert judge.strategy_holdout_sessions == ()
+    assert len(strategy.strategy_holdout_sessions) == 252
+    assert set(agent.features["session"]) == set(agent.development_sessions)
+    assert set(judge.features["session"]) == set(
+        judge.development_sessions + judge.holdout_sessions
+    )
+    assert set(strategy.features["session"]) == set(
+        strategy.development_sessions
+        + strategy.holdout_sessions
+        + strategy.strategy_holdout_sessions
+    )
+    assert agent.forward_returns["outcome_session_60d"].max() < judge.holdout_sessions[0]
+    assert (
+        judge.forward_returns["outcome_session_60d"].max()
+        <= (strategy.factor_to_strategy_embargo_sessions[-1])
+    )
+    assert set(strategy.factor_to_strategy_embargo_sessions).isdisjoint(
+        strategy.features["session"]
+    )
+
+
+@pytest.mark.parametrize("missing_market_cap", [False, True])
+def test_three_layer_judge_panel_reads_frozen_risk_exposures(
+    tmp_path: Path,
+    missing_market_cap: bool,
+) -> None:
+    sessions = _sessions(2076)
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    store = SnapshotStore(tmp_path / "snapshots")
+    snapshot = _source_snapshot(store, sessions, snapshot_id="snapshot-risk-exposures")
+    _persist_source_snapshot(database, snapshot, sessions[-1], active=True)
+    context_root = tmp_path / "quant-research"
+    risk = pd.DataFrame(
+        [
+            {
+                "date": session.isoformat(),
+                "ticker": ticker,
+                "sector": "Technology" if ticker == "AAPL" else "Industrials",
+                "market_cap": 1_000_000_000.0 + offset * 100_000_000.0,
+                "market_cap_available_at": datetime(2017, 3, 1, 21, tzinfo=UTC).isoformat(),
+                "market_cap_period_end": "2016-12-31",
+                "market_cap_accession": f'["{ticker}-shares"]',
+            }
+            for session in sessions
+            for offset, ticker in enumerate(("AAPL", "MSFT"))
+        ]
+    )
+    if missing_market_cap:
+        missing = risk["ticker"].eq("AAPL")
+        risk.loc[missing, "market_cap"] = float("nan")
+        risk.loc[missing, "market_cap_available_at"] = None
+        risk.loc[missing, "market_cap_period_end"] = None
+        risk.loc[missing, "market_cap_accession"] = "[]"
+    _write_context(
+        context_root,
+        database,
+        context_id="context-risk-exposures",
+        snapshot_manifest=snapshot,
+        sessions=sessions,
+        three_layer=True,
+        risk_exposures=risk,
+    )
+    factor_id = _add_factor(database, _recipe(FactorSource.PRICE_VOLUME, "momentum_12_1"))
+
+    panel = PointInTimePanelBuilder(database, store, context_root).build(
+        factor_id,
+        "context-risk-exposures",
+        view=PanelView.FACTOR_JUDGE,
+    )
+
+    assert panel.features["sector"].notna().all()
+    if missing_market_cap:
+        assert panel.features.loc[panel.features["ticker"].eq("AAPL"), "market_cap"].isna().all()
+        assert panel.features.loc[panel.features["ticker"].eq("MSFT"), "market_cap"].gt(0).all()
+    else:
+        assert panel.features["market_cap"].gt(0).all()
+    assert "context:risk-exposures.csv" in panel.manifest["inputs"]
+
+
+def test_fixed_sec_candidate_prefers_compact_snapshot_facts(tmp_path: Path) -> None:
+    sessions = _sessions()
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    store = SnapshotStore(tmp_path / "snapshots")
+    snapshot = _source_snapshot(
+        store,
+        sessions,
+        snapshot_id="snapshot-compact-sec",
+        include_sec_factor_facts=True,
+    )
+    _persist_source_snapshot(database, snapshot, sessions[-1], active=True)
+    builder = PointInTimePanelBuilder(database, store, tmp_path / "quant-research")
+    recipe = _recipe(FactorSource.SEC, "sec_quality")
+
+    manifest, validated = builder._source_manifest(
+        DataMode.LIVE,
+        snapshot["snapshot_id"],
+        {"snapshot_checksum": snapshot["checksum"]},
+        {"universe_history", "sec_factor_facts"},
+    )
+    frames, inputs = builder._source_frames(manifest, recipe, validated)
+
+    pd.testing.assert_frame_equal(
+        frames["sec_facts"],
+        store.read_frame(snapshot, "sec_factor_facts"),
+    )
+    assert "sec_factor_facts" in inputs
+    assert "sec_facts" not in inputs
+
+
 def test_agent_research_panel_rejects_holdout_partition_in_manifest(
     panel_setup: dict[str, Any],
 ) -> None:
@@ -944,6 +1261,36 @@ def test_forward_returns_use_only_future_close_and_are_independent_of_features(
     assert first.manifest_checksum != second.manifest_checksum
 
 
+@pytest.mark.parametrize(
+    "ciks",
+    [
+        [111, 111, 111, 222, 222, 222, 222],
+        [111, 111, 111, None, 111, 111, 111],
+    ],
+    ids=("identity-change", "missing-identity-gap"),
+)
+def test_forward_returns_never_cross_a_cik_identity_boundary(ciks: list[int | None]) -> None:
+    sessions = _sessions(len(ciks))
+    prices = pd.DataFrame(
+        {
+            "session": sessions,
+            "ticker": "AAPL",
+            "adjusted_close": [100.0 + offset for offset in range(len(sessions))],
+            "cik": pd.array(ciks, dtype="Int64"),
+        }
+    )
+    universe = prices[["session", "ticker"]].copy()
+
+    returns = PointInTimePanelBuilder._forward_returns(prices, universe).set_index("session")
+
+    assert pd.isna(returns.loc[sessions[2], "forward_return_1d"])
+    assert returns.loc[sessions[2], "outcome_session_1d"] == sessions[3]
+    assert pd.isna(returns.loc[sessions[0], "forward_return_5d"])
+    assert returns.loc[sessions[0], "outcome_session_5d"] == sessions[5]
+    assert returns.loc[sessions[4], "forward_return_1d"] == pytest.approx(105.0 / 104.0 - 1)
+    assert returns.loc[sessions[4], "outcome_session_1d"] == sessions[5]
+
+
 def test_builder_uses_pinned_context_not_active_snapshot(panel_setup: dict[str, Any]) -> None:
     _source_snapshot(
         panel_setup["store"],
@@ -959,16 +1306,29 @@ def test_builder_uses_pinned_context_not_active_snapshot(panel_setup: dict[str, 
     assert panel.features["sec_margin"].max() == pytest.approx(0.30)
 
 
+@pytest.mark.parametrize(
+    ("source", "receipt_ids"),
+    [
+        ("alpaca-twelve-corporate-actions-v2", ["a" * 64]),
+        (
+            "alpaca-massive-twelve-corporate-actions-v3",
+            ["a" * 64, "c" * 64],
+        ),
+    ],
+    ids=("formal-v2", "dual-source-v3"),
+)
 def test_builder_accepts_checksum_bound_complete_corporate_action_evidence(
     panel_setup: dict[str, Any],
+    source: str,
+    receipt_ids: list[str],
 ) -> None:
     payload = {
         "schema_version": 1,
-        "source": "alpaca-twelve-corporate-actions-v2",
+        "source": source,
         "symbols": ["AAPL", "MSFT"],
         "start": panel_setup["sessions"][0].isoformat(),
         "end": panel_setup["sessions"][-1].isoformat(),
-        "receipt_ids": ["a" * 64],
+        "receipt_ids": receipt_ids,
         "match_checksums": ["b" * 64],
         "actions": [
             {
@@ -1326,6 +1686,115 @@ def test_beta_uses_the_pinned_context_benchmark(panel_setup: dict[str, Any]) -> 
     assert actual == pytest.approx(expected.loc[target.isoformat()])
 
 
+def test_judge_panel_preserves_frozen_point_in_time_cik_identity(
+    panel_setup: dict[str, Any],
+) -> None:
+    sessions = panel_setup["sessions"]
+    identities = pd.DataFrame(
+        [
+            {"date": session.isoformat(), "ticker": ticker, "cik": cik}
+            for session in sessions
+            for ticker, cik in (("AAPL", 320193), ("MSFT", 789019))
+        ]
+    )
+    _write_context(
+        panel_setup["context_root"],
+        panel_setup["database"],
+        context_id="context-cik-identity",
+        snapshot_manifest=panel_setup["pinned"],
+        sessions=sessions,
+        security_identities=identities,
+    )
+
+    panel = panel_setup["builder"].build(
+        panel_setup["price_factor"], "context-cik-identity", agent_visible=False
+    )
+
+    assert "cik" in panel.features
+    assert set(panel.features.loc[panel.features["ticker"].eq("AAPL"), "cik"]) == {320193}
+    assert set(panel.features.loc[panel.features["ticker"].eq("MSFT"), "cik"]) == {789019}
+    assert "context:security-identities.csv" in panel.manifest["inputs"]
+
+
+def test_judge_panel_requires_risk_exposure_to_match_frozen_cik(
+    panel_setup: dict[str, Any],
+) -> None:
+    sessions = panel_setup["sessions"]
+    identity_rows = [
+        {"date": session.isoformat(), "ticker": ticker, "cik": cik}
+        for session in sessions
+        for ticker, cik in (("AAPL", 320193), ("MSFT", 789019))
+    ]
+    risk_rows = [
+        {
+            **identity,
+            "sector": "Technology",
+            "market_cap": 1_000_000_000.0,
+            "market_cap_available_at": datetime(2017, 3, 1, 21, tzinfo=UTC).isoformat(),
+            "market_cap_period_end": "2016-12-31",
+            "market_cap_accession": f'["{identity["ticker"]}-shares"]',
+        }
+        for identity in identity_rows
+    ]
+    _write_context(
+        panel_setup["context_root"],
+        panel_setup["database"],
+        context_id="context-cik-risk",
+        snapshot_manifest=panel_setup["pinned"],
+        sessions=sessions,
+        security_identities=pd.DataFrame(identity_rows),
+        risk_exposures=pd.DataFrame(risk_rows),
+    )
+
+    panel = panel_setup["builder"].build(
+        panel_setup["price_factor"], "context-cik-risk", agent_visible=False
+    )
+
+    assert panel.features["cik"].notna().all()
+    assert panel.features["market_cap"].eq(1_000_000_000.0).all()
+    assert "context:risk-exposures.csv" in panel.manifest["inputs"]
+
+
+@pytest.mark.parametrize(
+    "ciks",
+    [
+        lambda count: [111] * 280 + [222] * (count - 280),
+        lambda count: [111] * 280 + [None] + [111] * (count - 281),
+    ],
+    ids=("identity-change", "missing-identity-gap"),
+)
+def test_price_rollups_reset_at_cik_identity_boundaries(
+    panel_setup: dict[str, Any],
+    ciks: Any,
+) -> None:
+    sessions = _sessions(330)
+    close = 100.0 + np.arange(len(sessions), dtype=float) * 0.25
+    prices = pd.DataFrame(
+        {
+            "session": sessions,
+            "ticker": "AAPL",
+            "adjusted_close": close,
+            "cik": pd.array(ciks(len(sessions)), dtype="Int64"),
+        }
+    )
+    universe = prices[["session", "ticker"]].copy()
+    benchmark = pd.Series(
+        200.0 + np.arange(len(sessions), dtype=float) * 0.2,
+        index=sessions,
+    )
+
+    features = panel_setup["builder"]._price_features(prices, universe, benchmark)
+
+    before_boundary = features.loc[features["session"].eq(sessions[279])].iloc[0]
+    after_boundary = features.loc[features["session"].eq(sessions[-1])].iloc[0]
+    assert pd.notna(before_boundary["momentum_12_1"])
+    assert pd.notna(before_boundary["volatility_63d"])
+    assert pd.notna(before_boundary["beta_252d"])
+    assert pd.isna(after_boundary["momentum_6_1"])
+    assert pd.isna(after_boundary["volatility_63d"])
+    assert pd.isna(after_boundary["beta_252d"])
+
+
 def test_rolling_drawdown_uses_each_running_peak(panel_setup: dict[str, Any]) -> None:
     sessions = _sessions(253)
     close = np.full(len(sessions), 150.0)
@@ -1540,6 +2009,53 @@ def _freeze_news_context(panel_setup: dict[str, Any], context_id: str) -> str:
         news_evidence=evidence,
     )
     return context_id
+
+
+@pytest.mark.parametrize(
+    "source", [FactorSource.PRICE_VOLUME, FactorSource.SEC, FactorSource.NEWS_AI]
+)
+def test_news_semantic_validation_only_blocks_factors_that_use_news(
+    panel_setup: dict[str, Any], source: FactorSource
+) -> None:
+    _add_news_run(
+        panel_setup["database"],
+        run_id="news-run-reversed-time",
+        session_date=panel_setup["sessions"][302],
+        tickers=("AAPL",),
+        provider_status="succeeded",
+    )
+    evidence = build_frozen_news_evidence(panel_setup["database"], ["AAPL", "MSFT"])
+    record = evidence["provider_runs"][0]
+    record["completed_at"] = (
+        datetime.fromisoformat(record["started_at"]) - timedelta(seconds=1)
+    ).isoformat()
+    context_id = "context-invalid-news-time"
+    _write_context(
+        panel_setup["context_root"],
+        panel_setup["database"],
+        context_id=context_id,
+        snapshot_manifest=panel_setup["pinned"],
+        sessions=panel_setup["sessions"],
+        news_evidence=evidence,
+    )
+    columns = {
+        FactorSource.PRICE_VOLUME: "momentum_12_1",
+        FactorSource.SEC: "sec_margin",
+        FactorSource.NEWS_AI: "news_ai_impact",
+    }
+    factor_id = _add_factor(panel_setup["database"], _recipe(source, columns[source]))
+    if source is FactorSource.NEWS_AI:
+        with pytest.raises(ValueError, match="provider terminal timestamps are invalid"):
+            panel_setup["builder"].build(factor_id, context_id, agent_visible=False)
+    else:
+        panel = panel_setup["builder"].build(factor_id, context_id, agent_visible=False)
+        assert panel.features[columns[source]].notna().any()
+        assert panel.features["news_ai_impact"].isna().all()
+        assert "context:news-evidence.json" in panel.manifest["inputs"]
+        path = panel_setup["context_root"] / f"runs/run-{context_id}/context/news-evidence.json"
+        path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="checksum"):
+            panel_setup["builder"].build(factor_id, context_id, agent_visible=False)
 
 
 def test_news_uses_successful_exact_version_and_maximum_availability(
@@ -2123,7 +2639,267 @@ def test_coverage_counts_missing_sessions_and_tickers_on_the_full_expected_grid(
 
     assert report.median_coverage == pytest.approx(0.5)
     assert report.fold_coverages[-1] == pytest.approx(0.25)
-    assert report.sec_quarters == 0
+    assert report.sec_quarters == 12
+    assert report.source_qualified["sec"] is True
+    assert report.qualified is False
+
+
+def test_sec_coverage_counts_annual_10k_as_the_fourth_quarter_for_derived_factors() -> None:
+    sessions = tuple(date(2025, 1, 1) + timedelta(days=index) for index in range(10))
+    features = pd.DataFrame(
+        [
+            {
+                "session": session,
+                "ticker": "AAPL",
+                "sec_earnings_yield": 0.05,
+            }
+            for session in sessions
+        ]
+    )
+    facts = pd.DataFrame(
+        [
+            {
+                "ticker": "AAPL",
+                "tag": tag,
+                "fiscal_year": fiscal_year,
+                "fiscal_period": "FY" if quarter == 4 else f"Q{quarter}",
+                "form": "10-K" if quarter == 4 else "10-Q",
+                "available_at": datetime(2025, 1, 1, tzinfo=UTC),
+            }
+            for tag in ("NetIncomeLoss", "EntityCommonStockSharesOutstanding")
+            for fiscal_year in (2022, 2023, 2024)
+            for quarter in (1, 2, 3, 4)
+        ]
+    )
+
+    report = PointInTimePanelBuilder._coverage(
+        FOUR_FACTOR_RECIPES[2],
+        features,
+        facts,
+        news_sessions=None,
+        news_clusters=None,
+        development_sessions=sessions,
+    )
+
+    assert report.sec_quarters == 12
+    assert report.source_qualified["sec"] is True
+
+
+def _earnings_yield_coverage_facts(
+    ticker: str,
+    cik: int,
+    *,
+    shares_tag: str,
+    first_fiscal_year: int,
+    quarter_count: int,
+) -> list[dict[str, object]]:
+    return [
+        {
+            "ticker": ticker,
+            "cik": cik,
+            "tag": tag,
+            "fiscal_year": first_fiscal_year + index // 4,
+            "fiscal_period": "FY" if index % 4 == 3 else f"Q{index % 4 + 1}",
+            "form": "10-K" if index % 4 == 3 else "10-Q",
+            "available_at": datetime(2025, 1, 1, tzinfo=UTC),
+        }
+        for tag in ("NetIncomeLoss", shares_tag)
+        for index in range(quarter_count)
+    ]
+
+
+def test_sec_coverage_resolves_tag_aliases_per_ticker_and_cik() -> None:
+    sessions = tuple(date(2025, 1, 2) + timedelta(days=index) for index in range(10))
+    features = pd.DataFrame(
+        [
+            {
+                "session": session,
+                "ticker": ticker,
+                "cik": cik,
+                "decision_at": datetime(2025, 2, 1, tzinfo=UTC),
+                "sec_earnings_yield": 0.05,
+            }
+            for session in sessions
+            for ticker, cik in (("AAPL", 111), ("MSFT", 222))
+        ]
+    )
+    facts = pd.DataFrame(
+        _earnings_yield_coverage_facts(
+            "AAPL",
+            111,
+            shares_tag="EntityCommonStockSharesOutstanding",
+            first_fiscal_year=2021,
+            quarter_count=12,
+        )
+        + _earnings_yield_coverage_facts(
+            "MSFT",
+            222,
+            shares_tag="CommonStockSharesOutstanding",
+            first_fiscal_year=2021,
+            quarter_count=12,
+        )
+    )
+
+    report = PointInTimePanelBuilder._coverage(
+        FOUR_FACTOR_RECIPES[2],
+        features,
+        facts,
+        news_sessions=None,
+        news_clusters=None,
+        development_sessions=sessions,
+    )
+
+    assert report.sec_quarters == 12
+    assert report.source_qualified["sec"] is True
+
+
+@pytest.mark.parametrize("duplicate_alias", [False, True])
+def test_sec_coverage_counts_alias_transitions_once_per_fiscal_period(
+    duplicate_alias: bool,
+) -> None:
+    sessions = (date(2025, 1, 2),)
+    features = pd.DataFrame(
+        [
+            {
+                "session": sessions[0],
+                "ticker": "AAPL",
+                "cik": 111,
+                "decision_at": datetime(2025, 2, 1, tzinfo=UTC),
+                "sec_earnings_yield": 0.05,
+            }
+        ]
+    )
+    facts = pd.DataFrame(
+        _earnings_yield_coverage_facts(
+            "AAPL",
+            111,
+            shares_tag="EntityCommonStockSharesOutstanding",
+            first_fiscal_year=2022,
+            quarter_count=12,
+        )
+    )
+    old_alias = facts["tag"].eq("EntityCommonStockSharesOutstanding") & facts["fiscal_year"].lt(
+        2024
+    )
+    facts.loc[old_alias, "tag"] = "CommonStockSharesOutstanding"
+    if duplicate_alias:
+        duplicate = facts.loc[old_alias].assign(tag="EntityCommonStockSharesOutstanding")
+        facts = pd.concat([facts, duplicate], ignore_index=True)
+        # FY and Q4 in annual filings describe the same fourth fiscal quarter.
+        quarter_four = facts.loc[facts["fiscal_period"].eq("FY")].assign(fiscal_period="Q4")
+        facts = pd.concat([facts, quarter_four], ignore_index=True)
+    future = facts.loc[facts["fiscal_year"].eq(2024)].assign(
+        fiscal_year=2025,
+        available_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    report = PointInTimePanelBuilder._coverage(
+        FOUR_FACTOR_RECIPES[2],
+        features,
+        pd.concat([facts, future], ignore_index=True),
+        news_sessions=None,
+        news_clusters=None,
+        development_sessions=sessions,
+    )
+    assert report.sec_quarters == 12
+    assert report.source_qualified["sec"] is True
+
+
+def test_sec_coverage_never_combines_quarters_across_legal_identities() -> None:
+    sessions = tuple(date(2025, 1, 2) + timedelta(days=index) for index in range(10))
+    features = pd.DataFrame(
+        [
+            {
+                "session": session,
+                "ticker": "AAPL",
+                "cik": 111 if index < 5 else 222,
+                "decision_at": datetime(2025, 2, 1, tzinfo=UTC),
+                "sec_earnings_yield": 0.05,
+            }
+            for index, session in enumerate(sessions)
+        ]
+    )
+    facts = pd.DataFrame(
+        _earnings_yield_coverage_facts(
+            "AAPL",
+            111,
+            shares_tag="EntityCommonStockSharesOutstanding",
+            first_fiscal_year=2020,
+            quarter_count=6,
+        )
+        + _earnings_yield_coverage_facts(
+            "AAPL",
+            222,
+            shares_tag="EntityCommonStockSharesOutstanding",
+            first_fiscal_year=2022,
+            quarter_count=6,
+        )
+    )
+
+    report = PointInTimePanelBuilder._coverage(
+        FOUR_FACTOR_RECIPES[2],
+        features,
+        facts,
+        news_sessions=None,
+        news_clusters=None,
+        development_sessions=sessions,
+    )
+
+    assert report.sec_quarters == 6
+    assert report.source_qualified["sec"] is False
+
+
+def test_sec_four_factor_materialization_is_reused_within_one_immutable_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    features = pd.DataFrame(
+        [
+            {
+                "session": date(2025, 1, 2),
+                "ticker": "AAPL",
+                "decision_at": datetime(2025, 1, 2, 21, tzinfo=UTC),
+                "close": 100.0,
+            }
+        ]
+    )
+    facts = pd.DataFrame(columns=_SEC_COLUMNS)
+    calls = 0
+
+    def materialize(
+        source_features: pd.DataFrame,
+        source_facts: pd.DataFrame,
+        columns: tuple[str, ...],
+    ) -> pd.DataFrame:
+        nonlocal calls
+        calls += 1
+        assert source_facts is facts
+        assert set(columns) == set(point_in_time_module.SEC_FOUR_FACTOR_COLUMNS)
+        result = source_features.copy()
+        for index, column in enumerate(columns, start=1):
+            result[column] = float(index)
+        return result
+
+    monkeypatch.setattr(point_in_time_module, "materialize_sec_four_factors", materialize)
+    builder = PointInTimePanelBuilder(None, None, tmp_path)  # type: ignore[arg-type]
+
+    quality = builder._sec_features(
+        features,
+        facts,
+        FOUR_FACTOR_RECIPES[0],
+        cache_identity=("context", "checksum"),
+    )
+    value = builder._sec_features(
+        features,
+        facts,
+        FOUR_FACTOR_RECIPES[3],
+        cache_identity=("context", "checksum"),
+    )
+
+    assert calls == 1
+    assert quality["sec_quality"].notna().all()
+    assert value["sec_fcf_yield"].notna().all()
+    assert "sec_fcf_yield" not in quality
+    assert "sec_quality" not in value
 
 
 def test_price_and_market_source_session_proofs_are_independent() -> None:

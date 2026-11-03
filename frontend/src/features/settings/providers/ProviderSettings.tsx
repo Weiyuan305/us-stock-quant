@@ -19,6 +19,11 @@ export function ProviderSettings({ api: suppliedApi }: { api?: ApiClient } = {})
 
   const load = () => api.providerConfigurations().then(setProviders, (reason) => setError(safeError(reason)));
   useEffect(() => { void load(); }, [api]);
+  useEffect(() => {
+    if (window.location.hash === "#ffiec-pws" && providers.some((item) => item.provider_id === "ffiec_pws")) {
+      document.getElementById("ffiec-pws")?.scrollIntoView?.({ block: "start" });
+    }
+  }, [providers]);
 
   const test = async (providerId: ProviderId) => {
     setBusy(providerId); setError(null);
@@ -52,11 +57,13 @@ export function ProviderSettings({ api: suppliedApi }: { api?: ApiClient } = {})
         });
       }
       for (const secret of pendingSecrets) {
-        const receipt = await saveProviderSecret({
-          provider_id: provider.provider_id,
-          field: secret.field,
-          value: secret.value,
-        });
+        const receipt = provider.provider_id === "ffiec_pws" && !("__TAURI_INTERNALS__" in window)
+          ? await api.saveFfiecPwsToken(secret.value)
+          : await saveProviderSecret({
+            provider_id: provider.provider_id,
+            field: secret.field,
+            value: secret.value,
+          });
         suffixes[secret.field] = receipt.suffix;
       }
       for (const field of provider.credential_fields.filter((item) => item.secret)) {
@@ -82,7 +89,11 @@ export function ProviderSettings({ api: suppliedApi }: { api?: ApiClient } = {})
   const remove = async (provider: ProviderConfiguration, field: string) => {
     setBusy(provider.provider_id); setError(null);
     try {
-      await deleteProviderSecret({ provider_id: provider.provider_id, field });
+      if (provider.provider_id === "ffiec_pws" && !("__TAURI_INTERNALS__" in window)) {
+        await api.deleteFfiecPwsToken();
+      } else {
+        await deleteProviderSecret({ provider_id: provider.provider_id, field });
+      }
       const suffixes = { ...provider.secret_suffix, [field]: null };
       const updated = await api.updateProviderConfiguration(provider.provider_id, {
         enabled: provider.enabled, non_secret: provider.non_secret, secret_suffix: suffixes,

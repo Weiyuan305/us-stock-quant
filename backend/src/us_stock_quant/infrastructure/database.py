@@ -16,6 +16,10 @@ from us_stock_quant.infrastructure.data_authority_schema_v0022 import (
 from us_stock_quant.infrastructure.data_bootstrap_schema_v0023 import (
     assert_data_bootstrap_schema_v0023,
 )
+from us_stock_quant.infrastructure.factor_discovery_schema_v0030 import (
+    assert_factor_discovery_schema_v0030,
+    install_factor_discovery_triggers_v0030,
+)
 from us_stock_quant.infrastructure.factor_lifecycle_schema_v0028 import (
     assert_factor_lifecycle_schema_v0028,
     install_factor_lifecycle_triggers_v0028,
@@ -149,6 +153,9 @@ IMMUTABLE_TABLES = (
     "data_authority_sources",
     "data_source_receipts",
     "data_credit_usage",
+    "factor_discovery_batches",
+    "factor_discovery_candidates",
+    "factor_discovery_events",
 )
 
 _ACTIVE_RUN_INSERT_TRIGGERS = {
@@ -841,6 +848,7 @@ class Database:
             )
             assert_personal_account_schema(connection, require_triggers=False)
             assert_factor_lifecycle_schema_v0028(connection, require_triggers=False)
+            assert_factor_discovery_schema_v0030(connection, require_triggers=False)
             connection.execute(text("PRAGMA journal_mode=WAL"))
         with self.engine.begin() as connection:
             Base.metadata.create_all(connection)
@@ -859,6 +867,7 @@ class Database:
             install_personal_runtime_triggers_v0017(connection)
             install_personal_account_triggers(connection)
             install_factor_lifecycle_triggers_v0028(connection)
+            install_factor_discovery_triggers_v0030(connection)
         with self.engine.connect() as connection:
             assert_current_factor_research_runtime_schema_v0013(connection)
             assert_strategy_backtest_schema_v0014(connection, require_triggers=True)
@@ -885,3 +894,4 @@ class Database:
             )
             assert_personal_account_schema(connection, require_triggers=True)
             assert_factor_lifecycle_schema_v0028(connection, require_triggers=True)
+            assert_factor_discovery_schema_v0030(connection, require_triggers=True)

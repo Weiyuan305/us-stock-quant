@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.market_evidence import (
+    DUAL_SOURCE_CORPORATE_ACTION_SOURCE,
     FORMAL_CORPORATE_ACTION_SOURCE,
     LEGACY_CORPORATE_ACTION_SOURCE,
     CorporateActionMatch,
@@ -94,6 +95,17 @@ _MARKET_DATA_KEYS = frozenset(
         "corporate_action_evidence",
         "benchmark_source",
         "membership_manifest",
+    }
+)
+_OPTIONAL_MARKET_DATA_KEYS = frozenset(
+    {
+        "vwap_evidence",
+        "vwap_receipt_id",
+        "benchmark_evidence",
+        "corporate_action_match_checksums",
+        "partitions",
+        "security_identity_manifest",
+        "risk_exposure_manifest",
     }
 )
 _FILE_KEYS = frozenset({"path", "rows", "bytes", "sha256"})
@@ -558,17 +570,20 @@ class ResearchContextBacktestEvidenceRepository:
         if (
             not isinstance(market_data, dict)
             or not _MARKET_DATA_KEYS.issubset(market_data)
-            or not set(market_data).issubset(
-                _MARKET_DATA_KEYS
-                | {
-                    "vwap_evidence",
-                    "vwap_receipt_id",
-                    "benchmark_evidence",
-                    "corporate_action_match_checksums",
-                }
-            )
+            or not set(market_data).issubset(_MARKET_DATA_KEYS | _OPTIONAL_MARKET_DATA_KEYS)
         ):
             raise ValueError("research context market data manifest is invalid")
+        for key, expected_path in (
+            ("security_identity_manifest", "security-identities.csv"),
+            ("risk_exposure_manifest", "risk-exposures.csv"),
+        ):
+            reference = market_data.get(key)
+            artifact_present = expected_path in artifacts
+            if reference is None:
+                if artifact_present:
+                    raise ValueError(f"research context {key} artifact is unbound")
+            elif reference != expected_path or not artifact_present:
+                raise ValueError(f"research context {key} artifact is incomplete")
         if (
             market_data["calendar"] != "XNYS"
             or market_data["price_basis"] != "raw_tradeable"
@@ -617,6 +632,7 @@ class ResearchContextBacktestEvidenceRepository:
             source_frames["market"],
             sessions,
             tuple(symbols),
+            market_partitions=market_data.get("partitions"),
         )
         provider = self._provider(artifacts, source_manifest, tuple(symbols), cutoff)
         bars_frame = self._bars(
@@ -739,6 +755,8 @@ class ResearchContextBacktestEvidenceRepository:
         source_market: pd.DataFrame,
         sessions: tuple[date, ...],
         symbols: tuple[str, ...],
+        *,
+        market_partitions: object = None,
     ) -> tuple[dict[date, set[str]], str]:
         try:
             data = artifacts["development-membership.json"]
@@ -754,14 +772,46 @@ class ResearchContextBacktestEvidenceRepository:
             "membership",
         }
         if value.get("schema_version") == 1:
-            if set(value) != common_keys:
+            if set(value) != common_keys or market_partitions is not None:
                 raise ValueError("research context membership manifest is invalid")
             selection: dict[str, object] = {"method": "exact_historical_membership"}
         elif value.get("schema_version") == 2:
-            if set(value) != common_keys | {"selection"} or not isinstance(
-                value.get("selection"), dict
+            if (
+                set(value) != common_keys | {"selection"}
+                or not isinstance(value.get("selection"), dict)
+                or market_partitions is not None
             ):
                 raise ValueError("research context membership manifest is invalid")
+            selection = value["selection"]
+        elif value.get("schema_version") == 3:
+            partition_keys = (
+                "warmup_sessions",
+                "development_sessions",
+                "factor_holdout_sessions",
+                "factor_to_strategy_embargo_sessions",
+                "strategy_holdout_sessions",
+            )
+            partitions = value.get("partitions")
+            if (
+                set(value) != common_keys | {"selection", "partitions"}
+                or not isinstance(value.get("selection"), dict)
+                or not isinstance(partitions, dict)
+                or set(partitions) != set(partition_keys)
+                or partitions != market_partitions
+            ):
+                raise ValueError("research context membership partition authority is invalid")
+            partition_axis: list[str] = []
+            for key in partition_keys:
+                raw_partition = partitions[key]
+                if (
+                    not isinstance(raw_partition, list)
+                    or not raw_partition
+                    or not all(type(item) is str for item in raw_partition)
+                ):
+                    raise ValueError("research context membership partition authority is invalid")
+                partition_axis.extend(raw_partition)
+            if partition_axis != [session.isoformat() for session in sessions]:
+                raise ValueError("research context membership partition authority is invalid")
             selection = value["selection"]
         else:
             raise ValueError("research context membership manifest is invalid")
@@ -1264,10 +1314,16 @@ class ResearchContextBacktestEvidenceRepository:
             not in {
                 LEGACY_CORPORATE_ACTION_SOURCE,
                 FORMAL_CORPORATE_ACTION_SOURCE,
+                DUAL_SOURCE_CORPORATE_ACTION_SOURCE,
             }
             or not isinstance(receipt_ids, list)
             or receipt_ids != sorted(receipt_ids)
-            or len(receipt_ids) != (2 if source == LEGACY_CORPORATE_ACTION_SOURCE else 1)
+            or len(receipt_ids)
+            != (
+                2
+                if source in {LEGACY_CORPORATE_ACTION_SOURCE, DUAL_SOURCE_CORPORATE_ACTION_SOURCE}
+                else 1
+            )
             or len(set(receipt_ids)) != len(receipt_ids)
             or not isinstance(match_checksums, list)
             or match_checksums != sorted(match_checksums)
@@ -1291,7 +1347,7 @@ class ResearchContextBacktestEvidenceRepository:
             requests.append(request)
         expected_providers = (
             {"alpaca_corporate_actions", "massive_corporate_actions"}
-            if source == LEGACY_CORPORATE_ACTION_SOURCE
+            if source in {LEGACY_CORPORATE_ACTION_SOURCE, DUAL_SOURCE_CORPORATE_ACTION_SOURCE}
             else {"alpaca_corporate_actions"}
         )
         if {request.provider for request in requests} != expected_providers or any(
@@ -1356,18 +1412,40 @@ class ResearchContextBacktestEvidenceRepository:
                         key=lambda item: item.checksum,
                     )
                 )
-                if not source_records or any(
-                    item.provider != "alpaca_corporate_actions" for item in source_records
+                allowed_providers = (
+                    {"alpaca_corporate_actions", "massive_corporate_actions"}
+                    if source == DUAL_SOURCE_CORPORATE_ACTION_SOURCE
+                    else {"alpaca_corporate_actions"}
+                )
+                if (
+                    not source_records
+                    or not any(
+                        item.provider == "alpaca_corporate_actions" for item in source_records
+                    )
+                    or any(item.provider not in allowed_providers for item in source_records)
                 ):
                     raise ValueError("corporate action evidence authority is invalid")
-                primary = source_records[0]
+                primary = next(
+                    item for item in source_records if item.provider == "alpaca_corporate_actions"
+                )
                 support = tuple(
                     checksum
                     for checksum in row.source_event_checksums_json
                     if checksum != primary.checksum
                 )
                 if primary.action_type == "dividend":
-                    if (
+                    providers = {item.provider: item for item in source_records}
+                    if source == DUAL_SOURCE_CORPORATE_ACTION_SOURCE:
+                        if row.status != "confirmed" or set(providers) != {
+                            "alpaca_corporate_actions",
+                            "massive_corporate_actions",
+                        }:
+                            raise ValueError("corporate action evidence authority is invalid")
+                        restored = CorporateActionMatch.confirmed_dividend(
+                            providers["alpaca_corporate_actions"],
+                            providers["massive_corporate_actions"],
+                        )
+                    elif (
                         row.status != "confirmed_primary"
                         or primary.cash is None
                         or primary.cash <= 0
@@ -1377,19 +1455,24 @@ class ResearchContextBacktestEvidenceRepository:
                 elif primary.action_type == "split":
                     non_event_support = set(row.source_event_checksums_json) - set(records)
                     if (
-                        row.status != "confirmed"
+                        row.status not in {"confirmed", "confirmed_primary"}
                         or primary.ratio is None
                         or primary.ratio <= 0
-                        or not non_event_support
+                        or (row.status == "confirmed" and not non_event_support)
+                        or (row.status == "confirmed_primary" and bool(non_event_support))
                     ):
                         raise ValueError("corporate action evidence authority is invalid")
                 else:
                     raise ValueError("corporate action evidence authority is invalid")
-                restored = CorporateActionMatch.from_primary(
-                    status=row.status,
-                    record=primary,
-                    supporting_checksums=support,
-                )
+                if not (
+                    primary.action_type == "dividend"
+                    and source == DUAL_SOURCE_CORPORATE_ACTION_SOURCE
+                ):
+                    restored = CorporateActionMatch.from_primary(
+                        status=row.status,
+                        record=primary,
+                        supporting_checksums=support,
+                    )
                 primary_records[row.checksum] = primary
             if restored.checksum != row.checksum:
                 raise ValueError("corporate action evidence authority is invalid")
@@ -1415,17 +1498,25 @@ class ResearchContextBacktestEvidenceRepository:
                 primary = first
             else:
                 primary = primary_records[match.checksum]
+            record_date = primary.record_date
+            payable_date = primary.payable_date
+            if source == DUAL_SOURCE_CORPORATE_ACTION_SOURCE:
+                source_records = tuple(
+                    records[checksum]
+                    for checksum in match.source_event_checksums
+                    if checksum in records
+                )
+                record_dates = {record.record_date for record in source_records}
+                payable_dates = {record.payable_date for record in source_records}
+                record_date = next(iter(record_dates)) if len(record_dates) == 1 else None
+                payable_date = next(iter(payable_dates)) if len(payable_dates) == 1 else None
             expected = {
                 "match_checksum": match.checksum,
                 "kind": "split" if match.action_type == "split" else "cash_dividend",
                 "ticker": match.ticker,
                 "ex_session": match.effective_date.isoformat(),
-                "record_session": (
-                    None if primary.record_date is None else primary.record_date.isoformat()
-                ),
-                "payable_date": (
-                    None if primary.payable_date is None else primary.payable_date.isoformat()
-                ),
+                "record_session": None if record_date is None else record_date.isoformat(),
+                "payable_date": None if payable_date is None else payable_date.isoformat(),
                 "available_at": calendar.session_open(match.effective_date).isoformat(),
                 "ratio": None if match.ratio is None else str(match.ratio),
                 "cash_per_share": None if match.cash is None else str(match.cash),
@@ -1448,7 +1539,7 @@ class ResearchContextBacktestEvidenceRepository:
         }
         if row.action_type == "split" and row.ratio is not None:
             restored = CorporateActionRecord.split(ratio=Decimal(row.ratio), **common)
-        elif row.action_type == "dividend" and row.cash is not None and row.currency is not None:
+        elif row.action_type == "dividend" and row.cash is not None:
             restored = CorporateActionRecord.dividend(
                 cash=Decimal(row.cash), currency=row.currency, **common
             )

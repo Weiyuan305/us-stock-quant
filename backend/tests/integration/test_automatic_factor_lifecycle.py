@@ -372,6 +372,9 @@ def _persist_random_noise_negative_control(
 
     evidence = FactorEvidenceService(database, artifacts, ledger).read(canonical_factor_id(recipe))
     assert evidence is not None
+    # The negative control completed its Judge and was statistically rejected;
+    # it is not a retryable execution crash. Keep the immutable verdict separate.
+    assert evaluation.verdict == "failed"
     assert evidence.lifecycle_state == "rejected"
     assert evidence.first_hard_failure is not None
     with pytest.raises(IntegrityError, match="immutable"):

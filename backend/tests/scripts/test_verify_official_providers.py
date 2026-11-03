@@ -7,6 +7,7 @@ from pathlib import Path
 
 from us_stock_quant.infrastructure.alpaca_sip_provider import EvidenceProviderError
 from us_stock_quant.infrastructure.provider_errors import ProviderError
+from us_stock_quant.infrastructure.settings import ProviderSettings
 
 ROOT = Path(__file__).parents[3]
 SCRIPT = ROOT / "scripts" / "verify-official-providers.py"
@@ -47,6 +48,21 @@ def test_provider_failure_classification_is_fixed() -> None:
         "unexpected_failure",
         False,
     )
+
+
+def test_official_probe_set_matches_the_eight_formal_sources() -> None:
+    module = _module()
+
+    assert [(item.name, item.required) for item in module.official_probes(ProviderSettings())] == [
+        ("alpaca_sip", True),
+        ("massive_bars", True),
+        ("sec_edgar", True),
+        ("us_treasury", True),
+        ("nasdaq_trader", True),
+        ("wikimedia_sp500", True),
+        ("alpaca_corporate_actions", True),
+        ("massive_corporate_actions", True),
+    ]
 
 
 def test_probe_report_never_contains_raw_failure_text() -> None:

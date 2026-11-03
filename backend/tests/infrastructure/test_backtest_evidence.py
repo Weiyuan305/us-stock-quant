@@ -105,6 +105,8 @@ def _persist_task4_context(
     repository_owned_vwap: bool = False,
     repository_owned_corporate_actions: bool = False,
     repository_owned_corporate_actions_v2: bool = False,
+    repository_owned_corporate_actions_v2_split: bool = False,
+    repository_owned_corporate_actions_v3: bool = False,
     vwap_unavailable_reason: str | None = None,
     corporate_unavailable_reason: str | None = None,
     complete_backtest_evidence: bool = False,
@@ -116,6 +118,9 @@ def _persist_task4_context(
     persisted_run_state: str = "succeeded",
     persisted_source_state: str = "fresh",
     membership_selection: dict[str, object] | None = None,
+    security_identity_manifest: bool = False,
+    membership_schema_v3: bool = False,
+    matching_market_partitions: bool = True,
 ) -> _PersistedContext:
     runtime = tmp_path / "runtime"
     database = Database.from_path(runtime / "quant.sqlite3")
@@ -182,14 +187,35 @@ def _persist_task4_context(
         {"session": session.isoformat(), "symbols": list(symbols)} for session in sessions
     ]
     membership_manifest = {
-        "schema_version": 2 if membership_selection is not None else 1,
+        "schema_version": (
+            3 if membership_schema_v3 else 2 if membership_selection is not None else 1
+        ),
         "calendar": "XNYS",
         "first_session": sessions[0].isoformat(),
         "last_session": sessions[-1].isoformat(),
         "asset_union": list(symbols),
         "membership": membership_rows,
     }
-    if membership_selection is not None:
+    membership_partitions: dict[str, list[str]] | None = None
+    if membership_schema_v3:
+        cut_1 = max(1, len(sessions) // 8)
+        cut_2 = max(cut_1 + 1, len(sessions) * 5 // 8)
+        cut_3 = max(cut_2 + 1, len(sessions) * 6 // 8)
+        cut_4 = max(cut_3 + 1, len(sessions) * 7 // 8)
+        membership_partitions = {
+            "warmup_sessions": [session.isoformat() for session in sessions[:cut_1]],
+            "development_sessions": [session.isoformat() for session in sessions[cut_1:cut_2]],
+            "factor_holdout_sessions": [session.isoformat() for session in sessions[cut_2:cut_3]],
+            "factor_to_strategy_embargo_sessions": [
+                session.isoformat() for session in sessions[cut_3:cut_4]
+            ],
+            "strategy_holdout_sessions": [session.isoformat() for session in sessions[cut_4:]],
+        }
+        membership_manifest["selection"] = membership_selection or {
+            "method": "exact_historical_membership"
+        }
+        membership_manifest["partitions"] = membership_partitions
+    elif membership_selection is not None:
         membership_manifest["selection"] = membership_selection
     membership_path = authority / "development-membership.json"
     _write_json(membership_path, membership_manifest)
@@ -202,6 +228,28 @@ def _persist_task4_context(
             "sha256": _sha256(membership_path),
         }
     ]
+    if security_identity_manifest:
+        identities = pd.DataFrame(
+            [
+                {
+                    "date": session.isoformat(),
+                    "ticker": ticker,
+                    "cik": 1_000 + offset,
+                }
+                for session in sessions
+                for offset, ticker in enumerate(symbols)
+            ]
+        )
+        identity_path = authority / "security-identities.csv"
+        identities.to_csv(identity_path, index=False, lineterminator="\n")
+        files.append(
+            {
+                "path": "security-identities.csv",
+                "rows": len(identities),
+                "bytes": identity_path.stat().st_size,
+                "sha256": _sha256(identity_path),
+            }
+        )
     assets = []
     first_asset_path = authority / "ohlcv" / "A.csv"
     for symbol in symbols:
@@ -446,11 +494,13 @@ def _persist_task4_context(
     )
 
     corporate_coverage = None
-    if repository_owned_corporate_actions or repository_owned_corporate_actions_v2:
+    if (
+        repository_owned_corporate_actions
+        or repository_owned_corporate_actions_v2
+        or repository_owned_corporate_actions_v2_split
+        or repository_owned_corporate_actions_v3
+    ):
         evidence_repository = MarketEvidenceRepository(database, MarketEvidenceStore(runtime))
-        action_service = CorporateActionEvidenceService(
-            database, receipt_repository=evidence_repository
-        )
 
         class ActionProvider:
             def __init__(self, provider: str, *, dividend: bool = False) -> None:
@@ -484,14 +534,38 @@ def _persist_task4_context(
             def fetch(self, **_scope: object) -> CorporateActionCapture:
                 return self.capture
 
-        if repository_owned_corporate_actions_v2:
+        if repository_owned_corporate_actions_v3:
+            action_service = CorporateActionEvidenceService(
+                database,
+                receipt_repository=evidence_repository,
+                massive_provider=ActionProvider(
+                    "massive_corporate_actions",
+                    dividend=True,
+                ),
+            )
             corporate_coverage = action_service.refresh(
                 symbols=symbols,
                 start=sessions[0],
                 end=sessions[-1],
                 alpaca=ActionProvider("alpaca_corporate_actions", dividend=True),
             )
+        elif repository_owned_corporate_actions_v2 or repository_owned_corporate_actions_v2_split:
+            action_service = CorporateActionEvidenceService(
+                database, receipt_repository=evidence_repository
+            )
+            corporate_coverage = action_service.refresh(
+                symbols=symbols,
+                start=sessions[0],
+                end=sessions[-1],
+                alpaca=ActionProvider(
+                    "alpaca_corporate_actions",
+                    dividend=repository_owned_corporate_actions_v2,
+                ),
+            )
         else:
+            action_service = CorporateActionEvidenceService(
+                database, receipt_repository=evidence_repository
+            )
             corporate_coverage = action_service.refresh(
                 symbols=symbols,
                 start=sessions[0],
@@ -510,7 +584,12 @@ def _persist_task4_context(
             "reason": corporate_unavailable_reason,
             "retryable": True,
         }
-    if repository_owned_corporate_actions or repository_owned_corporate_actions_v2:
+    if (
+        repository_owned_corporate_actions
+        or repository_owned_corporate_actions_v2
+        or repository_owned_corporate_actions_v2_split
+        or repository_owned_corporate_actions_v3
+    ):
         assert corporate_coverage is not None
         corporate_action_path = authority / "market-evidence" / "corporate-actions.json"
         corporate_action_path.parent.mkdir(exist_ok=True)
@@ -575,6 +654,14 @@ def _persist_task4_context(
         "benchmark_source": "snapshot.market.SPY.adjusted_close",
         "membership_manifest": "development-membership.json",
     }
+    if security_identity_manifest:
+        market_data["security_identity_manifest"] = "security-identities.csv"
+    if membership_partitions is not None:
+        market_partitions = json.loads(json.dumps(membership_partitions))
+        if not matching_market_partitions:
+            moved = market_partitions["warmup_sessions"].pop()
+            market_partitions["development_sessions"].insert(0, moved)
+        market_data["partitions"] = market_partitions
     if vwap_artifact_provider is not None or repository_owned_vwap:
         market_data["vwap_evidence"] = {
             "status": "complete",
@@ -782,6 +869,52 @@ def test_context_artifact_checksum_tamper_is_rejected(tmp_path: Path) -> None:
         context.database.engine.dispose()
 
 
+def test_context_accepts_checksum_bound_security_identity_manifest(tmp_path: Path) -> None:
+    context = _persist_task4_context(tmp_path, security_identity_manifest=True)
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.context_snapshot_id == context.context_id
+
+        identity_path = context.authority_root / "security-identities.csv"
+        identity_path.write_text(
+            identity_path.read_text(encoding="utf-8").replace(",1000\n", ",9999\n", 1),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="artifact checksum"):
+            _repository(context).load(context.context_id)
+    finally:
+        context.database.engine.dispose()
+
+
+def test_v3_membership_partitions_are_checksum_bound_to_market_authority(tmp_path: Path) -> None:
+    valid = _persist_task4_context(tmp_path / "valid", membership_schema_v3=True)
+    mismatched = _persist_task4_context(
+        tmp_path / "mismatched",
+        membership_schema_v3=True,
+        matching_market_partitions=False,
+    )
+    try:
+        assert _repository(valid).load(valid.context_id).context_snapshot_id == valid.context_id
+        with pytest.raises(ValueError, match="partition"):
+            _repository(mismatched).load(mismatched.context_id)
+
+        membership_path = valid.authority_root / "development-membership.json"
+        membership_path.write_text(
+            membership_path.read_text(encoding="utf-8").replace(
+                '"warmup_sessions"',
+                '"tampered_warmup_sessions"',
+                1,
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="artifact checksum"):
+            _repository(valid).load(valid.context_id)
+    finally:
+        valid.database.engine.dispose()
+        mismatched.database.engine.dispose()
+
+
 def test_context_vwap_artifact_cannot_unlock_without_provider_receipt(tmp_path: Path) -> None:
     allowlisted_label = _persist_task4_context(
         tmp_path / "allowlisted-label",
@@ -887,6 +1020,50 @@ def test_repository_owned_primary_dividend_round_trips_without_fabricated_dates(
         assert action.kind == "cash_dividend"
         assert action.cash_per_share == 0.25
         assert action.record_session is None
+    finally:
+        context.database.engine.dispose()
+
+
+def test_repository_owned_dual_source_dividend_round_trips_as_formal_v3(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_backtest_evidence=True,
+        repository_owned_corporate_actions_v3=True,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.status == "completed"
+        assert bundle.bars.corporate_actions.source == "alpaca-massive-twelve-corporate-actions-v3"
+        assert len(bundle.bars.corporate_actions.actions) == 1
+        action = bundle.bars.corporate_actions.actions[0]
+        assert action.ticker == "A"
+        assert action.kind == "cash_dividend"
+        assert action.cash_per_share == 0.25
+    finally:
+        context.database.engine.dispose()
+
+
+def test_repository_owned_primary_split_round_trips_without_optional_twelve(
+    tmp_path: Path,
+) -> None:
+    context = _persist_task4_context(
+        tmp_path,
+        complete_backtest_evidence=True,
+        repository_owned_corporate_actions_v2_split=True,
+    )
+    try:
+        bundle = _repository(context).load(context.context_id)
+
+        assert bundle.status == "completed"
+        assert bundle.bars.corporate_actions.source == "alpaca-twelve-corporate-actions-v2"
+        assert len(bundle.bars.corporate_actions.actions) == 1
+        action = bundle.bars.corporate_actions.actions[0]
+        assert action.ticker == "A"
+        assert action.kind == "split"
+        assert action.ratio == 2.0
     finally:
         context.database.engine.dispose()
 

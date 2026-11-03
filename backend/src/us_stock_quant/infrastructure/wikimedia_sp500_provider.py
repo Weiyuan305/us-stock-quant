@@ -9,7 +9,7 @@ import tempfile
 import time as wall_time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal, Protocol
@@ -17,6 +17,7 @@ from typing import Literal, Protocol
 import httpx
 import pandas as pd
 
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.signals import canonical_checksum
 from us_stock_quant.domain.universe_history import (
     UniverseMembershipChange,
@@ -84,6 +85,18 @@ class WikimediaRevisionRef:
 
 
 @dataclass(frozen=True, slots=True)
+class WikimediaMemberExposure:
+    sector: str
+    cik: int | None
+
+    def __post_init__(self) -> None:
+        normalized = self.sector.strip()
+        if not normalized or (self.cik is not None and self.cik <= 0):
+            raise ValueError("Wikimedia member exposure is invalid")
+        object.__setattr__(self, "sector", normalized)
+
+
+@dataclass(frozen=True, slots=True)
 class WikimediaParsedRevision:
     members: set[str]
     changes: tuple[tuple[date, str | None, str | None], ...]
@@ -113,6 +126,7 @@ class WikimediaMembershipEvidence:
     anchor_checksums: Mapping[date, str]
     raw_content: bytes
     source_revisions: tuple[WikimediaRevision, ...]
+    exposures: Mapping[date, Mapping[str, WikimediaMemberExposure]]
     checksum: str
 
 
@@ -131,6 +145,11 @@ class WikimediaRevisionClient(Protocol):
         self,
         observed_at: Sequence[datetime],
     ) -> Mapping[datetime, set[str]]: ...
+
+    def anchor_revision_exposures_many(
+        self,
+        observed_at: Sequence[datetime],
+    ) -> Mapping[datetime, Mapping[str, WikimediaMemberExposure]]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +273,7 @@ class HttpWikimediaRevisionClient:
         self._recorded_removed_tickers: set[str] = set()
         self._membership_changes: tuple[tuple[date, str | None, str | None], ...] | None = None
         self._supplemental_membership_changes: tuple[tuple[date, str | None, str | None], ...] = ()
+        self._anchor_inferred_aliases: dict[str, str] = {}
         self._cache_directory = cache_directory.resolve() if cache_directory is not None else None
         if self._cache_directory is not None:
             if self._cache_directory == Path(self._cache_directory.anchor):
@@ -336,7 +356,11 @@ class HttpWikimediaRevisionClient:
                     timeout=30,
                     follow_redirects=True,
                     transport=self.transport,
-                    headers={"User-Agent": "NorthstarResearch/1.0 (personal research)"},
+                    headers={
+                        "User-Agent": (
+                            "NorthstarResearch/1.0 (https://github.com/Weiyuan305/us-stock-quant)"
+                        )
+                    },
                 ) as client:
                     response = client.get(self.API_URL, params=parameters)
                     if response.status_code in {429, 502, 503, 504} and attempt < 4:
@@ -350,6 +374,28 @@ class HttpWikimediaRevisionClient:
                     response.raise_for_status()
                     payload = response.json()
                     break
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                raw_retry_after = error.response.headers.get("Retry-After", "")
+                try:
+                    retry_after = max(0.0, float(raw_retry_after))
+                except ValueError:
+                    retry_after = None
+                raise ProviderError(
+                    "Wikimedia revision request returned an HTTP error",
+                    category=(
+                        "rate_limited"
+                        if status == 429
+                        else "license"
+                        if status == 403
+                        else "provider_unavailable"
+                    ),
+                    retryable=status == 429 or status >= 500,
+                    status_code=status,
+                    retry_after_seconds=retry_after,
+                    provider=_PROVIDER,
+                    dataset=_DATASET,
+                ) from error
             except httpx.HTTPError as error:
                 last_error = error
                 if attempt < 4:
@@ -362,8 +408,8 @@ class HttpWikimediaRevisionClient:
         if payload is None:
             raise ProviderError(
                 "Wikimedia revision request failed",
-                category="provider_unavailable",
-                retryable=True,
+                category="network" if isinstance(last_error, httpx.HTTPError) else "schema_changed",
+                retryable=isinstance(last_error, httpx.HTTPError),
                 provider=_PROVIDER,
                 dataset=_DATASET,
             ) from last_error
@@ -622,6 +668,59 @@ class HttpWikimediaRevisionClient:
         return None
 
     @classmethod
+    def _component_exposures(cls, raw: bytes) -> dict[str, WikimediaMemberExposure]:
+        try:
+            parser = _HtmlTableParser()
+            parser.feed(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise _schema_error("Wikimedia component exposures are unreadable") from None
+        identities = cls._component_identities(raw) or {}
+        for table in parser.tables:
+            matrix, header_rows = _expand_table(table)
+            if not matrix or not header_rows:
+                continue
+            labels = [
+                " ".join(
+                    dict.fromkeys(
+                        matrix[row][column].strip().lower()
+                        for row in range(header_rows)
+                        if matrix[row][column].strip()
+                    )
+                )
+                for column in range(len(matrix[0]))
+            ]
+            symbol_index = next(
+                (
+                    index
+                    for index, label in enumerate(labels)
+                    if label in {"symbol", "ticker symbol"}
+                ),
+                None,
+            )
+            sector_index = next(
+                (index for index, label in enumerate(labels) if label == "gics sector"),
+                None,
+            )
+            if symbol_index is None or sector_index is None:
+                continue
+            exposures: dict[str, WikimediaMemberExposure] = {}
+            for row in matrix[header_rows:]:
+                ticker = _ticker(row[symbol_index])
+                sector = row[sector_index].strip()
+                if not ticker or ticker in exposures:
+                    raise _schema_error("Wikimedia component exposures are ambiguous")
+                if not sector:
+                    continue
+                cik_raw = identities.get(ticker)
+                exposures[ticker] = WikimediaMemberExposure(
+                    sector=sector,
+                    cik=None if cik_raw is None else int(cik_raw),
+                )
+            if exposures:
+                return exposures
+        return {}
+
+    @classmethod
     def _component_lineages(cls, raw: bytes) -> dict[str, _ComponentLineage]:
         identities = cls._component_identities(raw) or {}
         parser = _HtmlTableParser()
@@ -728,7 +827,7 @@ class HttpWikimediaRevisionClient:
             recorded = tuple(
                 change
                 for change in self._membership_changes
-                if previous_time.date() < change[0] <= current_time.date()
+                if previous_time.date() <= change[0] <= current_time.date()
             )
             recorded_added = {
                 added for _effective, added, _removed in recorded if added is not None
@@ -796,7 +895,14 @@ class HttpWikimediaRevisionClient:
                     effective is not None
                     and previous_time.date() < effective
                     and effective <= current_time.date() + timedelta(days=1)
-                    and (effective, added, removed) not in self._membership_changes
+                    and not any(
+                        recorded_added == added
+                        and recorded_removed == removed
+                        and abs((recorded_effective - effective).days) <= _ANCHOR_SOURCE_LAG_DAYS
+                        for recorded_effective, recorded_added, recorded_removed in (
+                            self._membership_changes
+                        )
+                    )
                 ):
                     supplemental_changes.append((effective, added, removed))
 
@@ -1138,6 +1244,7 @@ class HttpWikimediaRevisionClient:
                 for anchor, revision in selected.items()
             )
         )
+        self._anchor_inferred_aliases = inferred_aliases
         members_by_revision: dict[int, set[str]] = {}
         for revision in unique_revisions:
             raw = raw_by_revision[revision.revision_id]
@@ -1150,6 +1257,57 @@ class HttpWikimediaRevisionClient:
             anchor: members_by_revision[revision.revision_id]
             for anchor, revision in selected.items()
         }
+
+    @staticmethod
+    def _follow_alias(ticker: str, aliases: Mapping[str, str]) -> str:
+        target = ticker
+        visited: set[str] = set()
+        while target in aliases:
+            if target in visited:
+                raise _point_in_time_error("Wikimedia ticker alias cycle is invalid")
+            visited.add(target)
+            target = aliases[target]
+        return target
+
+    def anchor_revision_exposures_many(
+        self,
+        observed_at: Sequence[datetime],
+    ) -> Mapping[datetime, Mapping[str, WikimediaMemberExposure]]:
+        anchors = tuple(sorted({_aware(value, "Wikimedia anchor time") for value in observed_at}))
+        selected = {anchor: self._cached_anchor_revision(anchor) for anchor in anchors}
+        result: dict[datetime, Mapping[str, WikimediaMemberExposure]] = {}
+        for anchor, revision in selected.items():
+            raw = self._parsed_page(revision)
+            members, _changes = self._parse_table_parts(raw)
+            if members is None:
+                raise _schema_error("Wikimedia anchor component table is missing")
+            exposures = self._component_exposures(raw)
+            if not exposures:
+                result[anchor] = {}
+                continue
+            canonical_members = self._canonicalize_inferred_aliases(
+                self._canonicalize_anchor_members(raw, members),
+                self._anchor_inferred_aliases,
+            )
+            identities = self._component_identities(raw) or {}
+            canonical: dict[str, WikimediaMemberExposure] = {}
+            for ticker, exposure in exposures.items():
+                target = ticker
+                if target not in canonical_members:
+                    cik = identities.get(ticker, "")
+                    candidates = self._canonical_tickers_by_cik.get(cik, set())
+                    if len(candidates) == 1:
+                        target = next(iter(candidates))
+                target = self._follow_alias(target, self._anchor_inferred_aliases)
+                if target not in canonical_members or target in canonical:
+                    raise _point_in_time_error(
+                        "Wikimedia component exposures do not match membership"
+                    )
+                canonical[target] = exposure
+            if not set(canonical).issubset(canonical_members):
+                raise _point_in_time_error("Wikimedia component exposures do not match membership")
+            result[anchor] = canonical
+        return result
 
 
 class WikimediaSp500Provider:
@@ -1173,6 +1331,14 @@ class WikimediaSp500Provider:
             else:
                 month += 1
         return tuple(sorted(anchors))
+
+    @staticmethod
+    def _anchor_observed_at(anchor: date, as_of: datetime) -> datetime:
+        calendar = TradingCalendar()
+        anchor_session = calendar.session_on_or_after(anchor)
+        if anchor_session > anchor:
+            anchor_session = calendar.previous_session(anchor_session)
+        return min(calendar.session_close(anchor_session), as_of)
 
     @staticmethod
     def _members_at(history: Mapping[date, frozenset[str]], observed_on: date) -> frozenset[str]:
@@ -1210,10 +1376,14 @@ class WikimediaSp500Provider:
             or any(item.revision_timestamp > as_of for item in parsed.source_revisions)
         ):
             raise _point_in_time_error("Wikimedia source revisions are invalid")
-        anchors = self._anchor_dates(start, end)
-        anchor_times = {
-            anchor: min(datetime.combine(anchor, time.max, UTC), as_of) for anchor in anchors
+        base_anchors = set(self._anchor_dates(start, end))
+        raw_change_anchors = {
+            effective
+            for effective, _added, _removed in raw_changes
+            if type(effective) is date and start <= effective <= end
         }
+        anchors = tuple(sorted(base_anchors.union(raw_change_anchors)))
+        anchor_times = {anchor: self._anchor_observed_at(anchor, as_of) for anchor in anchors}
         batch_reader = getattr(self.revision_client, "anchor_revision_members_many", None)
         if callable(batch_reader):
             observed_by_time = batch_reader(tuple(anchor_times.values()))
@@ -1222,7 +1392,6 @@ class WikimediaSp500Provider:
                 anchor_time: self.revision_client.anchor_revision_members(anchor_time)
                 for anchor_time in anchor_times.values()
             }
-
         supplemental_reader = getattr(
             self.revision_client,
             "supplemental_membership_changes",
@@ -1252,15 +1421,50 @@ class WikimediaSp500Provider:
                 "Wikimedia membership change history is discontinuous"
             ) from None
 
+        final_anchors = tuple(
+            sorted(
+                base_anchors.union(
+                    effective
+                    for effective, _added, _removed in normalized_raw_changes
+                    if start <= effective <= end
+                )
+            )
+        )
+        if final_anchors != anchors:
+            anchors = final_anchors
+            anchor_times = {anchor: self._anchor_observed_at(anchor, as_of) for anchor in anchors}
+            if callable(batch_reader):
+                observed_by_time = batch_reader(tuple(anchor_times.values()))
+            else:
+                observed_by_time = {
+                    anchor_time: self.revision_client.anchor_revision_members(anchor_time)
+                    for anchor_time in anchor_times.values()
+                }
+
+        exposure_reader = getattr(
+            self.revision_client,
+            "anchor_revision_exposures_many",
+            None,
+        )
+        exposure_by_time = (
+            exposure_reader(tuple(anchor_times.values())) if callable(exposure_reader) else {}
+        )
+        observed_by_anchor = {
+            anchor: {_ticker(ticker) for ticker in observed_by_time[anchor_time]}
+            for anchor, anchor_time in anchor_times.items()
+            if anchor_time in observed_by_time
+        }
+
         anchor_checksums: dict[date, str] = {}
-        for anchor in anchors:
+        exposures: dict[date, Mapping[str, WikimediaMemberExposure]] = {}
+        for anchor_index, anchor in enumerate(anchors):
             anchor_time = anchor_times[anchor]
             raw_observed = observed_by_time.get(anchor_time)
             if raw_observed is None:
                 raise _point_in_time_error(
                     f"Wikimedia membership anchor is missing on {anchor.isoformat()}"
                 )
-            observed = {_ticker(ticker) for ticker in raw_observed}
+            observed = observed_by_anchor[anchor]
             expected = set(self._members_at(membership, anchor))
             preview = set(expected)
             tomorrow_added: set[str] = set()
@@ -1305,17 +1509,46 @@ class WikimediaSp500Provider:
                 observed.difference(expected) <= recent_removed.union(tomorrow_added)
                 and expected.difference(observed) <= recent_added.union(tomorrow_removed)
             )
+            allowed_observed_only = recent_removed.union(tomorrow_added)
+            allowed_expected_only = recent_added.union(tomorrow_removed)
+            residual_observed_only = observed.difference(expected, allowed_observed_only)
+            residual_expected_only = expected.difference(observed, allowed_expected_only)
+            isolated_revision_omission = False
+            if (
+                not residual_observed_only
+                and len(residual_expected_only) == 1
+                and 0 < anchor_index < len(anchors) - 1
+            ):
+                previous_observed = observed_by_anchor.get(anchors[anchor_index - 1], set())
+                next_observed = observed_by_anchor.get(anchors[anchor_index + 1], set())
+                isolated_revision_omission = residual_expected_only <= (
+                    previous_observed.intersection(next_observed)
+                )
             if not observed or (
                 observed != expected
                 and observed != preview
                 and not staged_preview
                 and not staged_window
+                and not isolated_revision_omission
                 and frozenset(observed) not in lagged_states
             ):
                 raise _point_in_time_error(
                     f"Wikimedia membership anchor mismatch on {anchor.isoformat()}"
                 )
             anchor_checksums[anchor] = canonical_checksum(sorted(observed))
+            raw_exposures = exposure_by_time.get(anchor_time)
+            if raw_exposures is not None:
+                normalized_exposures = {
+                    _ticker(ticker): exposure for ticker, exposure in raw_exposures.items()
+                }
+                if not set(normalized_exposures).issubset(observed) or any(
+                    not isinstance(exposure, WikimediaMemberExposure)
+                    for exposure in normalized_exposures.values()
+                ):
+                    raise _point_in_time_error(
+                        f"Wikimedia exposure anchor mismatch on {anchor.isoformat()}"
+                    )
+                exposures[anchor] = dict(sorted(normalized_exposures.items()))
 
         content_sha256 = hashlib.sha256(raw_content).hexdigest()
         normalized_members_sha256 = canonical_checksum(
@@ -1348,6 +1581,20 @@ class WikimediaSp500Provider:
                     {"date": anchor, "checksum": value}
                     for anchor, value in sorted(anchor_checksums.items())
                 ],
+                "exposures": [
+                    {
+                        "date": anchor,
+                        "members": [
+                            {
+                                "ticker": ticker,
+                                "sector": exposure.sector,
+                                "cik": exposure.cik,
+                            }
+                            for ticker, exposure in sorted(values.items())
+                        ],
+                    }
+                    for anchor, values in sorted(exposures.items())
+                ],
             }
         )
         return WikimediaMembershipEvidence(
@@ -1364,5 +1611,6 @@ class WikimediaSp500Provider:
             anchor_checksums=anchor_checksums,
             raw_content=raw_content,
             source_revisions=parsed.source_revisions,
+            exposures=exposures,
             checksum=checksum,
         )

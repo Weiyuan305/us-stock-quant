@@ -22,6 +22,7 @@ _PROVIDERS = frozenset(
 )
 LEGACY_CORPORATE_ACTION_SOURCE = "alpaca-massive-corporate-actions-v1"
 FORMAL_CORPORATE_ACTION_SOURCE = "alpaca-twelve-corporate-actions-v2"
+DUAL_SOURCE_CORPORATE_ACTION_SOURCE = "alpaca-massive-twelve-corporate-actions-v3"
 
 
 def _checksum(value: object) -> str:
@@ -91,8 +92,20 @@ class EvidenceRequest:
     checksum: str
 
     @classmethod
-    def sip_daily_bars(cls, symbols: tuple[str, ...], start: date, end: date) -> EvidenceRequest:
-        if type(start) is not date or type(end) is not date or start > end:
+    def sip_daily_bars(
+        cls,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        *,
+        adjustment: Literal["raw", "all"] = "raw",
+    ) -> EvidenceRequest:
+        if (
+            type(start) is not date
+            or type(end) is not date
+            or start > end
+            or adjustment not in {"raw", "all"}
+        ):
             raise ValueError("market evidence request is invalid")
         if not isinstance(symbols, tuple) or not symbols:
             raise ValueError("market evidence request is invalid")
@@ -105,7 +118,7 @@ class EvidenceRequest:
             "end": end.isoformat(),
             "feed": "sip",
             "timeframe": "1Day",
-            "adjustment": "raw",
+            "adjustment": adjustment,
         }
         return cls(
             provider="alpaca_sip",
@@ -115,7 +128,7 @@ class EvidenceRequest:
             end=end,
             feed="sip",
             timeframe="1Day",
-            adjustment="raw",
+            adjustment=adjustment,
             checksum=_checksum(value),
         )
 
@@ -362,6 +375,79 @@ class AuthoritativeMarketBar:
             row_checksum=_checksum(content),
         )
 
+    @classmethod
+    def from_adjusted_view(
+        cls,
+        *,
+        raw_row: MarketEvidenceRow,
+        adjusted_row: MarketEvidenceRow,
+        raw_receipt_id: str,
+        adjusted_receipt_id: str,
+    ) -> AuthoritativeMarketBar:
+        """Bind one raw SIP bar to Alpaca's separately receipted `adjustment=all` view."""
+        if (
+            not isinstance(raw_row, MarketEvidenceRow)
+            or not isinstance(adjusted_row, MarketEvidenceRow)
+            or (raw_row.ticker, raw_row.session) != (adjusted_row.ticker, adjusted_row.session)
+            or raw_row.available_at != adjusted_row.available_at
+        ):
+            raise ValueError("authoritative adjusted market row is invalid")
+        raw_receipt = _sha256(raw_receipt_id, field="market evidence receipt")
+        adjusted_receipt = _sha256(
+            adjusted_receipt_id,
+            field="adjusted market evidence receipt",
+        )
+        if raw_receipt == adjusted_receipt:
+            raise ValueError("authoritative adjusted market row is invalid")
+        factor = Decimal(str(adjusted_row.close)) / Decimal(str(raw_row.close))
+        factor = _decimal(factor, field="market adjustment factor")
+        adjusted_values = {
+            "adjusted_open": adjusted_row.open,
+            "adjusted_high": adjusted_row.high,
+            "adjusted_low": adjusted_row.low,
+            "adjusted_close": adjusted_row.close,
+        }
+        for field in ("open", "high", "low", "close"):
+            expected = float(Decimal(str(getattr(raw_row, field))) * factor)
+            actual = float(getattr(adjusted_row, field))
+            tolerance = max(0.02, abs(actual) * 0.0001)
+            if not math.isfinite(expected) or abs(actual - expected) > tolerance:
+                raise ValueError("authoritative adjusted market row is inconsistent")
+        adjustment_evidence_checksum = _checksum(
+            {
+                "provider": "alpaca_sip",
+                "adjustment": "all",
+                "receipt_id": adjusted_receipt,
+                "row_checksum": adjusted_row.checksum,
+            }
+        )
+        content = {
+            "raw_row_checksum": raw_row.checksum,
+            "adjusted_row_checksum": adjusted_row.checksum,
+            "receipt_id": raw_receipt,
+            "adjusted_receipt_id": adjusted_receipt,
+            "adjustment_factor": str(factor),
+            **adjusted_values,
+            "action_checksum": adjustment_evidence_checksum,
+        }
+        return cls(
+            session=raw_row.session,
+            ticker=raw_row.ticker,
+            open=raw_row.open,
+            high=raw_row.high,
+            low=raw_row.low,
+            close=raw_row.close,
+            adjustment_factor=float(factor),
+            **adjusted_values,
+            volume=raw_row.volume,
+            trade_count=raw_row.trade_count,
+            vwap=raw_row.vwap,
+            available_at=raw_row.available_at,
+            receipt_id=raw_receipt,
+            action_checksum=adjustment_evidence_checksum,
+            row_checksum=_checksum(content),
+        )
+
     def to_record(self) -> dict[str, object]:
         return {
             "session": self.session,
@@ -466,7 +552,7 @@ class CorporateActionCandidate:
     provider_event_id: str
     ticker: str
     action_type: Literal["split", "dividend"]
-    declaration_date: date
+    declaration_date: date | None
     effective_date: date
     record_date: date | None
     payable_date: date | None
@@ -484,7 +570,7 @@ class CorporateActionCandidate:
         provider_event_id: str,
         ticker: str,
         action_type: str,
-        declaration_date: date,
+        declaration_date: date | None,
         effective_date: date,
         record_date: date | None,
         payable_date: date | None,
@@ -504,7 +590,7 @@ class CorporateActionCandidate:
         ):
             raise ValueError("corporate action candidate is invalid")
         if (
-            type(declaration_date) is not date
+            (declaration_date is not None and type(declaration_date) is not date)
             or type(effective_date) is not date
             or (record_date is not None and type(record_date) is not date)
             or (payable_date is not None and type(payable_date) is not date)
@@ -527,14 +613,16 @@ class CorporateActionCandidate:
             normalized_ratio = None
             normalized_currency = currency
         observed = _aware(received_at)
-        if declaration_date > observed.date():
+        if declaration_date is not None and declaration_date > observed.date():
             raise ValueError("corporate action candidate is invalid")
         content = {
             "provider": provider,
             "provider_event_id": provider_event_id.strip(),
             "ticker": normalized,
             "action_type": action_type,
-            "declaration_date": declaration_date.isoformat(),
+            "declaration_date": (
+                None if declaration_date is None else declaration_date.isoformat()
+            ),
             "effective_date": effective_date.isoformat(),
             "record_date": None if record_date is None else record_date.isoformat(),
             "payable_date": None if payable_date is None else payable_date.isoformat(),
@@ -665,7 +753,7 @@ class CorporateActionRecord:
     provider_event_id: str
     ticker: str
     action_type: Literal["split", "dividend"]
-    declaration_date: date
+    declaration_date: date | None
     effective_date: date
     record_date: date | None
     payable_date: date | None
@@ -683,7 +771,7 @@ class CorporateActionRecord:
         provider: str,
         provider_event_id: str,
         ticker: str,
-        declaration_date: date,
+        declaration_date: date | None,
         effective_date: date,
         record_date: date | None,
         payable_date: date | None,
@@ -714,7 +802,7 @@ class CorporateActionRecord:
         provider: str,
         provider_event_id: str,
         ticker: str,
-        declaration_date: date,
+        declaration_date: date | None,
         effective_date: date,
         record_date: date | None,
         payable_date: date | None,
@@ -755,7 +843,7 @@ class CorporateActionRecord:
             raise ValueError("corporate action is invalid")
         action_type = value["action_type"]
         if (
-            type(declaration) is not date
+            (declaration is not None and type(declaration) is not date)
             or type(effective) is not date
             or (record is not None and type(record) is not date)
             or (payable is not None and type(payable) is not date)
@@ -764,14 +852,14 @@ class CorporateActionRecord:
         normalized = _symbol(value["ticker"])
         receipt = _sha256(value["receipt_id"], field="corporate action receipt")
         observed = _aware(value["received_at"])
-        if declaration > observed.date():
+        if declaration is not None and declaration > observed.date():
             raise ValueError("corporate action is invalid")
         content = {
             "provider": provider,
             "provider_event_id": event_id.strip(),
             "ticker": normalized,
             "action_type": action_type,
-            "declaration_date": declaration.isoformat(),
+            "declaration_date": None if declaration is None else declaration.isoformat(),
             "effective_date": effective.isoformat(),
             "record_date": None if record is None else record.isoformat(),
             "payable_date": None if payable is None else payable.isoformat(),
@@ -877,6 +965,51 @@ class CorporateActionMatch:
             ratio=first.ratio,
             cash=first.cash,
             currency=first.currency,
+            source_event_checksums=sources,
+            checksum=_checksum(content),
+        )
+
+    @classmethod
+    def confirmed_dividend(
+        cls,
+        alpaca: CorporateActionRecord,
+        massive: CorporateActionRecord,
+    ) -> CorporateActionMatch:
+        """Confirm one cash distribution against an independent USD source."""
+        if (
+            not isinstance(alpaca, CorporateActionRecord)
+            or not isinstance(massive, CorporateActionRecord)
+            or alpaca.provider != "alpaca_corporate_actions"
+            or massive.provider != "massive_corporate_actions"
+            or alpaca.action_type != "dividend"
+            or massive.action_type != "dividend"
+            or alpaca.ticker != massive.ticker
+            or alpaca.effective_date != massive.effective_date
+            or alpaca.cash is None
+            or alpaca.cash != massive.cash
+            or alpaca.currency not in {None, "USD"}
+            or massive.currency != "USD"
+        ):
+            raise ValueError("corporate action match is invalid")
+        sources = tuple(sorted((alpaca.checksum, massive.checksum)))
+        content = {
+            "status": "confirmed",
+            "ticker": alpaca.ticker,
+            "action_type": "dividend",
+            "effective_date": alpaca.effective_date.isoformat(),
+            "ratio": None,
+            "cash": str(alpaca.cash),
+            "currency": "USD",
+            "source_event_checksums": list(sources),
+        }
+        return cls(
+            status="confirmed",
+            ticker=alpaca.ticker,
+            action_type="dividend",
+            effective_date=alpaca.effective_date,
+            ratio=None,
+            cash=alpaca.cash,
+            currency="USD",
             source_event_checksums=sources,
             checksum=_checksum(content),
         )

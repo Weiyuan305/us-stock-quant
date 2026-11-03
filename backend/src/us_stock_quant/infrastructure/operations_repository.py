@@ -148,18 +148,38 @@ class OperationsRepository:
                     session.add(row)
                     session.flush()
                     result = OperationsReservation(run_id, True, False, 1)
-                elif (
-                    row.status in {"succeeded", "skipped"}
-                    or (
-                        row.status == "partial"
-                        and row.failure_code not in _RESUMABLE_AUTHORITY_FAILURES
-                    )
-                    or (row.status == "failed" and row.failure_retryable is not True)
-                ):
-                    result = OperationsReservation(run_id, False, True, row.fence)
                 else:
+                    retryable_failed_step = (
+                        row.status in {"failed", "partial"}
+                        and session.scalar(
+                            select(OperationsStepORM.id)
+                            .where(
+                                OperationsStepORM.run_id == run_id,
+                                OperationsStepORM.status.in_({"failed", "partial"}),
+                                OperationsStepORM.failure_retryable.is_(True),
+                            )
+                            .limit(1)
+                        )
+                        is not None
+                    )
+                    retrying_failure = row.status in {"failed", "partial"} and (
+                        row.failure_retryable is True or retryable_failed_step
+                    )
+                    terminal = (
+                        row.status in {"succeeded", "skipped"}
+                        or (
+                            row.status == "partial"
+                            and not retrying_failure
+                            and row.failure_code not in _RESUMABLE_AUTHORITY_FAILURES
+                        )
+                        or (row.status == "failed" and not retrying_failure)
+                    )
+                    if terminal:
+                        result = OperationsReservation(run_id, False, True, row.fence)
+                        session.flush()
+                        connection.exec_driver_sql("COMMIT")
+                        return result
                     expires = _from_db(row.lease_expires_at)
-                    retrying_failure = row.status == "failed" and row.failure_retryable is True
                     if not retrying_failure and expires is not None and expires > observed:
                         result = OperationsReservation(run_id, False, False, row.fence)
                     else:
@@ -221,32 +241,27 @@ class OperationsRepository:
                         .order_by(OperationsStepORM.attempt.desc())
                     )
                 )
-                resumable_bootstrap = bool(
-                    prior and prior[0].phase == "data_bootstrap" and prior[0].status == "partial"
-                )
-                if (
+                reusable_terminal = bool(
                     prior
-                    and prior[0].status in {"succeeded", "partial", "skipped"}
-                    and not resumable_bootstrap
-                ):
-                    if prior[0].phase != phase:
-                        raise RuntimeError("operation step replay identity changed")
-                    if prior[0].input_checksum == input_checksum:
-                        result = StepReservation(prior[0].id, prior[0].attempt, prior[0].status)
-                    elif prior[0].status != "skipped":
-                        raise RuntimeError("operation step replay identity changed")
-                    else:
-                        result = self._new_step(
-                            session,
-                            run_id=run_id,
-                            sequence=sequence,
-                            phase=phase,
-                            input_checksum=input_checksum,
-                            owner=owner,
-                            fence=fence,
-                            observed=observed,
-                            attempt=prior[0].attempt + 1,
+                    and (
+                        prior[0].status == "succeeded"
+                        or (
+                            prior[0].status == "skipped"
+                            and prior[0].output_checksum is not None
+                            and prior[0].output_checksum
+                            != canonical_checksum({"phase": prior[0].phase, "status": "skipped"})
                         )
+                        or (
+                            prior[0].status == "partial"
+                            and prior[0].failure_retryable is False
+                            and prior[0].phase != "data_bootstrap"
+                        )
+                    )
+                )
+                if prior and prior[0].phase != phase:
+                    raise RuntimeError("operation step replay identity changed")
+                if reusable_terminal and prior[0].input_checksum == input_checksum:
+                    result = StepReservation(prior[0].id, prior[0].attempt, prior[0].status)
                 else:
                     attempt = 1 if not prior else prior[0].attempt + 1
                     result = self._new_step(
@@ -457,6 +472,16 @@ class OperationsRepository:
             )
 
     def latest_completed_session(self) -> date | None:
+        retryable_step = (
+            select(OperationsStepORM.id)
+            .where(
+                OperationsStepORM.run_id == OperationsRunORM.id,
+                OperationsStepORM.status.in_({"failed", "partial"}),
+                OperationsStepORM.failure_retryable.is_(True),
+            )
+            .correlate(OperationsRunORM)
+            .exists()
+        )
         with self.database.session_factory() as session:
             return session.scalar(
                 select(func.max(OperationsRunORM.target_session)).where(
@@ -464,7 +489,9 @@ class OperationsRepository:
                         OperationsRunORM.status == "succeeded",
                         and_(
                             OperationsRunORM.status == "partial",
+                            OperationsRunORM.failure_retryable.is_not(True),
                             OperationsRunORM.failure_code.not_in(_RESUMABLE_AUTHORITY_FAILURES),
+                            ~retryable_step,
                         ),
                     )
                 )

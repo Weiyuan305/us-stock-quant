@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
 from us_stock_quant.api.app import create_app
@@ -15,6 +16,7 @@ from us_stock_quant.application.operations import (
     OperationsRuntimeStatus,
 )
 from us_stock_quant.domain.models import DataMode, DataState, SnapshotRef
+from us_stock_quant.infrastructure.runtime_backup import LatestBackupStatus
 from us_stock_quant.infrastructure.settings import ProviderSettings
 
 
@@ -103,11 +105,13 @@ def test_operations_status_accepts_every_fixed_operation_phase(tmp_path, monkeyp
     assert response.json()["current_run"]["phases"] == list(OperationsOrchestrator.PHASES)
 
 
-def test_operations_status_reports_corrupt_backup_without_failing_the_page(tmp_path) -> None:  # type: ignore[no-untyped-def]
+def test_operations_status_reports_corrupt_manifest_without_failing_the_page(tmp_path) -> None:  # type: ignore[no-untyped-def]
     runtime = tmp_path / "runtime"
     app = create_app(runtime_path=runtime, provider_settings=ProviderSettings())
-    backup = app.state.container.backups.create("daily")
-    (runtime / "backups" / backup.backup_id / "quant.sqlite3").write_bytes(b"corrupt")
+    app.state.container.backups.create("daily")
+    latest = app.state.container.backups.create("daily")
+    manifest = runtime / "backups" / latest.backup_id / "manifest.json"
+    manifest.write_bytes(manifest.read_bytes() + b" ")
 
     response = TestClient(app).get("/api/v1/operations/status")
 
@@ -122,6 +126,93 @@ def test_operations_status_reports_corrupt_backup_without_failing_the_page(tmp_p
     assert "backup integrity validation failed" not in response.text
 
 
+def test_operations_status_reports_missing_latest_directory_as_stale(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    runtime = tmp_path / "runtime"
+    app = create_app(runtime_path=runtime, provider_settings=ProviderSettings())
+    app.state.container.backups.create("daily")
+    latest = app.state.container.backups.create("daily")
+    (runtime / "backups" / latest.backup_id).rename(runtime / "missing-latest-backup")
+
+    response = TestClient(app).get("/api/v1/operations/status")
+
+    assert response.status_code == 200
+    assert response.json()["backup"] == {
+        "state": "stale",
+        "latest_backup_id": None,
+        "last_verified_at": None,
+    }
+    assert "backup_unavailable" in response.json()["limitations"]
+
+
+def test_operations_status_does_not_run_full_backup_verification(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    runtime = tmp_path / "runtime"
+    app = create_app(runtime_path=runtime, provider_settings=ProviderSettings())
+    backups = app.state.container.backups
+    older = backups.create("daily")
+    latest = backups.create("daily")
+    original_verify = backups.verify
+    verified: list[str] = []
+
+    def record_verify(backup_id: str):  # type: ignore[no-untyped-def]
+        verified.append(backup_id)
+        return original_verify(backup_id)
+
+    monkeypatch.setattr(backups, "verify", record_verify)
+
+    response = TestClient(app).get("/api/v1/operations/status")
+
+    assert response.status_code == 200
+    assert response.json()["backup"]["latest_backup_id"] == latest.backup_id
+    assert response.json()["backup"]["state"] == "healthy"
+    assert (
+        datetime.fromisoformat(response.json()["backup"]["last_verified_at"]) >= latest.created_at
+    )
+    assert verified == []
+    assert older.backup_id not in verified
+
+
+def test_operations_status_marks_a_never_verified_backup_stale(tmp_path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    runtime = tmp_path / "runtime"
+    app = create_app(runtime_path=runtime, provider_settings=ProviderSettings())
+    backups = app.state.container.backups
+    backup = backups.create("daily")
+    monkeypatch.setattr(
+        backups,
+        "latest_status",
+        lambda: LatestBackupStatus(manifest=backup, verified_at=None),
+    )
+
+    response = TestClient(app).get("/api/v1/operations/status")
+
+    assert response.status_code == 200
+    assert response.json()["backup"] == {
+        "state": "stale",
+        "latest_backup_id": backup.backup_id,
+        "last_verified_at": None,
+    }
+    assert "backup_unavailable" in response.json()["limitations"]
+
+
+def test_operations_status_reports_last_full_verification_after_member_tampering(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    runtime = tmp_path / "runtime"
+    app = create_app(runtime_path=runtime, provider_settings=ProviderSettings())
+    backups = app.state.container.backups
+    backup = backups.create("daily")
+    before = TestClient(app).get("/api/v1/operations/status").json()["backup"]
+    member = runtime / "backups" / backup.backup_id / "quant.sqlite3"
+    member.write_bytes(member.read_bytes() + b"corrupt")
+
+    response = TestClient(app).get("/api/v1/operations/status")
+
+    assert response.status_code == 200
+    status = response.json()["backup"]
+    assert status["state"] == "healthy"
+    assert status["latest_backup_id"] == backup.backup_id
+    assert status["last_verified_at"] == before["last_verified_at"]
+    with pytest.raises(ValueError, match="backup integrity validation failed"):
+        backups.verify(backup.backup_id)
+
+
 def test_sip_status_requires_current_complete_live_universe_evidence() -> None:
     latest_session = date(2026, 8, 21)
 
@@ -131,7 +222,7 @@ def test_sip_status_requires_current_complete_live_universe_evidence() -> None:
             return SnapshotRef("live-snapshot", mode, latest_session, DataState.FRESH)
 
         def read_frame(self, name, mode):  # type: ignore[no-untyped-def]
-            assert name == "bars"
+            assert name == "universe"
             assert mode is DataMode.LIVE
             return pd.DataFrame({"ticker": ["AAPL", "MSFT"]})
 
@@ -141,19 +232,25 @@ def test_sip_status_requires_current_complete_live_universe_evidence() -> None:
             return {"positions": [{"ticker": "INTC"}]}
 
     class Evidence:
-        def request(self, receipt_id):  # type: ignore[no-untyped-def]
+        def daily_bar_coverage(  # type: ignore[no-untyped-def]
+            self,
+            receipt_id,
+            session,
+            symbols,
+        ):
             assert receipt_id == "receipt"
-            return SimpleNamespace(
-                symbols=("AAPL", "SPY"),
-                end=latest_session,
+            assert session == latest_session
+            assert symbols == ("AAPL", "INTC", "MSFT", "QQQ", "SPY")
+            return (
+                SimpleNamespace(symbols=("AAPL", "SPY"), end=latest_session),
+                frozenset(("AAPL", "SPY")),
             )
 
-        def daily_bars(self, receipt_id):  # type: ignore[no-untyped-def]
-            assert receipt_id == "receipt"
-            return (
-                SimpleNamespace(ticker="AAPL", session=latest_session),
-                SimpleNamespace(ticker="SPY", session=latest_session),
-            )
+        def request(self, _receipt_id):  # type: ignore[no-untyped-def]
+            raise AssertionError("operations status loaded the complete receipt")
+
+        def daily_bars(self, _receipt_id):  # type: ignore[no-untyped-def]
+            raise AssertionError("operations status loaded every stored bar")
 
     container = SimpleNamespace(
         data=Data(),
@@ -164,18 +261,21 @@ def test_sip_status_requires_current_complete_live_universe_evidence() -> None:
     assert _sip_state(container, SimpleNamespace(id="receipt")) == "stale"
 
     class CompleteEvidence(Evidence):
-        def request(self, receipt_id):  # type: ignore[no-untyped-def]
+        def daily_bar_coverage(  # type: ignore[no-untyped-def]
+            self,
+            receipt_id,
+            session,
+            symbols,
+        ):
             assert receipt_id == "receipt"
-            return SimpleNamespace(
-                symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
-                end=latest_session,
-            )
-
-        def daily_bars(self, receipt_id):  # type: ignore[no-untyped-def]
-            assert receipt_id == "receipt"
-            return tuple(
-                SimpleNamespace(ticker=ticker, session=latest_session)
-                for ticker in ("AAPL", "INTC", "MSFT", "QQQ", "SPY")
+            assert session == latest_session
+            assert symbols == ("AAPL", "INTC", "MSFT", "QQQ", "SPY")
+            return (
+                SimpleNamespace(
+                    symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
+                    end=latest_session,
+                ),
+                frozenset(("AAPL", "INTC", "MSFT", "QQQ", "SPY")),
             )
 
     container.market_evidence = CompleteEvidence()
@@ -193,7 +293,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
             return SnapshotRef("live-snapshot", mode, latest_session, DataState.FRESH)
 
         def read_frame(self, name, mode):  # type: ignore[no-untyped-def]
-            assert name == "bars"
+            assert name == "universe"
             assert mode is DataMode.LIVE
             return pd.DataFrame({"ticker": ["AAPL", "MSFT"]})
 
@@ -204,7 +304,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
 
     class Evidence:
         def request(self, receipt_id):  # type: ignore[no-untyped-def]
-            assert receipt_id == "alpaca"
+            assert receipt_id in {"alpaca", "massive"}
             return SimpleNamespace(
                 kind="corporate_actions",
                 symbols=("AAPL", "INTC", "MSFT", "QQQ", "SPY"),
@@ -218,12 +318,14 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
         market_evidence=Evidence(),
     )
     alpaca = SimpleNamespace(id="alpaca", provider="alpaca_corporate_actions")
+    massive = SimpleNamespace(id="massive", provider="massive_corporate_actions")
+    receipts = (alpaca, massive)
 
-    assert corporate_state(container, (alpaca,), ()) == "healthy"
+    assert corporate_state(container, receipts, ()) == "healthy"
     assert (
         corporate_state(
             container,
-            (alpaca,),
+            receipts,
             (
                 SimpleNamespace(
                     effective_date=latest_session,
@@ -236,7 +338,7 @@ def test_corporate_status_uses_current_receipts_and_treats_confirmed_absence_as_
     assert (
         corporate_state(
             container,
-            (alpaca,),
+            receipts,
             (
                 SimpleNamespace(
                     ticker="AAPL",

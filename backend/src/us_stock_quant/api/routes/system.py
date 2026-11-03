@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from fastapi import APIRouter, Depends
 
 from us_stock_quant.api.errors import ApiError, research_api_error
@@ -29,15 +31,22 @@ def refresh_data(
     request: RefreshRequest,
     container: Container = Depends(get_container),
 ) -> RunAccepted:
-    def operation() -> str:
+    def operation(report: Callable[[float], None]) -> str:
         if request.mode is DataMode.LIVE:
-            snapshot = container.live_publication.run()
+            snapshot = container.live_publication.run(progress=lambda _stage, value: report(value))
         else:
             snapshot = container.data.ensure_demo()
+            report(0.7)
             container.screenings.create(request.mode)
+            report(0.99)
         return snapshot.id
 
-    run_id = container.runs.submit("data_refresh", operation)
+    run_id = container.runs.submit_progressive(
+        "data_refresh",
+        operation,
+        request={"mode": request.mode.value},
+        reuse_active=True,
+    )
     return RunAccepted(run_id=run_id)
 
 

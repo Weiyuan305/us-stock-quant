@@ -12,13 +12,13 @@ from us_stock_quant.infrastructure.alpaca_corporate_actions_provider import (
 from us_stock_quant.infrastructure.alpaca_sip_provider import (
     AlpacaSipEvidenceProvider,
 )
+from us_stock_quant.infrastructure.massive_evidence_provider import (
+    MassiveBarsEvidenceProvider,
+)
 from us_stock_quant.infrastructure.nasdaq_provider import NasdaqUniverseProvider
 from us_stock_quant.infrastructure.sec_provider import SecFundamentalProvider
 from us_stock_quant.infrastructure.settings import ProviderSettings
 from us_stock_quant.infrastructure.treasury_provider import TreasuryRateProvider
-from us_stock_quant.infrastructure.twelve_data_history_provider import (
-    TwelveDataHistoryProvider,
-)
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import WikimediaSp500Provider
 
 
@@ -28,7 +28,7 @@ def _live_settings() -> ProviderSettings:
     root = Path(__file__).resolve().parents[3]
     settings = ProviderSettings.load(root)
     status = settings.configuration_status()
-    missing = [name for name in ("alpaca", "twelve_data", "sec") if not status[name]]
+    missing = [name for name in ("alpaca", "massive", "sec") if not status[name]]
     if missing:
         pytest.fail(f"formal provider configuration is missing: {','.join(missing)}")
     return settings
@@ -83,20 +83,24 @@ def test_us_treasury_official_rates() -> None:
 
 
 @pytest.mark.integration
-def test_twelve_data_official_equity_bars() -> None:
+def test_massive_official_equity_bars() -> None:
     settings = _live_settings()
-    assert settings.twelve_data_api_key is not None
+    assert settings.massive_api_key is not None
     now = datetime.now(UTC)
     end = TradingCalendar().latest_completed_session(now - timedelta(minutes=15))
-    capture = TwelveDataHistoryProvider(settings.twelve_data_api_key).daily_bars(
-        "AAPL",
-        end - timedelta(days=14),
-        end,
-        adjust="none",
+    capture = MassiveBarsEvidenceProvider(
+        settings.massive_api_key,
+        requests_per_minute=None,
+    ).fetch(
+        EvidenceRequest.massive_daily_bars(
+            ("AAPL",),
+            end - timedelta(days=14),
+            end,
+        )
     )
-    assert set(capture.frame["ticker"]) == {"AAPL"}
-    assert capture.frame["session"].max() <= end
-    assert len(capture.raw_sha256) == 64
+    assert {row.ticker for row in capture.rows} == {"AAPL"}
+    assert max(row.session for row in capture.rows) <= end
+    assert capture.pages
 
 
 @pytest.mark.integration

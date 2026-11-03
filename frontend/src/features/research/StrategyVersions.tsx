@@ -10,6 +10,7 @@ import { StrategyActivationSheet } from "./StrategyActivationSheet";
 
 const STATUS_LABELS: Record<StrategyVersionSummary["status"], string> = {
   formal: "正式",
+  reference: "参考基线",
   pending: "待处理",
   candidate: "候选",
   validating: "验证中",
@@ -108,6 +109,7 @@ export function StrategyVersions() {
   }, [active?.strategy_version_id, api, selectedId, reload]);
 
   const selected = items.find((item) => item.id === selectedId);
+  const activeVersion = items.find((item) => item.id === active?.strategy_version_id);
   const closeSheet = () => {
     setSheetOpen(false);
     queueMicrotask(() => triggerRef.current?.focus());
@@ -122,11 +124,11 @@ export function StrategyVersions() {
       {loading ? <p className="research-loading">正在读取策略版本图</p> : null}
       {error ? <p className="research-inline-error" role="alert">策略版本暂时不可用。当前正式策略保持不变。</p> : null}
       {!loading && !error && items.length === 0 ? (
-        <div className="research-empty-state"><h3>还没有策略版本</h3><p>正式基线初始化后会显示在这里。</p></div>
+        <div className="research-empty-state"><h3>还没有策略版本</h3><p>策略版本形成后会显示在这里。</p></div>
       ) : null}
       {active ? (
         <p className="research-active-strategy">
-          当前正式策略 · <strong>{active.strategy_version_id}</strong>
+          {activeVersion?.status === "reference" ? "当前参考基线" : "当前正式策略"} · <strong>{active.strategy_version_id}</strong>
         </p>
       ) : null}
       {items.length ? (
@@ -154,7 +156,9 @@ export function StrategyVersions() {
                     <h3>版本证据 · {selected.id}</h3>
                     <p>父版本 {selected.parent_version_id ?? "无"} · {formatTime(selected.created_at)}</p>
                   </div>
-                  {selected.id === active?.strategy_version_id ? (
+                  {selected.status === "reference" ? (
+                    <span className="research-state state-reference">仅用于研究比较</span>
+                  ) : selected.id === active?.strategy_version_id ? (
                     <button
                       ref={triggerRef}
                       type="button"

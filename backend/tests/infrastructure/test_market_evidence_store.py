@@ -72,6 +72,7 @@ def test_publication_is_content_addressed_canonical_and_replay_safe(tmp_path: Pa
     assert len(decoded["row_checksums_sha256"]) == 64
     assert "row_checksums" not in decoded
     assert store.verify(RECEIPT, CAPTURED.request) == first
+    assert store.read_pages(RECEIPT, CAPTURED.request) == (PAGE,)
 
 
 def test_publication_accepts_bounded_multi_batch_page_count(tmp_path: Path) -> None:

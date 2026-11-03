@@ -328,4 +328,60 @@ class AlpacaCorporateActionsProvider:
         )
 
 
-__all__ = ["AlpacaCorporateActionsProvider", "CorporateActionCapture"]
+def parse_corporate_action_pages(
+    request: EvidenceRequest,
+    pages: tuple[bytes, ...],
+    received_at: datetime,
+) -> tuple[CorporateActionCandidate, ...]:
+    """Reparse immutable Alpaca pages using the production schema rules."""
+    if (
+        not isinstance(request, EvidenceRequest)
+        or request.provider != "alpaca_corporate_actions"
+        or request.kind != "corporate_actions"
+        or not isinstance(pages, tuple)
+        or not pages
+        or not isinstance(received_at, datetime)
+        or received_at.tzinfo is None
+        or received_at.utcoffset() is None
+    ):
+        raise ValueError("corporate action evidence is invalid")
+    provider_symbols = {symbol.replace("-", "."): symbol for symbol in request.symbols}
+    if len(provider_symbols) != len(request.symbols):
+        raise ValueError("corporate action symbol mapping is ambiguous")
+    candidates: list[CorporateActionCandidate] = []
+    for page in pages:
+        if not isinstance(page, bytes) or len(page) > _MAX_BYTES:
+            raise ValueError("corporate action evidence is invalid")
+        payload = json.loads(page, object_pairs_hook=_unique_object)
+        values, _next_token = AlpacaCorporateActionsProvider._payload(payload)
+        for group, raw in values:
+            item = AlpacaCorporateActionsProvider._item(
+                request,
+                group,
+                raw,
+                received_at.astimezone(UTC),
+                provider_symbols=provider_symbols,
+            )
+            if item is not None:
+                candidates.append(item)
+    ordered = tuple(
+        sorted(
+            candidates,
+            key=lambda item: (
+                item.ticker,
+                item.effective_date,
+                item.action_type,
+                item.provider_event_id,
+            ),
+        )
+    )
+    if len({item.provider_event_id for item in ordered}) != len(ordered):
+        raise ValueError("duplicate corporate action")
+    return ordered
+
+
+__all__ = [
+    "AlpacaCorporateActionsProvider",
+    "CorporateActionCapture",
+    "parse_corporate_action_pages",
+]

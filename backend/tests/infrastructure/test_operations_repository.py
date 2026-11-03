@@ -135,6 +135,8 @@ def test_terminal_identity_is_idempotent_and_safe_failure_roundtrips(tmp_path: P
             now=NOW,
         )
 
+        assert repository.latest_completed_session() is None
+
         retry = repository.reserve(
             target_session=date(2026, 8, 21),
             trigger_kind="scheduled",
@@ -149,5 +151,241 @@ def test_terminal_identity_is_idempotent_and_safe_failure_roundtrips(tmp_path: P
         assert stored.steps[0].failure == OperationFailure(
             "evidence_entitlement_unavailable", False
         )
+    finally:
+        database.engine.dispose()
+
+
+def test_legacy_run_failure_uses_retryable_failed_step_for_recovery(tmp_path: Path) -> None:
+    database, repository = _repository(tmp_path / "legacy-retry.sqlite3")
+    try:
+        reservation = repository.reserve(
+            target_session=date(2026, 8, 21),
+            trigger_kind="scheduled",
+            input_checksum="a" * 64,
+            owner="owner-a",
+            now=NOW,
+            lease=timedelta(minutes=5),
+        )
+        optional = repository.start_step(
+            reservation.run_id,
+            sequence=1,
+            phase="data_bootstrap",
+            input_checksum="b" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        repository.finish_step(
+            optional.id,
+            status="partial",
+            output_checksum=None,
+            failure=OperationFailure("license_missing", False),
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        fatal = repository.start_step(
+            reservation.run_id,
+            sequence=2,
+            phase="live_publication",
+            input_checksum="c" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        repository.finish_step(
+            fatal.id,
+            status="failed",
+            output_checksum=None,
+            failure=OperationFailure("live_refresh_failed", True),
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        repository.finish_run(
+            reservation.run_id,
+            status="failed",
+            output_checksum="d" * 64,
+            failure=OperationFailure("license_missing", False),
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+
+        retry = repository.reserve(
+            target_session=date(2026, 8, 21),
+            trigger_kind="scheduled",
+            input_checksum="a" * 64,
+            owner="owner-b",
+            now=NOW + timedelta(minutes=1),
+            lease=timedelta(minutes=5),
+        )
+
+        assert retry.acquired is True
+        assert retry.terminal is False
+        assert retry.fence == 2
+    finally:
+        database.engine.dispose()
+
+
+def test_retryable_partial_run_can_resume_failed_step(tmp_path: Path) -> None:
+    database, repository = _repository(tmp_path / "partial-retry.sqlite3")
+    try:
+        reservation = repository.reserve(
+            target_session=date(2026, 8, 21),
+            trigger_kind="scheduled",
+            input_checksum="a" * 64,
+            owner="owner-a",
+            now=NOW,
+            lease=timedelta(minutes=5),
+        )
+        step = repository.start_step(
+            reservation.run_id,
+            sequence=1,
+            phase="holding_overlay",
+            input_checksum="b" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        failure = OperationFailure("holding_sync_partial", True)
+        repository.finish_step(
+            step.id,
+            status="failed",
+            output_checksum=None,
+            failure=failure,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        repository.finish_run(
+            reservation.run_id,
+            status="partial",
+            output_checksum="d" * 64,
+            failure=failure,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+
+        assert repository.latest_completed_session() is None
+
+        retry = repository.reserve(
+            target_session=date(2026, 8, 21),
+            trigger_kind="scheduled",
+            input_checksum="a" * 64,
+            owner="owner-b",
+            now=NOW + timedelta(minutes=1),
+            lease=timedelta(minutes=5),
+        )
+
+        assert retry.acquired is True
+        assert retry.terminal is False
+        assert retry.fence == 2
+    finally:
+        database.engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("status", "failure"),
+    [
+        ("skipped", None),
+        ("partial", OperationFailure("rate_limited", True)),
+    ],
+)
+def test_retryable_or_skipped_step_gets_a_new_attempt(
+    tmp_path: Path,
+    status: str,
+    failure: OperationFailure | None,
+) -> None:
+    database, repository = _repository(tmp_path / f"step-{status}.sqlite3")
+    try:
+        reservation = repository.reserve(
+            target_session=date(2026, 8, 21),
+            trigger_kind="scheduled",
+            input_checksum="a" * 64,
+            owner="owner-a",
+            now=NOW,
+            lease=timedelta(minutes=5),
+        )
+        first = repository.start_step(
+            reservation.run_id,
+            sequence=1,
+            phase="news",
+            input_checksum="b" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        repository.finish_step(
+            first.id,
+            status=status,
+            output_checksum=None,
+            failure=failure,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+
+        retry = repository.start_step(
+            reservation.run_id,
+            sequence=1,
+            phase="news",
+            input_checksum="b" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW + timedelta(minutes=1),
+        )
+
+        assert retry.terminal_status is None
+        assert retry.attempt == 2
+        assert retry.id != first.id
+    finally:
+        database.engine.dispose()
+
+
+def test_intentionally_skipped_step_is_reused_for_same_input(tmp_path: Path) -> None:
+    database, repository = _repository(tmp_path / "intentional-skip.sqlite3")
+    try:
+        reservation = repository.reserve(
+            target_session=date(2026, 8, 21),
+            trigger_kind="scheduled",
+            input_checksum="a" * 64,
+            owner="owner-a",
+            now=NOW,
+            lease=timedelta(minutes=5),
+        )
+        first = repository.start_step(
+            reservation.run_id,
+            sequence=1,
+            phase="data_bootstrap",
+            input_checksum="b" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+        repository.finish_step(
+            first.id,
+            status="skipped",
+            output_checksum="c" * 64,
+            failure=None,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW,
+        )
+
+        replay = repository.start_step(
+            reservation.run_id,
+            sequence=1,
+            phase="data_bootstrap",
+            input_checksum="b" * 64,
+            owner="owner-a",
+            fence=reservation.fence,
+            now=NOW + timedelta(minutes=1),
+        )
+
+        assert replay.id == first.id
+        assert replay.attempt == 1
+        assert replay.terminal_status == "skipped"
     finally:
         database.engine.dispose()

@@ -75,6 +75,49 @@ def test_fetch_uses_exact_sip_raw_daily_contract_and_preserves_pages() -> None:
     assert captured.received_at == NOW
 
 
+def test_fetch_uses_the_official_all_adjusted_contract_when_requested() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "bars": {
+                    "AAPL": [
+                        {
+                            "o": 90,
+                            "h": 91,
+                            "l": 89,
+                            "c": 90,
+                            "v": 2_000,
+                            "n": 100,
+                            "vw": 90,
+                            "t": "2024-01-02T05:00:00Z",
+                        }
+                    ]
+                },
+                "next_page_token": None,
+            },
+        )
+
+    request = EvidenceRequest.sip_daily_bars(
+        ("AAPL",),
+        date(2024, 1, 2),
+        date(2024, 1, 2),
+        adjustment="all",
+    )
+    captured = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(handler),
+        clock=lambda: NOW,
+    ).fetch(request)
+
+    assert requests[0].url.params["adjustment"] == "all"
+    assert captured.request == request
+
+
 def test_fetch_translates_class_share_symbol_at_provider_boundary() -> None:
     request = EvidenceRequest.sip_daily_bars(
         ("BF-B",),
@@ -312,6 +355,30 @@ def test_probe_maps_only_fixed_safe_errors(status: int, code: str, retryable: bo
     assert availability.code == code
     assert availability.retryable is retryable
     assert "secret" not in repr(availability)
+
+
+def test_fetch_classifies_recent_session_sip_embargo_as_retryable() -> None:
+    observed = datetime(2024, 1, 5, 21, 10, tzinfo=UTC)
+    request = EvidenceRequest.sip_daily_bars(
+        ("SPY",),
+        date(2024, 1, 5),
+        date(2024, 1, 5),
+    )
+    provider = AlpacaSipEvidenceProvider(
+        SecretStr("key"),
+        SecretStr("secret"),
+        transport=httpx.MockTransport(lambda _request: httpx.Response(403, text="secret")),
+        clock=lambda: observed,
+    )
+
+    with pytest.raises(EvidenceProviderError) as captured:
+        provider.fetch(request)
+
+    assert captured.value.code == "evidence_rate_limited"
+    assert captured.value.retryable is True
+    assert captured.value.provider == "alpaca_sip"
+    assert captured.value.dataset == "us_equity_daily_bars"
+    assert "secret" not in str(captured.value)
 
 
 @pytest.mark.parametrize(

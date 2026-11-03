@@ -325,6 +325,14 @@ class MarketEvidenceStore:
             raise ValueError("market evidence artifact members are invalid")
         return relative
 
+    def read_pages(self, receipt: EvidenceReceipt, request: EvidenceRequest) -> tuple[bytes, ...]:
+        relative = self.verify(receipt, request)
+        root = self.runtime_root / relative
+        return tuple(
+            _read(root / f"page-{sequence:04d}.json", _MAX_PAGE_BYTES)
+            for sequence in range(1, len(receipt.page_checksums) + 1)
+        )
+
     def discard(self, receipt: EvidenceReceipt) -> None:
         if not isinstance(receipt, EvidenceReceipt):
             raise ValueError("market evidence receipt is invalid")

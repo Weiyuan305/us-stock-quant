@@ -39,21 +39,19 @@ def _sip_state(
     try:
         receipt_id = str(latest_receipt.id)
         snapshot = container.data.active_snapshot(DataMode.LIVE)
-        bars = container.data.read_frame("bars", DataMode.LIVE)
-        required = set(bars["ticker"].astype(str).str.upper())
+        universe = container.data.read_frame("universe", DataMode.LIVE)
+        required = set(universe["ticker"].astype(str).str.upper())
         portfolio = container.portfolios.default(DataMode.LIVE)
         if portfolio is not None:
             required.update(str(item["ticker"]).upper() for item in portfolio.get("positions", ()))
         required.update({"SPY", "QQQ"})
-        request = container.market_evidence.request(receipt_id)
+        request, covered = container.market_evidence.daily_bar_coverage(
+            receipt_id,
+            snapshot.latest_session,
+            tuple(sorted(required)),
+        )
         if request.end != snapshot.latest_session or not required.issubset(request.symbols):
             return "stale"
-        rows = container.market_evidence.daily_bars(receipt_id)
-        covered = {
-            row.ticker
-            for row in rows
-            if row.session == snapshot.latest_session and row.ticker in required
-        }
         return "healthy" if covered == required else "stale"
     except (FileNotFoundError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError):
         return "stale"
@@ -68,14 +66,14 @@ def _corporate_state(
         return "unavailable"
     try:
         snapshot = container.data.active_snapshot(DataMode.LIVE)
-        bars = container.data.read_frame("bars", DataMode.LIVE)
-        required = set(bars["ticker"].astype(str).str.upper())
+        universe = container.data.read_frame("universe", DataMode.LIVE)
+        required = set(universe["ticker"].astype(str).str.upper())
         portfolio = container.portfolios.default(DataMode.LIVE)
         if portfolio is not None:
             required.update(str(item["ticker"]).upper() for item in portfolio.get("positions", ()))
         required.update({"SPY", "QQQ"})
         valid_providers: set[str] = set()
-        expected = {"alpaca_corporate_actions"}
+        expected = {"alpaca_corporate_actions", "massive_corporate_actions"}
         for receipt in latest_receipts:
             if receipt.provider not in expected:
                 continue
@@ -135,16 +133,22 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
             .order_by(MarketEvidenceReceiptORM.received_at.desc())
             .limit(1)
         )
-        corporate_receipt = session.scalar(
-            select(MarketEvidenceReceiptORM)
-            .where(
-                MarketEvidenceReceiptORM.provider == "alpaca_corporate_actions",
-                MarketEvidenceReceiptORM.kind == "corporate_actions",
+        corporate_receipt_rows = tuple(
+            session.scalars(
+                select(MarketEvidenceReceiptORM)
+                .where(
+                    MarketEvidenceReceiptORM.provider.in_(
+                        ("alpaca_corporate_actions", "massive_corporate_actions")
+                    ),
+                    MarketEvidenceReceiptORM.kind == "corporate_actions",
+                )
+                .order_by(MarketEvidenceReceiptORM.received_at.desc())
             )
-            .order_by(MarketEvidenceReceiptORM.received_at.desc())
-            .limit(1)
         )
-        corporate_receipts = () if corporate_receipt is None else (corporate_receipt,)
+        latest_corporate_by_provider: dict[str, MarketEvidenceReceiptORM] = {}
+        for receipt in corporate_receipt_rows:
+            latest_corporate_by_provider.setdefault(str(receipt.provider), receipt)
+        corporate_receipts = tuple(latest_corporate_by_provider.values())
         matches = tuple(
             session.scalars(
                 select(CorporateActionMatchORM).order_by(CorporateActionMatchORM.created_at.desc())
@@ -201,11 +205,22 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
     )
     backup_invalid = False
     try:
-        backup_items = container.backups.list() if container.backups is not None else ()
+        latest_backup_status = (
+            container.backups.latest_status() if container.backups is not None else None
+        )
     except (OSError, ValueError):
-        backup_items = ()
+        latest_backup_status = None
         backup_invalid = True
-    latest_backup = backup_items[-1] if backup_items else None
+    latest_backup = None if latest_backup_status is None else latest_backup_status.manifest
+    backup_state = (
+        "stale"
+        if backup_invalid
+        else "unavailable"
+        if latest_backup_status is None
+        else "stale"
+        if latest_backup_status.verified_at is None
+        else "healthy"
+    )
     limitations: list[str] = []
     if sip != "healthy":
         limitations.append("sip_evidence_unavailable")
@@ -213,7 +228,7 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
         limitations.append("corporate_action_evidence_unavailable")
     if sec == "unavailable":
         limitations.append("sec_evidence_unavailable")
-    if latest_backup is None:
+    if backup_state != "healthy":
         limitations.append("backup_unavailable")
     if observation_count < 20 or shadow_sessions < 63:
         limitations.append("observations_immature")
@@ -241,13 +256,11 @@ def status(container: Container = Depends(get_container)) -> dict[str, object]:
             ),
         },
         "backup": {
-            "state": "stale"
-            if backup_invalid
-            else "unavailable"
-            if latest_backup is None
-            else "healthy",
+            "state": backup_state,
             "latest_backup_id": None if latest_backup is None else latest_backup.backup_id,
-            "last_verified_at": None if latest_backup is None else latest_backup.created_at,
+            "last_verified_at": _utc(
+                None if latest_backup_status is None else latest_backup_status.verified_at
+            ),
         },
         "maturity": {
             "monthly_observations": observation_count,

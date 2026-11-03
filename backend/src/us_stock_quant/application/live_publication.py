@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import MappingProxyType
@@ -145,6 +146,20 @@ class _ScreeningView:
 class LivePublicationService:
     """Publish one LIVE snapshot and every derived authority in one DB transaction."""
 
+    _PROGRESS_BY_STAGE = MappingProxyType(
+        {
+            "wikimedia_completed": 0.2,
+            "alpaca_completed": 0.35,
+            "massive_completed": 0.55,
+            "industry_exposures_completed": 0.65,
+            "sec_completed": 0.78,
+            "snapshot_staged": 0.86,
+            "snapshot_materialized": 0.9,
+            "products_built": 0.95,
+            "snapshot_published": 0.99,
+        }
+    )
+
     _FAILURE_POINTS = frozenset(
         {
             "authority_manifest",
@@ -178,22 +193,61 @@ class LivePublicationService:
         self.data_authorities = DataAuthorityRepository()
         self.fail_at: str | None = None
 
-    def run(self, *, years: int = 10) -> SnapshotRef:
-        with self.store.live_refresh_lock():
+    def run(
+        self,
+        *,
+        years: int = 10,
+        progress: Callable[[str, float], None] | None = None,
+    ) -> SnapshotRef:
+        def report(
+            stage: str,
+            completed: int | None = None,
+            total: int | None = None,
+        ) -> None:
+            if progress is not None:
+                progress(stage, self._progress_value(stage, completed=completed, total=total))
+
+        with self.store.live_refresh_writer_lock():
             self._cleanup_old_orphans()
-            candidate = self.coordinator.stage(years=years)
-            manifest = self.store.materialize(candidate.staged)
-            authority = self._read_authority()
-            selected_version = (
-                authority.pending_strategy_version_id or authority.active_strategy_version_id
+            candidate = (
+                self.coordinator.stage(years=years)
+                if progress is None
+                else self.coordinator.stage(years=years, progress=report)
             )
-            resolved = self.active_strategies.resolve_version(
-                selected_version,
-                lock_version=authority.active_lock_version,
-            )
-            products = self._build_products(candidate, manifest, resolved)
-            self._publish(candidate, manifest, authority, resolved, products)
-            return candidate.snapshot
+            with self.store.live_refresh_lock():
+                manifest = self.store.materialize(candidate.staged)
+                report("snapshot_materialized")
+                authority = self._read_authority()
+                selected_version = (
+                    authority.pending_strategy_version_id or authority.active_strategy_version_id
+                )
+                resolved = self.active_strategies.resolve_version(
+                    selected_version,
+                    lock_version=authority.active_lock_version,
+                )
+                products = self._build_products(candidate, manifest, resolved)
+                report("products_built")
+                self._publish(candidate, manifest, authority, resolved, products)
+                report("snapshot_published")
+                return candidate.snapshot
+
+    @classmethod
+    def _progress_value(
+        cls,
+        stage: str,
+        *,
+        completed: int | None,
+        total: int | None,
+    ) -> float:
+        if stage != "massive_symbol_completed":
+            if completed is not None or total is not None:
+                raise ValueError("completed stage progress cannot include batch counts")
+            return cls._PROGRESS_BY_STAGE[stage]
+        if type(completed) is not int or type(total) is not int or not 1 <= completed <= total:
+            raise ValueError("Massive progress counts are invalid")
+        start = cls._PROGRESS_BY_STAGE["alpaca_completed"]
+        end = cls._PROGRESS_BY_STAGE["massive_completed"]
+        return start + (end - start) * completed / (total + 1)
 
     def _cleanup_old_orphans(self) -> None:
         with self.database.session_factory() as session:

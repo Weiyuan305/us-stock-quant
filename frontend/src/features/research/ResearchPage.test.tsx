@@ -7,10 +7,10 @@ import { ResearchPage } from "./ResearchPage";
 
 const checksum = "a".repeat(64);
 
-function summary(id: string, status: "formal" | "candidate", eligible = false) {
+function summary(id: string, status: "formal" | "reference" | "candidate", eligible = false) {
   return {
     id,
-    parent_version_id: status === "formal" ? null : "strategy-formal",
+    parent_version_id: status === "formal" || status === "reference" ? null : "strategy-formal",
     target_size: 20,
     rebalance_rule: "monthly" as const,
     hard_risk_policy_id: "northstar-hard-risk-v1" as const,
@@ -68,6 +68,7 @@ function clientFixture() {
       next_cursor: null,
     })),
     createQuantResearchRun: vi.fn(async () => ({ run_id: "agent-run-2", state: "queued" })),
+    factorDiscoveryBatches: vi.fn(async () => ({ items: [], next_cursor: null })),
     factorVersions: vi.fn(async () => ({ items: [], next_cursor: null })),
     strategyVersions: vi.fn(async () => ({ items: [candidate, formal], next_cursor: null })),
     strategyVersion: vi.fn(async () => ({
@@ -106,15 +107,16 @@ function renderResearch(path: string, client = clientFixture()) {
 }
 
 it.each([
-  ["overview", "研究总览"],
-  ["factors", "因子库"],
-  ["backtests", "回测实验"],
-  ["versions", "策略版本"],
-] as const)("supports the %s research deep link", async (view, heading) => {
+  ["overview", "研究总览", "研究总览"],
+  ["batches", "因子发现批次", "因子发现"],
+  ["factors", "因子库", "因子库"],
+  ["backtests", "回测实验", "回测实验"],
+  ["versions", "策略版本", "策略版本"],
+] as const)("supports the %s research deep link", async (view, heading, tabLabel) => {
   renderResearch(`/research?view=${view}`);
 
   expect(await screen.findByRole("heading", { name: heading })).toBeInTheDocument();
-  expect(screen.getByRole("link", { name: heading })).toHaveAttribute("aria-current", "page");
+  expect(screen.getByRole("link", { name: tabLabel })).toHaveAttribute("aria-current", "page");
   expect(document.body.textContent).not.toMatch(/DEMO|演示数据|通用失败/);
 });
 
@@ -145,6 +147,30 @@ it("orders formal state, Agent runs, eight gate groups, experiments, and activat
   }
   expect(screen.getAllByTestId("gate-group")).toHaveLength(8);
   expect(screen.getByText("验证新的质量因子")).toBeInTheDocument();
+});
+
+it("presents the seeded active strategy as a research reference, not a formal strategy", async () => {
+  const client = clientFixture();
+  const reference = summary("strategy-price-baseline-v2", "reference");
+  vi.mocked(client.researchOverview).mockResolvedValueOnce({
+    ...await client.researchOverview(),
+    active_strategy: {
+      mode: "live",
+      strategy_version_id: reference.id,
+      activation_event_id: "event-reference",
+      activation_id: "activation-reference",
+      rollback_eligible: false,
+      lock_version: 1,
+      updated_at: "2026-08-19T10:00:00Z",
+    },
+    strategies: [reference],
+  });
+
+  renderResearch("/research?view=overview", client);
+
+  expect(await screen.findByText("当前参考基线")).toBeVisible();
+  expect(screen.getByText("仅用于研究比较")).toBeVisible();
+  expect(screen.queryByText("已用于 LIVE 决策")).not.toBeInTheDocument();
 });
 
 it("opens a new Agent research sheet, submits exact controls, and restores focus", async () => {

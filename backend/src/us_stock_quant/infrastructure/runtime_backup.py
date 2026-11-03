@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import stat
 from dataclasses import dataclass
@@ -25,13 +26,18 @@ _ALLOWED_ROOTS = (
     "capital-reference",
     "tradingagents",
 )
-_IGNORED_RUNTIME_DIRECTORIES = {"quant-research/execution-locks"}
+_IGNORED_RUNTIME_DIRECTORIES = {
+    "quant-research/execution-locks",
+    "quant-research/.research-context-staging",
+}
 _IGNORED_RUNTIME_FILES = {
     "snapshots/.live-refresh.lock",
+    "snapshots/.live-refresh-writer.lock",
     "factor-research/research/factor-evaluations/.publication.lock",
 }
 _RETENTION = {"daily": 14, "weekly": 8, "monthly": 12}
 _MAX_MEMBER_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_DATABASE_BYTES = 32 * 1024 * 1024 * 1024
 _MAX_TOTAL_BYTES = 64 * 1024 * 1024 * 1024
 _MAX_MEMBERS = 250_000
 _MAX_MANIFEST_BYTES = 32 * 1024 * 1024
@@ -125,8 +131,39 @@ def _read_regular(path: Path, maximum: int, message: str) -> bytes:
     return payload
 
 
-def _copy_regular(source: Path, target: Path, message: str) -> tuple[int, str]:
-    expected = _require_regular(source, _MAX_MEMBER_BYTES, message)
+def _hash_regular(path: Path, maximum: int, message: str) -> tuple[int, str]:
+    expected = _require_regular(path, maximum, message)
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        observed = os.fstat(descriptor)
+        if (
+            observed.st_dev != expected.st_dev
+            or observed.st_ino != expected.st_ino
+            or observed.st_nlink != 1
+        ):
+            raise ValueError(message)
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total += len(chunk)
+            if total > maximum:
+                raise ValueError(message)
+    finally:
+        os.close(descriptor)
+    if total != expected.st_size:
+        raise ValueError(message)
+    return total, digest.hexdigest()
+
+
+def _copy_regular(
+    source: Path, target: Path, message: str, *, maximum: int | None = None
+) -> tuple[int, str]:
+    limit = _MAX_MEMBER_BYTES if maximum is None else maximum
+    expected = _require_regular(source, limit, message)
     source_descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     target_descriptor = os.open(
         target,
@@ -201,6 +238,19 @@ class RestoreResult:
     schema_revision: str
 
 
+@dataclass(frozen=True, slots=True)
+class LatestBackupStatus:
+    manifest: BackupManifest
+    verified_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class BackupPreflight:
+    files: tuple[tuple[Path, PurePosixPath], ...]
+    required_bytes: int
+    free_bytes: int
+
+
 class RuntimeBackupService:
     def __init__(
         self,
@@ -251,7 +301,15 @@ class RuntimeBackupService:
                 retained_names: list[str] = []
                 for name in names:
                     relative_name = (current_path / name).relative_to(self.runtime_root).as_posix()
-                    if relative_name in _IGNORED_RUNTIME_FILES:
+                    if name == ".DS_Store":
+                        # Finder metadata is not research evidence; validate its
+                        # type before omitting it, never follow a disguised link.
+                        _require_regular(
+                            current_path / name,
+                            _MAX_MEMBER_BYTES,
+                            "runtime backup source is unsafe",
+                        )
+                    elif relative_name in _IGNORED_RUNTIME_FILES:
                         _require_regular(
                             current_path / name,
                             4096,
@@ -273,9 +331,29 @@ class RuntimeBackupService:
             raise ValueError("runtime backup source exceeds fixed bounds")
         return tuple(sorted(files, key=lambda item: item[1].as_posix()))
 
+    def preflight(self) -> BackupPreflight:
+        database = _require_regular(
+            self.runtime_root / "quant.sqlite3",
+            _MAX_DATABASE_BYTES,
+            "runtime backup database exceeds capacity or is unsafe",
+        )
+        files = self._source_files()
+        required = database.st_size + sum(
+            _require_regular(path, _MAX_MEMBER_BYTES, "runtime backup source is unsafe").st_size
+            for path, _relative in files
+        )
+        if required > _MAX_TOTAL_BYTES:
+            raise ValueError("runtime backup source exceeds fixed bounds")
+        free = shutil.disk_usage(self.backup_root).free
+        # Leave headroom for the online database snapshot and concurrent writes.
+        margin = max(512 * 1024 * 1024, required // 20)
+        if free < required + margin:
+            raise ValueError("runtime backup free space is insufficient")
+        return BackupPreflight(files, required, free)
+
     def _backup_database(self, target: Path) -> BackupMember:
         source_path = self.runtime_root / "quant.sqlite3"
-        _require_regular(source_path, _MAX_MEMBER_BYTES, "runtime backup source is unsafe")
+        _require_regular(source_path, _MAX_DATABASE_BYTES, "runtime backup source is unsafe")
         source = sqlite3.connect(source_path)
         destination = sqlite3.connect(target)
         try:
@@ -288,14 +366,15 @@ class RuntimeBackupService:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
-        payload = _read_regular(target, _MAX_MEMBER_BYTES, "backup integrity validation failed")
-        return BackupMember(
-            path="quant.sqlite3", size=len(payload), sha256=hashlib.sha256(payload).hexdigest()
+        size, checksum = _hash_regular(
+            target, _MAX_DATABASE_BYTES, "backup integrity validation failed"
         )
+        return BackupMember(path="quant.sqlite3", size=size, sha256=checksum)
 
     def create(self, kind: str) -> BackupManifest:
         if kind not in _RETENTION:
             raise ValueError("backup kind is invalid")
+        plan = self.preflight()
         created_at = self._created_at()
         backup_id = hashlib.sha256(
             f"{kind}:{created_at.isoformat()}:{uuid4().hex}".encode()
@@ -305,7 +384,7 @@ class RuntimeBackupService:
         os.mkdir(staging, 0o700)
         try:
             members = [self._backup_database(staging / "quant.sqlite3")]
-            for source, relative in self._source_files():
+            for source, relative in plan.files:
                 target = staging.joinpath(*relative.parts)
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 size, checksum = _copy_regular(source, target, "runtime backup source is unsafe")
@@ -324,6 +403,7 @@ class RuntimeBackupService:
             os.replace(staging, destination)
             _fsync_directory(self.backup_root)
             self._verify_directory(manifest)
+            verified_at = max(_aware(self.clock()), manifest.created_at)
             with self.database.session_factory.begin() as session:
                 session.add(
                     RuntimeBackupORM(
@@ -334,7 +414,7 @@ class RuntimeBackupService:
                         manifest_checksum=manifest.checksum,
                         schema_revision=manifest.schema_revision,
                         created_at=manifest.created_at,
-                        verified_at=None,
+                        verified_at=verified_at,
                     )
                 )
             return manifest
@@ -416,19 +496,24 @@ class RuntimeBackupService:
                 path = current_path / name
                 relative = path.relative_to(root).as_posix()
                 observed.add(relative)
-                metadata = _require_regular(
-                    path, _MAX_MEMBER_BYTES, "backup integrity validation failed"
+                maximum = (
+                    _MAX_MANIFEST_BYTES
+                    if relative == "manifest.json"
+                    else _MAX_DATABASE_BYTES
+                    if relative == "quant.sqlite3"
+                    else _MAX_MEMBER_BYTES
                 )
+                metadata = _require_regular(path, maximum, "backup integrity validation failed")
                 total += metadata.st_size
         if observed != expected or total > _MAX_TOTAL_BYTES + _MAX_MANIFEST_BYTES:
             raise ValueError("backup integrity validation failed")
         for member in manifest.members:
-            payload = _read_regular(
+            size, checksum = _hash_regular(
                 root.joinpath(*PurePosixPath(member.path).parts),
-                _MAX_MEMBER_BYTES,
+                _MAX_DATABASE_BYTES if member.path == "quant.sqlite3" else _MAX_MEMBER_BYTES,
                 "backup integrity validation failed",
             )
-            if len(payload) != member.size or hashlib.sha256(payload).hexdigest() != member.sha256:
+            if size != member.size or checksum != member.sha256:
                 raise ValueError("backup integrity validation failed")
 
     def verify(self, backup_id: str) -> BackupManifest:
@@ -441,7 +526,7 @@ class RuntimeBackupService:
                 or row.manifest_checksum != manifest.checksum
                 or row.manifest_json != _manifest_value(manifest)
                 or row.relative_path != f"backups/{backup_id}"
-                or row.schema_revision != CURRENT_SCHEMA_REVISION
+                or row.schema_revision != manifest.schema_revision
             ):
                 raise ValueError("backup integrity validation failed")
         return manifest
@@ -465,7 +550,12 @@ class RuntimeBackupService:
                 destination = staging.joinpath(*relative.parts)
                 destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 size, checksum = _copy_regular(
-                    source, destination, "backup integrity validation failed"
+                    source,
+                    destination,
+                    "backup integrity validation failed",
+                    maximum=(
+                        _MAX_DATABASE_BYTES if member.path == "quant.sqlite3" else _MAX_MEMBER_BYTES
+                    ),
                 )
                 if size != member.size or checksum != member.sha256:
                     raise ValueError("backup integrity validation failed")
@@ -503,6 +593,37 @@ class RuntimeBackupService:
             result.append(self.verify(row.id))
         return tuple(result)
 
+    def latest_status(self, kind: str | None = None) -> LatestBackupStatus | None:
+        if kind is not None and kind not in _RETENTION:
+            raise ValueError("backup kind is invalid")
+        with self.database.session_factory() as session:
+            statement = select(RuntimeBackupORM)
+            if kind is not None:
+                statement = statement.where(RuntimeBackupORM.kind == kind)
+            row = session.scalar(
+                statement.order_by(
+                    RuntimeBackupORM.created_at.desc(), RuntimeBackupORM.id.desc()
+                ).limit(1)
+            )
+            if row is None:
+                return None
+            manifest = self._load_manifest(row.id)
+            if (
+                row.manifest_checksum != manifest.checksum
+                or row.manifest_json != _manifest_value(manifest)
+                or row.relative_path != f"backups/{manifest.backup_id}"
+                or row.schema_revision != manifest.schema_revision
+            ):
+                raise ValueError("backup integrity validation failed")
+            verified_at = row.verified_at
+            if verified_at is not None:
+                verified_at = (
+                    verified_at.replace(tzinfo=UTC)
+                    if verified_at.tzinfo is None or verified_at.utcoffset() is None
+                    else verified_at.astimezone(UTC)
+                )
+            return LatestBackupStatus(manifest=manifest, verified_at=verified_at)
+
     def prune(self) -> tuple[str, ...]:
         removed: list[str] = []
         for kind, retained in _RETENTION.items():
@@ -517,4 +638,4 @@ class RuntimeBackupService:
         return tuple(removed)
 
 
-__all__ = ["RestoreResult", "RuntimeBackupService"]
+__all__ = ["BackupPreflight", "LatestBackupStatus", "RestoreResult", "RuntimeBackupService"]

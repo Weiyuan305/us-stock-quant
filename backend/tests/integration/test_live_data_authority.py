@@ -38,7 +38,8 @@ def test_live_publication_binds_authority_in_the_same_transaction(tmp_path: Path
         assert {source.grant.provider for source in authorities["live_decision"].sources} == {
             "alpaca_corporate_actions",
             "alpaca_sip",
-            "twelve_data_bars",
+            "massive_corporate_actions",
+            "massive_bars",
             "nasdaq_trader",
             "sec_edgar",
             "wikimedia_sp500",
@@ -74,7 +75,7 @@ def test_failed_candidate_does_not_replace_last_qualified_snapshot(tmp_path: Pat
                     "secondary evidence mismatch",
                     category="evidence_mismatch",
                     retryable=False,
-                    provider="twelve_data_bars",
+                    provider="massive_bars",
                     dataset="us_equity_daily_bars",
                 )
 

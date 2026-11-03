@@ -42,7 +42,8 @@ export type ProviderId =
   | "gdelt"
   | "yahoo"
   | "federal_reserve"
-  | "openfda";
+  | "openfda"
+  | "ffiec_pws";
 
 export interface ProviderCredentialField {
   field: string;
@@ -257,7 +258,7 @@ export interface DataStatus {
   latest_session: string;
   created_at: string;
   provider: string;
-  providers: Record<string, string>;
+  providers: Record<string, string | string[]>;
   crosscheck_status: string | null;
   fundamental_coverage: number | null;
   macro_latest_date: string | null;
@@ -321,8 +322,10 @@ export interface DataAuthorityRequirement {
   dataset: string;
   terms_url: string;
   permissions: DataAuthorityPermission[];
+  required: boolean;
   document_checksum: string | null;
   captured_at: string | null;
+  confirmed_until?: string | null;
 }
 
 export interface DataUsageGrant {
@@ -1600,6 +1603,8 @@ export type FactorLifecycleState =
   | "strategy_candidate"
   | "shadow"
   | "active"
+  | "blocked"
+  | "failed"
   | "rejected"
   | "inconclusive"
   | "degraded"
@@ -1638,6 +1643,64 @@ export interface FactorVersionPage {
 
 export interface FactorEvaluationPage {
   items: FactorEvaluation[];
+  next_cursor: string | null;
+}
+
+export type FactorDiscoveryCandidateState =
+  | "registered"
+  | "development_running"
+  | "development_completed"
+  | "judge_locked"
+  | "qualified"
+  | "rejected"
+  | "blocked"
+  | "failed";
+
+export interface FactorDiscoveryCandidate {
+  id: string;
+  sequence: number;
+  name: string;
+  family: string;
+  factor_version_id: string;
+  trial_attempt_id: string;
+  recipe_checksum: string;
+  state: FactorDiscoveryCandidateState;
+  development_evaluation_id: string | null;
+  evaluation_id: string | null;
+  safe_failure_code: string | null;
+  checksum: string;
+}
+
+export interface FactorDiscoveryBatch {
+  id: string;
+  template_id: "northstar-public-evidence-ten-v1";
+  template_checksum: string;
+  context_snapshot_id: string;
+  state: "registered" | "running" | "completed" | "partial" | "failed";
+  counts: { qualified: number; rejected: number; blocked: number; failed: number };
+  candidates: FactorDiscoveryCandidate[];
+  blend: {
+    state: "created" | "blocked_insufficient_families" | "blocked_evidence_incomplete" | "blocked_strategy_validation_failed";
+    included_factor_ids: string[];
+    weights: Record<string, number>;
+    excluded: Record<string, string>;
+    correlation_evidence_checksum: string | null;
+    source_evaluation_ids: string[];
+    source_evaluations: Record<string, string>;
+    development_sessions_checksum: string | null;
+    safe_failure_code: string | null;
+    checksum: string;
+  } | null;
+  challenger_strategy_version_id: string | null;
+  strategy_lifecycle_state: string | null;
+  backtest_id: string | null;
+  strategy_failure_code: string | null;
+  checksum: string;
+  created_at: string;
+}
+
+export interface FactorDiscoveryBatchPage {
+  items: FactorDiscoveryBatch[];
   next_cursor: string | null;
 }
 
@@ -1705,6 +1768,7 @@ export interface BacktestScenario {
 
 export type StrategyVersionStatus =
   | "formal"
+  | "reference"
   | "pending"
   | "candidate"
   | "validating"

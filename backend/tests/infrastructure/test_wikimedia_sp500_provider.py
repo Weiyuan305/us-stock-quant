@@ -4,9 +4,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 from us_stock_quant.infrastructure.wikimedia_sp500_provider import (
     HttpWikimediaRevisionClient,
+    WikimediaMemberExposure,
     WikimediaParsedRevision,
     WikimediaRevision,
     WikimediaRevisionRef,
@@ -34,6 +36,16 @@ class StubRevisionClient:
         self.anchor_members = anchor_members
         self.revision_id = revision_id
         self.revision_timestamp = revision_timestamp
+        self.anchor_exposures = {
+            anchor: {
+                ticker: WikimediaMemberExposure(
+                    sector="Information Technology",
+                    cik=1_000_000 + index,
+                )
+                for index, ticker in enumerate(sorted(members))
+            }
+            for anchor, members in anchor_members.items()
+        }
 
     def revision_before(self, observed_at: datetime) -> WikimediaRevisionRef:
         return WikimediaRevisionRef(
@@ -65,6 +77,12 @@ class StubRevisionClient:
     def anchor_revision_members(self, observed_at: datetime) -> set[str]:
         return self.anchor_members[observed_at.date()]
 
+    def anchor_revision_exposures_many(
+        self,
+        observed_at: tuple[datetime, ...],
+    ) -> dict[datetime, dict[str, WikimediaMemberExposure]]:
+        return {item: self.anchor_exposures[item.date()] for item in observed_at}
+
 
 @pytest.fixture
 def provider() -> WikimediaSp500Provider:
@@ -72,7 +90,10 @@ def provider() -> WikimediaSp500Provider:
         revision_client=StubRevisionClient(
             current_members={"AAPL", "MSFT", "SMCI"},
             changes=((date(2024, 3, 18), "SMCI", "WHR"),),
-            anchor_members={START: {"AAPL", "MSFT", "WHR"}},
+            anchor_members={
+                START: {"AAPL", "MSFT", "WHR"},
+                END: {"AAPL", "MSFT", "SMCI"},
+            },
         )
     )
 
@@ -91,7 +112,190 @@ def test_historical_membership_is_bound_to_revision_and_anchor_checksums(
         "MSFT",
         "SMCI",
     }
-    assert set(evidence.anchor_checksums) == {START}
+    assert set(evidence.anchor_checksums) == {START, END}
+    assert evidence.exposures[START]["AAPL"].sector == "Information Technology"
+    assert evidence.exposures[START]["AAPL"].cik is not None
+
+
+def test_historical_membership_anchors_exposures_on_each_change_effective_session() -> None:
+    changed_on = date(2024, 3, 18)
+    client = StubRevisionClient(
+        current_members={"AAPL", "MSFT", "SMCI"},
+        changes=((changed_on, "SMCI", "WHR"),),
+        anchor_members={
+            START: {"AAPL", "MSFT", "WHR"},
+            changed_on: {"AAPL", "MSFT", "SMCI"},
+        },
+    )
+
+    evidence = WikimediaSp500Provider(revision_client=client).historical(
+        START,
+        END,
+        AS_OF,
+    )
+
+    assert changed_on in evidence.anchor_checksums
+    assert evidence.exposures[changed_on]["SMCI"].cik is not None
+    assert "WHR" not in evidence.exposures[changed_on]
+
+
+def test_month_internal_temporary_member_gets_interval_entry_and_exit_anchors() -> None:
+    start = date(2024, 3, 1)
+    entered_on = date(2024, 3, 5)
+    exited_on = date(2024, 3, 15)
+    end = date(2024, 3, 29)
+    analysis_time = datetime(2024, 4, 2, 12, tzinfo=UTC)
+    client = StubRevisionClient(
+        current_members={"BASE"},
+        changes=(
+            (entered_on, "TEMP", None),
+            (exited_on, None, "TEMP"),
+        ),  # type: ignore[arg-type]
+        anchor_members={
+            start: {"BASE"},
+            entered_on: {"BASE", "TEMP"},
+            exited_on: {"BASE"},
+        },
+    )
+
+    evidence = WikimediaSp500Provider(revision_client=client).historical(
+        start,
+        end,
+        analysis_time,
+    )
+
+    assert set(evidence.exposures) == {start, entered_on, exited_on}
+    assert evidence.exposures[entered_on]["TEMP"].cik is not None
+    assert "TEMP" not in evidence.exposures[exited_on]
+
+
+def test_historical_membership_anchor_queries_stop_at_exact_xnys_close() -> None:
+    class TrackingStubRevisionClient(StubRevisionClient):
+        def __init__(self) -> None:
+            super().__init__(
+                current_members={"AAPL"},
+                changes=(),
+                anchor_members={START: {"AAPL"}},
+            )
+            self.observed_at: list[datetime] = []
+
+        def anchor_revision_members(self, observed_at: datetime) -> set[str]:
+            self.observed_at.append(observed_at)
+            return super().anchor_revision_members(observed_at)
+
+    client = TrackingStubRevisionClient()
+
+    WikimediaSp500Provider(revision_client=client).historical(START, END, AS_OF)
+
+    assert client.observed_at == [TradingCalendar().session_close(START)]
+
+
+def test_http_anchor_exposures_are_revision_pinned_and_include_sector_and_cik() -> None:
+    anchor = datetime(2024, 3, 18, 23, 59, tzinfo=UTC)
+    html = """
+    <table><thead><tr><th>Symbol</th><th>GICS Sector</th><th>CIK</th></tr></thead>
+    <tbody>
+      <tr><td>AAPL</td><td>Information Technology</td><td>320193</td></tr>
+      <tr><td>JPM</td><td>Financials</td><td>19617</td></tr>
+    </tbody></table>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["action"] == "query":
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "title": "List of S&P 500 companies",
+                                "revisions": [{"revid": 123, "timestamp": "2024-03-18T20:00:00Z"}],
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "parse": {
+                    "title": "List of S&P 500 companies",
+                    "text": {"*": html},
+                }
+            },
+        )
+
+    client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(handler))
+
+    exposures = client.anchor_revision_exposures_many((anchor,))
+
+    assert exposures == {
+        anchor: {
+            "AAPL": WikimediaMemberExposure("Information Technology", 320193),
+            "JPM": WikimediaMemberExposure("Financials", 19617),
+        }
+    }
+
+
+def test_http_anchor_exposures_isolate_a_new_member_with_blank_classification() -> None:
+    anchor = datetime(2017, 4, 4, 20, 0, tzinfo=UTC)
+    html = """
+    <table><thead><tr><th>Symbol</th><th>GICS Sector</th><th>CIK</th></tr></thead>
+    <tbody>
+      <tr><td>AAPL</td><td>Information Technology</td><td>320193</td></tr>
+      <tr><td>DXC</td><td></td><td></td></tr>
+    </tbody></table>
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.params["action"] == "query":
+            return httpx.Response(
+                200,
+                json={
+                    "query": {
+                        "pages": {
+                            "1": {
+                                "title": "List of S&P 500 companies",
+                                "revisions": [{"revid": 123, "timestamp": "2017-04-04T19:00:00Z"}],
+                            }
+                        }
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "parse": {
+                    "title": "List of S&P 500 companies",
+                    "text": {"*": html},
+                }
+            },
+        )
+
+    client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(handler))
+
+    exposures = client.anchor_revision_exposures_many((anchor,))
+
+    assert exposures == {
+        anchor: {"AAPL": WikimediaMemberExposure("Information Technology", 320193)}
+    }
+
+
+def test_historical_membership_preserves_partial_exposure_for_downstream_coverage_gate() -> None:
+    client = StubRevisionClient(
+        current_members={"AAPL", "MSFT"},
+        changes=(),
+        anchor_members={START: {"AAPL", "MSFT"}},
+    )
+    client.anchor_exposures[START].pop("MSFT")
+
+    evidence = WikimediaSp500Provider(revision_client=client).historical(
+        START,
+        END,
+        AS_OF,
+    )
+
+    assert set(evidence.exposures[START]) == {"AAPL"}
 
 
 def test_selected_change_gap_fails_closed() -> None:
@@ -99,7 +303,10 @@ def test_selected_change_gap_fails_closed() -> None:
         revision_client=StubRevisionClient(
             current_members={"AAPL", "MSFT", "SMCI"},
             changes=((date(2024, 3, 18), "SMCI", "WHR"),),
-            anchor_members={START: {"AAPL", "MSFT", "WHR", "MISSING"}},
+            anchor_members={
+                START: {"AAPL", "MSFT", "WHR", "MISSING"},
+                END: {"AAPL", "MSFT", "SMCI"},
+            },
         )
     )
 
@@ -148,7 +355,7 @@ def test_historical_membership_uses_evidence_backed_supplemental_change() -> Non
     client = StubRevisionClient(
         current_members={"CBOE"},
         changes=(),
-        anchor_members={start: {"CBOE"}},
+        anchor_members={start: {"CBOE"}, end: {"CBOE"}},
         revision_timestamp=datetime(2017, 3, 2, 11, tzinfo=UTC),
     )
     client.supplemental_membership_changes = lambda: ((date(2017, 3, 1), "CBOE", "PBI"),)
@@ -168,7 +375,11 @@ def test_anchor_validation_accepts_exact_recorded_state_within_source_lag() -> N
         revision_client=StubRevisionClient(
             current_members={"BIO"},
             changes=((date(2020, 6, 22), "BIO", "ADS"),),
-            anchor_members={start: {"ADS"}, end: {"ADS"}},
+            anchor_members={
+                start: {"ADS"},
+                date(2020, 6, 22): {"ADS"},
+                end: {"ADS"},
+            },
             revision_timestamp=datetime(2020, 6, 30, 23, tzinfo=UTC),
         )
     )
@@ -203,7 +414,11 @@ def test_anchor_validation_accepts_staged_recent_recorded_replacement() -> None:
         revision_client=StubRevisionClient(
             current_members={"AAPL", "SNDK"},
             changes=((date(2025, 11, 28), "SNDK", "IPG"),),
-            anchor_members={start: {"AAPL", "IPG"}, end: {"AAPL"}},
+            anchor_members={
+                start: {"AAPL", "IPG"},
+                date(2025, 11, 28): {"AAPL"},
+                end: {"AAPL"},
+            },
             revision_timestamp=datetime(2025, 11, 30, 23, tzinfo=UTC),
         )
     )
@@ -211,6 +426,30 @@ def test_anchor_validation_accepts_staged_recent_recorded_replacement() -> None:
     evidence = provider.historical(start, end, analysis_time)
 
     assert evidence.membership[date(2025, 11, 28)] == {"AAPL", "SNDK"}
+
+
+def test_anchor_validation_accepts_isolated_revision_omission_between_matching_anchors() -> None:
+    start = date(2024, 1, 2)
+    changed_on = date(2024, 1, 16)
+    end = date(2024, 1, 31)
+    analysis_time = datetime(2024, 2, 1, 12, tzinfo=UTC)
+    provider = WikimediaSp500Provider(
+        revision_client=StubRevisionClient(
+            current_members={"STABLE", "NEW"},
+            changes=((changed_on, "NEW", "OLD"),),
+            anchor_members={
+                start: {"STABLE", "OLD"},
+                changed_on: {"OLD"},
+                end: {"STABLE", "NEW"},
+            },
+            revision_timestamp=datetime(2024, 1, 31, 23, tzinfo=UTC),
+        )
+    )
+
+    evidence = provider.historical(start, end, analysis_time)
+
+    assert evidence.membership[changed_on] == {"STABLE", "NEW"}
+    assert changed_on in evidence.anchor_checksums
 
 
 def test_http_revision_client_parses_component_and_change_tables() -> None:
@@ -710,6 +949,52 @@ def test_anchor_alias_inference_does_not_duplicate_next_day_recorded_change() ->
     assert client.supplemental_membership_changes() == ()
 
 
+def test_anchor_alias_inference_does_not_duplicate_nearby_recorded_change() -> None:
+    client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(lambda _request: None))
+    client._membership_changes = ((date(2016, 9, 30), "COTY", "DO"),)
+    september = datetime(2016, 9, 30, 20, 0, tzinfo=UTC)
+    october = datetime(2016, 10, 31, 20, 0, tzinfo=UTC)
+
+    aliases = client._infer_anchor_aliases(
+        (
+            (september, {"DO"}, {"DO": _ComponentLineage(cik="949039")}),
+            (
+                october,
+                {"COTY"},
+                {"COTY": _ComponentLineage(cik="1024305", added_on=date(2016, 10, 3))},
+            ),
+        )
+    )
+
+    assert aliases == {}
+    assert client.supplemental_membership_changes() == ()
+
+
+def test_anchor_alias_inference_preserves_recorded_rename_at_previous_anchor() -> None:
+    client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(lambda _request: None))
+    client._membership_changes = ((date(2022, 1, 10), "WTW", "WLTW"),)
+    effective_anchor = datetime(2022, 1, 10, 21, 0, tzinfo=UTC)
+    later_anchor = datetime(2022, 1, 31, 21, 0, tzinfo=UTC)
+
+    aliases = client._infer_anchor_aliases(
+        (
+            (
+                effective_anchor,
+                {"WLTW"},
+                {"WLTW": _ComponentLineage(cik="1140536")},
+            ),
+            (
+                later_anchor,
+                {"WTW"},
+                {"WTW": _ComponentLineage(cik="1140536")},
+            ),
+        )
+    )
+
+    assert aliases == {}
+    assert client.supplemental_membership_changes() == ()
+
+
 def test_anchor_alias_inference_collapses_ticker_reversion_to_latest_symbol() -> None:
     client = HttpWikimediaRevisionClient(transport=httpx.MockTransport(lambda _request: None))
     client._membership_changes = ()
@@ -908,3 +1193,54 @@ def test_parsed_revision_cache_reuses_immutable_revision(tmp_path: Path) -> None
 
     assert client._parsed_page(revision) == client._parsed_page(revision)
     assert parse_calls == 1
+
+
+def test_wikimedia_http_403_is_not_misreported_as_network_retry() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(403, request=request)
+
+    client = HttpWikimediaRevisionClient(
+        transport=httpx.MockTransport(handler), sleep=lambda _: None
+    )
+    with pytest.raises(ProviderError) as observed:
+        client._get({"action": "query"})
+    assert observed.value.category == "license"
+    assert observed.value.status_code == 403
+    assert observed.value.retryable is False
+    assert len(requests) == 1
+    assert "https://github.com/Weiyuan305/us-stock-quant" in requests[0].headers["user-agent"]
+
+
+def test_wikimedia_tls_timeout_is_reported_as_network_without_http_status() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("TLS handshake timed out")
+
+    client = HttpWikimediaRevisionClient(
+        transport=httpx.MockTransport(handler), sleep=lambda _: None
+    )
+    with pytest.raises(ProviderError) as observed:
+        client._get({"action": "query"})
+    assert observed.value.category == "network"
+    assert observed.value.status_code is None
+    assert observed.value.retryable is True
+
+
+def test_wikimedia_rate_limit_preserves_status_and_retry_after() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(429, headers={"Retry-After": "2"}, request=request)
+
+    client = HttpWikimediaRevisionClient(
+        transport=httpx.MockTransport(handler), sleep=lambda _: None
+    )
+    with pytest.raises(ProviderError) as observed:
+        client._get({"action": "query"})
+    assert observed.value.category == "rate_limited"
+    assert observed.value.status_code == 429
+    assert observed.value.retry_after_seconds == 2
+    assert len(requests) == 5

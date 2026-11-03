@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -11,13 +12,19 @@ import pandas as pd
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from us_stock_quant.application.point_in_time import PanelView
 from us_stock_quant.application.research_execution import assert_execution_authority
 from us_stock_quant.application.strategy_compiler import (
     AgentStrategyProposal,
     decode_agent_proposal,
 )
-from us_stock_quant.domain.factor_judge import FactorJudge, evaluate_expression
+from us_stock_quant.domain.factor_judge import (
+    FactorJudge,
+    evaluate_expression,
+    purged_walk_forward,
+)
 from us_stock_quant.domain.research_protocol import (
+    FACTOR_PROMOTION_V1,
     FactorEvaluation,
     FactorRecipe,
     FactorVersion,
@@ -79,7 +86,8 @@ class PanelBuilder(Protocol):
         factor_version_id: str,
         context_snapshot_id: str,
         *,
-        agent_visible: bool,
+        agent_visible: bool | None = None,
+        view: PanelView | None = None,
     ): ...  # type: ignore[no-untyped-def]
 
 
@@ -335,6 +343,85 @@ class AgentTrialLedger:
                     result = self._reservation(row)
                 connection.exec_driver_sql("COMMIT")
                 return result
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def reserve_batch(
+        self,
+        run_id: str,
+        context_id: str,
+        *,
+        count: int = 10,
+    ) -> tuple[AgentTrialReservation, ...]:
+        """Atomically preregister a fixed experiment family before any proposal runs."""
+
+        if type(run_id) is not str or not run_id or type(context_id) is not str or not context_id:
+            raise ValueError("Agent trial identity is invalid")
+        if type(count) is not int or count != 10:
+            raise ValueError("factor discovery requires exactly ten Agent trials")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                run = session.get(QuantResearchRunORM, run_id)
+                context = session.get(ResearchContextSnapshotORM, context_id)
+                if (
+                    run is None
+                    or run.mode != "live"
+                    or run.state != "running"
+                    or run.context_id != context_id
+                    or context is None
+                    or context.run_id != run_id
+                ):
+                    if run is not None and run.state != "running":
+                        raise RuntimeError("quantitative research run is not active")
+                    raise ValueError("Agent trial requires the run's frozen LIVE context")
+                self._assert_execution(run)
+                if (
+                    session.scalar(
+                        select(FactorCandidateLockORM).where(
+                            FactorCandidateLockORM.run_id == run_id
+                        )
+                    )
+                    is not None
+                ):
+                    raise ValueError("locked research run cannot reserve a new Agent trial")
+                attempts = session.scalars(
+                    select(AgentTrialAttemptORM)
+                    .where(AgentTrialAttemptORM.run_id == run_id)
+                    .order_by(AgentTrialAttemptORM.sequence)
+                ).all()
+                if attempts:
+                    if len(attempts) != count or tuple(item.sequence for item in attempts) != tuple(
+                        range(1, count + 1)
+                    ):
+                        raise ValueError("partial Agent trial batch cannot be preregistered")
+                    results = tuple(self._reservation(item) for item in attempts)
+                    connection.exec_driver_sql("COMMIT")
+                    return results
+                issued_at = self.clock()
+                rows: list[AgentTrialAttemptORM] = []
+                for sequence in range(1, count + 1):
+                    row = AgentTrialAttemptORM(
+                        id=self._attempt_id(run_id, context_id, sequence),
+                        run_id=run_id,
+                        context_snapshot_id=context_id,
+                        sequence=sequence,
+                        reservation_checksum="",
+                        issued_at=issued_at,
+                    )
+                    row.reservation_checksum = canonical_checksum(self._reservation_payload(row))
+                    session.add(row)
+                    rows.append(row)
+                session.flush()
+                results = tuple(self._reservation(item) for item in rows)
+                connection.exec_driver_sql("COMMIT")
+                return results
             except BaseException:
                 if connection.in_transaction():
                     connection.exec_driver_sql("ROLLBACK")
@@ -1323,7 +1410,7 @@ class FactorResearchService:
             existing = session.get(FactorDevelopmentEvaluationORM, identity)
             if existing is not None:
                 return self._development_from_row(existing)
-        panel = self.panel_builder.build(version_id, context_id, agent_visible=True)
+        panel = self._build_panel(version_id, context_id, PanelView.AGENT)
         if panel.holdout_sessions or panel.manifest.get("agent_visible") is not True:
             raise ValueError("development evaluation received final-sample evidence")
         recipe = self._recipe(version_id)
@@ -1635,7 +1722,13 @@ class FactorResearchService:
             finally:
                 session.close()
 
-    def _evaluate_final_locked(self, version_id: str, context_id: str) -> FactorEvaluation:
+    def _evaluate_final_locked(
+        self,
+        version_id: str,
+        context_id: str,
+        *,
+        terminalize_run_on_failure: bool = True,
+    ) -> FactorEvaluation:
         assert self.panel_builder is not None
         assert self.artifact_store is not None
         self._require_active_context(context_id)
@@ -1661,7 +1754,7 @@ class FactorResearchService:
         failure_code = "judge_panel_failed"
         published_id: str | None = None
         try:
-            panel = self.panel_builder.build(version_id, context_id, agent_visible=False)
+            panel = self._build_panel(version_id, context_id, PanelView.FACTOR_JUDGE)
             self._require_active_context(context_id)
             failure_code = "judge_execution_failed"
             with ResearchUnitOfWork(self.database) as unit:
@@ -1698,8 +1791,108 @@ class FactorResearchService:
                     referenced = session.get(FactorEvaluationORM, published_id) is not None
                 if not referenced:
                     self.artifact_store.discard_evaluation(published_id)
-            self._seal_final_judge_failure(version_id, context_id, failure_code)
+            if terminalize_run_on_failure:
+                self._seal_final_judge_failure(version_id, context_id, failure_code)
+            else:
+                self._seal_candidate_judge_failure(version_id, context_id, failure_code)
             raise
+
+    def evaluate_final_candidate(
+        self,
+        version_id: str,
+        context_id: str,
+    ) -> FactorEvaluation:
+        """Open the fixed Judge for one preregistered candidate.
+
+        Batch orchestration uses this narrow entry point so every candidate keeps its
+        own immutable evaluation while reusing the same Judge and artifact authority.
+        """
+
+        return self._evaluate_final_locked(
+            version_id,
+            context_id,
+            terminalize_run_on_failure=False,
+        )
+
+    def _seal_candidate_judge_failure(
+        self,
+        factor_version_id: str,
+        context_id: str,
+        safe_error_code: str,
+    ) -> None:
+        """Close only this candidate's issued Judge authority.
+
+        A discovery batch contains independent preregistered hypotheses.  An
+        operational failure in one candidate must remain auditable without
+        cancelling the shared run that still owns the other candidates.
+        """
+
+        if safe_error_code not in _SAFE_JUDGE_ERRORS:
+            raise ValueError("Judge safe error code is invalid")
+        engine = self.database.engine
+        with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+            session = Session(bind=connection, expire_on_commit=False)
+            try:
+                context = session.get(ResearchContextSnapshotORM, context_id)
+                run = None if context is None else session.get(QuantResearchRunORM, context.run_id)
+                if run is None or run.state != "running":
+                    raise RuntimeError("quantitative research run is not active")
+                assert_execution_authority(run)
+                attempts = session.scalars(
+                    select(FactorJudgeAttemptORM)
+                    .where(
+                        FactorJudgeAttemptORM.context_snapshot_id == context_id,
+                        FactorJudgeAttemptORM.factor_version_id == factor_version_id,
+                    )
+                    .order_by(FactorJudgeAttemptORM.sequence)
+                ).all()
+                for attempt in attempts:
+                    completion = session.get(FactorJudgeAttemptCompletionORM, attempt.id)
+                    failure = session.get(FactorJudgeAttemptFailureORM, attempt.id)
+                    if completion is not None:
+                        if failure is not None:
+                            raise ValueError("Judge attempt has conflicting terminal evidence")
+                        continue
+                    if failure is None:
+                        FactorRepository.complete_issued_judge_failure_in_session(
+                            session,
+                            attempt.id,
+                            terminal_state="failed",
+                            safe_error_code=safe_error_code,
+                            completed_at=self.clock(),
+                        )
+                    elif (
+                        failure.terminal_state != "failed"
+                        or failure.safe_error_code != safe_error_code
+                    ):
+                        raise ValueError("immutable Judge failure conflict")
+                session.flush()
+                connection.exec_driver_sql("COMMIT")
+            except BaseException:
+                if connection.in_transaction():
+                    connection.exec_driver_sql("ROLLBACK")
+                raise
+            finally:
+                session.close()
+
+    def _build_panel(
+        self,
+        version_id: str,
+        context_id: str,
+        view: PanelView,
+    ):  # type: ignore[no-untyped-def]
+        assert self.panel_builder is not None
+        parameters = inspect.signature(self.panel_builder.build).parameters
+        if "view" in parameters or any(
+            item.kind is inspect.Parameter.VAR_KEYWORD for item in parameters.values()
+        ):
+            return self.panel_builder.build(version_id, context_id, view=view)
+        return self.panel_builder.build(
+            version_id,
+            context_id,
+            agent_visible=view is PanelView.AGENT,
+        )
 
     def _seal_final_judge_failure(
         self,
@@ -1815,8 +2008,8 @@ class FactorResearchService:
             validate="one_to_one",
         )
         rank_ics: list[float] = []
-        spreads: list[float] = []
-        for _session, group in working.groupby("session", sort=True):
+        spreads: list[tuple[object, float]] = []
+        for session_value, group in working.groupby("session", sort=True):
             usable = group[["factor_value", value_column]].dropna()
             if len(usable) < 5 or usable["factor_value"].nunique() < 2:
                 continue
@@ -1831,10 +2024,18 @@ class FactorResearchService:
             low = usable.loc[ranks.le(0.2), value_column]
             high = usable.loc[ranks.gt(0.8), value_column]
             if not low.empty and not high.empty:
-                spreads.append(float((high.mean() - low.mean()) * recipe.expected_direction))
+                spreads.append(
+                    (
+                        session_value,
+                        float((high.mean() - low.mean()) * recipe.expected_direction),
+                    )
+                )
         rank_mean = float(pd.Series(rank_ics).mean()) if rank_ics else None
-        spread_mean = float(pd.Series(spreads).mean()) if spreads else None
-        standard = float(pd.Series(spreads).std(ddof=1)) if len(spreads) > 1 else math.nan
+        spread_values = [item[1] for item in spreads]
+        spread_mean = float(pd.Series(spread_values).mean()) if spread_values else None
+        standard = (
+            float(pd.Series(spread_values).std(ddof=1)) if len(spread_values) > 1 else math.nan
+        )
         observed = (
             float(spread_mean / standard * math.sqrt(252 / horizon))
             if spread_mean is not None and math.isfinite(standard) and standard > 0
@@ -1847,12 +2048,30 @@ class FactorResearchService:
             end = len(rank_series) * (fold + 1) // 5
             values_in_fold = rank_series.iloc[start:end].dropna()
             fold_means.append(float(values_in_fold.mean()) if not values_in_fold.empty else None)
+        split = purged_walk_forward(
+            panel.development_sessions,  # type: ignore[attr-defined]
+            horizon=60,
+            folds=5,
+            purge=FACTOR_PROMOTION_V1.purge_sessions,
+            embargo=FACTOR_PROMOTION_V1.embargo_sessions,
+        )
+        validation_sessions = tuple(session for fold in split for session in fold.validation)
+        validation_set = set(validation_sessions)
+        oos_returns = [
+            [session_value.isoformat(), spread]
+            for session_value, spread in spreads
+            if session_value in validation_set
+        ]
         return {
             "primary_horizon": horizon,
             "rank_ic": rank_mean,
             "quintile_spread": spread_mean,
             "observed_oos_sharpe": observed,
             "walk_forward_fold_rank_ic": fold_means,
+            "walk_forward_validation_sessions": [
+                session.isoformat() for session in validation_sessions
+            ],
+            "walk_forward_oos_returns": oos_returns,
             "coverage_qualified": bool(panel.coverage.qualified),  # type: ignore[attr-defined]
         }
 

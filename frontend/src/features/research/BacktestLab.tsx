@@ -39,8 +39,8 @@ export function BacktestLab() {
     setError(null);
     setEmpty(false);
     void api.strategyVersions(50, undefined, controller.signal).then(async (page) => {
-      const candidate = page.items.find((item) => item.status !== "formal" && item.backtest_id)
-        ?? page.items.find((item) => item.status !== "formal");
+      const candidate = page.items.find((item) => !["formal", "reference"].includes(item.status) && item.backtest_id)
+        ?? page.items.find((item) => !["formal", "reference"].includes(item.status));
       if (!candidate) {
         if (!controller.signal.aborted) setEmpty(true);
         return;

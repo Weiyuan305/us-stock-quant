@@ -54,7 +54,7 @@ def test_decision_risk_policy_upgrade_backfills_existing_profiles(tmp_path: Path
             )
         ).one() == ("0.02", "0.05")
         assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == (
-            "20260902_0029"
+            "20260905_0031"
         )
         assert connection.execute(text("PRAGMA foreign_key_check")).all() == []
     engine.dispose()

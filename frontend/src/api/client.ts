@@ -44,6 +44,9 @@ import type {
   ExecutionProfile,
   ExecutionObservation,
   ExecutionObservationInput,
+  FactorDiscoveryBatch,
+  FactorDiscoveryBatchPage,
+  FactorDiscoveryCandidate,
   FactorEvidence,
   FactorEvaluation,
   FactorEvaluationPage,
@@ -247,7 +250,7 @@ const AUTHORITY_PERMISSIONS = new Set<DataAuthorityPermission>([
 const PROVIDER_IDS = new Set<ProviderId>([
   "alpaca", "twelve_data", "finnhub", "massive", "sec", "marketaux",
   "alpha_vantage", "openai_compatible", "nasdaq_trader", "us_treasury",
-  "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda",
+  "wikimedia_sp500", "gdelt", "yahoo", "federal_reserve", "openfda", "ffiec_pws",
 ]);
 const PROVIDER_CONNECTION_STATES = new Set([
   "healthy", "degraded", "unavailable", "unconfigured",
@@ -507,7 +510,7 @@ function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
         : requiredTimestamp(item.latest_available_at, `data authority source ${index}.latest_available_at`),
     };
   });
-  if (sources.length > 7) {
+  if (sources.length > 8) {
     throw new ApiError(500, "invalid_response", "data authority sources exceed the formal manifest.");
   }
   const snapshotAge = nullableNumber(value.snapshot_age_seconds, "data authority snapshot age");
@@ -535,7 +538,7 @@ function decodeDataAuthorityStatus(value: unknown): DataAuthorityStatus {
 function decodeDataAuthorityRequirement(value: unknown, index: number): DataAuthorityRequirement {
   requiredExactObject(value, `data authority requirement ${index}`, new Set([
     "requirement_id", "provider", "dataset", "terms_url", "permissions",
-    "document_checksum", "captured_at",
+    "required", "document_checksum", "captured_at", "confirmed_until",
   ]));
   const checksum = nullableString(value.document_checksum, `data authority requirement ${index}.checksum`);
   if (checksum !== null && !/^[0-9a-f]{64}$/.test(checksum)) {
@@ -553,10 +556,16 @@ function decodeDataAuthorityRequirement(value: unknown, index: number): DataAuth
     permissions: requiredArray(value.permissions, `data authority requirement ${index}.permissions`).map(
       (item) => requiredEnum(item, `data authority requirement ${index}.permission`, AUTHORITY_PERMISSIONS),
     ),
+    required: value.required === undefined
+      ? true // Older eight-source cores did not publish this flag.
+      : requiredBoolean(value.required, `data authority requirement ${index}.required`),
     document_checksum: checksum,
     captured_at: value.captured_at === null
       ? null
       : requiredTimestamp(value.captured_at, `data authority requirement ${index}.captured_at`),
+    confirmed_until: value.confirmed_until == null
+      ? null
+      : requiredTimestamp(value.confirmed_until, `data authority requirement ${index}.confirmed_until`),
   };
 }
 
@@ -565,7 +574,7 @@ function decodeDataAuthorityRequirements(value: unknown): { items: DataAuthority
   const items = requiredArray(value.items, "data authority requirements.items").map(
     decodeDataAuthorityRequirement,
   );
-  if (items.length > 7) {
+  if (items.length > 10) {
     throw new ApiError(500, "invalid_response", "data authority requirements exceed the manifest.");
   }
   return { items };
@@ -641,7 +650,7 @@ function decodeOperationsStatus(value: unknown): OperationsStatus {
   if (value.current_run !== null) {
     requiredExactObject(value.current_run, "operations current run", new Set(["id", "target_session", "status", "phases"]));
     const phases = requiredArray(value.current_run.phases, "operations phases").map((item) => requiredEnum(item, "operations phase", OPERATIONS_PHASES));
-    if (phases.length > 9 || new Set(phases).size !== phases.length) throw new ApiError(500, "invalid_response", "operations phases are invalid.");
+    if (phases.length > OPERATIONS_PHASES.size || new Set(phases).size !== phases.length) throw new ApiError(500, "invalid_response", "operations phases are invalid.");
     currentRun = {
       id: requiredBoundedString(value.current_run.id, "operations run id", 64),
       target_session: requiredDateString(value.current_run.target_session, "operations target session"),
@@ -852,6 +861,20 @@ function numberRecord(value: unknown, label: string): Record<string, number> {
 function stringRecord(value: unknown, label: string): Record<string, string> {
   requiredObject(value, label);
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, requiredString(item, `${label}.${key}`)]));
+}
+
+function dataProviderRecord(value: unknown, label: string): Record<string, string | string[]> {
+  requiredObject(value, label);
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => {
+    if (key === "corporate_actions" && Array.isArray(item)) {
+      const sources = item.map((source, index) => requiredString(source, `${label}.${key}[${index}]`));
+      if (sources.length === 0 || new Set(sources).size !== sources.length) {
+        throw new ApiError(500, "invalid_response", `${label}.${key} sources are invalid.`);
+      }
+      return [key, sources];
+    }
+    return [key, requiredString(item, `${label}.${key}`)];
+  }));
 }
 
 const READINESS_STATES = new Set(["manual_actionable", "research_only", "unavailable"] as const);
@@ -1360,7 +1383,7 @@ function decodeTodayDecision(value: unknown): TodayDecision {
       latest_session: requiredString(value.status.latest_session, "today decision.status.latest_session"),
       created_at: requiredString(value.status.created_at, "today decision.status.created_at"),
       provider: requiredString(value.status.provider, "today decision.status.provider"),
-      providers: stringRecord(value.status.providers, "today decision.status.providers"),
+      providers: dataProviderRecord(value.status.providers, "today decision.status.providers"),
       crosscheck_status: nullableString(value.status.crosscheck_status, "today decision.status.crosscheck_status"),
       fundamental_coverage: nullableNumber(value.status.fundamental_coverage, "today decision.status.fundamental_coverage"),
       macro_latest_date: nullableString(value.status.macro_latest_date, "today decision.status.macro_latest_date"),
@@ -2993,7 +3016,8 @@ function decodeFactorEvidence(value: unknown): FactorEvidence {
   ]));
   const lifecycleStates = new Set([
     "pending_backtest", "backtest_running", "qualified_not_active", "strategy_candidate",
-    "shadow", "active", "rejected", "inconclusive", "degraded", "suspended", "retired",
+    "shadow", "active", "blocked", "failed", "rejected", "inconclusive", "degraded",
+    "suspended", "retired",
   ] as const);
   requiredObject(value.analytics, "factor evidence.analytics");
   const benchmarks = requiredArray(value.benchmarks, "factor evidence.benchmarks");
@@ -3055,6 +3079,132 @@ function decodeFactorEvaluationPage(value: unknown): FactorEvaluationPage {
   };
 }
 
+const FACTOR_DISCOVERY_CANDIDATE_STATES = new Set<FactorDiscoveryCandidate["state"]>([
+  "registered", "development_running", "development_completed", "judge_locked",
+  "qualified", "rejected", "blocked", "failed",
+]);
+const FACTOR_DISCOVERY_BATCH_STATES = new Set<FactorDiscoveryBatch["state"]>([
+  "registered", "running", "completed", "partial", "failed",
+]);
+
+function decodeFactorDiscoveryCandidate(value: unknown): FactorDiscoveryCandidate {
+  requiredExactObject(value, "factor discovery candidate", new Set([
+    "id", "sequence", "name", "family", "factor_version_id", "trial_attempt_id",
+    "recipe_checksum", "state", "development_evaluation_id", "evaluation_id",
+    "safe_failure_code", "checksum",
+  ]));
+  const sequence = requiredInteger(value.sequence, "factor discovery candidate.sequence");
+  if (sequence < 1 || sequence > 10) {
+    throw new ApiError(500, "invalid_response", "factor discovery candidate.sequence is invalid.");
+  }
+  return {
+    id: requiredResearchId(value.id, "factor discovery candidate.id"),
+    sequence,
+    name: requiredBoundedString(value.name, "factor discovery candidate.name", 160),
+    family: requiredBoundedString(value.family, "factor discovery candidate.family", 80),
+    factor_version_id: requiredResearchId(value.factor_version_id, "factor discovery candidate.factor_version_id"),
+    trial_attempt_id: requiredResearchId(value.trial_attempt_id, "factor discovery candidate.trial_attempt_id"),
+    recipe_checksum: checksum(value.recipe_checksum, "factor discovery candidate.recipe_checksum"),
+    state: requiredEnum(value.state, "factor discovery candidate.state", FACTOR_DISCOVERY_CANDIDATE_STATES),
+    development_evaluation_id: nullableString(value.development_evaluation_id, "factor discovery candidate.development_evaluation_id"),
+    evaluation_id: nullableString(value.evaluation_id, "factor discovery candidate.evaluation_id"),
+    safe_failure_code: nullableString(value.safe_failure_code, "factor discovery candidate.safe_failure_code"),
+    checksum: checksum(value.checksum, "factor discovery candidate.checksum"),
+  };
+}
+
+function decodeFactorDiscoveryBatch(value: unknown): FactorDiscoveryBatch {
+  requiredExactObject(value, "factor discovery batch", new Set([
+    "id", "template_id", "template_checksum", "context_snapshot_id", "state",
+    "counts", "candidates", "blend", "challenger_strategy_version_id",
+    "strategy_lifecycle_state", "backtest_id", "strategy_failure_code", "checksum", "created_at",
+  ]));
+  const rawCounts = value.counts;
+  requiredExactObject(rawCounts, "factor discovery batch.counts", new Set([
+    "qualified", "rejected", "blocked", "failed",
+  ]));
+  const candidates = requiredArray(value.candidates, "factor discovery batch.candidates")
+    .map(decodeFactorDiscoveryCandidate);
+  if (candidates.length !== 10 || candidates.some((item, index) => item.sequence !== index + 1)) {
+    throw new ApiError(500, "invalid_response", "factor discovery batch candidates are incomplete.");
+  }
+  requireUnique(candidates.map((item) => item.id), "factor discovery candidates");
+  const count = (key: "qualified" | "rejected" | "blocked" | "failed") => {
+    const result = requiredInteger(rawCounts[key], `factor discovery batch.counts.${key}`);
+    if (result < 0 || result > 10) {
+      throw new ApiError(500, "invalid_response", "factor discovery batch counts are invalid.");
+    }
+    return result;
+  };
+  const counts = {
+    qualified: count("qualified"), rejected: count("rejected"),
+    blocked: count("blocked"), failed: count("failed"),
+  };
+  const terminalCount = candidates.filter((item) =>
+    ["qualified", "rejected", "blocked", "failed"].includes(item.state)).length;
+  if (Object.values(counts).reduce((sum, item) => sum + item, 0) !== terminalCount) {
+    throw new ApiError(500, "invalid_response", "factor discovery batch counts are inconsistent.");
+  }
+  const templateId = requiredString(value.template_id, "factor discovery batch.template_id");
+  if (templateId !== "northstar-public-evidence-ten-v1") {
+    throw new ApiError(500, "invalid_response", "factor discovery batch template is invalid.");
+  }
+  let blend: FactorDiscoveryBatch["blend"] = null;
+  if (value.blend !== null) {
+    requiredExactObject(value.blend, "factor discovery batch.blend", new Set([
+      "state", "included_factor_ids", "weights", "excluded", "correlation_evidence_checksum",
+      "source_evaluation_ids", "source_evaluations", "development_sessions_checksum",
+      "safe_failure_code", "checksum",
+    ]));
+    requiredObject(value.blend.weights, "factor discovery batch.blend.weights");
+    requiredObject(value.blend.excluded, "factor discovery batch.blend.excluded");
+    requiredObject(value.blend.source_evaluations, "factor discovery batch.blend.source_evaluations");
+    const blendStates = new Set([
+      "created", "blocked_insufficient_families", "blocked_evidence_incomplete",
+      "blocked_strategy_validation_failed",
+    ] as const);
+    blend = {
+      state: requiredEnum(value.blend.state, "factor discovery batch.blend.state", blendStates),
+      included_factor_ids: requiredArray(value.blend.included_factor_ids, "factor discovery batch.blend.included_factor_ids").map((item) => requiredResearchId(item, "factor discovery blend factor id")),
+      weights: Object.fromEntries(Object.entries(value.blend.weights).map(([key, item]) => [requiredResearchId(key, "factor discovery blend weight id"), requiredNumber(item, "factor discovery blend weight")])),
+      excluded: Object.fromEntries(Object.entries(value.blend.excluded).map(([key, item]) => [requiredResearchId(key, "factor discovery blend excluded id"), requiredString(item, "factor discovery blend excluded reason")])),
+      correlation_evidence_checksum: value.blend.correlation_evidence_checksum === null ? null : checksum(value.blend.correlation_evidence_checksum, "factor discovery blend correlation checksum"),
+      source_evaluation_ids: requiredArray(value.blend.source_evaluation_ids, "factor discovery blend evaluation ids").map((item) => requiredResearchId(item, "factor discovery blend evaluation id")),
+      source_evaluations: Object.fromEntries(Object.entries(value.blend.source_evaluations).map(([key, item]) => [requiredResearchId(key, "factor discovery blend source factor id"), requiredResearchId(item, "factor discovery blend source evaluation id")])),
+      development_sessions_checksum: value.blend.development_sessions_checksum === null ? null : checksum(value.blend.development_sessions_checksum, "factor discovery blend sessions checksum"),
+      safe_failure_code: nullableString(value.blend.safe_failure_code, "factor discovery blend failure code"),
+      checksum: checksum(value.blend.checksum, "factor discovery blend checksum"),
+    };
+  }
+  return {
+    id: requiredResearchId(value.id, "factor discovery batch.id"),
+    template_id: templateId,
+    template_checksum: checksum(value.template_checksum, "factor discovery batch.template_checksum"),
+    context_snapshot_id: requiredResearchId(value.context_snapshot_id, "factor discovery batch.context_snapshot_id"),
+    state: requiredEnum(value.state, "factor discovery batch.state", FACTOR_DISCOVERY_BATCH_STATES),
+    counts,
+    candidates,
+    blend,
+    challenger_strategy_version_id: nullableString(value.challenger_strategy_version_id, "factor discovery batch.challenger_strategy_version_id"),
+    strategy_lifecycle_state: nullableString(value.strategy_lifecycle_state, "factor discovery batch.strategy_lifecycle_state"),
+    backtest_id: nullableString(value.backtest_id, "factor discovery batch.backtest_id"),
+    strategy_failure_code: nullableString(value.strategy_failure_code, "factor discovery batch.strategy_failure_code"),
+    checksum: checksum(value.checksum, "factor discovery batch.checksum"),
+    created_at: requiredString(value.created_at, "factor discovery batch.created_at"),
+  };
+}
+
+function decodeFactorDiscoveryBatchPage(value: unknown): FactorDiscoveryBatchPage {
+  requiredExactObject(value, "factor discovery batches", new Set(["items", "next_cursor"]));
+  const items = requiredArray(value.items, "factor discovery batches.items")
+    .map(decodeFactorDiscoveryBatch);
+  requireUnique(items.map((item) => item.id), "factor discovery batches");
+  return {
+    items,
+    next_cursor: decodeResearchCursor(value.next_cursor, "factor discovery batches.next_cursor"),
+  };
+}
+
 const RESEARCH_UNSAFE_TEXT =
   /(?:\bbearer\s+|(?:api[_ -]?key|access[_ -]?token|password|passwd|secret)\s*[:=])/i;
 const ACTIVATION_WARNINGS = new Set<ActivationWarning>([
@@ -3086,6 +3236,7 @@ const STRATEGY_GATE_CODE_SET = new Set<StrategyGateCode>(STRATEGY_GATE_CODES);
 const STRATEGY_GATE_STATES = new Set<StrategyGate["state"]>(["passed", "failed"]);
 const STRATEGY_VERSION_STATUSES = new Set<StrategyVersionStatus>([
   "formal",
+  "reference",
   "pending",
   "candidate",
   "validating",
@@ -5139,6 +5290,25 @@ export class ApiClient {
       { method: "POST", body: "{}", signal },
     ));
   }
+  async saveFfiecPwsToken(token: string): Promise<{ present: boolean; suffix: string | null; core_restarted: boolean }> {
+    const payload = await this.request<unknown>("/api/v1/ffiec-pws/token", {
+      method: "PUT", body: JSON.stringify({ token }),
+    });
+    requiredExactObject(payload, "FFIEC token receipt", new Set(["present", "suffix", "core_restarted"]));
+    const present = requiredBoolean(payload.present, "FFIEC token receipt.present");
+    const restarted = requiredBoolean(payload.core_restarted, "FFIEC token receipt.core_restarted");
+    const suffix = payload.suffix === null ? null : requiredString(payload.suffix, "FFIEC token receipt.suffix");
+    if (!present || suffix === null || suffix.length !== 4) throw new Error("FFIEC token receipt invalid");
+    return { present, suffix, core_restarted: restarted };
+  }
+  async deleteFfiecPwsToken(): Promise<{ present: boolean; suffix: string | null; core_restarted: boolean }> {
+    const payload = await this.request<unknown>("/api/v1/ffiec-pws/token", { method: "DELETE" });
+    requiredExactObject(payload, "FFIEC token receipt", new Set(["present", "suffix", "core_restarted"]));
+    const present = requiredBoolean(payload.present, "FFIEC token receipt.present");
+    const restarted = requiredBoolean(payload.core_restarted, "FFIEC token receipt.core_restarted");
+    if (present || payload.suffix !== null) throw new Error("FFIEC token receipt invalid");
+    return { present, suffix: null, core_restarted: restarted };
+  }
   async operationsStatus(signal?: AbortSignal): Promise<OperationsStatus> {
     return decodeOperationsStatus(
       await this.request<unknown>("/api/v1/operations/status", { signal }),
@@ -5428,6 +5598,49 @@ export class ApiClient {
     return decodeResearchOverview(
       await this.request<unknown>("/api/v1/research/overview", { signal }),
     );
+  }
+  async factorDiscoveryBatches(
+    limit = 20,
+    cursor?: string,
+    signal?: AbortSignal,
+  ): Promise<FactorDiscoveryBatchPage> {
+    const params = validateResearchListInput(limit, cursor);
+    return decodeFactorDiscoveryBatchPage(await this.request<unknown>(
+      `/api/v1/research/factor-discovery-batches?${params.toString()}`,
+      { signal },
+    ));
+  }
+  async factorDiscoveryBatch(id: string, signal?: AbortSignal): Promise<FactorDiscoveryBatch> {
+    const batchId = validateResearchRequestId(id, "Factor discovery batch identity");
+    return decodeFactorDiscoveryBatch(await this.request<unknown>(
+      `/api/v1/research/factor-discovery-batches/${encodeURIComponent(batchId)}`,
+      { signal },
+    ));
+  }
+  async createFactorDiscoveryBatch(
+    templateId: "northstar-public-evidence-ten-v1",
+    idempotencyKey: string,
+  ): Promise<FactorDiscoveryBatch> {
+    if (
+      templateId !== "northstar-public-evidence-ten-v1"
+      || !RESEARCH_IDEMPOTENCY_KEY.test(idempotencyKey)
+    ) {
+      return invalidRequest("Factor discovery request is invalid.");
+    }
+    return decodeFactorDiscoveryBatch(await this.request<unknown>(
+      "/api/v1/research/factor-discovery-batches",
+      {
+        method: "POST",
+        body: JSON.stringify({ template_id: templateId, idempotency_key: idempotencyKey }),
+      },
+    ));
+  }
+  async resumeFactorDiscoveryBatch(id: string): Promise<FactorDiscoveryBatch> {
+    const batchId = validateResearchRequestId(id, "Factor discovery batch identity");
+    return decodeFactorDiscoveryBatch(await this.request<unknown>(
+      `/api/v1/research/factor-discovery-batches/${encodeURIComponent(batchId)}/resume`,
+      { method: "POST" },
+    ));
   }
   async factorVersions(
     limit = 20,

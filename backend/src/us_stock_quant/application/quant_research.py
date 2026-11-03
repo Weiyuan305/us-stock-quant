@@ -263,6 +263,52 @@ class QuantResearchService:
         self._dispatch(self._invoke, state, run_id)
         return run_id
 
+    def create_factor_discovery_context(self) -> tuple[str, str]:
+        """Synchronously freeze one LIVE context without invoking a generative Agent."""
+
+        question = "Evaluate the fixed public-evidence ten-factor discovery batch."
+        run_id = f"factor-discovery-run-{uuid4().hex}"
+        now = datetime.now(UTC)
+        with self.database.session_factory.begin() as session:
+            session.add(
+                QuantResearchRunORM(
+                    id=run_id,
+                    mode="live",
+                    question=question,
+                    max_rounds=15,
+                    include_trading_reports=False,
+                    state="running",
+                    current_node="factor_discovery",
+                    completed_rounds=0,
+                    runtime_round_offset=0,
+                    formal_state="pending",
+                    context_id=None,
+                    campaign_id=None,
+                    stop_reason=None,
+                    error_json=None,
+                    report_json=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        try:
+            state = self._freeze_context(
+                {
+                    "run_id": run_id,
+                    "question": question,
+                    "max_rounds": 15,
+                    "include_trading_reports": False,
+                }
+            )
+        except BaseException:
+            self._fail(run_id)
+            raise
+        context_id = state.get("context_id")
+        if type(context_id) is not str:
+            self._fail(run_id)
+            raise RuntimeError("factor discovery context was not frozen")
+        return run_id, context_id
+
     @staticmethod
     def _validate_question(value: str) -> str:
         if type(value) is not str:

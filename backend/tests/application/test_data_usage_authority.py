@@ -163,3 +163,53 @@ def test_explicit_attestation_and_grant_are_written_atomically_and_idempotently(
     with database.session_factory() as session:
         assert session.scalar(select(func.count()).select_from(DataLicenseAttestationORM)) == 1
         assert session.scalar(select(func.count()).select_from(DataUsageAuthorityORM)) == 1
+
+
+def test_separate_sec_dataset_confirmations_do_not_invalidate_each_other(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    database = Database.from_path(tmp_path / "quant.sqlite3")
+    database.initialize()
+    service = DataUsageAuthorityService(database, clock=lambda: NOW)
+    company_facts = service.attest_and_register(
+        provider="sec_edgar",
+        dataset="company_facts",
+        terms_url="https://www.sec.gov/about/webmaster-frequently-asked-questions",
+        document_checksum="b" * 64,
+        expires_at=EXPIRY,
+        permissions=("live_decision", "historical_backtest", "raw_storage"),
+        confirmed=True,
+    )
+    original_filing = service.attest_and_register(
+        provider="sec_edgar",
+        dataset="original_filing",
+        terms_url="https://www.sec.gov/about/webmaster-frequently-asked-questions",
+        document_checksum="b" * 64,
+        expires_at=datetime(2027, 9, 27, 12, tzinfo=UTC),
+        permissions=("historical_backtest", "raw_storage"),
+        confirmed=True,
+    )
+
+    assert (
+        service.resolve(
+            provider="sec_edgar",
+            dataset="company_facts",
+            purpose="live_decision",
+            now=NOW,
+        )
+        == company_facts
+    )
+    assert (
+        service.resolve(
+            provider="sec_edgar",
+            dataset="original_filing",
+            purpose="raw_storage",
+            now=NOW,
+        )
+        == original_filing
+    )
+    with pytest.raises(LookupError):
+        service.resolve(
+            provider="sec_edgar",
+            dataset="original_filing",
+            purpose="live_decision",
+            now=NOW,
+        )

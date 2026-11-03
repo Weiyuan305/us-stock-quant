@@ -10,6 +10,8 @@ from types import MappingProxyType
 
 from us_stock_quant.domain.signals import canonical_checksum
 
+REFERENCE_BASELINE_STRATEGY_ID = "strategy-price-baseline-v2"
+
 
 class FactorSource(StrEnum):
     PRICE_VOLUME = "price_volume"
@@ -76,6 +78,7 @@ _POLICY_INTEGER_FIELDS = frozenset(
         "minimum_news_sessions",
         "minimum_news_clusters",
         "holdout_sessions",
+        "strategy_holdout_sessions",
         "purge_sessions",
         "embargo_sessions",
         "minimum_aligned_horizons",
@@ -231,6 +234,7 @@ class PromotionPolicy:
     minimum_median_coverage: float
     minimum_fold_coverage: float
     holdout_sessions: int
+    strategy_holdout_sessions: int
     purge_sessions: int
     embargo_sessions: int
     minimum_rank_ic_20d: float
@@ -277,6 +281,7 @@ FACTOR_PROMOTION_V1 = PromotionPolicy(
     minimum_median_coverage=0.80,
     minimum_fold_coverage=0.70,
     holdout_sessions=252,
+    strategy_holdout_sessions=252,
     purge_sessions=60,
     embargo_sessions=20,
     minimum_rank_ic_20d=0.02,
@@ -1111,6 +1116,13 @@ class StrategyFactor:
             raise ValueError("strategy factor weight must be positive")
         _require_direction(self.direction, field="strategy factor direction")
 
+    def to_json(self) -> dict[str, object]:
+        return {
+            "factor_version_id": self.factor_version_id,
+            "weight": self.weight,
+            "direction": self.direction,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class StrategyRecipe:
@@ -1157,14 +1169,7 @@ class StrategyRecipe:
 
     def to_json(self) -> dict[str, object]:
         return {
-            "factors": [
-                {
-                    "factor_version_id": factor.factor_version_id,
-                    "weight": factor.weight,
-                    "direction": factor.direction,
-                }
-                for factor in self.factors
-            ],
+            "factors": [factor.to_json() for factor in self.factors],
             "target_size": self.target_size,
             "rebalance_rule": self.rebalance_rule,
             "hard_risk_policy_id": self.hard_risk_policy_id,

@@ -6,7 +6,6 @@ from pathlib import Path
 
 from pydantic import SecretStr
 
-from us_stock_quant.application.authoritative_market_data import AuthoritativeMarketDataService
 from us_stock_quant.application.container import Container
 from us_stock_quant.application.corporate_action_evidence import CorporateActionEvidenceService
 from us_stock_quant.application.factor_lifecycle import FactorLifecycleService
@@ -22,7 +21,11 @@ from us_stock_quant.infrastructure.backtest_evidence import (
     ResearchContextBacktestEvidenceRepository,
 )
 from us_stock_quant.infrastructure.data_bootstrap_repositories import DataBootstrapRepository
+from us_stock_quant.infrastructure.holding_data_provider import PublishedHoldingHistoryProvider
 from us_stock_quant.infrastructure.market_evidence_repositories import MarketEvidenceRepository
+from us_stock_quant.infrastructure.massive_corporate_actions_provider import (
+    MassiveCorporateActionsProvider,
+)
 from us_stock_quant.infrastructure.orm import (
     FactorEvaluationORM,
     FactorVersionORM,
@@ -103,15 +106,19 @@ def test_container_wires_alpaca_primary_corporate_action_authority(tmp_path: Pat
     try:
         assert isinstance(configured.corporate_actions, CorporateActionEvidenceService)
         assert configured.corporate_actions.alpaca_provider is not None
-        assert configured.corporate_actions.massive_provider is None
+        assert isinstance(
+            configured.corporate_actions.massive_provider,
+            MassiveCorporateActionsProvider,
+        )
         assert isinstance(alpaca_only.corporate_actions, CorporateActionEvidenceService)
         assert alpaca_only.corporate_actions.alpaca_provider is not None
+        assert alpaca_only.corporate_actions.massive_provider is None
     finally:
         configured.close()
         alpaca_only.close()
 
 
-def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
+def test_container_wires_massive_formal_holding_provider_and_recovers_interrupted_sync(
     tmp_path: Path,
 ) -> None:
     container = Container.for_demo(
@@ -120,7 +127,7 @@ def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
         provider_settings=ProviderSettings(
             alpaca_api_key=SecretStr("test-alpaca-key"),
             alpaca_secret_key=SecretStr("test-alpaca-secret"),
-            twelve_data_api_key=SecretStr("test-twelve-key"),
+            massive_api_key=SecretStr("test-massive-key"),
             news_background_enabled=False,
         ),
     )
@@ -128,7 +135,7 @@ def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
     try:
         assert isinstance(
             container.holding_sync.provider.authoritative_history,
-            AuthoritativeMarketDataService,
+            PublishedHoldingHistoryProvider,
         )
         assert isinstance(
             container.holding_sync.provider.secondary_history,
@@ -147,6 +154,19 @@ def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
             DatabaseStrategyBacktestInputAuthority,
         )
         with container.database.session_factory.begin() as session:
+            session.add(
+                RunORM(
+                    id="run-api-abandoned",
+                    kind="data_refresh",
+                    state="running",
+                    progress=0.55,
+                    result_id=None,
+                    error_json=None,
+                    completed_at=None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
             session.add(
                 PortfolioORM(
                     id="portfolio-interrupted",
@@ -179,7 +199,11 @@ def test_container_wires_formal_holding_provider_and_recovers_interrupted_sync(
             now=now,
         )
 
-        assert container.recover_startup() == 1
+        assert container.recover_startup() == 2
+        recovered_run = container.runs.get("run-api-abandoned")
+        assert recovered_run is not None
+        assert recovered_run["state"] == "failed"
+        assert recovered_run["error"]["code"] == "run_interrupted_by_restart"  # type: ignore[index]
         item = container.holding_repository.sync_item("portfolio-interrupted", "INTC")
         assert item is not None
         assert item.state is HoldingSyncState.FAILED

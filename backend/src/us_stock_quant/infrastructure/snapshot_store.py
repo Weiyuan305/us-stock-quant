@@ -283,6 +283,17 @@ class SnapshotStore:
                 finally:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
+    @contextmanager
+    def live_refresh_writer_lock(self):  # type: ignore[no-untyped-def]
+        lock_path = self.root / ".live-refresh-writer.lock"
+        with _live_refresh_thread_lock(lock_path):
+            with lock_path.open("a+b") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
     def activate(self, manifest: dict[str, Any] | None, *, mode: DataMode | None = None) -> None:
         resolved_mode = DataMode(manifest["mode"]) if manifest is not None else mode
         if resolved_mode is None:

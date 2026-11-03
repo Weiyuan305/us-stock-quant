@@ -187,6 +187,41 @@ it("distinguishes unused factor families and absent optional evidence from broke
   expect(screen.getByText("所需因子覆盖")).toBeInTheDocument();
 });
 
+it("labels a reference baseline consistently instead of claiming formal strategy authority", async () => {
+  const reference = {
+    ...companyDecision,
+    decision_readiness: {
+      ...companyDecision.decision_readiness!,
+      state: "research_only",
+      reason_codes: ["reference_strategy_only"],
+      authority: {
+        ...companyDecision.decision_readiness!.authority,
+        required_factor_groups: ["momentum", "risk"],
+      },
+    },
+    execution_plan: null,
+    official_decision: {
+      ...companyDecision.official_decision!,
+      executable_shares: null,
+      executable_notional: null,
+      executable_side: null,
+    },
+  } as CompanyDecision;
+
+  render(
+    <ApiProvider client={makeClient(reference)}>
+      <StockDetailPage ticker="AAPL" decisionId="decision-live-1" />
+    </ApiProvider>,
+  );
+
+  expect(await screen.findByRole("heading", { name: /Apple/ })).toBeInTheDocument();
+  expect(screen.getAllByText("参考基线").length).toBeGreaterThan(0);
+  expect(screen.getByText("动量").parentElement).toHaveTextContent("参考基线因子");
+  expect(screen.getByText("风险").parentElement).toHaveTextContent("参考基线因子");
+  expect(screen.getByText("参考基线已绑定，仅用于研究比较")).toBeInTheDocument();
+  expect(document.body).not.toHaveTextContent("正式策略 已绑定");
+});
+
 it("keeps the existing price, factor, and data-integrity evidence below the decision", async () => {
   render(<ApiProvider client={makeClient()}><StockDetailPage ticker="AAPL" /></ApiProvider>);
 

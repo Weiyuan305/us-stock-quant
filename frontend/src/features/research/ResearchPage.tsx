@@ -1,5 +1,6 @@
 import type { MouseEvent } from "react";
 import { BacktestLab } from "./BacktestLab";
+import { FactorDiscoveryBatches } from "./FactorDiscoveryBatches";
 import { FactorLibrary } from "./FactorLibrary";
 import { ResearchOverview } from "./ResearchOverview";
 import {
@@ -12,6 +13,7 @@ import { StrategyVersions } from "./StrategyVersions";
 
 const VIEWS: ReadonlyArray<{ id: ResearchView; label: string }> = [
   { id: "overview", label: "研究总览" },
+  { id: "batches", label: "因子发现" },
   { id: "factors", label: "因子库" },
   { id: "backtests", label: "回测实验" },
   { id: "versions", label: "策略版本" },
@@ -57,6 +59,7 @@ export function ResearchPage() {
       </nav>
       <div className="research-workbench-content">
         {view === "overview" ? <ResearchOverview /> : null}
+        {view === "batches" ? <FactorDiscoveryBatches /> : null}
         {view === "factors" ? <FactorLibrary /> : null}
         {view === "backtests" ? <BacktestLab /> : null}
         {view === "versions" ? <StrategyVersions /> : null}

@@ -14,7 +14,7 @@ from us_stock_quant.infrastructure.factor_lifecycle_schema_v0028 import (
 )
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
-HEAD_REVISION = "20260902_0029"
+HEAD_REVISION = "20260905_0031"
 
 
 def migration_config(path: Path) -> Config:

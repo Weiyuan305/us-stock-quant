@@ -9,6 +9,7 @@ from typing import Any
 
 import pandas as pd
 
+from us_stock_quant.domain.models import DataMode
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _BAR_COLUMNS = (
@@ -77,6 +78,122 @@ class HoldingDataBundle:
     bars: pd.DataFrame
     fundamentals: Mapping[str, Any] | None
     sources: Mapping[str, str]
+
+
+class PublishedListingProvider:
+    """Reuse the immutable listing frame already admitted into the live snapshot."""
+
+    def __init__(self, data: Any) -> None:
+        self.data = data
+
+    def current(self) -> pd.DataFrame:
+        frame = self.data.read_frame("listings", DataMode.LIVE)
+        if not isinstance(frame, pd.DataFrame) or not {
+            "ticker",
+            "name",
+            "exchange",
+            "active",
+        } <= set(frame.columns):
+            raise ProviderError(
+                "Published holding identity source is unavailable",
+                category="identity_unavailable",
+                retryable=True,
+                provider="nasdaq_trader",
+                dataset="us_equity_listings",
+            )
+        return frame.copy()
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedHoldingHistory:
+    bars: pd.DataFrame
+    primary_provider: str
+    secondary_provider: str
+    exclusions: tuple[tuple[str, str], ...]
+
+
+class PublishedHoldingHistoryProvider:
+    """Serve holding history from the already verified active LIVE snapshot."""
+
+    _REQUIRED_SOURCES = frozenset(
+        {
+            "alpaca_sip/us_equity_daily_bars",
+            "massive_bars/us_equity_daily_bars",
+        }
+    )
+
+    def __init__(self, data: Any, data_authorities: Any) -> None:
+        self.data = data
+        self.data_authorities = data_authorities
+
+    def build(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        start: date,
+        end: date,
+        as_of: datetime,
+        purpose: str,
+    ) -> PublishedHoldingHistory:
+        normalized = tuple(sorted({_ticker(symbol) for symbol in symbols}))
+        cutoff = _aware(as_of)
+        if (
+            not normalized
+            or type(start) is not date
+            or type(end) is not date
+            or start > end
+            or purpose != "live_decision"
+        ):
+            raise ValueError("published holding history scope is invalid")
+        snapshot = self.data.active_snapshot(DataMode.LIVE)
+        status = self.data_authorities.active_status()
+        formal = status.get("formal_data_available") if isinstance(status, Mapping) else None
+        sources = status.get("sources") if isinstance(status, Mapping) else None
+        if (
+            not isinstance(status, Mapping)
+            or status.get("snapshot_id") != snapshot.id
+            or not isinstance(formal, Mapping)
+            or formal.get("live_decision") is not True
+            or not isinstance(sources, list)
+            or not self._REQUIRED_SOURCES <= set(sources)
+            or snapshot.latest_session > cutoff.date()
+        ):
+            raise ProviderError(
+                "Published holding history authority is unavailable",
+                category="identity_unavailable",
+                retryable=True,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        frame = self.data.read_frame("bars", DataMode.LIVE)
+        if not isinstance(frame, pd.DataFrame) or not {"session", "ticker"} <= set(frame.columns):
+            raise ProviderError(
+                "Published holding history is unavailable",
+                category="history_unavailable",
+                retryable=True,
+                provider="alpaca_sip",
+                dataset="us_equity_daily_bars",
+            )
+        result = frame.copy()
+        result["ticker"] = (
+            result["ticker"].astype(str).str.upper().str.replace(".", "-", regex=False)
+        )
+        result["session"] = pd.to_datetime(result["session"], errors="raise").dt.date
+        result = result.loc[
+            result["ticker"].isin(normalized)
+            & result["session"].ge(start)
+            & result["session"].le(end)
+        ].reset_index(drop=True)
+        observed = set(result["ticker"].astype(str))
+        exclusions = tuple(
+            (symbol, "point_in_time_incomplete") for symbol in normalized if symbol not in observed
+        )
+        return PublishedHoldingHistory(
+            bars=result,
+            primary_provider="alpaca_sip",
+            secondary_provider="massive_bars",
+            exclusions=exclusions,
+        )
 
 
 class HoldingDataProvider:
@@ -185,26 +302,9 @@ class HoldingDataProvider:
         end: date,
         decision_time: datetime,
     ) -> tuple[pd.DataFrame, str]:
-        receipt_for = getattr(self.secondary_history, "receipt_for", None)
         build = getattr(self.authoritative_history, "build", None)
-        if not callable(receipt_for) or not callable(build):
+        if not callable(build):
             raise ValueError("formal holding history dependencies are invalid")
-        receipt = receipt_for(
-            provider="twelve_data_bars",
-            dataset="us_equity_daily_bars",
-            symbol=ticker,
-            start=start,
-            end=end,
-            parameters={"adjust": "none", "interval": "1day"},
-        )
-        if receipt is None:
-            raise ProviderError(
-                "Holding history bootstrap is still in progress",
-                category="bootstrap_in_progress",
-                retryable=True,
-                provider="twelve_data_bars",
-                dataset="us_equity_daily_bars",
-            )
         result = build(
             symbols=(ticker,),
             start=start,
@@ -228,8 +328,7 @@ class HoldingDataProvider:
             )
         if (
             getattr(result, "primary_provider", None) != "alpaca_sip"
-            or getattr(result, "secondary_provider", None) != "twelve_data_bars"
-            or getattr(receipt, "id", None) not in set(getattr(result, "secondary_receipt_ids", ()))
+            or getattr(result, "secondary_provider", None) != "massive_bars"
         ):
             raise ProviderError(
                 "Holding history authority identity is invalid",
@@ -247,7 +346,7 @@ class HoldingDataProvider:
                 provider="alpaca_sip",
                 dataset="us_equity_daily_bars",
             )
-        return frame, "alpaca_sip+twelve_data_bars"
+        return frame, "alpaca_sip+massive_bars"
 
     def _legacy_history(self, ticker: str, start: date, end: date) -> tuple[pd.DataFrame, str]:
         try:

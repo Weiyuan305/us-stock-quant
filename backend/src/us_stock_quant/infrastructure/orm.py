@@ -810,6 +810,113 @@ class FactorLifecycleEventORM(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
 
 
+class FactorDiscoveryBatchORM(Base):
+    __tablename__ = "factor_discovery_batches"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_factor_discovery_batch_idempotency"),
+        UniqueConstraint("checksum", name="uq_factor_discovery_batch_checksum"),
+        CheckConstraint(
+            "preregistered_trial_count = 10",
+            name="ck_factor_discovery_batch_trial_count",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    template_id: Mapped[str] = mapped_column(String(96), index=True)
+    template_checksum: Mapped[str] = mapped_column(String(64))
+    context_snapshot_id: Mapped[str] = mapped_column(
+        ForeignKey("research_context_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    candidate_spec_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON)
+    candidate_spec_checksum: Mapped[str] = mapped_column(String(64))
+    data_checksum: Mapped[str] = mapped_column(String(64))
+    code_checksum: Mapped[str] = mapped_column(String(64))
+    judge_policy_checksum: Mapped[str] = mapped_column(String(64))
+    dependency_checksum: Mapped[str] = mapped_column(String(64))
+    environment_checksum: Mapped[str] = mapped_column(String(64))
+    preregistered_trial_count: Mapped[int] = mapped_column(Integer)
+    idempotency_key: Mapped[str] = mapped_column(String(128))
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class FactorDiscoveryCandidateORM(Base):
+    __tablename__ = "factor_discovery_candidates"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "sequence", name="uq_factor_discovery_candidate_sequence"),
+        UniqueConstraint(
+            "batch_id",
+            "template_candidate_id",
+            name="uq_factor_discovery_candidate_template",
+        ),
+        UniqueConstraint("trial_attempt_id", name="uq_factor_discovery_candidate_trial"),
+        UniqueConstraint("checksum", name="uq_factor_discovery_candidate_checksum"),
+        CheckConstraint(
+            "sequence >= 1 AND sequence <= 10",
+            name="ck_factor_discovery_candidate_sequence",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_discovery_batches.id", ondelete="RESTRICT"), index=True
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    template_candidate_id: Mapped[str] = mapped_column(String(96))
+    family: Mapped[str] = mapped_column(String(80), index=True)
+    factor_version_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_versions.id", ondelete="RESTRICT"), index=True
+    )
+    recipe_checksum: Mapped[str] = mapped_column(String(64))
+    trial_attempt_id: Mapped[str] = mapped_column(
+        ForeignKey("agent_trial_attempts.id", ondelete="RESTRICT"), index=True
+    )
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class FactorDiscoveryEventORM(Base):
+    __tablename__ = "factor_discovery_events"
+    __table_args__ = (
+        UniqueConstraint("batch_id", "sequence", name="uq_factor_discovery_event_sequence"),
+        UniqueConstraint("checksum", name="uq_factor_discovery_event_checksum"),
+        CheckConstraint("sequence >= 1", name="ck_factor_discovery_event_sequence"),
+        CheckConstraint(
+            "event_type IN ('registered', 'development_running', 'development_completed', "
+            "'judge_locked', 'qualified', 'rejected', 'blocked', 'failed', "
+            "'blend_blocked', 'blend_created', 'strategy_compiled', 'strategy_backtest_started', "
+            "'strategy_backtest_completed', 'strategy_candidate_created')",
+            name="ck_factor_discovery_event_type",
+        ),
+        CheckConstraint(
+            "from_state IS NULL OR from_state IN ('registered', 'development_running', "
+            "'development_completed', 'judge_locked', 'qualified', 'rejected', 'blocked', "
+            "'failed')",
+            name="ck_factor_discovery_event_from_state",
+        ),
+        CheckConstraint(
+            "to_state IN ('registered', 'development_running', 'development_completed', "
+            "'judge_locked', 'qualified', 'rejected', 'blocked', 'failed')",
+            name="ck_factor_discovery_event_to_state",
+        ),
+    )
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(
+        ForeignKey("factor_discovery_batches.id", ondelete="RESTRICT"), index=True
+    )
+    candidate_id: Mapped[str | None] = mapped_column(
+        ForeignKey("factor_discovery_candidates.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    event_type: Mapped[str] = mapped_column(String(48), index=True)
+    from_state: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    to_state: Mapped[str] = mapped_column(String(32))
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    previous_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    checksum: Mapped[str] = mapped_column(String(64))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class AutoQuantContinuationORM(Base):
     __tablename__ = "autoquant_continuations"
     __table_args__ = (
@@ -1819,7 +1926,7 @@ class CorporateActionEventORM(Base):
     provider_event_id: Mapped[str] = mapped_column(String(128))
     ticker: Mapped[str] = mapped_column(String(16), index=True)
     action_type: Mapped[str] = mapped_column(String(16))
-    declaration_date: Mapped[date] = mapped_column(Date)
+    declaration_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     effective_date: Mapped[date] = mapped_column(Date, index=True)
     record_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     payable_date: Mapped[date | None] = mapped_column(Date, nullable=True)

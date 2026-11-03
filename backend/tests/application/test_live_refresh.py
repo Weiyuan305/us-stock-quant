@@ -582,6 +582,85 @@ def test_two_refresh_workers_are_serialized_and_reconcile_to_one_publication(
         container.close()
 
 
+def test_existing_today_decision_remains_readable_while_next_snapshot_is_staged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = Container.for_demo(tmp_path)
+    coordinator = _install_live_coordinator(container)
+    stage_entered = threading.Event()
+    allow_stage = threading.Event()
+    original_stage = coordinator.stage
+    try:
+        container.live_publication.run(years=2)
+        existing = container.today.get(DataMode.LIVE)
+
+        def staged(*, years: int):  # type: ignore[no-untyped-def]
+            stage_entered.set()
+            assert allow_stage.wait(timeout=5)
+            return original_stage(years=years)
+
+        monkeypatch.setattr(coordinator, "stage", staged)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            refresh = pool.submit(container.live_publication.run, years=2)
+            assert stage_entered.wait(timeout=5)
+            read = pool.submit(container.today.get, DataMode.LIVE)
+            try:
+                observed = read.result(timeout=1)
+            finally:
+                allow_stage.set()
+            refresh.result(timeout=60)
+
+        assert observed["decision_id"] == existing["decision_id"]
+        assert observed["snapshot_id"] == existing["snapshot_id"]
+    finally:
+        allow_stage.set()
+        container.close()
+
+
+def test_today_decision_waits_during_live_publication_critical_section(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = Container.for_demo(tmp_path)
+    _install_live_coordinator(container)
+    publication_entered = threading.Event()
+    allow_publication = threading.Event()
+    reader_entered = threading.Event()
+    reader_finished = threading.Event()
+    original_materialize = container.data.store.materialize
+    try:
+        container.live_publication.run(years=2)
+
+        def materialize(staged):  # type: ignore[no-untyped-def]
+            publication_entered.set()
+            assert allow_publication.wait(timeout=5)
+            return original_materialize(staged)
+
+        def read_today():  # type: ignore[no-untyped-def]
+            reader_entered.set()
+            try:
+                return container.today.get(DataMode.LIVE)
+            finally:
+                reader_finished.set()
+
+        monkeypatch.setattr(container.data.store, "materialize", materialize)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            refresh = pool.submit(container.live_publication.run, years=2)
+            assert publication_entered.wait(timeout=5)
+            read = pool.submit(read_today)
+            assert reader_entered.wait(timeout=5)
+            assert not reader_finished.wait(timeout=0.2)
+            allow_publication.set()
+            refresh.result(timeout=60)
+            observed = read.result(timeout=5)
+
+        assert observed["mode"] == "live"
+    finally:
+        allow_publication.set()
+        container.close()
+
+
 def test_service_restart_replays_the_same_publication_without_mutating_history(
     tmp_path: Path,
 ) -> None:
@@ -602,3 +681,45 @@ def test_service_restart_replays_the_same_publication_without_mutating_history(
         assert _active_state(restarted) == before
     finally:
         restarted.close()
+
+
+def test_live_publication_reports_completed_evidence_stages_in_monotonic_order(
+    tmp_path: Path,
+) -> None:
+    container = Container.for_demo(tmp_path)
+    _install_live_coordinator(container)
+    progress: list[tuple[str, float]] = []
+
+    try:
+        snapshot = container.live_publication.run(
+            years=2,
+            progress=lambda stage, value: progress.append((stage, value)),
+        )
+
+        assert snapshot.id.startswith("live-")
+        assert progress[:2] == [
+            ("wikimedia_completed", 0.2),
+            ("alpaca_completed", 0.35),
+        ]
+        massive = progress[2:-7]
+        total = len(massive)
+        assert total > 1
+        assert [stage for stage, _value in massive] == ["massive_symbol_completed"] * total
+        assert [value for _stage, value in massive] == pytest.approx(
+            [0.35 + 0.2 * completed / (total + 1) for completed in range(1, total + 1)]
+        )
+        assert all(0.35 < value < 0.55 for _stage, value in massive)
+        assert progress[-7:] == [
+            ("massive_completed", 0.55),
+            ("industry_exposures_completed", 0.65),
+            ("sec_completed", 0.78),
+            ("snapshot_staged", 0.86),
+            ("snapshot_materialized", 0.9),
+            ("products_built", 0.95),
+            ("snapshot_published", 0.99),
+        ]
+        values = [value for _stage, value in progress]
+        assert values == sorted(set(values))
+        assert all(0 < value < 1 for value in values)
+    finally:
+        container.close()

@@ -27,6 +27,7 @@ from us_stock_quant.domain.execution_sizing import (
     SizingRequest,
     size_manual_actions,
 )
+from us_stock_quant.domain.research_protocol import REFERENCE_BASELINE_STRATEGY_ID
 from us_stock_quant.infrastructure.account_repositories import AccountRepository
 from us_stock_quant.infrastructure.database import Database
 from us_stock_quant.infrastructure.orm import (
@@ -604,6 +605,9 @@ class PersonalAccountService:
                 target_weights_complete=target_weights_complete,
                 formal_strategy_version_id=(
                     None if strategy_version_id is None else str(strategy_version_id)
+                ),
+                formal_strategy_is_reference=(
+                    strategy_version_id == REFERENCE_BASELINE_STRATEGY_ID
                 ),
                 formal_backtest_id=backtest_id,
                 promotion_gates_passed=formal_validation_passed,

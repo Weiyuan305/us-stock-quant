@@ -23,6 +23,7 @@ import pandas as pd
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
+from us_stock_quant.application.point_in_time import PanelView
 from us_stock_quant.application.strategy_compiler import decode_agent_proposal
 from us_stock_quant.domain.calendar import TradingCalendar
 from us_stock_quant.domain.factor_judge import (
@@ -61,6 +62,9 @@ from us_stock_quant.infrastructure.orm import (
     BacktestTradeORM,
     FactorCandidateLockCompletionORM,
     FactorCandidateLockORM,
+    FactorDiscoveryBatchORM,
+    FactorDiscoveryCandidateORM,
+    FactorDiscoveryEventORM,
     QuantResearchRunORM,
     ResearchContextSnapshotORM,
     StrategyActivationORM,
@@ -255,11 +259,25 @@ class StrategyBacktestInputs:
         ):
             raise ValueError("strategy backtest sessions must be canonical")
         calendar = TradingCalendar()
-        if not calendar.is_session(all_sessions[0]) or any(
-            calendar.next_session(prior) != current
-            for prior, current in zip(all_sessions, all_sessions[1:], strict=False)
+        partitions = (self.development_sessions,) + (
+            (self.holdout_sessions,) if self.holdout_sessions else ()
+        )
+        if any(
+            not calendar.is_session(partition[0])
+            or any(
+                calendar.next_session(prior) != current
+                for prior, current in zip(partition, partition[1:], strict=False)
+            )
+            for partition in partitions
         ):
             raise ValueError("strategy backtest requires a contiguous XNYS session axis")
+        if self.holdout_sessions:
+            separation = (
+                calendar.session_distance(self.development_sessions[-1], self.holdout_sessions[0])
+                - 1
+            )
+            if separation not in {0, FACTOR_PROMOTION_V1.purge_sessions}:
+                raise ValueError("strategy backtest requires the exact outer-holdout embargo")
         folds = tuple(self.folds)
         if len(folds) != 5 or any(not isinstance(fold, WalkForwardFold) for fold in folds):
             raise ValueError("strategy backtest requires five canonical walk-forward folds")
@@ -528,7 +546,13 @@ class PortfolioEvidenceRepository(Protocol):
 
 
 class FullPanelBuilder(Protocol):
-    def build(self, factor_version_id: str, context_snapshot_id: str, *, agent_visible: bool): ...  # type: ignore[no-untyped-def]
+    def build(
+        self,
+        factor_version_id: str,
+        context_snapshot_id: str,
+        *,
+        view: PanelView,
+    ): ...  # type: ignore[no-untyped-def]
 
 
 class DatabaseStrategyBacktestInputAuthority:
@@ -547,6 +571,112 @@ class DatabaseStrategyBacktestInputAuthority:
     @staticmethod
     def _aware(value: datetime) -> datetime:
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+    @staticmethod
+    def _discovery_binding(
+        session,
+        *,
+        run_id: str,
+        strategy_version_id: str,
+        context_snapshot_id: str,
+    ) -> dict[str, object] | None:  # type: ignore[no-untyped-def]
+        batch = session.scalar(
+            select(FactorDiscoveryBatchORM).where(
+                FactorDiscoveryBatchORM.context_snapshot_id == context_snapshot_id
+            )
+        )
+        if batch is None:
+            return None
+        candidates = tuple(
+            session.scalars(
+                select(FactorDiscoveryCandidateORM)
+                .where(FactorDiscoveryCandidateORM.batch_id == batch.id)
+                .order_by(FactorDiscoveryCandidateORM.sequence)
+            ).all()
+        )
+        events = tuple(
+            session.scalars(
+                select(FactorDiscoveryEventORM)
+                .where(FactorDiscoveryEventORM.batch_id == batch.id)
+                .order_by(FactorDiscoveryEventORM.sequence)
+            ).all()
+        )
+        if len(candidates) != 10 or batch.preregistered_trial_count != 10:
+            raise ValueError
+        previous: str | None = None
+        projected: dict[str, tuple[str, dict[str, object]]] = {}
+        blend: dict[str, object] | None = None
+        challenger_seen = False
+        for sequence, event in enumerate(events, start=1):
+            body = {
+                "batch_id": batch.id,
+                "candidate_id": event.candidate_id,
+                "sequence": sequence,
+                "event_type": event.event_type,
+                "from_state": event.from_state,
+                "to_state": event.to_state,
+                "payload": event.payload_json,
+                "previous_checksum": previous,
+            }
+            if (
+                event.sequence != sequence
+                or event.previous_checksum != previous
+                or event.checksum != canonical_checksum(body)
+            ):
+                raise ValueError
+            previous = event.checksum
+            if event.candidate_id is not None:
+                old = projected.get(event.candidate_id, ("", {}))[1]
+                projected[event.candidate_id] = (
+                    event.to_state,
+                    {**old, **event.payload_json},
+                )
+            elif event.event_type == "blend_created":
+                blend = dict(event.payload_json)
+            if (
+                event.candidate_id is None
+                and event.payload_json.get("strategy_version_id") == strategy_version_id
+            ):
+                challenger_seen = True
+        if blend is None or blend.get("state") != "created" or not challenger_seen:
+            raise ValueError
+        factor_ids = tuple(blend.get("included_factor_ids", ()))
+        source_evaluations = blend.get("source_evaluations")
+        if not factor_ids or not isinstance(source_evaluations, dict):
+            raise ValueError
+        evaluation_ids = tuple(source_evaluations.get(item) for item in factor_ids)
+        by_factor = {item.factor_version_id: item for item in candidates}
+        for factor_id, evaluation_id in zip(factor_ids, evaluation_ids, strict=True):
+            candidate = by_factor.get(factor_id)
+            if candidate is None:
+                raise ValueError
+            state, evidence = projected.get(candidate.id, ("", {}))
+            if state != "qualified" or evidence.get("evaluation_id") != evaluation_id:
+                raise ValueError
+        return {
+            "batch_id": batch.id,
+            "batch_checksum": batch.checksum,
+            "blend_checksum": blend.get("checksum"),
+            "event_chain_checksum": previous,
+            "factor_ids": factor_ids,
+            "evaluation_ids": evaluation_ids,
+            "weights": dict(blend.get("weights", {})),
+            "generation": batch.preregistered_trial_count,
+            "authority_checksum": canonical_checksum(
+                {
+                    "authority": "northstar-factor-discovery-strategy-v1",
+                    "batch_id": batch.id,
+                    "batch_checksum": batch.checksum,
+                    "blend_checksum": blend.get("checksum"),
+                    "event_chain_checksum": previous,
+                    "run_id": run_id,
+                    "context_snapshot_id": context_snapshot_id,
+                    "strategy_version_id": strategy_version_id,
+                    "factor_ids": list(factor_ids),
+                    "evaluation_ids": list(evaluation_ids),
+                }
+            ),
+        }
 
     def reserve_inputs(
         self, strategy_version_id: str, context_snapshot_id: str
@@ -574,6 +704,16 @@ class DatabaseStrategyBacktestInputAuthority:
                 lock_completion = (
                     None if lock is None else session.get(FactorCandidateLockCompletionORM, lock.id)
                 )
+                discovery = (
+                    None
+                    if run_id is None
+                    else self._discovery_binding(
+                        session,
+                        run_id=run_id,
+                        strategy_version_id=strategy_version_id,
+                        context_snapshot_id=context_snapshot_id,
+                    )
+                )
                 event = session.get(StrategyVersionEventORM, active.activation_event_id)
                 activation_id = None if event is None else event.payload_json.get("activation_id")
                 activation = (
@@ -583,8 +723,8 @@ class DatabaseStrategyBacktestInputAuthority:
                 )
                 if (
                     run is None
-                    or lock is None
-                    or lock_completion is None
+                    or (lock is None and discovery is None)
+                    or (lock is not None and lock_completion is None)
                     or run.mode != "live"
                     or run.state != "succeeded"
                     or run.context_id != context_snapshot_id
@@ -607,8 +747,14 @@ class DatabaseStrategyBacktestInputAuthority:
                 source_snapshot_id = context.manifest_json.get("snapshot_id")
                 if type(source_snapshot_id) is not str:
                     raise ValueError
-                lock_identity = lock.lock_checksum
-                completion_identity = lock_completion.completion_checksum
+                lock_identity = (
+                    lock.lock_checksum if lock is not None else str(discovery["authority_checksum"])  # type: ignore[index]
+                )
+                completion_identity = (
+                    lock_completion.completion_checksum
+                    if lock_completion is not None
+                    else str(discovery["event_chain_checksum"])  # type: ignore[index]
+                )
                 active_identity = {
                     "mode": active.mode,
                     "strategy_version_id": active.strategy_version_id,
@@ -674,21 +820,30 @@ class DatabaseStrategyBacktestInputAuthority:
             raise ValueError("compiled strategy reservation authority is invalid") from None
 
     def load(self, strategy_version_id: str, context_snapshot_id: str) -> StrategyBacktestInputs:
-        return self._load(strategy_version_id, context_snapshot_id, agent_visible=False)
+        return self._load(
+            strategy_version_id,
+            context_snapshot_id,
+            view=PanelView.STRATEGY_BACKTEST,
+        )
 
     def load_exploration(
         self, strategy_version_id: str, context_snapshot_id: str
     ) -> StrategyBacktestInputs:
-        return self._load(strategy_version_id, context_snapshot_id, agent_visible=True)
+        return self._load(
+            strategy_version_id,
+            context_snapshot_id,
+            view=PanelView.AGENT,
+        )
 
     def _load(
         self,
         strategy_version_id: str,
         context_snapshot_id: str,
         *,
-        agent_visible: bool,
+        view: PanelView,
     ) -> StrategyBacktestInputs:
         try:
+            agent_visible = view is PanelView.AGENT
             with ResearchUnitOfWork(self.database) as unit:
                 detail = unit.strategies.get_detail(strategy_version_id)
             if detail is None or detail.version.created_by_run_id is None:
@@ -701,6 +856,16 @@ class DatabaseStrategyBacktestInputAuthority:
                 lock = session.scalar(
                     select(FactorCandidateLockORM).where(FactorCandidateLockORM.run_id == run_id)
                 )
+                if lock is None:
+                    if run is None or context is None or active is None:
+                        raise ValueError
+                    return self._load_discovery(
+                        detail=detail,
+                        run=run,
+                        context=context,
+                        active=active,
+                        view=view,
+                    )
                 if run is None or context is None or lock is None or active is None:
                     raise ValueError
                 active_event = session.get(StrategyVersionEventORM, active.activation_event_id)
@@ -898,9 +1063,7 @@ class DatabaseStrategyBacktestInputAuthority:
                     factor_detail = unit.factors.get_detail(factor_id)
                 if factor_detail is None:
                     raise ValueError
-                panel = self.panel_builder.build(
-                    factor_id, context_snapshot_id, agent_visible=agent_visible
-                )
+                panel = self.panel_builder.build(factor_id, context_snapshot_id, view=view)
                 formal_panels.append(panel)
                 formal_factor_checksums.append(factor_detail.version.code_checksum)
             panels = []
@@ -931,9 +1094,7 @@ class DatabaseStrategyBacktestInputAuthority:
                             "created_at": evaluation.created_at.isoformat(),
                         },
                     )
-                panel = self.panel_builder.build(
-                    factor_id, context_snapshot_id, agent_visible=agent_visible
-                )
+                panel = self.panel_builder.build(factor_id, context_snapshot_id, view=view)
                 if (
                     not agent_visible
                     and panel.manifest_checksum != evaluation.data_manifest_checksum
@@ -942,8 +1103,15 @@ class DatabaseStrategyBacktestInputAuthority:
                 panels.append(panel)
                 evaluations.append(evaluation)
             first = panels[0]
-            development = tuple(first.development_sessions)
-            holdout = tuple(first.holdout_sessions)
+            factor_development = tuple(first.development_sessions)
+            factor_holdout = tuple(first.holdout_sessions)
+            strategy_holdout = tuple(getattr(first, "strategy_holdout_sessions", ()))
+            development = (
+                factor_development + factor_holdout
+                if view is PanelView.STRATEGY_BACKTEST
+                else factor_development
+            )
+            holdout = strategy_holdout if view is PanelView.STRATEGY_BACKTEST else factor_holdout
             if not agent_visible and len(holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
                 raise ValueError
             if agent_visible and holdout:
@@ -955,8 +1123,9 @@ class DatabaseStrategyBacktestInputAuthority:
                 factor_ids, proposal.factor_recipes, panels, strict=True
             ):
                 if (
-                    tuple(panel.development_sessions) != development
-                    or tuple(panel.holdout_sessions) != holdout
+                    tuple(panel.development_sessions) != factor_development
+                    or tuple(panel.holdout_sessions) != factor_holdout
+                    or tuple(getattr(panel, "strategy_holdout_sessions", ())) != strategy_holdout
                 ):
                     raise ValueError
                 frame = panel.features[["session", "ticker"]].copy()
@@ -975,8 +1144,9 @@ class DatabaseStrategyBacktestInputAuthority:
             }
             for factor_id, panel in zip(formal_factor_ids, formal_panels, strict=True):
                 if (
-                    tuple(panel.development_sessions) != development
-                    or tuple(panel.holdout_sessions) != holdout
+                    tuple(panel.development_sessions) != factor_development
+                    or tuple(panel.holdout_sessions) != factor_holdout
+                    or tuple(getattr(panel, "strategy_holdout_sessions", ())) != strategy_holdout
                 ):
                     raise ValueError
                 with ResearchUnitOfWork(self.database) as unit:
@@ -1073,6 +1243,259 @@ class DatabaseStrategyBacktestInputAuthority:
             )
         except (KeyError, TypeError, ValueError):
             raise ValueError("compiled strategy backtest authority is invalid") from None
+
+    def _load_discovery(
+        self,
+        *,
+        detail,
+        run: QuantResearchRunORM,
+        context: ResearchContextSnapshotORM,
+        active: ActiveStrategyORM,
+        view: PanelView,
+    ) -> StrategyBacktestInputs:  # type: ignore[no-untyped-def]
+        agent_visible = view is PanelView.AGENT
+        active_event = None
+        activation = None
+        with self.database.session_factory() as session:
+            active_event = session.get(StrategyVersionEventORM, active.activation_event_id)
+            activation_id = (
+                None if active_event is None else active_event.payload_json.get("activation_id")
+            )
+            activation = (
+                None
+                if type(activation_id) is not str
+                else session.get(StrategyActivationORM, activation_id)
+            )
+            binding = self._discovery_binding(
+                session,
+                run_id=run.id,
+                strategy_version_id=detail.version.id,
+                context_snapshot_id=context.id,
+            )
+        strategy_factor_ids = tuple(item.factor_version_id for item in detail.domain.factors)
+        factor_ids = (
+            () if binding is None else tuple(binding["factor_ids"])  # type: ignore[arg-type]
+        )
+        factor_weights = {item.factor_version_id: item.weight for item in detail.domain.factors}
+        if (
+            binding is None
+            or len(factor_ids) != len(strategy_factor_ids)
+            or set(factor_ids) != set(strategy_factor_ids)
+            or dict(binding["weights"]) != factor_weights  # type: ignore[arg-type]
+            or run.mode != "live"
+            or run.state != "succeeded"
+            or run.formal_state != "completed"
+            or run.context_id != context.id
+            or run.formal_strategy_version_id != detail.version.id
+            or tuple(run.formal_factor_version_ids_json or ()) != factor_ids
+            or context.run_id != run.id
+            or context.manifest_json.get("mode") != "live"
+            or context.manifest_json.get("strategy_id") != detail.version.parent_version_id
+            or active.mode != "live"
+            or active.lock_version < 1
+            or active_event is None
+            or active_event.mode != "live"
+            or active_event.strategy_version_id != active.strategy_version_id
+            or active_event.event_type not in {"activated", "reactivated"}
+            or activation is None
+            or activation.mode != "live"
+            or activation.state != "activated"
+            or activation.strategy_version_id != active.strategy_version_id
+        ):
+            raise ValueError
+        manifest_identity = {
+            key: value for key, value in context.manifest_json.items() if key != "context_checksum"
+        }
+        source_snapshot_id = context.manifest_json.get("snapshot_id")
+        if (
+            context.manifest_json.get("context_checksum") != context.checksum
+            or canonical_checksum(manifest_identity) != context.checksum
+            or type(source_snapshot_id) is not str
+        ):
+            raise ValueError
+        evaluation_ids = tuple(binding["evaluation_ids"])  # type: ignore[arg-type]
+        if tuple(run.formal_evaluation_ids_json or ()) != evaluation_ids:
+            raise ValueError
+
+        with ResearchUnitOfWork(self.database) as unit:
+            formal_detail = unit.strategies.get_detail(active.strategy_version_id)
+        if formal_detail is None:
+            raise ValueError
+        formal_factor_ids = tuple(item.factor_version_id for item in formal_detail.domain.factors)
+        formal_panels = []
+        formal_factor_checksums: list[str] = []
+        for factor_id in formal_factor_ids:
+            with ResearchUnitOfWork(self.database) as unit:
+                factor_detail = unit.factors.get_detail(factor_id)
+            if factor_detail is None:
+                raise ValueError
+            formal_panels.append(self.panel_builder.build(factor_id, context.id, view=view))
+            formal_factor_checksums.append(factor_detail.version.code_checksum)
+
+        panels = []
+        evaluations = []
+        recipes = []
+        for factor_id, evaluation_id in zip(factor_ids, evaluation_ids, strict=True):
+            with ResearchUnitOfWork(self.database) as unit:
+                factor_detail = unit.factors.get_detail(factor_id)
+                evaluation = unit.factors.get_evaluation(evaluation_id)
+            if (
+                factor_detail is None
+                or evaluation is None
+                or evaluation.factor_version_id != factor_id
+                or evaluation.context_snapshot_id != context.id
+                or evaluation.verdict != "qualified"
+            ):
+                raise ValueError
+            if not agent_visible:
+                self.artifact_store.read_evaluation(
+                    evaluation.id,
+                    expected_manifest=evaluation.artifacts_manifest_json,
+                    expected_metadata={
+                        "schema_version": 1,
+                        "mode": "live",
+                        "evaluation_id": evaluation.id,
+                        "factor_version_id": evaluation.factor_version_id,
+                        "context_snapshot_id": evaluation.context_snapshot_id,
+                        "data_manifest_checksum": evaluation.data_manifest_checksum,
+                        "judge_policy_version": evaluation.judge_policy_version,
+                        "verdict": evaluation.verdict,
+                        "created_at": evaluation.created_at.isoformat(),
+                    },
+                )
+            panel = self.panel_builder.build(factor_id, context.id, view=view)
+            panels.append(panel)
+            evaluations.append(evaluation)
+            recipes.append(factor_detail.domain.recipe)
+        if not panels or not formal_panels:
+            raise ValueError
+        first = panels[0]
+        factor_development = tuple(first.development_sessions)
+        factor_holdout = tuple(first.holdout_sessions)
+        strategy_holdout = tuple(getattr(first, "strategy_holdout_sessions", ()))
+        development = (
+            factor_development + factor_holdout
+            if view is PanelView.STRATEGY_BACKTEST
+            else factor_development
+        )
+        holdout = strategy_holdout if view is PanelView.STRATEGY_BACKTEST else factor_holdout
+        if not agent_visible and len(holdout) != FACTOR_PROMOTION_V1.holdout_sessions:
+            raise ValueError
+        if agent_visible and holdout:
+            raise ValueError
+        keys = first.features[["session", "ticker", "decision_at"]].copy()
+        score_frame = keys.rename(columns={"decision_at": "available_at"})
+        for factor_id, recipe, panel in zip(factor_ids, recipes, panels, strict=True):
+            if (
+                tuple(panel.development_sessions) != factor_development
+                or tuple(panel.holdout_sessions) != factor_holdout
+                or tuple(getattr(panel, "strategy_holdout_sessions", ())) != strategy_holdout
+            ):
+                raise ValueError
+            frame = panel.features[["session", "ticker"]].copy()
+            frame[factor_id] = evaluate_expression(recipe.expression, panel.features)
+            score_frame = score_frame.merge(
+                frame, on=["session", "ticker"], how="inner", validate="one_to_one"
+            )
+        all_sessions = development + holdout
+        if tuple(sorted(score_frame["session"].unique())) != all_sessions:
+            raise ValueError
+
+        formal_first = formal_panels[0]
+        formal_score_frame = (
+            formal_first.features[["session", "ticker", "decision_at"]]
+            .copy()
+            .rename(columns={"decision_at": "available_at"})
+        )
+        for factor_id, panel in zip(formal_factor_ids, formal_panels, strict=True):
+            if (
+                tuple(panel.development_sessions) != factor_development
+                or tuple(panel.holdout_sessions) != factor_holdout
+                or tuple(getattr(panel, "strategy_holdout_sessions", ())) != strategy_holdout
+            ):
+                raise ValueError
+            with ResearchUnitOfWork(self.database) as unit:
+                factor_detail = unit.factors.get_detail(factor_id)
+            if factor_detail is None:
+                raise ValueError
+            frame = panel.features[["session", "ticker"]].copy()
+            frame[factor_id] = evaluate_expression(
+                factor_detail.domain.recipe.expression, panel.features
+            )
+            formal_score_frame = formal_score_frame.merge(
+                frame, on=["session", "ticker"], how="inner", validate="one_to_one"
+            )
+        if tuple(sorted(formal_score_frame["session"].unique())) != all_sessions:
+            raise ValueError
+        formal_evidence_checksum = canonical_checksum(
+            {
+                "authority": "northstar-formal-strategy-evidence-v1",
+                "strategy_version_id": formal_detail.version.id,
+                "strategy_content_checksum": formal_detail.version.content_checksum,
+                "factor_version_ids": list(formal_factor_ids),
+                "factor_code_checksums": formal_factor_checksums,
+                "panel_manifest_checksums": [item.manifest_checksum for item in formal_panels],
+                "factor_scores": _frame_identity(formal_score_frame),
+            }
+        )
+        folds = purged_walk_forward(
+            development,
+            horizon=60,
+            folds=5,
+            purge=FACTOR_PROMOTION_V1.purge_sessions,
+            embargo=FACTOR_PROMOTION_V1.embargo_sessions,
+        )
+        dsr_values = []
+        for evaluation in evaluations:
+            value = evaluation.metrics_json.get("minimum_deflated_sharpe_probability")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError
+            dsr_values.append(float(value))
+        authority_checksum = canonical_checksum(
+            {
+                "authority": "northstar-strategy-backtest-input-v1",
+                "strategy_version_id": detail.version.id,
+                "strategy_content_checksum": detail.version.content_checksum,
+                "context_snapshot_id": context.id,
+                "context_checksum": context.checksum,
+                "discovery_authority_checksum": binding["authority_checksum"],
+                "evaluation_ids": list(evaluation_ids),
+                "evaluation_checksums": [item.checksum for item in evaluations],
+                "panel_manifest_checksums": [item.manifest_checksum for item in panels],
+                "formal_strategy_version_id": formal_detail.version.id,
+                "formal_strategy_content_checksum": formal_detail.version.content_checksum,
+                "formal_evidence_checksum": formal_evidence_checksum,
+                "active_strategy_mode": active.mode,
+                "active_strategy_version_id": active.strategy_version_id,
+                "active_strategy_lock_version": active.lock_version,
+                "active_strategy_event_id": active.activation_event_id,
+                "active_strategy_activation_id": activation.id,
+                "active_strategy_activation_evidence_checksum": activation.evidence_checksum,
+            }
+        )
+        return _strategy_backtest_inputs(
+            strategy_version_id=detail.version.id,
+            run_id=run.id,
+            parent_version_id=detail.version.parent_version_id,
+            context_snapshot_id=context.id,
+            context_checksum=context.checksum,
+            source_snapshot_id=source_snapshot_id,
+            strategy=detail.domain,
+            factor_scores=score_frame,
+            development_sessions=development,
+            holdout_sessions=holdout,
+            folds=folds,
+            evaluation_ids=evaluation_ids,
+            deflated_sharpe_probability=min(dsr_values),
+            generation=int(binding["generation"]),
+            authority_checksum=authority_checksum,
+            formal_strategy_version_id=formal_detail.version.id,
+            formal_strategy_content_checksum=formal_detail.version.content_checksum,
+            formal_strategy=formal_detail.domain,
+            formal_factor_scores=formal_score_frame,
+            formal_evidence_checksum=formal_evidence_checksum,
+            view="exploration" if agent_visible else "promotion",
+        )
 
     def verify(self, value: StrategyBacktestInputs) -> None:
         current = self.load(value.strategy_version_id, value.context_snapshot_id)

@@ -54,6 +54,20 @@ def test_missing_formal_authorities_are_research_only_with_explicit_reasons() ->
     assert assessment.missing_factor_groups == ("quality", "value")
 
 
+def test_reference_baseline_is_not_reported_as_a_failed_formal_strategy() -> None:
+    assessment = assess_decision_readiness(
+        _inputs(
+            formal_strategy_is_reference=True,
+            formal_backtest_id=None,
+            promotion_gates_passed=False,
+        )
+    )
+
+    assert assessment.state is DecisionReadinessState.RESEARCH_ONLY
+    assert assessment.reason_codes == ("reference_strategy_only",)
+    assert assessment.authority["formal_strategy_is_reference"] is True
+
+
 def test_factor_gate_is_declared_by_the_formal_strategy_not_a_global_constant() -> None:
     assessment = assess_decision_readiness(
         _inputs(

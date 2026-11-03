@@ -27,6 +27,16 @@ from us_stock_quant.infrastructure.orm import (
 from us_stock_quant.infrastructure.provider_errors import ProviderError
 
 _SPLIT_PRICE_FIELDS = ("open", "high", "low", "close")
+_IDENTITY_QUERY_CHUNK = 500
+_MATCH_STATUS_PRIORITY = {
+    "confirmed": 7,
+    "confirmed_primary": 6,
+    "conflict": 5,
+    "ambiguous": 4,
+    "late": 3,
+    "incomplete": 2,
+    "single_source": 1,
+}
 
 
 def build_split_adjustment_check(
@@ -227,12 +237,12 @@ class CorporateActionEvidenceService:
         normalized = tuple(sorted({symbol.strip().upper().replace(".", "-") for symbol in symbols}))
         if not normalized or type(start) is not date or type(end) is not date or start > end:
             raise ValueError("corporate action refresh scope is invalid")
-        provider = alpaca or self.alpaca_provider
-        fetch = getattr(provider, "fetch", None)
+        alpaca_source = alpaca or self.alpaca_provider
+        fetch = getattr(alpaca_source, "fetch", None)
         if not callable(fetch):
             raise ValueError("corporate action provider is invalid")
         try:
-            captured = fetch(symbols=normalized, start=start, end=end)
+            alpaca_capture = fetch(symbols=normalized, start=start, end=end)
         except EvidenceProviderError as error:
             return CorporateActionCoverage(
                 (),
@@ -243,23 +253,57 @@ class CorporateActionEvidenceService:
                     ),
                 ),
             )
-        request = getattr(captured, "request", None)
+        request = getattr(alpaca_capture, "request", None)
         if request is None or getattr(request, "provider", None) != "alpaca_corporate_actions":
             raise ValueError("corporate action provider identity is invalid")
+        captures = [alpaca_capture]
+        if self.massive_provider is not None:
+            secondary_fetch = getattr(self.massive_provider, "fetch", None)
+            if not callable(secondary_fetch):
+                raise ValueError("corporate action provider is invalid")
+            try:
+                massive_capture = secondary_fetch(
+                    symbols=normalized,
+                    start=start,
+                    end=end,
+                )
+            except EvidenceProviderError as error:
+                return CorporateActionCoverage(
+                    (),
+                    False,
+                    provider_failures=(
+                        CorporateActionProviderFailure(
+                            "massive_corporate_actions", error.code, error.retryable
+                        ),
+                    ),
+                )
+            secondary_request = getattr(massive_capture, "request", None)
+            if (
+                secondary_request is None
+                or getattr(secondary_request, "provider", None) != "massive_corporate_actions"
+            ):
+                raise ValueError("corporate action provider identity is invalid")
+            captures.append(massive_capture)
         if self.receipt_repository is None:
             raise ValueError("captured corporate actions require a receipt repository")
-        receipt = self.receipt_repository.capture_raw(captured)
-        candidates = tuple(captured.items)
+        receipts = tuple(self.receipt_repository.capture_raw(item) for item in captures)
+        receipt_ids = {
+            item.request.provider: receipt.id
+            for item, receipt in zip(captures, receipts, strict=True)
+        }
+        candidates = tuple(alpaca_capture.items)
+        massive_candidates = () if len(captures) == 1 else tuple(captures[1].items)
         if split_check_builder is not None:
             if twelve_split_checks:
                 raise ValueError("split adjustment evidence modes cannot be mixed")
-            twelve_split_checks = split_check_builder(candidates, captured.received_at)
+            twelve_split_checks = split_check_builder(candidates, alpaca_capture.received_at)
         coverage = self.persist(
             alpaca=candidates,
+            massive_confirmations=massive_candidates,
             twelve_split_checks=twelve_split_checks,
             support_records=support_records,
-            receipt_ids={"alpaca_corporate_actions": receipt.id},
-            as_of=captured.received_at,
+            receipt_ids=receipt_ids,
+            as_of=max(item.received_at for item in captures),
         )
         return CorporateActionCoverage(
             matches=coverage.matches,
@@ -267,7 +311,7 @@ class CorporateActionEvidenceService:
             records=coverage.records,
             receipt_ids=coverage.receipt_ids,
             receipt_by_provider=coverage.receipt_by_provider,
-            received_at=captured.received_at,
+            received_at=max(item.received_at for item in captures),
         )
 
     def _refresh_legacy_v1(
@@ -349,9 +393,14 @@ class CorporateActionEvidenceService:
         twelve_split_checks: tuple[SplitAdjustmentCheck, ...] | None = None,
         support_records: tuple[CorporateActionSupport, ...] | None = None,
         massive: tuple[CorporateActionCandidate, ...] | None = None,
+        massive_confirmations: tuple[CorporateActionCandidate, ...] | None = None,
     ) -> CorporateActionCoverage:
         if massive is not None:
-            if twelve_split_checks is not None or support_records is not None:
+            if (
+                twelve_split_checks is not None
+                or support_records is not None
+                or massive_confirmations is not None
+            ):
                 raise ValueError("corporate action evidence modes cannot be mixed")
             return self._persist_legacy_v1(
                 alpaca=alpaca,
@@ -361,6 +410,7 @@ class CorporateActionEvidenceService:
             )
         return self._persist_formal(
             alpaca=alpaca,
+            massive=massive_confirmations or (),
             twelve_split_checks=twelve_split_checks or (),
             support_records=support_records or (),
             receipt_ids=receipt_ids,
@@ -371,6 +421,7 @@ class CorporateActionEvidenceService:
         self,
         *,
         alpaca: tuple[CorporateActionCandidate, ...],
+        massive: tuple[CorporateActionCandidate, ...] = (),
         twelve_split_checks: tuple[SplitAdjustmentCheck, ...],
         support_records: tuple[CorporateActionSupport, ...],
         receipt_ids: dict[str, str],
@@ -379,6 +430,7 @@ class CorporateActionEvidenceService:
         cutoff = _aware(as_of)
         if (
             not isinstance(alpaca, tuple)
+            or not isinstance(massive, tuple)
             or not isinstance(twelve_split_checks, tuple)
             or not isinstance(support_records, tuple)
             or any(
@@ -386,15 +438,26 @@ class CorporateActionEvidenceService:
                 or item.provider != "alpaca_corporate_actions"
                 for item in alpaca
             )
+            or any(
+                not isinstance(item, CorporateActionCandidate)
+                or item.provider != "massive_corporate_actions"
+                for item in massive
+            )
             or any(not isinstance(item, SplitAdjustmentCheck) for item in twelve_split_checks)
             or any(not isinstance(item, CorporateActionSupport) for item in support_records)
         ):
             raise ValueError("corporate action candidates are invalid")
-        if set(receipt_ids) - {"alpaca_corporate_actions"} or (
-            alpaca and "alpaca_corporate_actions" not in receipt_ids
+        if (
+            set(receipt_ids)
+            - {
+                "alpaca_corporate_actions",
+                "massive_corporate_actions",
+            }
+            or (alpaca and "alpaca_corporate_actions" not in receipt_ids)
+            or (massive and "massive_corporate_actions" not in receipt_ids)
         ):
             raise ValueError("corporate action receipt identities are invalid")
-        if not alpaca:
+        if not alpaca and not massive:
             return CorporateActionCoverage(
                 matches=(),
                 formal_available=bool(receipt_ids),
@@ -408,9 +471,9 @@ class CorporateActionEvidenceService:
                 (
                     CorporateActionRecord.from_candidate(
                         candidate,
-                        receipt_id=receipt_ids["alpaca_corporate_actions"],
+                        receipt_id=receipt_ids[candidate.provider],
                     )
-                    for candidate in alpaca
+                    for candidate in (*alpaca, *massive)
                 ),
                 key=lambda item: (
                     item.ticker,
@@ -423,22 +486,7 @@ class CorporateActionEvidenceService:
         identities = {(record.provider, record.provider_event_id) for record in proposed_records}
         if len(identities) != len(proposed_records):
             raise ValueError("corporate action provider event identities are ambiguous")
-        existing_by_identity: dict[tuple[str, str], CorporateActionRecord] = {}
-        if proposed_records:
-            with self.database.session_factory() as session:
-                rows = session.scalars(
-                    select(CorporateActionEventORM).where(
-                        CorporateActionEventORM.provider.in_(
-                            {record.provider for record in proposed_records}
-                        ),
-                        CorporateActionEventORM.provider_event_id.in_(
-                            {record.provider_event_id for record in proposed_records}
-                        ),
-                    )
-                ).all()
-            existing_by_identity = {
-                (row.provider, row.provider_event_id): self._domain_record(row) for row in rows
-            }
+        existing_by_identity = self._existing_records_by_identity(proposed_records)
         resolved_records: list[CorporateActionRecord] = []
         for proposed in proposed_records:
             existing = existing_by_identity.get((proposed.provider, proposed.provider_event_id))
@@ -470,7 +518,9 @@ class CorporateActionEvidenceService:
                     and item.effective_date in {None, primary.effective_date}
                 )
             )
-            status: str
+            if primary.action_type == "dividend" and "massive_corporate_actions" in receipt_ids:
+                matches.extend(self._dual_source_dividend_matches(group, cutoff=cutoff))
+                continue
             supporting = tuple(
                 sorted({*attached_support, *(record.checksum for record in group[1:])})
             )
@@ -490,7 +540,10 @@ class CorporateActionEvidenceService:
                 )
                 supporting = tuple(sorted({*supporting, *(item.checksum for item in split_checks)}))
                 if not split_checks:
-                    status = "single_source"
+                    # Twelve Data is an optional adjustment cross-check. A complete,
+                    # point-in-time Alpaca corporate-action record remains usable as
+                    # primary evidence when that optional source is not configured.
+                    status = "confirmed_primary"
                 elif len(split_checks) != 1:
                     status = "ambiguous"
                 elif split_checks[0].observed_at > cutoff:
@@ -507,10 +560,24 @@ class CorporateActionEvidenceService:
                 )
             )
         ordered_matches = tuple(
-            sorted(matches, key=lambda item: (item.ticker, item.effective_date, item.action_type))
+            sorted(
+                matches,
+                key=lambda item: (
+                    item.ticker,
+                    item.effective_date,
+                    item.action_type,
+                    Decimal("0") if item.cash is None else item.cash,
+                    item.checksum,
+                ),
+            )
         )
 
         with self.database.session_factory.begin() as session:
+            # Corporate-action refreshes can persist tens of thousands of rows while
+            # the quote hub writes in the background.  Reserve SQLite's single writer
+            # before the first receipt read so the transaction cannot lose a deferred
+            # read-to-write race midway through an otherwise atomic publication.
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             for provider, receipt_id in receipt_ids.items():
                 receipt = session.get(MarketEvidenceReceiptORM, receipt_id)
                 if receipt is None or receipt.provider != provider:
@@ -545,6 +612,59 @@ class CorporateActionEvidenceService:
             receipt_by_provider=tuple(sorted(receipt_ids.items())),
             received_at=cutoff,
         )
+
+    @staticmethod
+    def _dual_source_dividend_matches(
+        records: tuple[CorporateActionRecord, ...],
+        *,
+        cutoff: datetime,
+    ) -> tuple[CorporateActionMatch, ...]:
+        alpaca_by_cash: dict[Decimal, list[CorporateActionRecord]] = defaultdict(list)
+        massive_by_cash: dict[Decimal, list[CorporateActionRecord]] = defaultdict(list)
+        for record in records:
+            if record.action_type != "dividend" or record.cash is None:
+                raise ValueError("corporate action dividend evidence is invalid")
+            if record.provider == "alpaca_corporate_actions":
+                alpaca_by_cash[record.cash].append(record)
+            elif record.provider == "massive_corporate_actions":
+                massive_by_cash[record.cash].append(record)
+            else:
+                raise ValueError("corporate action dividend evidence is invalid")
+        matches: list[CorporateActionMatch] = []
+        for cash in sorted({*alpaca_by_cash, *massive_by_cash}):
+            primaries = sorted(alpaca_by_cash.get(cash, ()), key=lambda item: item.checksum)
+            confirmations = sorted(massive_by_cash.get(cash, ()), key=lambda item: item.checksum)
+            pair_count = min(len(primaries), len(confirmations))
+            for primary, confirmation in zip(
+                primaries[:pair_count], confirmations[:pair_count], strict=True
+            ):
+                if primary.received_at > cutoff or confirmation.received_at > cutoff:
+                    matches.append(
+                        CorporateActionMatch.from_primary(
+                            status="late",
+                            record=primary,
+                            supporting_checksums=(confirmation.checksum,),
+                        )
+                    )
+                    continue
+                try:
+                    matches.append(CorporateActionMatch.confirmed_dividend(primary, confirmation))
+                except ValueError:
+                    matches.append(
+                        CorporateActionMatch.from_primary(
+                            status="conflict",
+                            record=primary,
+                            supporting_checksums=(confirmation.checksum,),
+                        )
+                    )
+            for unmatched in (*primaries[pair_count:], *confirmations[pair_count:]):
+                matches.append(
+                    CorporateActionMatch.from_primary(
+                        status="late" if unmatched.received_at > cutoff else "incomplete",
+                        record=unmatched,
+                    )
+                )
+        return tuple(matches)
 
     def _persist_legacy_v1(
         self,
@@ -586,22 +706,7 @@ class CorporateActionEvidenceService:
                 ),
             )
         )
-        existing_by_identity: dict[tuple[str, str], CorporateActionRecord] = {}
-        if proposed_records:
-            with self.database.session_factory() as session:
-                rows = session.scalars(
-                    select(CorporateActionEventORM).where(
-                        CorporateActionEventORM.provider.in_(
-                            {item.provider for item in proposed_records}
-                        ),
-                        CorporateActionEventORM.provider_event_id.in_(
-                            {item.provider_event_id for item in proposed_records}
-                        ),
-                    )
-                ).all()
-            existing_by_identity = {
-                (row.provider, row.provider_event_id): self._domain_record(row) for row in rows
-            }
+        existing_by_identity = self._existing_records_by_identity(proposed_records)
         resolved_records: list[CorporateActionRecord] = []
         for proposed in proposed_records:
             existing = existing_by_identity.get((proposed.provider, proposed.provider_event_id))
@@ -645,6 +750,7 @@ class CorporateActionEvidenceService:
         )
 
         with self.database.session_factory.begin() as session:
+            session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             for provider, receipt_id in receipt_ids.items():
                 receipt = session.get(MarketEvidenceReceiptORM, receipt_id)
                 if receipt is None or receipt.provider != provider:
@@ -689,44 +795,66 @@ class CorporateActionEvidenceService:
         if not normalized or type(start) is not date or type(end) is not date or start > end:
             raise ValueError("corporate action coverage scope is invalid")
         with self.database.session_factory() as session:
-            match_rows = session.scalars(
-                select(CorporateActionMatchORM)
-                .where(
-                    CorporateActionMatchORM.ticker.in_(normalized),
-                    CorporateActionMatchORM.effective_date >= start,
-                    CorporateActionMatchORM.effective_date <= end,
-                    CorporateActionMatchORM.created_at <= cutoff,
+            match_rows: list[CorporateActionMatchORM] = []
+            for offset in range(0, len(normalized), _IDENTITY_QUERY_CHUNK):
+                match_rows.extend(
+                    session.scalars(
+                        select(CorporateActionMatchORM)
+                        .where(
+                            CorporateActionMatchORM.ticker.in_(
+                                normalized[offset : offset + _IDENTITY_QUERY_CHUNK]
+                            ),
+                            CorporateActionMatchORM.effective_date >= start,
+                            CorporateActionMatchORM.effective_date <= end,
+                            CorporateActionMatchORM.created_at <= cutoff,
+                        )
+                        .order_by(
+                            CorporateActionMatchORM.ticker,
+                            CorporateActionMatchORM.effective_date,
+                            CorporateActionMatchORM.action_type,
+                        )
+                    ).all()
                 )
-                .order_by(
-                    CorporateActionMatchORM.ticker,
-                    CorporateActionMatchORM.effective_date,
-                    CorporateActionMatchORM.action_type,
-                )
-            ).all()
-            latest_rows: dict[tuple[str, str, date], CorporateActionMatchORM] = {}
+            grouped_rows: dict[tuple[str, str, date], list[CorporateActionMatchORM]] = defaultdict(
+                list
+            )
             for row in match_rows:
-                key = (row.ticker, row.action_type, row.effective_date)
-                current = latest_rows.get(key)
-                if current is None or (row.created_at, row.checksum) > (
-                    current.created_at,
-                    current.checksum,
+                grouped_rows[(row.ticker, row.action_type, row.effective_date)].append(row)
+            selected_rows: list[CorporateActionMatchORM] = []
+            for key in sorted(grouped_rows):
+                claimed_sources: set[str] = set()
+                for row in sorted(
+                    grouped_rows[key],
+                    key=lambda item: (
+                        item.created_at,
+                        len(item.source_event_checksums_json),
+                        _MATCH_STATUS_PRIORITY[item.status],
+                        item.checksum,
+                    ),
+                    reverse=True,
                 ):
-                    latest_rows[key] = row
-            match_rows = list(latest_rows.values())
+                    sources = set(row.source_event_checksums_json)
+                    if sources & claimed_sources:
+                        continue
+                    selected_rows.append(row)
+                    claimed_sources.update(sources)
+            match_rows = selected_rows
             event_checksums = tuple(
                 sorted(
                     {checksum for row in match_rows for checksum in row.source_event_checksums_json}
                 )
             )
-            event_rows = (
-                []
-                if not event_checksums
-                else session.scalars(
-                    select(CorporateActionEventORM).where(
-                        CorporateActionEventORM.checksum.in_(event_checksums)
-                    )
-                ).all()
-            )
+            event_rows: list[CorporateActionEventORM] = []
+            for offset in range(0, len(event_checksums), _IDENTITY_QUERY_CHUNK):
+                event_rows.extend(
+                    session.scalars(
+                        select(CorporateActionEventORM).where(
+                            CorporateActionEventORM.checksum.in_(
+                                event_checksums[offset : offset + _IDENTITY_QUERY_CHUNK]
+                            )
+                        )
+                    ).all()
+                )
         records = tuple(
             sorted(
                 (self._domain_record(row) for row in event_rows),
@@ -750,13 +878,24 @@ class CorporateActionEvidenceService:
             if not sources:
                 raise ValueError("corporate action match authority is invalid")
             primary = min(sources, key=lambda item: item.checksum)
-            restored = CorporateActionMatch.from_primary(
-                status=row.status,
-                record=primary,
-                supporting_checksums=tuple(
-                    item for item in row.source_event_checksums_json if item != primary.checksum
-                ),
-            )
+            by_provider = {source.provider: source for source in sources}
+            if (
+                row.status == "confirmed"
+                and row.action_type == "dividend"
+                and set(by_provider) == {"alpaca_corporate_actions", "massive_corporate_actions"}
+            ):
+                restored = CorporateActionMatch.confirmed_dividend(
+                    by_provider["alpaca_corporate_actions"],
+                    by_provider["massive_corporate_actions"],
+                )
+            else:
+                restored = CorporateActionMatch.from_primary(
+                    status=row.status,
+                    record=primary,
+                    supporting_checksums=tuple(
+                        item for item in row.source_event_checksums_json if item != primary.checksum
+                    ),
+                )
             if restored.checksum != row.checksum:
                 if row.status == "confirmed_primary":
                     raise ValueError("corporate action match authority is invalid")
@@ -768,8 +907,20 @@ class CorporateActionEvidenceService:
         receipt_by_provider = tuple(
             sorted({(record.provider, record.receipt_id) for record in records})
         )
+        ordered_matches = tuple(
+            sorted(
+                matches,
+                key=lambda item: (
+                    item.ticker,
+                    item.effective_date,
+                    item.action_type,
+                    Decimal("0") if item.cash is None else item.cash,
+                    item.checksum,
+                ),
+            )
+        )
         return CorporateActionCoverage(
-            tuple(matches),
+            ordered_matches,
             bool(matches)
             and all(item.status in {"confirmed", "confirmed_primary"} for item in matches),
             records,
@@ -777,6 +928,30 @@ class CorporateActionEvidenceService:
             receipt_by_provider=receipt_by_provider,
             received_at=cutoff,
         )
+
+    def _existing_records_by_identity(
+        self,
+        records: tuple[CorporateActionRecord, ...],
+    ) -> dict[tuple[str, str], CorporateActionRecord]:
+        identities: dict[str, set[str]] = defaultdict(set)
+        for record in records:
+            identities[record.provider].add(record.provider_event_id)
+        rows: list[CorporateActionEventORM] = []
+        with self.database.session_factory() as session:
+            for provider in sorted(identities):
+                event_ids = sorted(identities[provider])
+                for offset in range(0, len(event_ids), _IDENTITY_QUERY_CHUNK):
+                    rows.extend(
+                        session.scalars(
+                            select(CorporateActionEventORM).where(
+                                CorporateActionEventORM.provider == provider,
+                                CorporateActionEventORM.provider_event_id.in_(
+                                    event_ids[offset : offset + _IDENTITY_QUERY_CHUNK]
+                                ),
+                            )
+                        ).all()
+                    )
+        return {(row.provider, row.provider_event_id): self._domain_record(row) for row in rows}
 
     @staticmethod
     def _event_economics(record: CorporateActionRecord) -> tuple[object, ...]:

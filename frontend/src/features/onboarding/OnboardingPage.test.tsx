@@ -84,6 +84,44 @@ describe("desktop onboarding", () => {
     expect(screen.getByRole("heading", { name: "官方条款" })).toBeVisible();
   });
 
+  it("keeps original SEC filings out of the required eight-source consent", async () => {
+    const items = Array.from({ length: 8 }, (_, index) => ({
+      requirement_id: `source_${index}/dataset`,
+      provider: `source_${index}`,
+      dataset: "dataset",
+      terms_url: "https://example.com/terms",
+      permissions: ["historical_backtest"],
+      required: true,
+      document_checksum: "a".repeat(64),
+      captured_at: "2026-10-08T00:00:00Z",
+      confirmed_until: null,
+    }));
+    const optional = {
+      ...items[0],
+      requirement_id: "sec_edgar/original_filing",
+      provider: "sec_edgar",
+      dataset: "original_filing",
+      required: false,
+    };
+    const confirmDataAuthority = vi.fn().mockResolvedValue({});
+    const api = {
+      dataAuthorityRequirements: vi.fn().mockResolvedValue({ items: [...items, optional] }),
+      refreshDataAuthorityRequirements: vi.fn().mockResolvedValue({ items: [...items, optional] }),
+      confirmDataAuthority,
+      desktopOnboarding: vi.fn().mockResolvedValue(termsState),
+    } as unknown as ApiClient;
+    render(<OnboardingPage api={api} initial={termsState} onComplete={vi.fn()} />);
+
+    expect((await screen.findAllByRole("link", { name: /查看官方条款/ }))).toHaveLength(8);
+    expect(screen.getByRole("button", { name: "我已逐项阅读并确认" })).toBeEnabled();
+    await userEvent.click(screen.getByRole("button", { name: "我已逐项阅读并确认" }));
+    expect(api.refreshDataAuthorityRequirements).toHaveBeenCalledWith(items.map((item) => item.requirement_id));
+    expect(confirmDataAuthority).toHaveBeenCalledTimes(8);
+    expect(confirmDataAuthority).not.toHaveBeenCalledWith(expect.objectContaining({
+      requirement_id: optional.requirement_id,
+    }));
+  });
+
   it("keeps next disabled and explains unresolved required providers", async () => {
     const api = {
       providerConfigurations: vi.fn().mockResolvedValue([]),
@@ -201,7 +239,13 @@ describe("desktop onboarding", () => {
     }} onComplete={vi.fn()} />);
 
     expect(await screen.findByText("无需凭据 · 公开官方来源")).toBeVisible();
-    expect(screen.getByRole("button", { name: "查看官方来源" })).toBeVisible();
+    const official = screen.getByRole("link", { name: "查看官方来源" });
+    expect(official).toHaveAttribute(
+      "href",
+      "https://www.nasdaqtrader.com/Trader.aspx?id=SymbolDirDefs",
+    );
+    expect(official).not.toHaveAttribute("target");
+    expect(official.getAttribute("rel")).toContain("noopener");
     expect(screen.getByRole("button", { name: "测试连接" })).toBeVisible();
     expect(screen.queryByRole("button", { name: "保存并测试" })).not.toBeInTheDocument();
   });

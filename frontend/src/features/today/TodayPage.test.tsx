@@ -147,18 +147,46 @@ function makeClient(payload: TodayDecision = decision): ApiClient {
 }
 
 it("strictly decodes the complete persisted data-health contract", async () => {
-  const fetcher = async () => new Response(JSON.stringify(decision), {
+  const response = {
+    ...decision,
+    status: {
+      ...decision.status,
+      providers: {
+        ...decision.status.providers,
+        corporate_actions: ["alpaca_corporate_actions", "massive_corporate_actions"],
+      },
+    },
+  };
+  const fetcher = async () => new Response(JSON.stringify(response), {
     status: 200,
     headers: { "Content-Type": "application/json" },
   });
 
   await expect(new ApiClient("", fetcher).todayDecision()).resolves.toMatchObject({
     status: {
-      providers: { prices: "twelve-data", fundamentals: "sec-edgar" },
+      providers: {
+        prices: "twelve-data",
+        fundamentals: "sec-edgar",
+        corporate_actions: ["alpaca_corporate_actions", "massive_corporate_actions"],
+      },
       crosscheck_status: "passed",
       fundamental_coverage: 1,
       macro_latest_date: "2026-08-20",
     },
+  });
+});
+
+it("rejects malformed multi-source provider identities", async () => {
+  const response = {
+    ...decision,
+    status: {
+      ...decision.status,
+      providers: { corporate_actions: ["alpaca_corporate_actions", { api_key: "secret" }] },
+    },
+  };
+  const fetcher = async () => new Response(JSON.stringify(response), { status: 200 });
+  await expect(new ApiClient("", fetcher).todayDecision()).rejects.toMatchObject({
+    code: "invalid_response",
   });
 });
 
@@ -282,6 +310,28 @@ it("turns readiness reason codes into concrete repair guidance", async () => {
   expect(readiness).toHaveTextContent("尚未保存手动执行配置");
   expect(readiness).not.toHaveTextContent("formal_backtest_missing");
   expect(screen.getByRole("link", { name: "补齐账户与执行配置" })).toHaveAttribute("href", "/portfolio");
+  expect(screen.getByRole("link", { name: "查看正式回测与验证" })).toHaveAttribute("href", "/research");
+});
+
+it("explains a reference baseline without claiming that a formal backtest failed", async () => {
+  const payload = {
+    ...decision,
+    execution_plan_id: null,
+    account_authority: null,
+    decision_readiness: {
+      ...decision.decision_readiness,
+      state: "research_only",
+      reason_codes: ["reference_strategy_only"],
+    },
+  } as unknown as TodayDecision;
+
+  render(<ApiProvider client={makeClient(payload)}><TodayPage /></ApiProvider>);
+
+  const readiness = await screen.findByRole("region", { name: "决策可执行性" });
+  expect(readiness).toHaveTextContent("当前仅绑定参考基线");
+  expect(readiness).not.toHaveTextContent("当前快照还没有绑定正式回测");
+  expect(screen.getAllByText("参考基线 已绑定").length).toBeGreaterThan(0);
+  expect(screen.queryByText("正式策略 已绑定")).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: "查看正式回测与验证" })).toHaveAttribute("href", "/research");
 });
 

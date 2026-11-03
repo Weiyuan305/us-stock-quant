@@ -16,6 +16,7 @@ export const providerPurpose: Record<ProviderId, string> = {
   yahoo: "公开公司新闻补充来源",
   federal_reserve: "美联储公开信息",
   openfda: "FDA 公开事件",
+  ffiec_pws: "Call Report 官方 REST 接口；连通不代表历史报表具备点时资格",
 };
 
 export function providerErrorCopy(result: ProviderConnectionResult): string | null {

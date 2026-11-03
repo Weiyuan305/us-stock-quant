@@ -12,11 +12,12 @@ def test_data_authority_status_is_available_on_a_fresh_runtime(client: TestClien
     payload = response.json()
     assert payload["state"] in {"license_missing", "reauthorization_required"}
     assert payload["active_snapshot_id"] is None
-    assert len(payload["sources"]) == 7
+    assert len(payload["sources"]) == 8
     assert {item["provider"] for item in payload["sources"]} == {
         "alpaca_sip",
-        "twelve_data_bars",
+        "massive_bars",
         "alpaca_corporate_actions",
+        "massive_corporate_actions",
         "nasdaq_trader",
         "sec_edgar",
         "wikimedia_sp500",
@@ -24,6 +25,29 @@ def test_data_authority_status_is_available_on_a_fresh_runtime(client: TestClien
     }
     assert all(item["state"] == "blocked" for item in payload["sources"])
     assert "secret" not in response.text.lower()
+
+
+def test_original_filing_authority_is_listed_without_becoming_a_required_source(
+    client: TestClient,
+) -> None:
+    requirements = client.get("/api/v1/providers/data-authority/requirements")
+    status = client.get("/api/v1/providers/data-authority/status")
+
+    assert requirements.status_code == 200, requirements.text
+    assert status.status_code == 200, status.text
+    items = requirements.json()["items"]
+    assert len(items) == 10
+    original = next(item for item in items if item["requirement_id"] == "sec_edgar/original_filing")
+    fdic = next(
+        item for item in items if item["requirement_id"] == "fdic_bankfind/bank_call_reports"
+    )
+    assert original["required"] is False
+    assert original["confirmed_until"] is None
+    assert fdic["required"] is False
+    assert fdic["confirmed_until"] is None
+    assert ("sec_edgar", "original_filing") not in {
+        (source["provider"], source["dataset"]) for source in status.json()["sources"]
+    }
 
 
 def test_active_data_authority_endpoint_reads_only_persisted_status(
@@ -157,18 +181,20 @@ def test_data_authority_requirements_and_refresh_return_only_safe_metadata(
     monkeypatch,
 ) -> None:
     item = {
-        "requirement_id": "twelve_data_bars/us_equity_daily_bars",
-        "provider": "twelve_data_bars",
+        "requirement_id": "massive_bars/us_equity_daily_bars",
+        "provider": "massive_bars",
         "dataset": "us_equity_daily_bars",
-        "terms_url": "https://twelvedata.com/terms",
+        "terms_url": "https://massive.com/terms/market_data_terms.pdf",
         "permissions": [
             "live_decision",
             "historical_backtest",
             "raw_storage",
             "derived_storage",
         ],
+        "required": True,
         "document_checksum": "a" * 64,
         "captured_at": datetime(2026, 8, 28, 12, tzinfo=UTC),
+        "confirmed_until": None,
     }
 
     class OnboardingStub:
@@ -220,7 +246,7 @@ def test_data_authority_confirmation_maps_capture_conflicts_and_rejects_false(
     stub = OnboardingStub()
     monkeypatch.setattr(client.app.state.container, "data_authority_onboarding", stub)
     payload = {
-        "requirement_id": "twelve_data_bars/us_equity_daily_bars",
+        "requirement_id": "massive_bars/us_equity_daily_bars",
         "document_checksum": "a" * 64,
         "expires_at": "2027-08-28T12:00:00Z",
         "confirmed": True,
